@@ -6,13 +6,24 @@
 # Leave unset to use the selected provider's built-in default.
 # base_url = "https://api.anthropic.com/v1"
 
+# Built-in provider name (e.g. "anthropic", "deepseek", "openrouter").
+# provider = "anthropic"
+
 # Default model to use.
 model = "claude-opus-4-8"
 
+# Reasoning effort level: off | minimal | low | medium | high | xhigh | max
+# thinking_level = "medium"
+
 # API key for authentication.
 # Prefer supplying this via the <PROVIDER>_API_KEY environment variable
-# (e.g. ANTHROPIC_API_KEY) instead of committing it to a config file.
+# (e.g. ANTHROPIC_API_KEY) or a named `credential` reference instead of
+# committing plaintext keys to config.toml.
 # api_key = "your-api-key-here"
+
+# Named credential reference stored in $SPARROW_HOME/.credentials.yaml (mode 0600).
+# Resolves below an explicit --api-key flag and config `api_key`, and above env vars.
+# credential = "anthropic-main"
 
 # Output format: text | stream-json
 output_format = "text"
@@ -49,20 +60,11 @@ no_skills = false
 # Force wire protocol for a custom endpoint: openai | anthropic
 # protocol = "anthropic"
 
-# Run in headless print mode with the given prompt.
-# print = ""
+# Replace the default coding-assistant system prompt.
+# system_prompt = ""
 
-# Resume the most recent interactive session.
-# continue = false
-
-# List stored interactive sessions and exit.
-# list_sessions = false
-
-# Resume the interactive session with this id.
-# resume = ""
-
-# Internal: run as a process-isolated sub-agent JSON-RPC server over stdio (US-019).
-# subagent_rpc = false
+# Prompt template files or directories (non-recursive) loaded at the settings tier.
+# prompts = ["./my-prompts"]
 
 # --- Persistent memory + infinite context (nested tables) ---
 
@@ -90,3 +92,9 @@ no_skills = false
 # percentage of the provider window ("50%"). It only lowers the trigger point and
 # is always clamped by the provider limit.
 # max_context = "300K"
+
+# [dream] controls /dream background memory consolidation.
+# [dream]
+# enabled = true          # set false to disable auto-trigger
+# interval_days = 7       # minimum days between automatic consolidations
+# recent_sessions = 20    # number of recent sessions inspected per pass

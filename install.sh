@@ -19,18 +19,41 @@ err()  { printf '%s\n' "sparrow-install: error: $*" >&2; exit 1; }
 
 need() { command -v "$1" >/dev/null 2>&1 || err "缺少依赖命令: $1"; }
 
-# 1. 检测下载器（curl 或 wget）。
+# 1. 检测下载器（curl 或 wget）与校验工具依赖。
 if command -v curl >/dev/null 2>&1; then
-	DL="curl -fsSL"
-	DLO="curl -fsSL -o"
+	HTTP_CLIENT="curl"
 elif command -v wget >/dev/null 2>&1; then
-	DL="wget -qO-"
-	DLO="wget -qO"
+	HTTP_CLIENT="wget"
 else
 	err "需要 curl 或 wget"
 fi
 need tar
 need uname
+need awk
+
+fetch_api() {
+	if [ "$HTTP_CLIENT" = "curl" ]; then
+		if [ -n "${GITHUB_TOKEN:-}" ]; then
+			curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$1"
+		else
+			curl -fsSL "$1"
+		fi
+	else
+		if [ -n "${GITHUB_TOKEN:-}" ]; then
+			wget -qO- --header="Authorization: Bearer $GITHUB_TOKEN" "$1"
+		else
+			wget -qO- "$1"
+		fi
+	fi
+}
+
+download_file() {
+	if [ "$HTTP_CLIENT" = "curl" ]; then
+		curl -fsSL -o "$1" "$2"
+	else
+		wget -qO "$1" "$2"
+	fi
+}
 
 # 2. 检测 OS，映射到 goreleaser 的归档命名（见 .goreleaser.yaml）。
 os_raw=$(uname -s)
@@ -53,12 +76,10 @@ esac
 
 # 4. 解析目标版本：优先 SPARROW_VERSION，否则查询最新 release 的 tag。
 VERSION="${SPARROW_VERSION:-}"
-api_auth=""
-[ -n "${GITHUB_TOKEN:-}" ] && api_auth="-H Authorization:\ Bearer\ $GITHUB_TOKEN"
 if [ -z "$VERSION" ]; then
 	info "查询最新 release ..."
 	# 从 GitHub API 的 latest 端点提取 tag_name。
-	latest_json=$($DL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null) || \
+	latest_json=$(fetch_api "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null) || \
 		err "无法访问 GitHub API，请检查网络或用 SPARROW_VERSION 指定版本"
 	VERSION=$(printf '%s' "$latest_json" | grep -o '"tag_name"[ ]*:[ ]*"[^"]*"' | head -n1 | sed 's/.*"tag_name"[ ]*:[ ]*"\([^"]*\)".*/\1/')
 	[ -n "$VERSION" ] || err "无法解析最新版本号，请用 SPARROW_VERSION 指定"
@@ -68,15 +89,30 @@ fi
 VER_NUM=$(printf '%s' "$VERSION" | sed 's/^v//')
 ARCHIVE="${BINARY}_${VER_NUM}_${OS}_${ARCH}.tar.gz"
 URL="https://github.com/$REPO/releases/download/$VERSION/$ARCHIVE"
+CHECKSUMS_URL="https://github.com/$REPO/releases/download/$VERSION/checksums.txt"
 
 info "版本: $VERSION"
 info "平台: ${OS}/${ARCH}"
 info "下载: $URL"
 
-# 5. 下载并解压到临时目录。
+# 5. 下载、校验 SHA256 并解压到临时目录。
 TMP=$(mktemp -d 2>/dev/null || mktemp -d -t sparrow-install)
 trap 'rm -rf "$TMP"' EXIT INT TERM
-$DLO "$TMP/$ARCHIVE" "$URL" || err "下载失败: $URL"
+download_file "$TMP/$ARCHIVE" "$URL" || err "下载失败: $URL"
+download_file "$TMP/checksums.txt" "$CHECKSUMS_URL" || err "下载 checksums.txt 失败: $CHECKSUMS_URL"
+
+EXPECTED=$(awk -v f="$ARCHIVE" '$2 == f {print $1; exit}' "$TMP/checksums.txt")
+[ -n "$EXPECTED" ] || err "checksums.txt 中未找到 $ARCHIVE 的校验和"
+if command -v sha256sum >/dev/null 2>&1; then
+	ACTUAL=$(sha256sum "$TMP/$ARCHIVE" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+	ACTUAL=$(shasum -a 256 "$TMP/$ARCHIVE" | awk '{print $1}')
+else
+	err "需要 sha256sum 或 shasum 以校验下载文件"
+fi
+[ "$ACTUAL" = "$EXPECTED" ] || err "校验和不匹配 ($ARCHIVE): 期望 $EXPECTED，实际 $ACTUAL"
+info "SHA256 校验通过"
+
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP" || err "解压失败: $ARCHIVE"
 [ -f "$TMP/$BINARY" ] || err "归档中未找到二进制 $BINARY"
 chmod +x "$TMP/$BINARY"

@@ -31,14 +31,14 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.Date}}
 
+  # macOS/Linux 通过 install.sh / Makefile 创建 spw -> sparrow 软链，避免 tar.gz 体积翻倍；
+  # Windows 不依赖软链权限，在 zip 归档中随包提供 spw.exe。
   - id: spw
     main: ./cmd/sparrow
     binary: spw
     env:
       - CGO_ENABLED=0
     goos:
-      - linux
-      - darwin
       - windows
     goarch:
       - amd64

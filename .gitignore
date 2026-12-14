@@ -29,7 +29,6 @@ go.work.sum
 
 # sparrow config files (may contain plaintext API keys)
 config.toml
-**/config.toml
 .sparrow/
 
 # Editor/IDE
