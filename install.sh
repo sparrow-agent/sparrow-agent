@@ -110,7 +110,7 @@ elif command -v shasum >/dev/null 2>&1; then
 else
 	err "需要 sha256sum 或 shasum 以校验下载文件"
 fi
-[ "$ACTUAL" = "$EXPECTED" ] || err "校验和不匹配 ($ARCHIVE): 期望 $EXPECTED，实际 $ACTUAL"
+[ "$ACTUAL" = "$EXPECTED" ] || err "校验和不匹配 ($ARCHIVE): 期望 ${EXPECTED}，实际 ${ACTUAL}"
 info "SHA256 校验通过"
 
 tar -xzf "$TMP/$ARCHIVE" -C "$TMP" || err "解压失败: $ARCHIVE"
