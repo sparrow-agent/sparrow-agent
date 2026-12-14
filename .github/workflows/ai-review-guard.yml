@@ -1,0 +1,54 @@
+# AI 审查触发守卫：确认 pull_request_target 这条触发链还活着。
+#
+# 为什么需要它：GitHub 自 2026-12-02 起在 **public 仓库**默认封禁
+# pull_request_target 事件（默认 Actions 事件策略）。被封时的现场非常干净：
+# run 结论是 startup_failure、**零个 job**、日志里一行报错都没有——PR 上既
+# 没有审查意见也没有任何说明，看起来就像「AI 审查没发现问题」。守卫把这种
+# 静默失效变成一次显式的红灯，并直接给出修复方法。
+#
+# 判定逻辑在 scripts/check-ai-review-trigger.sh（有单测，CI 里跑）。
+# 守卫只读运行记录：GITHUB_TOKEN 的 actions:read 就够，不需要任何仓库级
+# secret，也不执行 PR 里的任何东西。
+#
+# 触发时机：
+#   schedule    每天一次——策略可能被人删掉，或被改回默认
+#   push main   审查相关文件改动后立刻复查
+#   手动触发     随时排查
+
+name: AI Review Trigger Guard
+
+on:
+  schedule:
+    # 每天 04:23 UTC。刻意避开整点：整点是所有人都在用的触发时刻。
+    - cron: '23 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ai-review.yml'
+      - '.github/workflows/ai-review-guard.yml'
+      - 'scripts/check-ai-review-trigger.sh'
+      - 'scripts/check-ai-review-trigger_test.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: ai-review-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  # 读运行记录需要 actions:read；contents:read 是为了 checkout 脚本。
+  actions: read
+  contents: read
+
+jobs:
+  guard:
+    name: Check pull_request_target trigger
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that AI Code Review still runs on pull_request_target
+        env:
+          # GITHUB_TOKEN 默认就有 actions:read，不需要仓库级 secret。
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-ai-review-trigger.sh

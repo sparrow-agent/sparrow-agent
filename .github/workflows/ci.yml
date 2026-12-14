@@ -22,6 +22,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '>=22.19.0 <23'
+
       - name: Format check
         run: make fmt-check
 
@@ -33,6 +38,15 @@ jobs:
 
       - name: Test
         run: go test -race ./...
+
+      - name: Test AI review trigger guard
+        run: bash scripts/check-ai-review-trigger_test.sh
+
+      - name: Test AI review workflow
+        run: bash scripts/check-ai-review-workflow_test.sh
+
+      - name: Test AI review guard
+        run: node scripts/check-ai-review-guard_test.mjs
 
       - name: Check GoReleaser config
         uses: goreleaser/goreleaser-action@v6
