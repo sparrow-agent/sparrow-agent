@@ -7,7 +7,7 @@
    - 触碰 `internal/agenttool/`、`internal/trust/` → 核对工具准入、路径越狱防护与项目信任边界
    - 触碰 `internal/provider/`、`internal/hooks/` → 核对凭证隔离、环境清洗与协议解析
    - 触碰 `internal/runtime/`、`internal/session/`、`internal/cli/`、`cmd/` → 核对 Agent 两层循环、并发/取消与持久化
-   - 触碰 `install.sh`、`.goreleaser.yaml`、`.github/workflows/`、`scripts/` → 核对安装/发布脚本与 CI 安全边界
+   - 触碰 `install.sh`、`.goreleaser.yaml`、`.github/workflows/`、`.github/ai-review/`、`.github/ai-review-prompt.md`、`scripts/` → 核对安装/发布脚本与 CI/AI 审查安全边界
    - 只碰 `README.md`、`CHANGELOG.md`、`examples/`、`config.toml.example` 等文档/示例 → 明确声明「本 PR 不触及代码不变量」并跳过不变量清单，聚焦文档准确性
 2. **读取仓库根目录的 `AGENTS.md`**（若存在，不存在则读 `CLAUDE.md` 或跳过），遵循其中约定。下面列出的不变量须逐条对照检查，**但仅在第 1 条判定本 PR 触碰了对应目录时**才重点展开。
 3. 用 Read/Grep/Find 主动查看 diff 涉及文件的上下文、调用方与被调方，再下结论；不要只凭 diff 表面判断。
@@ -43,7 +43,7 @@
 - **并发与取消**：goroutine（含后台 bash 任务、子 Agent JSON-RPC 进程、后台更新检查）必须有明确退出路径并尊重 `context.Context` 取消；`sync.WaitGroup` 不得并发 `Add` 与 `Wait`；不得持锁跨越网络请求、外部命令或阻塞 I/O。
 - **持久化安全**：会话存储（JSONL / SQLite）注意并发读写安全、写入原子性与损坏容错。
 
-### 安装、构建与 CI 脚本（`install.sh`、`.goreleaser.yaml`、`.github/workflows/`、`scripts/`）
+### 安装、构建与 CI/AI 审查脚本（`install.sh`、`.goreleaser.yaml`、`.github/workflows/`、`.github/ai-review/`、`.github/ai-review-prompt.md`、`scripts/`）
 
 - **Shell 可移植性与安全**：变量引用后紧跟多字节字符时用 `${VAR}` 花括号界定（兼容 bash 3.2）；临时文件安全清理；不把不可信 PR 内容带入带 secrets 的上下文执行。
 

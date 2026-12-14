@@ -290,6 +290,20 @@ jobs:
             echo "::error::base 分支缺少可用的 .github/ai-review/guard.ts（或内容被掏空）——拒绝在无防线状态下运行审查。guard.ts 必须与本工作流一同存在于 base 分支。"
             exit 1
           fi
+          # 符号链接清洗（纵深防御）：清除 PR 工作树中指向仓库外部或悬空的符号链接
+          # （如 leak -> /proc），避免 grep/find 遍历工作树时越界；git diff 读取的是
+          # git 对象库，仍会完整保留原始符号链接变更供审查。
+          repo_real=$(pwd -P)
+          while IFS= read -r -d '' link; do
+            target=$(readlink -f "$link" 2>/dev/null || true)
+            case "$target" in
+              "$repo_real"|"$repo_real"/*) ;;
+              *)
+                echo "removing untrusted symlink from working tree: $link"
+                rm -f "$link"
+                ;;
+            esac
+          done < <(find . -path './.git' -prune -o -type l -print0)
 
       - name: Build diff with size guard
         id: diff
@@ -315,10 +329,10 @@ jobs:
           mode=full
           truncated=false
           if [ "$total" -gt "$MAX_DIFF_LINES" ]; then
-            # 超限降级：公开 SDK + Go 核心包 + 依赖清单 + CI 工作流与构建/发布脚本——
+            # 超限降级：公开 SDK + Go 核心包 + 依赖清单 + CI/AI 审查配置与构建/发布脚本——
             # 对审查器而言这是最该覆盖的供应链面，超限 PR 不能靠凑行数躲开
             # 对它们的改动。
-            git diff "$BASE" "$HEAD" -- agent internal cmd go.mod go.sum .github/workflows scripts install.sh .goreleaser.yaml > pr.diff || true
+            git diff "$BASE" "$HEAD" -- agent internal cmd go.mod go.sum .github/workflows .github/ai-review .github/ai-review-prompt.md scripts install.sh .goreleaser.yaml > pr.diff || true
             core_total=$(wc -l < pr.diff | tr -d ' ')
             if [ "$core_total" -eq 0 ]; then
               # PR 完全不碰核心目录 → 退回审完整 diff（下面统一按行数截断）。
@@ -624,7 +638,7 @@ jobs:
               echo
             fi
             if [ "$MODE" = "core-only" ]; then
-              echo "> ⚠️ 本次仅审查核心目录（agent、internal、cmd、依赖清单、CI 工作流与发布/构建脚本），其余变更未覆盖。"
+              echo "> ⚠️ 本次仅审查核心目录（agent、internal、cmd、依赖清单、CI/AI 审查配置与发布/构建脚本），其余变更未覆盖。"
               echo
             elif [ "$MODE" = "fallback-full" ]; then
               echo "> ℹ️ 本次改动不涉及核心目录，已改为审查完整 diff（仍受 ${MAX_DIFF_LINES} 行上限约束）。"

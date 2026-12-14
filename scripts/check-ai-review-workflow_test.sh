@@ -3,15 +3,17 @@
 #
 # 为什么要测工作流本身：审查链路里最贵的两样东西——API key 和 PR 内容——
 # 都在同一个 job 里。工作流跑歪了不会有人报错，只会在 PR 上留下一条看不懂的
-# 结论，或者干脆什么都没有。2026-12-04 #130 的复审就是这样红的：pi 退出码 0，
-# 报告 0 字节，日志只有一句「AI review did not complete」。
+# 结论，或者干脆什么都没有。例如迁移来源（igevin/mHost-go#130）曾出现过的
+# 静默失效：pi 退出码 0，报告 0 字节，日志只有一句「AI review did not complete」。
 #
-# 这个脚本把工作流里两段最容易悄悄失守的逻辑抽出来单独跑：
+# 这个脚本把工作流里最容易悄悄失守的几段逻辑抽出来单独跑：
 #   1. Write models.json —— 端点协议、思考档位映射、上下文与输出预算。
 #      协议写错（openai-completions）时，MiniMax 兼容层会把模型原生的工具
-#      调用标记当正文返回，审查结果变成残骸或空——这是 #130 红掉的根因。
+#      调用标记当正文返回，审查结果变成残骸或空。
 #   2. Run AI review —— 报告加工：空输出判失败、工具调用标记判失败、
 #      正常报告判成功。
+#   3. Build diff with size guard —— 超限降级的核心目录白名单必须覆盖
+#      guard 与审查 prompt 自身。
 #
 # 两段逻辑都直接写在工作流里（它们必须待在受信的工作流定义里：PR 分支上
 # 的任何脚本都不能带 key 执行），所以测试用「从 YAML 里把步骤原文抠出来再
@@ -258,7 +260,7 @@ else
   pass "粗体 verdict 不触发格式警告"
 fi
 
-# 空输出 → 失败（pi 退出码 0 但什么都没产出，就是 #130 红掉时的现场）。
+# 空输出 → 失败（pi 退出码 0 但什么都没产出的典型静默失败现场）。
 : > "$tmp/empty.md"
 result=$(run_review_step "$tmp/empty.md")
 status=$(printf '%s' "$result" | head -n 1)
@@ -309,6 +311,17 @@ if printf '%s' "$result" | grep -q 'pi stdout (tail 20)'; then
   pass "失败时把 stdout 尾部打进日志"
 else
   fail "失败时没有把 stdout 尾部打进日志"
+fi
+
+# ── 3. 超限降级的核心白名单回归检查 ─────────────────────────────────────────
+# diff 超限时切到 core-only，pathspec 必须同时包含 guard 与审查 prompt 自身，
+# 否则超限 PR 可以顺带修改防线或放宽审查标准而完全避开审查。
+diff_step=$(extract_step "Build diff with size guard")
+if printf '%s' "$diff_step" | grep -q '\.github/ai-review' &&
+   printf '%s' "$diff_step" | grep -q '\.github/ai-review-prompt\.md'; then
+  pass "core-only 白名单包含 .github/ai-review 与 .github/ai-review-prompt.md"
+else
+  fail "core-only 白名单缺少 .github/ai-review 或 .github/ai-review-prompt.md"
 fi
 
 if [ "$failures" -gt 0 ]; then
