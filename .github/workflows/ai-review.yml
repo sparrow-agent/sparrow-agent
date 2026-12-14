@@ -1,0 +1,682 @@
+# AI 代码审查：以 gevinyu 身份在 PR 上发正式 review（COMMENTED，不计入 mergeability）。
+#
+# 设计来源：igevin/mHost-go 的 .github/workflows/ai-review.yml，按 sparrow-agent
+# 的目录结构（默认分支 main、公开 SDK agent/、Go CLI 与发布脚本）适配。
+#
+# 评审标准在 .github/ai-review-prompt.md，防线在 .github/ai-review/guard.ts，
+# 两者都**只信任 base 分支 tip 的版本**——PR 里的副本不可信。
+#
+# 工作流本身也必须来自 base：用 pull_request_target 而非 pull_request。
+# 后者执行的是 PR 分支里的工作流定义，PR 作者改一行就能摘掉防线、拿着
+# secrets 跑任意内容。详见 on: 处的说明。
+#
+# Secrets：
+#   AI_REVIEW_API_KEY   兼容端点的 API Key（必填，挂在 LLM environment 上）
+#   GEVINYU_TOKEN       gevinyu 的 GitHub token，用于以 gevinyu 身份发 review
+#                       （scope: repo 或 public_repo）
+#
+# Variables（可选，均有默认值）：
+#   AI_REVIEW_MAX_DIFF_LINES   diff 上限（行数），默认 2000
+#   AI_REVIEW_MODEL            审查模型 ID，默认 MiniMax-M3.1-Flash
+#   AI_REVIEW_BASE_URL         Anthropic 兼容端点基址，默认 https://api.minimaxi.com/anthropic
+#   AI_REVIEW_THINKING         思考档位，默认 low
+#   AI_REVIEW_CONTEXT_WINDOW   模型上下文长度；留空 = 按模型自动推导
+#
+# 触发前提（平台策略，改动前必读）：
+#   GitHub 自 2026-12-02 起在 **public 仓库**默认封禁 pull_request_target
+#   事件（默认 Actions 事件策略，见 GitHub 文档 "Securely using
+#   pull_request_target"）。本工作流要能跑，仓库必须显式配置一条允许该事件
+#   的仓库级 Actions 策略（enforcement=active，事件白名单含
+#   pull_request_target）。
+#
+#   策略失效时的现场：run 结论是 startup_failure、**零个 job**、日志里一行
+#   报错都没有——GitHub 在事件评估阶段就把这次运行掐掉了。PR 上看不到审查
+#   意见，也没有说明原因，很容易被当成「AI 审查没发现问题」。
+#
+#   守卫工作流 .github/workflows/ai-review-guard.yml 盯这条链：判定逻辑在
+#   scripts/check-ai-review-trigger.sh（带单测，CI 里跑），被封时直接报红并
+#   给出修复方法。
+
+name: AI Code Review
+
+on:
+  # 用 pull_request_target 而不是 pull_request：前者执行的是 **base 分支**的
+  # 工作流定义，后者执行的是 **PR 分支**里的定义。
+  # 这一条是整个审查体系的安全前提——PR 作者只要在自己的分支里改一行
+  # ai-review.yml（摘掉 -e guard、把 --api-key 改成往 step summary 里写），
+  # 就能在带 secrets 的环境里跑任意内容。git show "$BASE:guard.ts" 那层
+  # 防线护的是「审查依据」，护不了「审查程序本身」。
+  #
+  # pull_request_target 的风险面（拿 base 的 token 跑 PR 代码）在本工作流里
+  # 不成立：PR 内容只被**读取**（diff + 只读工具 read/grep/find/ls），从不
+  # 被执行；项目级 agent 配置在运行前清除；/proc、/sys、/dev 读被 guard 封禁。
+  # 即「可信程序 + 不可信数据」。
+  #
+  # 代价：引入本工作流的那次 PR（bootstrap）拿不到 AI 审查——那时 base 分支
+  # 上还没有这个工作流，pull_request_target 不会触发。有意取舍：宁可少审一次，
+  # 不可让 PR 自带审查逻辑。
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 要复审的 PR 编号
+        required: true
+        type: number
+
+# 同一 PR 只保留最新一次审查：连续 push 时取消在途运行，避免评论刷屏
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # 只读：用 github.token 解析 PR 元信息。真正的评论发布用 GEVINYU_TOKEN，
+  # 走的是另一个身份，workflow token 不需要写权限。
+  pull-requests: read
+
+env:
+  MAX_DIFF_LINES: ${{ vars.AI_REVIEW_MAX_DIFF_LINES || 2000 }}
+  AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL || 'MiniMax-M3.1-Flash' }}
+  # 端点协议：必须走 MiniMax 的 **Anthropic 兼容**端点（/anthropic），不能走
+  # OpenAI 兼容端点（/v1）。这不是「哪个协议更新」的问题，而是 MiniMax 的
+  # OpenAI 兼容层有个会静默毁掉审查的行为：模型发起**未在 tools 列表里声明**
+  # 的工具调用时，兼容层不产出结构化的 tool_calls，而是把模型原生的调用
+  # 标记（<invoke name="..."><cmd>…，前后带 <tool_call> 与 minimax 分隔符）
+  # 当作普通文本塞进 message.content。Pi 解析不了这段标记，只能把它当成
+  # 模型的最终答复原样打印——审查于是变成一段工具调用残骸，或者干脆是
+  # 空输出，工作流以「AI review did not complete」告终。
+  # Anthropic 兼容端点会把同样的调用转成规范的 tool_use 块，Pi 才能真正
+  # 执行工具、拿到审查报告。Pi 自带的 minimax-cn provider 用的也是这条
+  # 路径（baseUrl=https://api.minimaxi.com/anthropic）。
+  AI_REVIEW_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL || 'https://api.minimaxi.com/anthropic' }}
+  # 上下文长度留空 = 按模型自动推导（见 Write models.json 步骤）。显式设置
+  # 时以变量为准。填大了 Pi 不触发压缩、请求被端点 400 拒绝；填小了 Pi 过早
+  # 压缩，白丢审查依据。
+  AI_REVIEW_CONTEXT_WINDOW: ${{ vars.AI_REVIEW_CONTEXT_WINDOW }}
+  # 思考档位：M3.1-Flash 强制开启思考，且**不允许关闭**（传 disabled/none 会
+  # 400），省略 effort 时端点默认 max —— 最贵的一档。显式给一个档位才有意义。
+  # low 足够发现真实缺陷，又不至于把每次审查拖成几分钟。
+  # 光给这一档还不够：档位要经 models.json 的 thinkingLevelMap 映射成端点
+  # 认的值才会真的生效（见 Write models.json 步骤）——没有映射时 Pi 不会把
+  # 档位带给端点，端点就按默认的 max 思考，每次审查都烧最贵的那一档。
+  AI_REVIEW_THINKING: ${{ vars.AI_REVIEW_THINKING || 'low' }}
+  # 钉精确版本：Pi 的 CLI 参数与 models.json schema 会随版本漂移，浮动版本
+  # 会让「已验证可用」的结论无声失效（换版本后 --thinking 档位、扩展加载
+  # 行为都可能变）。升级时请同步跑一遍本地冒烟。
+  AI_REVIEW_PI_VERSION: 1.6.1
+  # 发布横幅前缀，**同时**被两个步骤使用：
+  #   1. Post review          —— 拼出评论头
+  #   2. Resolve previous AI review —— 按此前缀回捞上一轮结论
+  # 必须是单一真值源：两处各写一份字面量时，改动横幅措辞会让过滤静默失配 ——
+  # 取不到上一轮结论但全流程照常绿灯，收敛语义无声失效。
+  AI_REVIEW_HEADER_PREFIX: '## 🤖 AI Review'
+  REVIEWER_LOGIN: gevinyu
+
+jobs:
+  ai-review:
+    # fork PR 跳过：pull_request_target 下 workflow 定义来自 base（可信），
+    # fork PR 实际上**能**拿到 secrets——正因如此更要谨慎。跳过是因为
+    # GEVINYU_TOKEN 是个人 repo scope 的 PAT，让外部作者的 PR 触发一次
+    # 带它的审查，密钥暴露面不值得。审查是 advisory 的，少审一个 fork PR
+    # 无损，泄一个 PAT 则是真损失。
+    # 手动触发不受此限（由发起人自己负责选择 PR）。
+    # 判空必须显式：GitHub 表达式做宽松相等，比较时 null 归一为数字 0，
+    # 因此 null == false 与 null != true 都判真——head.repo 为 null（如
+    # fork 被删除后的后续事件）时会放行，需先判 head.repo != null。
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo != null && github.event.pull_request.head.repo.fork == false) }}
+    runs-on: ubuntu-latest
+    # job 级余量要盖过内层 timeout 900s + 检出/安装
+    timeout-minutes: 20
+    # 模型密钥（AI_REVIEW_API_KEY）挂在 LLM environment 上
+    environment: LLM
+    steps:
+      - name: Resolve PR number
+        id: pr
+        env:
+          # workflow_dispatch 输入不经校验直接进 API，先当不可信字符串处理
+          PR_INPUT: ${{ github.event.inputs.pr_number }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "$PR_INPUT" in
+              ''|*[!0-9]*) echo "::error::pr_number must be a positive integer"; exit 1 ;;
+            esac
+            echo "number=$PR_INPUT" >> "$GITHUB_OUTPUT"
+          else
+            echo "number=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require trusted workflow ref
+        # workflow_dispatch 可以在 UI/API 里选任意 ref，选中 PR 分支就等于
+        # 用 PR 自带的审查逻辑跑一次带 secrets 的审查——和 pull_request 触发
+        # 同样的洞。强制只能从默认分支触发。
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
+            echo "::error::手动复审必须从默认分支 ${{ github.event.repository.default_branch }} 触发（当前 ref：${{ github.ref_name }}）——否则执行的是 PR 自带的工作流定义。"
+            exit 1
+          fi
+
+      - name: Check AI review prerequisites
+        id: gate
+        env:
+          # 密钥挂在 LLM environment 上；未配置时无法调用端点
+          API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          REVIEWER_TOKEN: ${{ secrets.GEVINYU_TOKEN }}
+        run: |
+          # 缺密钥不是「审查失败」，是「审查没配置」。两者在 PR 上必须区分开：
+          # 前者应当跳过（并在日志里说明），后者才该红。缺密钥还硬跑只会得到
+          # 一个语焉不详的 401，掩盖真正的问题。
+          missing=()
+          [ -z "$API_KEY" ] && missing+=("AI_REVIEW_API_KEY（LLM environment）")
+          [ -z "$REVIEWER_TOKEN" ] && missing+=("GEVINYU_TOKEN（repo secret）")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::warning::未配置：${missing[*]}——本次跳过 AI 审查。补齐后重新触发本工作流即可自动开始审查。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ↓ 安装运行时必须排在 Checkout **之前**。
+      # npm 的配置优先级里，项目级 .npmrc（当前目录向上找到的第一个）
+      # 高于用户级与全局级配置。Checkout 之后 CWD 就是未信任的 PR 检出树，
+      # PR 里放一个 .npmrc（registry=https://attacker/）即可让 npm install -g
+      # 拉到伪造的 @earendil-works/pi-coding-agent；它的 bin/pi 会在
+      # "Run AI review" 步骤带着 AI_REVIEW_API_KEY 执行，再写 $GITHUB_PATH
+      # 劫持后续步骤的 gh，把 GEVINYU_TOKEN 一并带走。
+      # 把安装挪到检出之前 + 换目录 + 钉死 registry，三重保险。
+      - name: Setup Node
+        if: steps.gate.outputs.skip == 'false'
+        uses: actions/setup-node@v7
+        with:
+          # Pi 要求 Node ≥ 22.19（package.json 的 engines.node）。写 '22' 也能
+          # 拿到最新 22.x，但那是隐式依赖——这里写成显式区间，语义不会随
+          # setup-node 的解析行为漂移。npm 对 engines 不匹配默认只警告不报错，
+          # 装得上不代表跑得起来。
+          node-version: '>=22.19.0 <23'
+
+      - name: Install Pi
+        if: steps.gate.outputs.skip == 'false'
+        # --ignore-scripts 关闭依赖生命周期脚本（Pi 正常安装不需要），
+        # 缩小供应链执行面——但它挡不住「bin 被替换」：pi 仍由 npm 从
+        # registry 拉取，所以 registry 与工作目录才是关键。
+        run: |
+          # 换到仓库外的目录再装：npm 的项目级配置查找从 CWD 向上进行，
+          # $RUNNER_TEMP 里没有任何 PR 内容可利用
+          cd "$RUNNER_TEMP"
+          # 显式钉死 registry，并屏蔽用户级 npmrc——命令行配置优先级最高，
+          # 项目级 .npmrc 改不掉它。注意不要同时给 --globalconfig 同一个
+          # 文件：npm 会报 "double-loading config" 并直接退出。
+          # 全局级 npmrc 在 runner 上是受控的，威胁模型里不涉及。
+          npm install -g --ignore-scripts \
+            --registry=https://registry.npmjs.org \
+            --userconfig=/dev/null \
+            "@earendil-works/pi-coding-agent@${AI_REVIEW_PI_VERSION}"
+          # 自校验：装出来的是不是我们钉的那个版本。装错版本时 Pi 的 CLI
+          # 参数与 models.json schema 可能对不上，审查直接失败且原因难辨。
+          installed=$(pi --version | tr -d '[:space:]')
+          if [ "$installed" != "$AI_REVIEW_PI_VERSION" ]; then
+            echo "::error::pi version mismatch: expected $AI_REVIEW_PI_VERSION, got $installed"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # 统一检出 PR head：手动复审时拿到的也是 PR 代码而非 main
+          ref: refs/pull/${{ steps.pr.outputs.number }}/head
+          fetch-depth: 0
+          # 不把 GITHUB_TOKEN 留在 .git/config——Read 工具可达即是外泄面
+          persist-credentials: false
+
+      - name: Resolve base/head revisions
+        id: refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            head=$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)
+            base_ref=$(gh pr view "$PR_NUMBER" --json baseRefName -q .baseRefName)
+          else
+            head="$EVENT_HEAD_SHA"
+            base_ref="$EVENT_BASE_REF"
+          fi
+          # 工作树钉住触发事件的 head，运行期间新 push 不会改变检出内容
+          git checkout -q "$head"
+          # base = merge-base：算 diff 的基准（PR 实际改了什么）
+          base=$(git merge-base "refs/remotes/origin/${base_ref}" "$head")
+          # base_tip = base 分支的当前 tip：**可信源**。工作流定义本身来自
+          # base 分支（pull_request_target 语义），所以要恢复的审查依据
+          # （guard / prompt / 约定文件）也必须取自 base tip，而不是
+          # merge-base——PR 分支可能落后于 base，merge-base 上还没有这些文件。
+          base_tip=$(git rev-parse "refs/remotes/origin/${base_ref}")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "base_tip=$base_tip" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Sanitize untrusted PR files
+        env:
+          BASE_TIP: ${{ steps.refs.outputs.base_tip }}
+        run: |
+          # PR 检出树是不可信输入：项目级 agent 配置目录会在 agent 模式下被
+          # 自动执行/加载，而 workflow_dispatch 复审 fork PR 是设计内场景——
+          # fork 作者可以在 PR 里植入它们，故运行前一律清除。Pi 侧虽已用
+          # --no-extensions/--no-approve/--no-context-files 等 flag 关闭
+          # 全部项目资源发现，这里的删除是纵深防御。
+          rm -rf .claude .mcp.json .pi .sparrow
+          # 包管理器配置：项目级 .npmrc / .yarnrc 等能改写 registry 与脚本源，
+          # 落到 PR 检出树里就是投毒面。安装运行时已挪到 Checkout 之前完成
+          # （主防线），这里删除属于纵深防御。
+          rm -f .npmrc .yarnrc .yarnrc.yml .pnpmrc
+          find . -not -path './.git/*' -maxdepth 2 \( -name '.npmrc' -o -name '.yarnrc' -o -name '.yarnrc.yml' \) -delete 2>/dev/null || true
+          # 项目约定文件同样只信 base 版本
+          find . -not -path './.git/*' \( -name 'CLAUDE.md' -o -name 'CLAUDE.local.md' -o -name 'AGENTS.md' \) -delete
+          git show "$BASE_TIP:CLAUDE.md" > CLAUDE.md 2>/dev/null || true
+          git show "$BASE_TIP:AGENTS.md" > AGENTS.md 2>/dev/null || true
+          # guard 扩展：只信 base 分支 tip 的版本。先从工作树删除（防 PR 里的
+          # 副本被任何途径加载），再恢复到 runner 临时目录。
+          #
+          # 不回退到 PR head 版本：pull_request_target 下工作流定义来自 base，
+          # base 有工作流就必然有配套的 guard（两者同一个 PR 引入）。base 没有
+          # 说明有人把防线从 main 上删了——此时必须 fail closed，而不是
+          # 改信 PR 作者提供的版本。
+          rm -f .github/ai-review/guard.ts
+          git show "$BASE_TIP:.github/ai-review/guard.ts" > "$RUNNER_TEMP/ai-review-guard.ts" 2>/dev/null || true
+          # 防线自校验：文件缺失或被掏空即拒绝运行审查（防静默失效）。
+          if [ ! -s "$RUNNER_TEMP/ai-review-guard.ts" ] || ! grep -q "tool_call" "$RUNNER_TEMP/ai-review-guard.ts"; then
+            echo "::error::base 分支缺少可用的 .github/ai-review/guard.ts（或内容被掏空）——拒绝在无防线状态下运行审查。guard.ts 必须与本工作流一同存在于 base 分支。"
+            exit 1
+          fi
+
+      - name: Build diff with size guard
+        id: diff
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+          HEAD: ${{ steps.refs.outputs.head }}
+          BASE_TIP: ${{ steps.refs.outputs.base_tip }}
+        run: |
+          # 上限变量仅管理员可控，但仍防手滑配成非数字让 -gt 直接报错
+          case "$MAX_DIFF_LINES" in
+            ''|*[!0-9]*)
+              echo "::warning::AI_REVIEW_MAX_DIFF_LINES='$MAX_DIFF_LINES' is not a number, falling back to 2000"
+              MAX_DIFF_LINES=2000
+              ;;
+          esac
+          git diff "$BASE" "$HEAD" > pr.diff
+          total=$(wc -l < pr.diff | tr -d ' ')
+          # 两个独立维度，横幅措辞必须与实际发生的事一一对应：
+          #   mode      —— 审查范围：full / core-only / fallback-full
+          #   truncated —— 是否真的按行数截断了内容（true / false）
+          # 早期版本把两者塞进一个 mode，导致「只审了核心目录」和「内容被截断」
+          # 互相覆盖，横幅说的事和实际做的不符。
+          mode=full
+          truncated=false
+          if [ "$total" -gt "$MAX_DIFF_LINES" ]; then
+            # 超限降级：公开 SDK + Go 核心包 + 依赖清单 + CI 工作流与构建/发布脚本——
+            # 对审查器而言这是最该覆盖的供应链面，超限 PR 不能靠凑行数躲开
+            # 对它们的改动。
+            git diff "$BASE" "$HEAD" -- agent internal cmd go.mod go.sum .github/workflows scripts install.sh .goreleaser.yaml > pr.diff || true
+            core_total=$(wc -l < pr.diff | tr -d ' ')
+            if [ "$core_total" -eq 0 ]; then
+              # PR 完全不碰核心目录 → 退回审完整 diff（下面统一按行数截断）。
+              mode=fallback-full
+              git diff "$BASE" "$HEAD" > pr.diff
+            else
+              mode=core-only
+            fi
+          fi
+          # 统一截断：full / core-only / fallback-full 都可能仍超限。
+          # 只有真的动了手才标 truncated——横幅说什么必须等于发生了什么。
+          if [ "$(wc -l < pr.diff | tr -d ' ')" -gt "$MAX_DIFF_LINES" ]; then
+            truncated=true
+            head -n "$MAX_DIFF_LINES" pr.diff > pr.diff.part
+            mv pr.diff.part pr.diff
+          fi
+          # 评审标准只信 base 分支 tip 的版本：PR 作者可以在自己的分支里改写
+          # 「什么算 bug」，让审查变成橡皮图章。base tip 没有 = 审查标准被人从
+          # main 上删了 —— fail closed，不回退到 PR 作者提供的版本。
+          git show "$BASE_TIP:.github/ai-review-prompt.md" > ai-review-prompt.md 2>/dev/null || true
+          if [ ! -s ai-review-prompt.md ]; then
+            echo "::error::base 分支缺少 .github/ai-review-prompt.md——拒绝在无评审标准的状态下运行审查。"
+            exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "truncated=$truncated" >> "$GITHUB_OUTPUT"
+          echo "lines=$(wc -l < pr.diff | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve previous AI review
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GEVINYU_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          # 复审上下文：把最近一条 AI review 喂回 prompt。
+          # 只认「本 workflow 发的、以横幅前缀开头、作者是 REVIEWER_LOGIN」的 review，
+          # 不取任意用户评论，也不取本账号的人工 review。
+          set +e
+          prev_json=$(timeout 90 gh api --paginate --slurp "repos/${{ github.repository }}/pulls/$PR_NUMBER/reviews" 2>/dev/null \
+            | jq -c --arg pfx "$AI_REVIEW_HEADER_PREFIX" --arg who "$REVIEWER_LOGIN" \
+                '[.[][] | select(.user.login == $who) | select(.body | startswith($pfx))] | last // {}')
+          set -e
+          previous=$(printf '%s' "$prev_json" | jq -r '.body // ""')
+          # 上一轮的链接：已提交的 review 删不掉（API 只支持删 pending），
+          # 所以新评论里显式声明取代关系，避免时间线上一串同前缀评论让人分不清
+          # 哪条才是最新结论。
+          prev_url=$(printf '%s' "$prev_json" | jq -r '.html_url // ""')
+          if [ -n "$previous" ]; then
+            printf '%s' "$previous" | head -c 4000 | iconv -c -f UTF-8 -t UTF-8 > "$RUNNER_TEMP/prev-review.md" \
+              || : > "$RUNNER_TEMP/prev-review.md"
+          else
+            : > "$RUNNER_TEMP/prev-review.md"
+          fi
+          echo "previous review bytes: $(wc -c < "$RUNNER_TEMP/prev-review.md" | tr -d ' ')"
+          echo "prev_url=$prev_url" >> "$GITHUB_OUTPUT"
+
+      - name: Write models.json
+        if: steps.gate.outputs.skip == 'false'
+        env:
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-agent
+        run: |
+          # Pi 的 models.json 自定义 provider 接入任意 OpenAI 兼容端点。
+          # 密钥**不写进本文件**：落盘文件可能被模型的 read 工具读到经报告泄出。
+          # 改为 Run 步骤用 --api-key 经进程参数传入（runner 单次单租户；模型侧
+          # 无 bash 工具，guard 扩展封禁 /proc 读，无法从 cmdline/environ 取到 key）。
+          mkdir -p "$PI_CODING_AGENT_DIR"
+          # 上下文长度按模型实际能力推导。填大了 Pi 认为还装得下、不触发压缩，
+          # 请求超出端点真实限制后被 400 拒绝；填小了 Pi 过早压缩，白丢审查依据。
+          # 变量显式设置时以变量为准（换模型时改变量，或让它自动推导）。
+          case "$AI_REVIEW_MODEL" in
+            MiniMax-M3|MiniMax-M3.1-Flash) context_window=1000000 ;;
+            *)                              context_window=204800 ;;
+          esac
+          # 输出预算：模型真实上限（Pi 内置 minimax-cn 目录里就是这个值）。
+          # 16384 是 Pi schema 的**默认值**，不是 MiniMax 的上限——思考和报告
+          # 一起算在这个额度里，额度太小会让长 diff 的审查在半路断掉。
+          case "$AI_REVIEW_MODEL" in
+            MiniMax-M3|MiniMax-M3.1-Flash) max_tokens=524288 ;;
+            *)                             max_tokens=16384 ;;
+          esac
+          # 思考档位映射与 adaptive thinking 只给确实支持它们的模型：
+          # Pi 内置 minimax-cn 目录里，只有 M3.1-Flash 带 thinkingLevelMap 与
+          # compat.forceAdaptiveThinking，M3 两样都没有。给 M3 也套上 adaptive，
+          # 端点可能直接拒收。
+          with_thinking_map=false
+          case "$AI_REVIEW_MODEL" in
+            MiniMax-M3.1-Flash) with_thinking_map=true ;;
+          esac
+          # 端点族自校验：baseUrl 还指着旧的 OpenAI 兼容地址（/v1）时，
+          # api=anthropic-messages 与端点族不匹配，请求会被端点拒绝，
+          # 而只校验自己写死的 api 字面量永远发现不了这件事。协议与端点
+          # 必须成对改，所以在这里一起拦。
+          case "$AI_REVIEW_BASE_URL" in
+            */v1|*/v1/)
+              echo "::error::AI_REVIEW_BASE_URL 指向 OpenAI 兼容端点（${AI_REVIEW_BASE_URL}）——协议族与 anthropic-messages 不匹配，MiniMax 会把工具调用标记当正文返回。端点应改成 https://api.minimaxi.com/anthropic。"
+              exit 1
+              ;;
+          esac
+          if [ -n "$AI_REVIEW_CONTEXT_WINDOW" ]; then
+            context_window="$AI_REVIEW_CONTEXT_WINDOW"
+          fi
+          # contextWindow 必须是纯数字：--argjson 会把参数当 JSON 解析，
+          # 配成 "200k" 这类值会直接让 jq 退出，生成不出 models.json
+          case "$context_window" in
+            ''|*[!0-9]*)
+              echo "::warning::context window '$context_window' is not a number, falling back to 204800"
+              context_window=204800
+              ;;
+          esac
+          echo "model=$AI_REVIEW_MODEL contextWindow=$context_window thinking=$AI_REVIEW_THINKING"
+          jq -n \
+            --arg baseUrl "$AI_REVIEW_BASE_URL" \
+            --arg model "$AI_REVIEW_MODEL" \
+            --argjson contextWindow "$context_window" \
+            --argjson maxTokens "$max_tokens" \
+            --argjson withThinkingMap "$with_thinking_map" \
+            '{
+              "$schema": "https://pi.dev/schemas/models.schema.json",
+              providers: {
+                "ai-review": {
+                  name: "AI Review Endpoint",
+                  baseUrl: $baseUrl,
+                  # 必须是 anthropic-messages：OpenAI 兼容层在模型调用未声明的
+                  # 工具时，会把原生调用标记当正文返回（详见 env 处的说明）。
+                  api: "anthropic-messages",
+                  authHeader: true,
+                  models: [
+                    {
+                      id: $model,
+                      name: $model,
+                      reasoning: true,
+                      contextWindow: $contextWindow,
+                      maxTokens: $maxTokens
+                    }
+                    # 思考档位 → 端点认的值。没有这张表，--thinking low 到不了
+                    # 端点，端点按默认的 max 思考（最贵的一档）。
+                    # MiniMax 的 Anthropic 兼容端点要求 adaptive thinking 格式，
+                    # 与 Pi 内置 minimax-cn 目录里的取值一致。
+                    # 只给确实支持这两个字段的模型加（见上面的 with_thinking_map）。
+                    + (if $withThinkingMap then {
+                      thinkingLevelMap: {
+                        off: null,
+                        minimal: null,
+                        low: "low",
+                        medium: "medium",
+                        high: "high",
+                        xhigh: "xhigh",
+                        max: "max"
+                      },
+                      compat: { forceAdaptiveThinking: true }
+                    } else {} end)
+                  ]
+                }
+              }
+            }' > "$PI_CODING_AGENT_DIR/models.json"
+          # 防线自校验：models.json 损坏会让 pi 启动即失败，与其留一个
+          # 难懂的报错不如在这里显式拦住
+          jq -e '.providers["ai-review"].models[0].id == "'"$AI_REVIEW_MODEL"'"' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
+            echo "::error::models.json generation failed validation"
+            exit 1
+          }
+          # 协议自校验：端点族写错时，模型发起未声明的工具调用会变成正文，
+          # 审查要么空、要么变成工具调用残骸——两种都在评论里静默发生。
+          # 这里把协议钉死，配置漂移当场报错，别等审查结果异常才发现。
+          jq -e '.providers["ai-review"].api == "anthropic-messages"' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
+            echo "::error::models.json 的 api 必须是 anthropic-messages（OpenAI 兼容端点会泄漏工具调用标记）"
+            exit 1
+          }
+
+      - name: Run AI review
+        id: review
+        if: steps.gate.outputs.skip == 'false'
+        env:
+          # 密钥经 --api-key 进程参数注入 pi，不写入任何文件
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-agent
+          # 关闭遥测与版本检查请求，避免 CI 里出现无关出网流量
+          PI_TELEMETRY: "0"
+          PI_SKIP_VERSION_CHECK: "1"
+        run: |
+          set +e
+          # 拼装最终 prompt = 仓库版审查标准 [+ 上一轮结论]
+          {
+            cat ai-review-prompt.md
+            if [ -s "$RUNNER_TEMP/prev-review.md" ]; then
+              printf '\n<上一轮审查结论>\n\n'
+              cat "$RUNNER_TEMP/prev-review.md"
+              printf '\n\n</上一轮审查结论>\n'
+            fi
+          } > ai-review-prompt.final.md
+          timeout 900 pi --print \
+            --provider ai-review --model "$AI_REVIEW_MODEL" \
+            --api-key "$AI_REVIEW_API_KEY" \
+            --thinking "$AI_REVIEW_THINKING" \
+            --tools read,grep,find,ls \
+            --exclude-tools 'mcp__*' \
+            --no-mcp --no-extensions --no-skills --no-prompt-templates \
+            --no-context-files --no-session --no-approve \
+            -e "$RUNNER_TEMP/ai-review-guard.ts" \
+            "$(cat ai-review-prompt.final.md)" \
+            < pr.diff > review.raw.md 2> review.stderr
+          code=$?
+          set -e
+          # 思考链有两种可能的落地形态，都要防：
+          #   1. 以 <think> 标签内联在 content 里（M2 系列如此）——必须剥掉，
+          #      否则报告开头会带一大段模型独白
+          #   2. 走独立的 reasoning_content 字段（M3.1-Flash 如此）——pi 通常
+          #      不把它打进 --print 的 stdout，但模型侧仍可能改用内联形态
+          # perl 多字节安全地跨行剥离；剥完若全文为空说明模型只吐了思考链，按失败处理
+          perl -0777 -pe 's/<think>.*?<\/think>//gs' review.raw.md | sed -e '/./,$!d' > report.md
+          status=failed
+          if [ "$code" -eq 0 ] && [ -s report.md ]; then
+            # 首行格式契约（先算出来，下面两处判断都要用）。
+            # 判定前把 Markdown 的修饰符剥干净：标题井号（##）、粗体星号
+            # （**）、反引号、空白。prompt 明确要求 Markdown，模型把 verdict
+            # 写成 "**✅ 可以合并**" 很常见——那仍然是约定的首行，不能因为
+            # 修饰符没剥干净就当成「不像报告」。
+            raw_first=$(head -n 1 report.md)
+            first_line=$(printf '%s' "$raw_first" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^[#*`[:space:]]*//' -e 's/[#*`[:space:]]*$//')
+            verdict_ok=false
+            case "$first_line" in
+              '✅ 可以合并'|'⛔ 需要修改后再合') verdict_ok=true ;;
+            esac
+            # 工具调用标记 = 端点把模型原生的调用格式当正文返回了（MiniMax
+            # 原生格式：<invoke name="...">，兼容层泄漏时还带 minimax 分隔符）。
+            # 泄漏的判据有两条，任一成立即算：
+            #   a) 报告首行本身就是标记——端点把原生调用格式当正文返回时的
+            #      典型形态，首行没有任何 verdict；
+            #   b) 正文里有标记，且首行不是约定的合并决策——拿到的不是报告。
+            # 只看「正文里有没有标记」会误杀：模型在正常报告里引用被审 diff
+            # 的片段时同样会带上这些字面量。
+            leak=false
+            if printf '%s' "$raw_first" | grep -qE '<invoke name=|minimax\[>'; then
+              leak=true
+            elif grep -qE '<invoke name=|minimax\[>' report.md && [ "$verdict_ok" != "true" ]; then
+              leak=true
+            fi
+            if [ "$leak" = "true" ]; then
+              echo "::error::审查输出里混入了工具调用标记（首行本身就是标记，或正文有标记而首行不是约定的合并决策）——模型发起的是未声明的工具调用，端点把原生格式当正文返回了。这次的结果不是审查报告，已丢弃。"
+              status=failed
+            else
+              # 首行不符约定时只发警告不判失败——审查是 advisory 的，措辞偏差
+              # 不该让整条流水线变红，但要留下痕迹，别让格式悄悄失守。
+              if [ "$verdict_ok" != "true" ]; then
+                echo "::warning::审查首行不是约定的合并决策 token：${first_line}"
+              fi
+              # GitHub 评论上限 64KB：超长截断，避免"审查成功但发评论失败"
+              # 导致整个 job 报错、PR 一条评论都没有。iconv -c 丢弃截断点
+              # 可能劈开的半个多字节字符，保证输出仍是合法 UTF-8
+              if [ "$(wc -c < report.md)" -gt 60000 ]; then
+                head -c 60000 report.md | iconv -c -f UTF-8 -t UTF-8 > report.trunc && mv report.trunc report.md
+                printf '\n\n> ⚠️ 报告超过 60KB，已截断。\n' >> report.md
+              fi
+              status=ok
+            fi
+          fi
+          if [ "$status" != "ok" ]; then
+            # 失败时把 stderr 尾部打出来。否则日志里只有一句
+            # 「AI review did not complete」，无法区分是端点 401、模型不存在、
+            # 工具调用被 guard 拦下还是超时。GitHub 自动遮蔽 repo secret 的值，
+            # 打 stderr 不会泄露 API key。
+            echo "--- pi stderr (tail 40) ---"
+            tail -n 40 review.stderr || true
+            # stdout 也要打：最典型的失败现场是「pi 退出码 0、报告 0 字节」，
+            # 光看 stderr 只有一行 guard 的加载日志，完全看不出模型到底吐了
+            # 什么。stdout 尾部能直接看到泄漏出来的工具调用标记。
+            echo "--- pi stdout (tail 20) ---"
+            tail -n 20 review.raw.md || true
+            echo "--- pi exit code: $code, report bytes: $(wc -c < report.md 2>/dev/null || echo 0) ---"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Post review
+        # 残余风险声明：report 是模型输出、原样发布——被审 diff 中的注入
+        # 指令仍可能诱导报告措辞（缓解：只读工具、上下文清洗、guard 扩展
+        # 拦截 /proc 读；advisory 定位下接受该残余风险），评论头带 head SHA 便于归因
+        if: steps.review.outputs.status == 'ok'
+        env:
+          GH_TOKEN: ${{ secrets.GEVINYU_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          MODE: ${{ steps.diff.outputs.mode }}
+          TRUNCATED: ${{ steps.diff.outputs.truncated }}
+          PREV_URL: ${{ steps.prev.outputs.prev_url }}
+          REVIEWED_SHA: ${{ steps.refs.outputs.head }}
+        run: |
+          {
+            # 头部前缀取自 job 级 env，与 Resolve previous AI review 的过滤
+            # 条件同源。两处字面量各写一份时，改措辞会让过滤静默失配。
+            echo "${AI_REVIEW_HEADER_PREFIX}（advisory，非阻塞）"
+            echo
+            echo "> 被审查的 head：\`$REVIEWED_SHA\`"
+            echo
+            # 上一轮的 review 删不掉（GitHub API 只能删 pending 的），
+            # 显式声明取代关系，时间线上才分得清哪条是最新结论
+            if [ -n "$PREV_URL" ]; then
+              echo "> 本条取代上一轮审查：$PREV_URL"
+              echo
+            fi
+            # 措辞 = 实际发生的事。截断与范围是两个独立维度，可能同时成立，
+            # 所以分开写、各自只在真的成立时出现。
+            if [ "$TRUNCATED" = "true" ]; then
+              echo "> ⚠️ diff 超过 ${MAX_DIFF_LINES} 行，超出部分被截断，审查可能不完整。"
+              echo
+            fi
+            if [ "$MODE" = "core-only" ]; then
+              echo "> ⚠️ 本次仅审查核心目录（agent、internal、cmd、依赖清单、CI 工作流与发布/构建脚本），其余变更未覆盖。"
+              echo
+            elif [ "$MODE" = "fallback-full" ]; then
+              echo "> ℹ️ 本次改动不涉及核心目录，已改为审查完整 diff（仍受 ${MAX_DIFF_LINES} 行上限约束）。"
+              echo
+            fi
+            cat report.md
+          } > comment.md
+          # 发**正式 review**（event=COMMENT）：时间线里显示为「gevinyu left a comment」，
+          # 带「View reviewed changes」入口。COMMENTED 不计入 mergeability，
+          # 审查只提供信息，不构成合并门禁。
+          jq -n --rawfile body comment.md '{body: $body, event: "COMMENT"}' > review-payload.json
+          gh api --method POST "repos/${{ github.repository }}/pulls/$PR_NUMBER/reviews" \
+            --input review-payload.json --jq '{id,state,user:.user.login,html_url}'
+
+      - name: Post failure notice
+        if: steps.review.outputs.status == 'failed'
+        env:
+          GH_TOKEN: ${{ secrets.GEVINYU_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          # run 必须是块标量（|）：普通标量里行尾的 \ 续行会被 YAML 折叠成
+          # 空格，gh api 会收到一个字面 \ 参数而报 accepts 1 arg(s), received 3。
+          # 多行/含特殊字符的正文统一走 jq --arg + --input，与成功路径一致。
+          jq -n --arg body 'AI 审查失败，详见 Actions 日志。' '{body: $body}' > notice.json
+          gh api --method POST "repos/${{ github.repository }}/issues/$PR_NUMBER/comments" --input notice.json
+
+      - name: Post failure notice for unexpected errors
+        # 覆盖 review 步骤之外的失败（检出、merge-base、护栏等基础设施
+        # 错误），否则只留红叉、PR 侧无任何说明。排除并发取消：
+        # 连续 push 时被取消的在途运行不得发评论刷屏。
+        if: failure() && !cancelled() && steps.review.outputs.status != 'failed' && steps.gate.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GEVINYU_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          REVIEW_STATUS: ${{ steps.review.outputs.status }}
+        run: |
+          # 三种失败要分开说，否则 PR 上会出现误导：
+          #   ok     → 审查跑完了，但结论发不出来
+          #   空     → 审查根本没开始（检出/merge-base/护栏等基础设施错误）
+          #   failed → 审查跑了但失败（超时、端点报错、模型只吐思考链）
+          if [ "$REVIEW_STATUS" = "ok" ]; then
+            BODY='AI 审查已完成，但结果发布失败；可在 Actions 对本次运行点 Re-run 重试发布。'
+          elif [ -z "$REVIEW_STATUS" ]; then
+            BODY='AI 审查流程中断（基础设施错误，审查尚未开始），详见 Actions 日志。'
+          else
+            BODY='AI 审查失败，详见 Actions 日志。'
+          fi
+          jq -n --arg body "$BODY" '{body: $body}' > notice.json
+          gh api --method POST "repos/${{ github.repository }}/issues/$PR_NUMBER/comments" --input notice.json
+
+      - name: Mark job failed
+        if: steps.review.outputs.status == 'failed'
+        run: |
+          echo "::error::AI review did not complete (timeout or non-success result), see steps above."
+          exit 1
