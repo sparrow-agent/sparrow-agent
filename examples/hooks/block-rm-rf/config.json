@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "bash",
+        "hooks": [
+          { "type": "command", "command": "$SPARROW_PROJECT_DIR/examples/hooks/block-rm-rf/hook.sh" }
+        ]
+      }
+    ]
+  }
+}

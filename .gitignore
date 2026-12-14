@@ -13,9 +13,7 @@
 
 # Code coverage profiles and other test artifacts
 *.out
-coverage.html
-coverage.txt
-coverage.xml
+coverage.*
 *.coverprofile
 profile.cov
 
@@ -29,6 +27,18 @@ go.work.sum
 # env file
 .env
 
+# sparrow config files (may contain plaintext API keys)
+config.toml
+.sparrow/
+
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Compiled binaries and build output
+/sparrow
+/spw
+/bin/
+
+# goreleaser output
+/dist/
