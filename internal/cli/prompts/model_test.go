@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/provider"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // TestModelCommandSwitchesToBareProviderName verifies /model zai selects the

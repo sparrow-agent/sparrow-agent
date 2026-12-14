@@ -18,9 +18,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/remotecontrol"
-	"github.com/smallnest/pigo/internal/trust"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/remotecontrol"
+	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
 // remoteSession owns the running server + bridge for one /remote-control

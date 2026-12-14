@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // TestThinkCommandSwitchesLevel verifies /think mutates the live thinking level

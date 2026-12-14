@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 )
 
 // hermetic mirrors the black-box helper in agent_test.go: provider/skill/plugin
@@ -15,7 +15,7 @@ import (
 func hermetic(t *testing.T) {
 	t.Helper()
 	t.Setenv("OPENROUTER_API_KEY", "test-key")
-	t.Setenv("PIGO_HOME", t.TempDir())
+	t.Setenv("SPARROW_HOME", t.TempDir())
 }
 
 // rootedTools maps the built-in workspace-bound tools to the directory they

@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // execTool is a configurable AgentTool for executor tests.
@@ -282,8 +282,8 @@ func TestExecutorResultBudgetDisabled(t *testing.T) {
 // countingTool returns a transient error for its first failN attempts, then
 // succeeds; if failN < 0 it always fails. It records how many times Execute ran.
 type retryStub struct {
-	failN   int   // number of leading failures before success; <0 = always fail
-	err     error // error to return on a failing attempt
+	failN    int   // number of leading failures before success; <0 = always fail
+	err      error // error to return on a failing attempt
 	attempts int32
 }
 
@@ -462,4 +462,3 @@ func TestExecutorRetrySuccessResultWithIsErrorNotRetried(t *testing.T) {
 		t.Fatalf("(result,nil) must not be retried: got %d attempts", got)
 	}
 }
-

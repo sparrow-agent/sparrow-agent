@@ -15,9 +15,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/hooks"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // maxConsecutiveStopBlocks is the default FR-12 ceiling on how many times a Stop

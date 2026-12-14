@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/cli/prompts"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 func TestFormatHelpLine(t *testing.T) {

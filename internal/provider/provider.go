@@ -12,7 +12,7 @@ package provider
 import (
 	"context"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // AssistantMessageEvent is the sealed interface for provider stream deltas. The

@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/agenttool"
-	"github.com/smallnest/pigo/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // fauxTurn is one scripted assistant turn: the fine-grained stream events the

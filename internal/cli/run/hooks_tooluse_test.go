@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/agenttool"
-	"github.com/smallnest/pigo/internal/hooks"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // recordingTool is a fake AgentTool that records whether Execute ran and echoes

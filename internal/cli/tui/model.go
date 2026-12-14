@@ -12,13 +12,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/cli/memstatus"
-	"github.com/smallnest/pigo/internal/cli/status"
-	"github.com/smallnest/pigo/internal/cli/ui"
-	"github.com/smallnest/pigo/internal/memory"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/memstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // Model is the root Bubble Tea model for the full-screen TUI. It composes a
@@ -74,7 +74,7 @@ type Model struct {
 
 	// session is the assembled run/persistence state (store, header, growing
 	// context, live config). It is nil for a session-less model; when set, the
-	// model persists the conversation to ~/.pigo/sessions after each turn ends.
+	// model persists the conversation to ~/.sparrow/sessions after each turn ends.
 	session *runSession
 
 	// interruptFn cancels the in-flight run (the first stage of the two-stage
@@ -166,7 +166,7 @@ type Model struct {
 // NewModel builds the root model from the assembled Options. It reads the
 // current working directory (for the status bar's path display and git probe)
 // and assembles the shared slash-command registry (#391), which reads the user
-// prompt-template dirs (~/.pigo/{commands,prompts}) and the pre-loaded skills;
+// prompt-template dirs (~/.sparrow/{commands,prompts}) and the pre-loaded skills;
 // missing dirs are not an error. The registry is bound here to a live config
 // derived from Options; withSession rebinds it to the session's live config so a
 // /model switch reaches the run loop.

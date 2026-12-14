@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 func TestCustomToolAdapterToleratesConcurrentUpdates(t *testing.T) {

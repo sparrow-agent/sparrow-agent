@@ -18,9 +18,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/remotecontrol"
-	"github.com/smallnest/pigo/internal/trust"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/remotecontrol"
+	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
 // teeWriter is an io.Writer that always forwards to a primary writer (the
@@ -212,7 +212,7 @@ func bridgeBeforeToolCall(mgr *trust.Manager, cwd string, rs *remoteSession, out
 			return nil
 		}
 		summary := trust.ToolCallSummary(call)
-		fmt.Fprintf(out, "\npigo wants to run %q — approve on the paired device…\n", call.Name)
+		fmt.Fprintf(out, "\nsparrow wants to run %q — approve on the paired device…\n", call.Name)
 		d, remote := rs.bridge.Confirm(ctx, call.Name, summary)
 		if !remote {
 			// Interrupted / cancelled before the browser answered: deny.

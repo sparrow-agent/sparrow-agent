@@ -16,9 +16,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/hooks"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // HookDeps carries the run-scoped context a Dispatcher needs: the session id and

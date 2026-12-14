@@ -13,11 +13,11 @@ import (
 	"io"
 	"sort"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/cli/ui"
-	"github.com/smallnest/pigo/internal/compaction"
-	"github.com/smallnest/pigo/internal/memory"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // scopeOrder is the display order for memory scopes. Scopes not listed here are
@@ -192,4 +192,3 @@ func printCheckpointSection(out io.Writer, color bool, memoryRoot, sessionID str
 		ui.Colorize(color, ui.Dim, "path:"),
 		runtime.CheckpointPath(sessionID, memoryRoot))
 }
-

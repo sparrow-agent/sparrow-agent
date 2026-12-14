@@ -23,7 +23,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // webSearchTimeout bounds a single search request. webSearchDefaultCount is used

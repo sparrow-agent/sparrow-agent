@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/agent"
+	"github.com/sparrow-agent/sparrow-agent/agent"
 )
 
 // TestWithWorkingDirAcceptsExistingDir is the happy path: an existing

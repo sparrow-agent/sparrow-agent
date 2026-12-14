@@ -16,7 +16,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/smallnest/pigo/agent"
+	"github.com/sparrow-agent/sparrow-agent/agent"
 )
 
 func main() {

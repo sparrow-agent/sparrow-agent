@@ -17,7 +17,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // ForceSequential, when true, makes the whole batch run serially regardless of

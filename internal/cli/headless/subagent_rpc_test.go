@@ -14,10 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/cli/run"
-	"github.com/smallnest/pigo/internal/jsonrpc"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/jsonrpc"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 // TestFilterBuiltinTools verifies the subprocess tool filter: an empty name

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 func TestFormatSlashAutocompleteLabel(t *testing.T) {

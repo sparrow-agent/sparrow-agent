@@ -3,7 +3,7 @@ package cli
 import (
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // TestTelemetryHolderReset verifies that Reset clears the holder to "no telemetry yet".

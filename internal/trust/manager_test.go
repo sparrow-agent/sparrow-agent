@@ -257,19 +257,19 @@ func TestDecisionForExactPath(t *testing.T) {
 	}
 }
 
-// TestDefaultPath verifies DefaultPath honors PIGO_HOME and falls back to
-// ~/.pigo/trust.json.
+// TestDefaultPath verifies DefaultPath honors SPARROW_HOME and falls back to
+// ~/.sparrow/trust.json.
 func TestDefaultPath(t *testing.T) {
-	t.Setenv("PIGO_HOME", "/custom/pigo")
-	if got := DefaultPath(); got != "/custom/pigo/trust.json" {
-		t.Errorf("DefaultPath with PIGO_HOME = %q, want /custom/pigo/trust.json", got)
+	t.Setenv("SPARROW_HOME", "/custom/sparrow")
+	if got := DefaultPath(); got != "/custom/sparrow/trust.json" {
+		t.Errorf("DefaultPath with SPARROW_HOME = %q, want /custom/sparrow/trust.json", got)
 	}
-	t.Setenv("PIGO_HOME", "")
+	t.Setenv("SPARROW_HOME", "")
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Skip("home dir unavailable")
 	}
-	want := filepath.Join(home, ".pigo", "trust.json")
+	want := filepath.Join(home, ".sparrow", "trust.json")
 	if got := DefaultPath(); got != want {
 		t.Errorf("DefaultPath default = %q, want %q", got, want)
 	}

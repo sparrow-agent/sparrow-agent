@@ -20,8 +20,8 @@ package runtime
 import (
 	"context"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 )
 
 // RebuildResult describes the outcome of a context rebuild. Messages is the

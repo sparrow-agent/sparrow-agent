@@ -1,5 +1,5 @@
 // This file implements the /goal command (mirrors pi-goal / Claude Code's goal
-// mode): given a high-level objective, pigo runs the agent autonomously —
+// mode): given a high-level objective, sparrow runs the agent autonomously —
 // re-prompting it turn after turn from the loop's follow-up seam — until the
 // model declares the goal done (goal_complete), reports a true impasse
 // (goal_blocked), or a safety guard (max turns / no-progress) or the token
@@ -25,16 +25,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/agenttool"
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/cli/run"
-	"github.com/smallnest/pigo/internal/cli/ui"
-	"github.com/smallnest/pigo/internal/compaction"
-	"github.com/smallnest/pigo/internal/hooks"
-	"github.com/smallnest/pigo/internal/provider"
-	"github.com/smallnest/pigo/internal/runtime"
-	"github.com/smallnest/pigo/internal/trust"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
 // goalMaxAutomaticTurns caps how many autonomous continuations a single /goal
@@ -84,7 +84,7 @@ func RunGoal(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, l
 	// Otherwise args is a new objective, optionally prefixed with --tokens N.
 	objective, budget, err := parseGoalObjective(args)
 	if err != nil {
-		fmt.Fprintf(out, "pigo: %v\n", err)
+		fmt.Fprintf(out, "sparrow: %v\n", err)
 		return
 	}
 	if strings.TrimSpace(objective) == "" {

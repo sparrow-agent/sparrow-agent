@@ -6,13 +6,13 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/cli/run"
-	"github.com/smallnest/pigo/internal/provider"
-	"github.com/smallnest/pigo/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
-// Session is a single, stateful pigo agent conversation. Create one with New,
+// Session is a single, stateful sparrow agent conversation. Create one with New,
 // drive it with Prompt or Stream, and release its resources with Close. The
 // conversation history accumulates across calls, so follow-up prompts see the
 // earlier exchange; call Reset to start over on the same session.

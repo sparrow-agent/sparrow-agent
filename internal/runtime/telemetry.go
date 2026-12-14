@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // telemetry is the per-run accumulator. Most fields are folded from events on

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 )
 
 // TestSetupEnvWithWorkingDir pins the parameter contract added for issue #1:
@@ -13,7 +13,7 @@ import (
 // and the system prompt, while an empty one keeps the process cwd.
 func TestSetupEnvWithWorkingDir(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "test-key")
-	t.Setenv("PIGO_HOME", t.TempDir())
+	t.Setenv("SPARROW_HOME", t.TempDir())
 	dir := t.TempDir()
 
 	env, err := SetupEnv("openrouter/free", "", "", "", "", false, true, "", nil, false, ToolPolicy{}, dir)
@@ -45,7 +45,7 @@ func TestSetupEnvWithWorkingDir(t *testing.T) {
 // previous os.Chdir left it at.
 func TestSetupEnvEmptyWorkingDirKeepsProcessCwd(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "test-key")
-	t.Setenv("PIGO_HOME", t.TempDir())
+	t.Setenv("SPARROW_HOME", t.TempDir())
 	dir := t.TempDir()
 	prev, err := os.Getwd()
 	if err != nil {

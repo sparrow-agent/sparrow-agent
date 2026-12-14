@@ -1,9 +1,9 @@
 package compaction
 
-import "github.com/smallnest/pigo/internal/agentcore"
+import "github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 
 // CutPointResult describes the cut selected for compaction, mirroring pi's
-// CutPointResult (adapted to pigo's flat message list).
+// CutPointResult (adapted to sparrow's flat message list).
 type CutPointResult struct {
 	// FirstKeptIndex is the index of the first message retained after
 	// compaction; everything before it is summarized.

@@ -13,17 +13,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smallnest/pigo/internal/agentcore"
-	"github.com/smallnest/pigo/internal/agenttool"
-	"github.com/smallnest/pigo/internal/cli"
-	"github.com/smallnest/pigo/internal/cli/run"
-	"github.com/smallnest/pigo/internal/compaction"
-	"github.com/smallnest/pigo/internal/hooks"
-	"github.com/smallnest/pigo/internal/plugin"
-	"github.com/smallnest/pigo/internal/provider"
-	"github.com/smallnest/pigo/internal/runtime"
-	"github.com/smallnest/pigo/internal/session"
-	"github.com/smallnest/pigo/internal/trust"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
 var _ cli.Host = (*runSession)(nil)
@@ -47,10 +47,10 @@ func (s *runSession) Cwd() string                                { return s.cwd 
 func (s *runSession) Input() *bufio.Reader                       { return nil }
 func (s *runSession) ConfirmMu() *sync.Mutex                     { return nil }
 
-func (s *runSession) CurLeaf() string       { return s.curLeaf }
-func (s *runSession) SetCurLeaf(id string)  { s.curLeaf = id }
-func (s *runSession) Persisted() int        { return s.persisted }
-func (s *runSession) SetPersisted(n int)    { s.persisted = n }
+func (s *runSession) CurLeaf() string      { return s.curLeaf }
+func (s *runSession) SetCurLeaf(id string) { s.curLeaf = id }
+func (s *runSession) Persisted() int       { return s.persisted }
+func (s *runSession) SetPersisted(n int)   { s.persisted = n }
 
 func (s *runSession) LastBtw() *agentcore.AgentContext       { return s.lastBtw }
 func (s *runSession) SetLastBtw(ctx *agentcore.AgentContext) { s.lastBtw = ctx }

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/smallnest/pigo/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // TestPrintProviderHelp verifies the --help "Supported providers" block is
