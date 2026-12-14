@@ -1,10 +1,10 @@
-# 在 push 到 master 及所有 PR 上运行构建、vet 与测试。
+# 在 push 到 main 及所有 PR 上运行构建、vet 与测试。
 name: ci
 
 on:
   push:
     branches:
-      - master
+      - main
   pull_request:
 
 permissions:

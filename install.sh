@@ -3,7 +3,7 @@
 # 预编译二进制，并安装到常用的 PATH 目录。
 #
 # 用法：
-#   curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/master/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
 #
 # 可用环境变量覆盖默认行为：
 #   SPARROW_VERSION   指定版本（形如 v0.2.0），默认取最新 release
@@ -98,14 +98,17 @@ mkdir -p "$DIR" 2>/dev/null || err "无法创建安装目录: $DIR"
 DEST="$DIR/$BINARY"
 if [ -w "$DIR" ]; then
 	mv "$TMP/$BINARY" "$DEST"
+	ln -sf "$BINARY" "$DIR/spw"
 elif command -v sudo >/dev/null 2>&1; then
 	info "$DIR 需要提升权限，使用 sudo 安装 ..."
 	sudo mv "$TMP/$BINARY" "$DEST"
+	sudo ln -sf "$BINARY" "$DIR/spw"
 else
 	err "$DIR 不可写且无 sudo，请设置 SPARROW_INSTALL_DIR 指向可写目录"
 fi
 
 info "已安装: $DEST"
+info "已创建软链: $DIR/spw -> $BINARY"
 
 # 8. 提示 PATH 是否包含安装目录。
 case ":$PATH:" in

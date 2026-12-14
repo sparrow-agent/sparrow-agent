@@ -31,10 +31,29 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.Date}}
 
+  - id: spw
+    main: ./cmd/sparrow
+    binary: spw
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.date={{.Date}}
+
 archives:
   - id: sparrow
     ids:
       - sparrow
+      - spw
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_
       {{- if eq .Os "darwin" }}Darwin
@@ -51,6 +70,7 @@ archives:
     files:
       - README.md
       - LICENSE
+      - NOTICE
 
 checksum:
   name_template: "checksums.txt"
@@ -80,7 +100,7 @@ changelog:
 
 release:
   github:
-    owner: smallnest
-    name: sparrow
+    owner: sparrow-agent
+    name: sparrow-agent
   draft: false
   prerelease: auto
