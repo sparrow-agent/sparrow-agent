@@ -6,8 +6,6 @@ via the public [`github.com/sparrow-agent/sparrow-agent/agent`](../../agent) pac
 本目录是将 **sparrow** 编码智能体嵌入到你自己的 Go 程序中的可运行示例，使用公共
 [`github.com/sparrow-agent/sparrow-agent/agent`](../../agent) 包。
 
-> Issue [#554](https://github.com/sparrow-agent/sparrow-agent/issues/554)
-
 ---
 
 ## Why a dedicated SDK package · 为什么单独提供 SDK 包

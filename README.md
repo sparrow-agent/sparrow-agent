@@ -1,17 +1,13 @@
-# sparrow
+# sparrow-agent
 
 [![CI](https://github.com/sparrow-agent/sparrow-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/sparrow-agent/sparrow-agent/actions/workflows/ci.yml)
 [![Release](https://github.com/sparrow-agent/sparrow-agent/actions/workflows/release.yml/badge.svg)](https://github.com/sparrow-agent/sparrow-agent/actions/workflows/release.yml)
 
-使用 Go 复刻的 [pi](https://pi.dev) AI Agent —— 一个面向命令行的编码智能体，同时支持**无头（headless）脚本模式**与**交互式 REPL**。
+纯 Go Coding Agent 引擎、公开 SDK 与 CLI 应用（`sparrow` / `spw`），核心概念与语义对标 [`earendil-works/pi`](https://github.com/earendil-works/pi)，同时作为 `sparrow`（Web UI 与跨平台桌面端）的底层底座。
 
-sparrow 可以读写文件、执行命令、检索代码、抓取网页，并借助大模型完成从"读懂需求"到"改好代码"的闭环。它兼容 OpenAI / Anthropic 等多种协议网关，支持会话续跑、项目信任、技能（Skills）、插件与包管理。
+CLI 同时支持**无头（headless）脚本模式**与**交互式 REPL**，可以读写文件、执行命令、检索代码、抓取网页，并兼容 OpenAI / Anthropic 等多种协议网关，支持会话续跑、项目信任、技能（Skills）、插件与包管理。
 
 > 模块路径：`github.com/sparrow-agent/sparrow-agent` · Go 1.27+
-
-> 📖 配套电子书《用 Go 编写 pi Agent》：[write_pi_agent_in_go.pdf](https://github.com/smallnest/ebooks/blob/master/write_pi_agent_in_go.pdf)
-
-![](docs/sparrow-tui.png)
 
 ---
 
@@ -37,6 +33,8 @@ sparrow 可以读写文件、执行命令、检索代码、抓取网页，并借
 - [发布release](#发布release)
 - [目录与环境变量](#目录与环境变量)
 - [安全说明](#安全说明)
+- [致谢与来源](#致谢与来源)
+- [许可证](#许可证)
 
 ---
 
@@ -62,34 +60,29 @@ sparrow 可以读写文件、执行命令、检索代码、抓取网页，并借
 
 sparrow 的运行时分层架构：请求路径从用户经 CLI、Agent 循环、Provider 层直达 LLM 网关；工具路径从循环经工具执行器与信任闸门抵达本地环境；辅以会话存储与上下文压缩，并标注信任边界与外部网络边界。
 
-![sparrow 架构总览](book/images/fig1-1.svg)
-
-> 更多分层图解（事件骨架、统一 Provider、工具批量执行、子 Agent 委派等）见配套电子书。
-
 ### Agent 两层循环
 
 运行时的核心是 `internal/runtime/loop.go` 的两层循环：**内层** turn 循环反复「流式回复 → 停止原因分派 → 执行工具 → 回填」，直到某次助手消息不再发起工具调用；**外层**在内层收敛后消费 `GetFollowUpMessages`，有后续消息则重跑内层，否则结束。所有终止路径（自然结束 / error / aborted / 停止钩子 / 无后续消息）都汇于唯一出口 `finish()`。
-
-![sparrow Agent 两层循环](book/images/agent-loop-flowchart.svg)
-
-> 交互式版本（含摘要卡片）见 [`docs/agent-loop-flowchart.html`](docs/agent-loop-flowchart.html)。
 
 ---
 
 ## 安装与构建
 
-需要 Go 1.27 或更高版本。
+需要 Go 1.27 或更高版本。CLI 同时提供 **`sparrow`** 与简写 **`spw`** 两个命令（`spw` 为 `sparrow` 的等价别名/软链）。
 
 ```bash
 # 克隆仓库
 git clone https://github.com/sparrow-agent/sparrow-agent.git
-cd sparrow
+cd sparrow-agent
 
-# 构建二进制（生成 ./sparrow）
+# 本地构建（生成 bin/sparrow 与软链 bin/spw）
+make build
+
+# 或直接使用 go build（生成 ./sparrow）
 go build ./cmd/sparrow
 
-# 或安装到 $GOPATH/bin
-go install ./cmd/sparrow
+# 或安装到 $GOBIN（若未设置则使用 $GOPATH/bin），并自动创建 spw 软链
+make install
 
 # 也可以不构建，直接运行
 go run ./cmd/sparrow -p "1+1=?"
@@ -99,15 +92,16 @@ go run ./cmd/sparrow -p "1+1=?"
 
 ```bash
 sparrow --version
+spw --version
 # sparrow dev (commit none, built unknown)
 ```
 
 ### 一键安装脚本（Linux / macOS）
 
-`install.sh` 会自动检测操作系统 / 架构，从 GitHub Releases 下载最新的预编译二进制并安装到常用的 PATH 目录：
+`install.sh` 会自动检测操作系统 / 架构，从 GitHub Releases 下载最新的预编译二进制并安装到常用的 PATH 目录（同时创建 `spw` 软链）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
 ```
 
 可用环境变量覆盖默认行为：
@@ -121,7 +115,7 @@ curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/master/
 ```bash
 # 指定版本与安装目录
 SPARROW_VERSION=v0.2.0 SPARROW_INSTALL_DIR="$HOME/bin" \
-  curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/master/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
 ```
 
 > Windows 请从 Releases 页面下载 `.zip` 手动解压。
@@ -372,7 +366,7 @@ REPL 中的内置斜杠命令包括 `/model`、`/models`、`/think`、`/help`、
 
 ## 作为 SDK 嵌入
 
-除命令行外，sparrow 也提供一个公共、可导入的 SDK 包，方便把编码智能体嵌入到你自己的 Go 程序中（issue [#554](https://github.com/sparrow-agent/sparrow-agent/issues/554)）。
+除命令行外，`sparrow-agent` 也提供一个公共、可导入的 SDK 包，方便把编码智能体嵌入到你自己的 Go 程序中。
 
 sparrow 的实现代码全部位于 `internal/` 下，Go 禁止外部模块导入；`agent` 包是官方支持的接口层，所有导出类型都是 Go 基本类型（`string`、`[]string`、`bool`、`func`），因此你的代码不会依赖任何 sparrow 内部类型。
 
@@ -726,9 +720,11 @@ git push origin v0.2.0
 
 ## 目录与环境变量
 
+数据目录全新从 `~/.sparrow`（可通过环境变量 `SPARROW_HOME` 覆盖）起步，**不兼容**旧的 `~/.pigo` 目录迁移。
+
 | 变量 / 路径 | 用途 |
 |-------------|------|
-| `SPARROW_HOME` | 覆盖 `~/.sparrow` 基础目录（影响 plugins、commands、prompts） |
+| `SPARROW_HOME` | 覆盖 `~/.sparrow` 基础目录（影响 sessions、plugins、commands、prompts、trust 等） |
 | `SPARROW_SKILLS_DIR` | 覆盖技能目录（默认 `~/.agents/skills`） |
 | `~/.sparrow/sessions` | 会话存储（JSONL） |
 | `~/.sparrow/plugins` | 外部插件 |
@@ -795,10 +791,15 @@ git push origin v0.2.0
 - sparrow 会向解析出的 Provider 端点发起外部网络请求。
 - `bash` / `write` / `edit` 会在本地产生副作用，仅由项目信任机制把关；`--approve` 会跳过逐次确认，请在受信任的目录中使用，权衡便利与安全。
 - 处理来自文件、命令输出、网页等外部来源的内容时应视为不可信数据。
-- 需要操作系统级隔离时，参见 [docs/sandboxing.md](docs/sandboxing.md)：Docker 整进程、micro-VM、进程级策略沙箱三种模式与 trust/tool-policy 的组合矩阵。
+
+---
+
+## 致谢与来源
+
+`sparrow-agent` 基于 [`smallnest/pigo`](https://github.com/smallnest/pigo)（经由 [`flyhigher139/pigo`](https://github.com/flyhigher139/pigo)）演进而来，核心领域模型与功能设计对标 [`earendil-works/pi`](https://github.com/earendil-works/pi)。感谢原作者与社区贡献者的工作。
 
 ---
 
 ## 许可证
 
-参见仓库根目录的 [LICENSE](LICENSE)。
+本项目采用 **Apache License 2.0** 协议开源，详见根目录的 [LICENSE](LICENSE)；源自 `pigo` 的代码继续保留原 MIT 版权声明与许可全文，详见 [NOTICE](NOTICE)。
