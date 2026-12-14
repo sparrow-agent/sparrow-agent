@@ -13,9 +13,7 @@
 
 # Code coverage profiles and other test artifacts
 *.out
-coverage.html
-coverage.txt
-coverage.xml
+coverage.*
 *.coverprofile
 profile.cov
 
@@ -29,6 +27,36 @@ go.work.sum
 # env file
 .env
 
+# pigo config files (may contain plaintext API keys)
+config.toml
+**/config.toml
+.pigo/
+
 # Editor/IDE
 # .idea/
 # .vscode/
+
+.loop-state.json
+
+# Compiled binary (go build ./cmd/pigo produces ./pigo)
+/pigo
+
+# goreleaser output
+/dist/
+.graph_state
+graph.html
+
+# Book build products (source in, products out — see book/README.md)
+book/*.pdf
+book/book.tex
+book/.build-bin/
+book/*.aux
+book/*.log
+book/*.toc
+book/*.out
+book/*.bcf
+book/*.bbl
+book/*.blg
+book/*.run.xml
+# Figures pre-rendered from SVG by build_pdf.sh (rsvg-convert); source is the .svg
+book/images/*.pdf
