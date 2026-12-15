@@ -61,7 +61,7 @@ case "$os_raw" in
 	Linux)  OS="Linux" ;;
 	Darwin) OS="Darwin" ;;
 	MINGW* | MSYS* | CYGWIN* | Windows_NT)
-		err "Windows 请从 Releases 页面下载 .zip：https://github.com/$REPO/releases" ;;
+		err "Windows 请在 PowerShell 中运行：powershell -c \"irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex\"（或从 Releases 下载 .zip：https://github.com/$REPO/releases）" ;;
 	*) err "不支持的操作系统: $os_raw" ;;
 esac
 

@@ -20,7 +20,6 @@ builds:
     goos:
       - linux
       - darwin
-      - windows
     goarch:
       - amd64
       - arm64
@@ -31,11 +30,11 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.Date}}
 
-  # macOS/Linux 通过 install.sh / Makefile 创建 spw -> sparrow 软链，避免 tar.gz 体积翻倍；
-  # Windows 不依赖软链权限，在 zip 归档中随包提供 spw.exe。
-  - id: spw
+  # Windows 不依赖软链权限，通过随包提供的 spw.cmd 转发到 sparrow.exe，
+  # 避免随包携带第二份二进制导致的体积翻倍与自更新版本漂移。
+  - id: sparrow-windows
     main: ./cmd/sparrow
-    binary: spw
+    binary: sparrow
     env:
       - CGO_ENABLED=0
     goos:
@@ -53,7 +52,6 @@ archives:
   - id: sparrow
     ids:
       - sparrow
-      - spw
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_
       {{- if eq .Os "darwin" }}Darwin
@@ -63,14 +61,32 @@ archives:
       {{- if eq .Arch "amd64" }}x86_64
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
-    format_overrides:
-      - goos: windows
-        formats:
-          - zip
     files:
       - README.md
       - LICENSE
       - NOTICE
+
+  - id: sparrow-windows
+    ids:
+      - sparrow-windows
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_
+      {{- if eq .Os "darwin" }}Darwin
+      {{- else if eq .Os "linux" }}Linux
+      {{- else if eq .Os "windows" }}Windows
+      {{- else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+    formats:
+      - zip
+    files:
+      - README.md
+      - LICENSE
+      - NOTICE
+      - src: scripts/spw.cmd
+        dst: .
+        strip_parent: true
 
 checksum:
   name_template: "checksums.txt"

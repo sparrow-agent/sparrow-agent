@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,9 @@ type Updater struct {
 	GOOS, GOARCH   string
 	// ExecPath is the executable to replace; defaults to os.Executable().
 	ExecPath string
+
+	renameFn func(oldpath, newpath string) error
+	lockFn   func(execPath string) (func(), error)
 }
 
 // Run performs `sparrow update` (self-update sparrow). It discovers the latest
@@ -111,9 +115,16 @@ func (u *Updater) archiveName(versionNoV string) string {
 	return fmt.Sprintf("sparrow_%s_%s_%s.%s", versionNoV, osName, arch, ext)
 }
 
+func (u *Updater) isWindows() bool {
+	if u.GOOS != "" {
+		return u.GOOS == "windows"
+	}
+	return runtime.GOOS == "windows"
+}
+
 // binaryName is the executable name inside the archive.
 func (u *Updater) binaryName() string {
-	if u.GOOS == "windows" {
+	if u.isWindows() {
 		return "sparrow.exe"
 	}
 	return "sparrow"
@@ -145,7 +156,7 @@ func (u *Updater) Apply(ctx context.Context, tag string, out io.Writer) error {
 		return fmt.Errorf("selfupdate: checksum mismatch for %s (archive corrupt or tampered)", archive)
 	}
 
-	binary, err := extractBinary(archiveBytes, u.binaryName(), u.GOOS == "windows")
+	binary, err := extractBinary(archiveBytes, u.binaryName(), u.isWindows())
 	if err != nil {
 		return err
 	}
@@ -174,12 +185,46 @@ func (u *Updater) download(ctx context.Context, url string) ([]byte, error) {
 
 // replace atomically swaps the target executable with newBin: it writes a temp
 // file in the target's directory, sets it executable, and renames it over the
-// target. Writing to the same directory keeps the rename atomic (same
-// filesystem). A permission error on the directory yields an actionable message.
+// target. On Windows, running executables cannot be overwritten directly, so
+// it acquires a named per-binary lock, moves the existing binary to *.old,
+// renames the temp file into place (rolling back on failure), and also updates
+// a legacy sibling spw.exe/sparrow.exe if present.
 func (u *Updater) replace(newBin []byte) error {
-	dir := filepath.Dir(u.ExecPath)
+	if u.isWindows() {
+		lock := u.lockFn
+		if lock == nil {
+			lock = acquireUpdateLock
+		}
+		unlock, err := lock(u.ExecPath)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+
+	if u.isWindows() {
+		// Replace any legacy sibling (spw.exe/sparrow.exe) before ExecPath so
+		// a failure on the sibling leaves the running binary at its old version
+		// and a retry does not prematurely report "already up to date".
+		if sibling := legacySiblingBinary(u.ExecPath); sibling != "" {
+			if _, err := os.Stat(sibling); err == nil {
+				if err := u.replaceOne(sibling, newBin); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return u.replaceOne(u.ExecPath, newBin)
+}
+
+func (u *Updater) replaceOne(target string, newBin []byte) error {
+	dir := filepath.Dir(target)
 	tmp, err := os.CreateTemp(dir, ".sparrow-update-*")
 	if err != nil {
+		if u.isWindows() {
+			return fmt.Errorf("selfupdate: cannot write to %s: %w (run from an elevated terminal, or install sparrow to a writable directory such as %%LOCALAPPDATA%%\\Programs\\sparrow)", dir, err)
+		}
 		return fmt.Errorf("selfupdate: cannot write to %s: %w (try running with sudo, or install sparrow to a writable directory)", dir, err)
 	}
 	tmpName := tmp.Name()
@@ -192,13 +237,94 @@ func (u *Updater) replace(newBin []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("selfupdate: close new binary: %w", err)
 	}
-	if err := os.Chmod(tmpName, 0o755); err != nil {
-		return fmt.Errorf("selfupdate: chmod new binary: %w", err)
+
+	rename := u.renameFn
+	if rename == nil {
+		rename = os.Rename
 	}
-	if err := os.Rename(tmpName, u.ExecPath); err != nil {
-		return fmt.Errorf("selfupdate: replace %s: %w", u.ExecPath, err)
+
+	if !u.isWindows() {
+		if err := os.Chmod(tmpName, 0o755); err != nil {
+			return fmt.Errorf("selfupdate: chmod new binary: %w", err)
+		}
+		if err := rename(tmpName, target); err != nil {
+			return fmt.Errorf("selfupdate: replace %s: %w", target, err)
+		}
+		return nil
+	}
+
+	// Windows rename-then-replace: a running exe cannot be overwritten, but it
+	// can be renamed out of the way within the same volume.
+	oldPath := target + ".old"
+	_ = os.Remove(oldPath)
+
+	movedOld := false
+	if err := rename(target, oldPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("selfupdate: move old binary %s: %w (close any other running sparrow instances and try again)", target, err)
+		}
+	} else {
+		movedOld = true
+	}
+
+	if err := rename(tmpName, target); err != nil {
+		if movedOld {
+			if rbErr := rename(oldPath, target); rbErr != nil {
+				return fmt.Errorf("selfupdate: replace %s: %w (rollback also failed: %v)", target, err, rbErr)
+			}
+		}
+		return fmt.Errorf("selfupdate: replace %s: %w", target, err)
+	}
+
+	if movedOld {
+		// Best-effort cleanup: on Windows the running exe or AV/EDR may still
+		// hold a handle, in which case the next startup cleans it up.
+		_ = os.Remove(oldPath)
 	}
 	return nil
+}
+
+// CleanupOldBinary removes leftover *.old binaries left behind by a previous
+// Windows self-update. It is a no-op outside Windows (Unix atomic rename never
+// creates .old files), and deletion failures (e.g. brief AV/EDR locks) are
+// silently ignored.
+func CleanupOldBinary() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	CleanupOldBinaryFor(exe)
+}
+
+// CleanupOldBinaryFor removes execPath+".old" (and any legacy sibling *.old
+// in the same directory) on a best-effort basis, never failing or logging.
+func CleanupOldBinaryFor(execPath string) {
+	if execPath == "" {
+		return
+	}
+	_ = os.Remove(execPath + ".old")
+	if sibling := legacySiblingBinary(execPath); sibling != "" {
+		_ = os.Remove(sibling + ".old")
+	}
+}
+
+func legacySiblingBinary(execPath string) string {
+	base := filepath.Base(execPath)
+	dir := filepath.Dir(execPath)
+	switch {
+	case strings.EqualFold(base, "sparrow.exe"):
+		return filepath.Join(dir, "spw.exe")
+	case strings.EqualFold(base, "spw.exe"):
+		return filepath.Join(dir, "sparrow.exe")
+	default:
+		return ""
+	}
 }
 
 // checksumFor finds the hex SHA256 for archive in a goreleaser checksums.txt

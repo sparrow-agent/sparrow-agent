@@ -168,6 +168,9 @@ type cliOptions struct {
 }
 
 func main() {
+	// Best-effort cleanup of *.old binaries left behind by a Windows self-update.
+	selfupdate.CleanupOldBinary()
+
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
