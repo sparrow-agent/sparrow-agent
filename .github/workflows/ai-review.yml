@@ -21,6 +21,8 @@
 #   AI_REVIEW_BASE_URL         Anthropic 兼容端点基址，默认 https://api.minimaxi.com/anthropic
 #   AI_REVIEW_THINKING         思考档位，默认 low
 #   AI_REVIEW_CONTEXT_WINDOW   模型上下文长度；留空 = 按模型自动推导
+#   AI_REVIEW_MAX_TOKENS       输出上限（含思考链）；默认 524288
+#   AI_REVIEW_ADAPTIVE_THINKING 是否注入 thinkingLevelMap 与 forceAdaptiveThinking；默认 true
 #
 # 触发前提（平台策略，改动前必读）：
 #   GitHub 自 2026-12-02 起在 **public 仓库**默认封禁 pull_request_target
@@ -94,6 +96,8 @@ env:
   # 时以变量为准。填大了 Pi 不触发压缩、请求被端点 400 拒绝；填小了 Pi 过早
   # 压缩，白丢审查依据。
   AI_REVIEW_CONTEXT_WINDOW: ${{ vars.AI_REVIEW_CONTEXT_WINDOW }}
+  # 输出上限（含思考链）：默认 524288；16384 是 Pi schema 的默认值，长 diff + 思考容易截断。
+  AI_REVIEW_MAX_TOKENS: ${{ vars.AI_REVIEW_MAX_TOKENS }}
   # 思考档位：M3.1-Flash 强制开启思考，且**不允许关闭**（传 disabled/none 会
   # 400），省略 effort 时端点默认 max —— 最贵的一档。显式给一个档位才有意义。
   # low 足够发现真实缺陷，又不至于把每次审查拖成几分钟。
@@ -101,6 +105,8 @@ env:
   # 认的值才会真的生效（见 Write models.json 步骤）——没有映射时 Pi 不会把
   # 档位带给端点，端点就按默认的 max 思考，每次审查都烧最贵的那一档。
   AI_REVIEW_THINKING: ${{ vars.AI_REVIEW_THINKING || 'low' }}
+  # 是否为非 off 的思考档位生成 thinkingLevelMap 与 compat.forceAdaptiveThinking（默认 true）。
+  AI_REVIEW_ADAPTIVE_THINKING: ${{ vars.AI_REVIEW_ADAPTIVE_THINKING || 'true' }}
   # 钉精确版本：Pi 的 CLI 参数与 models.json schema 会随版本漂移，浮动版本
   # 会让「已验证可用」的结论无声失效（换版本后 --thinking 档位、扩展加载
   # 行为都可能变）。升级时请同步跑一遍本地冒烟。
@@ -406,20 +412,28 @@ jobs:
             MiniMax-M3|MiniMax-M3.1-Flash) context_window=1000000 ;;
             *)                              context_window=204800 ;;
           esac
-          # 输出预算：模型真实上限（Pi 内置 minimax-cn 目录里就是这个值）。
-          # 16384 是 Pi schema 的**默认值**，不是 MiniMax 的上限——思考和报告
-          # 一起算在这个额度里，额度太小会让长 diff 的审查在半路断掉。
-          case "$AI_REVIEW_MODEL" in
-            MiniMax-M3|MiniMax-M3.1-Flash) max_tokens=524288 ;;
-            *)                             max_tokens=16384 ;;
+          # 输出预算：默认 524288，不再按模型名白名单限制。
+          # 16384 是 Pi schema 的**默认值**，思考和报告一起算在这个额度里，
+          # 额度太小会让长 diff 的审查在半路断掉；如有需要可通过 AI_REVIEW_MAX_TOKENS 覆盖。
+          max_tokens="${AI_REVIEW_MAX_TOKENS:-524288}"
+          case "$max_tokens" in
+            ''|*[!0-9]*)
+              echo "::warning::max_tokens '$max_tokens' is not a number, falling back to 524288"
+              max_tokens=524288
+              ;;
           esac
-          # 思考档位映射与 adaptive thinking 只给确实支持它们的模型：
-          # Pi 内置 minimax-cn 目录里，只有 M3.1-Flash 带 thinkingLevelMap 与
-          # compat.forceAdaptiveThinking，M3 两样都没有。给 M3 也套上 adaptive，
-          # 端点可能直接拒收。
+          # 思考档位映射与 adaptive thinking 按配置生效，不再按模型名写死：
+          # 只要 AI_REVIEW_THINKING 非空且不为 off（且未通过 AI_REVIEW_ADAPTIVE_THINKING=false 关闭），
+          # 就注入 thinkingLevelMap 与 compat.forceAdaptiveThinking，确保思考档位传到端点。
           with_thinking_map=false
-          case "$AI_REVIEW_MODEL" in
-            MiniMax-M3.1-Flash) with_thinking_map=true ;;
+          case "${AI_REVIEW_THINKING:-}" in
+            ''|off) ;;
+            *)
+              case "${AI_REVIEW_ADAPTIVE_THINKING:-true}" in
+                false|FALSE|0|no|NO) ;;
+                *) with_thinking_map=true ;;
+              esac
+              ;;
           esac
           # 端点族自校验：baseUrl 还指着旧的 OpenAI 兼容地址（/v1）时，
           # api=anthropic-messages 与端点族不匹配，请求会被端点拒绝，
@@ -442,7 +456,7 @@ jobs:
               context_window=204800
               ;;
           esac
-          echo "model=$AI_REVIEW_MODEL contextWindow=$context_window thinking=$AI_REVIEW_THINKING"
+          echo "model=$AI_REVIEW_MODEL contextWindow=$context_window maxTokens=$max_tokens thinking=$AI_REVIEW_THINKING withThinkingMap=$with_thinking_map"
           jq -n \
             --arg baseUrl "$AI_REVIEW_BASE_URL" \
             --arg model "$AI_REVIEW_MODEL" \
@@ -467,11 +481,9 @@ jobs:
                       contextWindow: $contextWindow,
                       maxTokens: $maxTokens
                     }
-                    # 思考档位 → 端点认的值。没有这张表，--thinking low 到不了
+                    # 思考档位 → 端点认的值。没有这张表，--thinking low/medium 到不了
                     # 端点，端点按默认的 max 思考（最贵的一档）。
-                    # MiniMax 的 Anthropic 兼容端点要求 adaptive thinking 格式，
-                    # 与 Pi 内置 minimax-cn 目录里的取值一致。
-                    # 只给确实支持这两个字段的模型加（见上面的 with_thinking_map）。
+                    # 按配置的 AI_REVIEW_THINKING / AI_REVIEW_ADAPTIVE_THINKING 注入（见上面的 with_thinking_map）。
                     + (if $withThinkingMap then {
                       thinkingLevelMap: {
                         off: null,

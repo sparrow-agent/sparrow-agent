@@ -82,6 +82,8 @@ fi
 
 gen_models() {
   # $1: AI_REVIEW_MODEL  $2: AI_REVIEW_BASE_URL  $3: AI_REVIEW_CONTEXT_WINDOW
+  # $4: AI_REVIEW_THINKING (默认 low)  $5: AI_REVIEW_MAX_TOKENS (默认空)
+  # $6: AI_REVIEW_ADAPTIVE_THINKING (默认 true)
   # 输出：生成的 models.json 路径
   local out_dir="$tmp/gen-$RANDOM"
   mkdir -p "$out_dir/pi-agent"
@@ -90,7 +92,9 @@ gen_models() {
     AI_REVIEW_MODEL="$1" \
     AI_REVIEW_BASE_URL="$2" \
     AI_REVIEW_CONTEXT_WINDOW="$3" \
-    AI_REVIEW_THINKING="low" \
+    AI_REVIEW_THINKING="${4-low}" \
+    AI_REVIEW_MAX_TOKENS="${5-}" \
+    AI_REVIEW_ADAPTIVE_THINKING="${6-true}" \
     PI_CODING_AGENT_DIR="$out_dir/pi-agent" \
     bash -c "$write_step" >/dev/null 2>&1
   ) || {
@@ -139,13 +143,35 @@ models=$(gen_models "MiniMax-M3.1-Flash" "https://api.minimaxi.com/anthropic" "2
 jq_check "$models" '.providers["ai-review"].models[0].contextWindow' "204800" \
   "上下文长度不是纯数字时回落到 204800"
 
-# Pi 内置 minimax-cn 目录里只有 M3.1-Flash 带 thinkingLevelMap 与 adaptive
-# thinking；M3 两样都没有，给它套上端点可能直接拒收。
-models=$(gen_models "MiniMax-M3" "https://api.minimaxi.com/anthropic" "")
+# 任意模型默认都获得 maxTokens=524288，并按配置生成 thinkingLevelMap，不再按模型名白名单限制。
+models=$(gen_models "DeepSeek-Flash" "https://api.minimaxi.com/anthropic" "" "medium")
+jq_check "$models" '.providers["ai-review"].models[0].maxTokens' "524288" \
+  "任意模型默认 maxTokens 均为 524288（不设模型白名单）"
+jq_check "$models" '.providers["ai-review"].models[0].thinkingLevelMap.medium' "medium" \
+  "任意模型配置 thinking=medium 时均生成 thinkingLevelMap"
+jq_check "$models" '.providers["ai-review"].models[0].compat.forceAdaptiveThinking' "true" \
+  "任意模型配置 thinking=medium 时均开启 forceAdaptiveThinking"
+
+# 显式设置 AI_REVIEW_MAX_TOKENS 时以变量为准；非数字回落到 524288。
+models=$(gen_models "DeepSeek-Flash" "https://api.minimaxi.com/anthropic" "" "medium" "65536")
+jq_check "$models" '.providers["ai-review"].models[0].maxTokens' "65536" \
+  "显式设置的 AI_REVIEW_MAX_TOKENS 优先于默认值"
+models=$(gen_models "DeepSeek-Flash" "https://api.minimaxi.com/anthropic" "" "medium" "bad")
+jq_check "$models" '.providers["ai-review"].models[0].maxTokens' "524288" \
+  "AI_REVIEW_MAX_TOKENS 不是纯数字时回落到 524288"
+
+# thinking=off 或 AI_REVIEW_ADAPTIVE_THINKING=false 时不注入 thinkingLevelMap 与 compat。
+models=$(gen_models "MiniMax-M3.1-Flash" "https://api.minimaxi.com/anthropic" "" "off")
 jq_check "$models" '.providers["ai-review"].models[0].thinkingLevelMap == null' "true" \
-  "不支持思考档位映射的模型不带这张表"
+  "thinking=off 时不注入 thinkingLevelMap"
 jq_check "$models" '.providers["ai-review"].models[0].compat == null' "true" \
-  "不支持 adaptive thinking 的模型不带 compat"
+  "thinking=off 时不注入 compat"
+
+models=$(gen_models "MiniMax-M3" "https://api.minimaxi.com/anthropic" "" "low" "" "false")
+jq_check "$models" '.providers["ai-review"].models[0].thinkingLevelMap == null' "true" \
+  "AI_REVIEW_ADAPTIVE_THINKING=false 时不注入 thinkingLevelMap"
+jq_check "$models" '.providers["ai-review"].models[0].compat == null' "true" \
+  "AI_REVIEW_ADAPTIVE_THINKING=false 时不注入 compat"
 
 # 端点族不匹配（baseUrl 还指着旧的 OpenAI 兼容地址）时必须当场报错：
 # api=anthropic-messages 配 /v1 端点，请求会被端点拒收，而只校验 api
