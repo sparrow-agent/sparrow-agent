@@ -118,7 +118,29 @@ SPARROW_VERSION=v0.2.0 SPARROW_INSTALL_DIR="$HOME/bin" \
   curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
 ```
 
-> Windows 请从 Releases 页面下载 `.zip` 手动解压。
+> Windows 请使用下方 PowerShell 一键安装脚本，或从 Releases 页面下载 `.zip`。
+
+### 一键安装脚本（Windows PowerShell）
+
+`install.ps1` 会自动检测架构，从 GitHub Releases 下载最新的预编译二进制并校验 SHA256，安装到 `%LOCALAPPDATA%\Programs\sparrow`、创建 `spw.cmd` 快捷命令并加入用户级 `PATH`（全程通过 HTTP 客户端下载与 `Expand-Archive` 解压，不写入 `Zone.Identifier` / Mark-of-the-Web，不会触发 SmartScreen 拦截，且 `irm | iex` 不受 `ExecutionPolicy` 限制）：
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.ps1 | iex"
+```
+
+可用环境变量覆盖默认行为（与 `install.sh` 对齐）：
+
+| 变量 | 说明 |
+|------|------|
+| `SPARROW_VERSION` | 指定安装版本（形如 `v0.2.0`），默认取最新 release |
+| `SPARROW_INSTALL_DIR` | 安装目录，默认 `%LOCALAPPDATA%\Programs\sparrow` |
+| `GITHUB_TOKEN` | 可选，用于提高 GitHub API 速率限制 |
+
+```powershell
+# 指定版本与安装目录
+$env:SPARROW_VERSION="v0.2.0"; $env:SPARROW_INSTALL_DIR="$HOME\bin"
+powershell -c "irm https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.ps1 | iex"
+```
 
 ### 下载预编译二进制
 
@@ -694,7 +716,7 @@ sparrow update
 
 - 与包更新的路由区分完全由参数决定：任一不以 `-` 开头的参数视为包名 → 包更新；否则（无参数或仅标志）→ 自更新。
 - 进入交互式 TUI 时，sparrow 会在后台异步检查最新 Release（24h 缓存于 `$SPARROW_HOME/update-check.json`），有新版本时在启动横幅提示 `Run sparrow update to upgrade`；`dev` 构建不检查。
-- 自更新会下载对应平台的最新二进制并原地替换当前可执行文件；若目标路径需要更高权限，会提示改用 `sudo` 重试。
+- 自更新会下载对应平台的最新二进制并原地替换当前可执行文件（Windows 上通过 rename-then-replace 绕开运行中 exe 的文件锁，并在下次启动时清理 `.old` 残留）；若目标路径需要更高权限，macOS/Linux 会提示改用 `sudo` 重试，Windows 会提示使用管理员终端或安装到用户可写目录。
 
 ---
 
