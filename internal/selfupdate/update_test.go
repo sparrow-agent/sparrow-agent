@@ -315,6 +315,35 @@ func TestReplaceWindowsUpdatesSiblingSpw(t *testing.T) {
 	}
 }
 
+func TestReplaceWindowsSiblingFailureLeavesPrimaryUntouched(t *testing.T) {
+	dir := t.TempDir()
+	sparrowExe := filepath.Join(dir, "sparrow.exe")
+	spwExe := filepath.Join(dir, "spw.exe")
+	_ = os.WriteFile(sparrowExe, []byte("old-sparrow"), 0o644)
+	_ = os.WriteFile(spwExe, []byte("old-spw"), 0o644)
+
+	u := &Updater{
+		GOOS:     "windows",
+		ExecPath: sparrowExe,
+		lockFn:   func(string) (func(), error) { return func() {}, nil },
+		renameFn: func(oldpath, newpath string) error {
+			if oldpath == spwExe {
+				return errors.New("spw.exe locked")
+			}
+			return os.Rename(oldpath, newpath)
+		},
+	}
+	if err := u.replace([]byte("new-v2")); err == nil {
+		t.Fatal("expected error when sibling spw.exe is locked")
+	}
+	if got, _ := os.ReadFile(sparrowExe); string(got) != "old-sparrow" {
+		t.Errorf("sparrow.exe modified despite sibling failure: %q", got)
+	}
+	if got, _ := os.ReadFile(spwExe); string(got) != "old-spw" {
+		t.Errorf("spw.exe modified despite failure: %q", got)
+	}
+}
+
 func TestCleanupOldBinaryFor(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "sparrow.exe")

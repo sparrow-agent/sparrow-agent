@@ -202,11 +202,10 @@ func (u *Updater) replace(newBin []byte) error {
 		defer unlock()
 	}
 
-	if err := u.replaceOne(u.ExecPath, newBin); err != nil {
-		return err
-	}
-
 	if u.isWindows() {
+		// Replace any legacy sibling (spw.exe/sparrow.exe) before ExecPath so
+		// a failure on the sibling leaves the running binary at its old version
+		// and a retry does not prematurely report "already up to date".
 		if sibling := legacySiblingBinary(u.ExecPath); sibling != "" {
 			if _, err := os.Stat(sibling); err == nil {
 				if err := u.replaceOne(sibling, newBin); err != nil {
@@ -215,7 +214,8 @@ func (u *Updater) replace(newBin []byte) error {
 			}
 		}
 	}
-	return nil
+
+	return u.replaceOne(u.ExecPath, newBin)
 }
 
 func (u *Updater) replaceOne(target string, newBin []byte) error {
@@ -285,9 +285,13 @@ func (u *Updater) replaceOne(target string, newBin []byte) error {
 }
 
 // CleanupOldBinary removes leftover *.old binaries left behind by a previous
-// Windows self-update. Deletion failures (e.g. brief AV/EDR locks) are
+// Windows self-update. It is a no-op outside Windows (Unix atomic rename never
+// creates .old files), and deletion failures (e.g. brief AV/EDR locks) are
 // silently ignored.
 func CleanupOldBinary() {
+	if runtime.GOOS != "windows" {
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return
