@@ -25,6 +25,7 @@ type Options struct {
 	Protocol         string
 	DefaultBaseURL   string
 	DefaultProtocol  string
+	EntryScoped      bool
 	Models           []config.ModelConfig
 	// Version is the running build version (main.version), shown in the startup
 	// banner. Empty or "dev"/"unknown" renders as-is with no update hint.

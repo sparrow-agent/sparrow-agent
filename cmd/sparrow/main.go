@@ -170,6 +170,7 @@ type cliOptions struct {
 	defaultProtocol  string
 	apiKeySource     string
 	activeCredential string
+	entryScoped      bool
 }
 
 func main() {
@@ -387,6 +388,7 @@ func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env f
 	if !ok {
 		return
 	}
+	opts.entryScoped = true
 	explicitProv, baseURL, protocol := cli.EffectiveEntryRouting(entry, opts.defaultBaseURL, opts.defaultProtocol, env)
 	if !changed("provider") {
 		opts.provider = explicitProv
@@ -546,6 +548,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				Protocol:          opts.protocol,
 				DefaultBaseURL:    opts.defaultBaseURL,
 				DefaultProtocol:   opts.defaultProtocol,
+				EntryScoped:       opts.entryScoped,
 				Models:            opts.models,
 				Version:           version,
 				ThinkingLevel:     thinking,
@@ -575,6 +578,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			Protocol:          opts.protocol,
 			DefaultBaseURL:    opts.defaultBaseURL,
 			DefaultProtocol:   opts.defaultProtocol,
+			EntryScoped:       opts.entryScoped,
 			Models:            opts.models,
 			ThinkingLevel:     thinking,
 			Tools:             env.Tools,

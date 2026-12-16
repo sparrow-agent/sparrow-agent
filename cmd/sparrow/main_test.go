@@ -493,4 +493,18 @@ func TestApplySelectedModelConfigAndCredentials(t *testing.T) {
 				opts.apiKey, opts.credentialRef, opts.activeCredential)
 		}
 	})
+
+	t.Run("bare provider entry sets entryScoped even before ResolvedModelID rewrites opts.model", func(t *testing.T) {
+		cfgBare := config.FileConfig{
+			Models: []config.ModelConfig{
+				{ID: "zai", BaseURL: "https://proxy.example/v4"},
+			},
+		}
+		opts := cliOptions{model: "openrouter/free"}
+		applyFileConfig(&opts, cfgBare, changedSet())
+		applySelectedModelConfig(&opts, changedSet(), os.Getenv)
+		if !opts.entryScoped || opts.baseURL != "https://proxy.example/v4" {
+			t.Fatalf("entryScoped=%v baseURL=%q, want true / https://proxy.example/v4", opts.entryScoped, opts.baseURL)
+		}
+	})
 }

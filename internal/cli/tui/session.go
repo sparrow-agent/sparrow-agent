@@ -191,7 +191,8 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		}
 	}
 
-	_, entryScoped := config.LookupModel(opts.Models, opts.Model)
+	_, matched := config.LookupModel(opts.Models, opts.Model)
+	entryScoped := opts.EntryScoped || matched
 	live := &cli.LiveConfig{
 		Model:            opts.Model,
 		ProviderName:     opts.ProviderName,

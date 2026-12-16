@@ -48,6 +48,7 @@ type Options struct {
 	Protocol         string
 	DefaultBaseURL   string
 	DefaultProtocol  string
+	EntryScoped      bool
 	Models           []config.ModelConfig
 	// ThinkingLevel is the resolved reasoning-effort level (US-023): it seeds the
 	// live run config so every REPL turn requests it, until a control command
@@ -161,7 +162,8 @@ func Run(opts Options) error {
 	// mutate mid-session. streamRun reads it on each prompt so a model switch
 	// takes effect on the next turn; header is updated so the switch is persisted
 	// with the session.
-	_, entryScoped := config.LookupModel(opts.Models, opts.Model)
+	_, matched := config.LookupModel(opts.Models, opts.Model)
+	entryScoped := opts.EntryScoped || matched
 	live := &cli.LiveConfig{
 		Model:            opts.Model,
 		ProviderName:     opts.ProviderName,
