@@ -44,6 +44,9 @@ type statusBar struct {
 
 	// task is the current activity text (e.g. the running tool or turn state).
 	task string
+
+	// hint is a transient high-priority notice (e.g. "Press Ctrl+C again to exit").
+	hint string
 }
 
 // newStatusBar builds a status bar from the theme, resolved Options, and the
@@ -92,6 +95,9 @@ func (s *statusBar) SetTelemetry(ev telemetryEventView) {
 // SetTask records the current activity text shown at the far right / high
 // priority slot of the bar.
 func (s *statusBar) SetTask(task string) { s.task = task }
+
+// SetHint sets or clears a transient high-priority confirmation hint on the bar.
+func (s *statusBar) SetHint(hint string) { s.hint = hint }
 
 // telemetryEventView is the minimal projection of agentcore.TelemetryEvent the
 // status bar needs, so the caller (model.go) adapts the event rather than this
@@ -150,6 +156,9 @@ const (
 
 	sbTaskFg = "231" // task text
 	sbTaskBg = "131" // task block (muted terracotta)
+
+	sbHintFg = "233" // transient hint text (dark, on bright amber)
+	sbHintBg = "214" // transient hint block (amber)
 )
 
 // segment is one labelled field of the bar together with its colors and
@@ -172,6 +181,7 @@ const (
 	prioModel = 3
 	prioApp   = 3 // the app badge rides at the model tier
 	prioTask  = 4
+	prioHint  = 5
 )
 
 // Render lays the bar out to exactly the configured width as a colored powerline
@@ -289,6 +299,9 @@ func (s statusBar) segments() []segment {
 	}
 	if s.task != "" {
 		segs = append(segs, segment{text: glyphTask + " " + s.task, fg: sbTaskFg, bg: sbTaskBg, priority: prioTask})
+	}
+	if s.hint != "" {
+		segs = append(segs, segment{text: s.hint, fg: sbHintFg, bg: sbHintBg, priority: prioHint})
 	}
 	return segs
 }

@@ -162,3 +162,25 @@ func TestStatusBarGitTextFormatting(t *testing.T) {
 		t.Errorf("branch name missing: %q", out)
 	}
 }
+
+func TestStatusBarHintPriorityAndBoundedWidth(t *testing.T) {
+	s := newTestStatusBar()
+	s.SetTask("running: Read")
+	s.SetHint("Press Ctrl+C again to exit")
+
+	out := s.Render(120)
+	if !strings.Contains(out, "Press Ctrl+C again to exit") {
+		t.Fatalf("expected hint in status bar: %q", out)
+	}
+	if w := ui.Width(out); w > 120 {
+		t.Fatalf("width %d exceeds 120", w)
+	}
+	// Under narrow width, prioHint outranks prioTask so the exit hint survives.
+	narrow := s.Render(36)
+	if !strings.Contains(narrow, "Press Ctrl+C again to exit") {
+		t.Fatalf("expected hint to survive narrow width: %q", narrow)
+	}
+	if w := ui.Width(narrow); w > 36 {
+		t.Fatalf("narrow width %d exceeds 36", w)
+	}
+}

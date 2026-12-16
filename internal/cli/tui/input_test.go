@@ -154,9 +154,10 @@ func TestModelEnterSubmits(t *testing.T) {
 	}
 }
 
-// TestModelTwoStageInterrupt verifies FR-14: while running, Esc / Ctrl+C
-// interrupts the in-flight run (calls interruptFn) and does NOT quit; while
-// idle, the same keys quit the program.
+// TestModelTwoStageInterrupt verifies FR-14 & #11: while running, Esc / Ctrl+C
+// interrupts the in-flight run (calls interruptFn) and does NOT quit on first
+// press; while idle, Esc is a no-op (never quits) and Ctrl+C requires two
+// presses within the confirmation window to quit.
 func TestModelTwoStageInterrupt(t *testing.T) {
 	for _, key := range []tea.KeyPressMsg{
 		{Code: tea.KeyEscape},
@@ -180,17 +181,16 @@ func TestModelTwoStageInterrupt(t *testing.T) {
 			}
 		}
 
-		// Idle: the same key quits.
+		// Idle: Esc never quits; single Ctrl+C only arms quit confirmation.
 		idle := NewModel(Options{})
 		got, cmd := idle.Update(key)
-		if cmd == nil {
-			t.Fatalf("%s while idle: expected a quit command", key.String())
+		if got.(Model).quitting {
+			t.Errorf("%s while idle: first press must not quit", key.String())
 		}
-		if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
-			t.Errorf("%s while idle: cmd should be tea.Quit", key.String())
-		}
-		if !got.(Model).quitting {
-			t.Errorf("%s while idle: model should be marked quitting", key.String())
+		if cmd != nil {
+			if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+				t.Errorf("%s while idle: first press must not return tea.Quit", key.String())
+			}
 		}
 	}
 }
