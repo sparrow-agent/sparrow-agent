@@ -394,3 +394,48 @@ func ResolveBaseURL(spec ProviderSpec, flagBaseURL string, env func(string) stri
 	// 4. Registry default.
 	return spec.DefaultBaseURL
 }
+
+// EffectiveEndpoint returns the read-only resolved base URL and display protocol
+// label for providerName, honoring explicit CLI/config overrides, provider-
+// specific / generic <PROVIDER>_BASE_URL env vars, and built-in defaults
+// (including local Ollama).
+func EffectiveEndpoint(providerName, explicitBaseURL, explicitProtocol string, env func(string) string) (baseURL, protocol string) {
+	if env == nil {
+		env = func(string) string { return "" }
+	}
+	name := strings.ToLower(strings.TrimSpace(providerName))
+	explicitBaseURL = strings.TrimSpace(explicitBaseURL)
+	explicitProtocol = strings.TrimSpace(explicitProtocol)
+
+	if name == "ollama" {
+		baseURL = explicitBaseURL
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(env("OLLAMA_BASE_URL"))
+		}
+		if baseURL == "" {
+			baseURL = ollamaBaseURL
+		}
+		proto := explicitProtocol
+		if proto == "" {
+			proto = ProtocolOpenAI
+		}
+		return baseURL, ProtocolLabel(proto)
+	}
+
+	if spec, ok := LookupProviderSpec(name); ok {
+		baseURL = ResolveBaseURL(spec, explicitBaseURL, env)
+		proto := explicitProtocol
+		if proto == "" {
+			proto = spec.Protocol
+		}
+		return baseURL, ProtocolLabel(proto)
+	}
+
+	baseURL = explicitBaseURL
+	if baseURL == "" && name != "" {
+		if envName := config.GenericBaseURLEnvVar(name); envName != "" {
+			baseURL = strings.TrimSpace(env(envName))
+		}
+	}
+	return baseURL, ProtocolLabel(explicitProtocol)
+}

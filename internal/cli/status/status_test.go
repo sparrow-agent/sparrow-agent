@@ -252,3 +252,49 @@ func TestMaskKey(t *testing.T) {
 		}
 	}
 }
+
+func TestRunStatusResolvedDefaultEndpointAndCredentialSource(t *testing.T) {
+	const rawSecret = "sk-zai-full-secret-abcd"
+	t.Setenv("ZAI_API_KEY", rawSecret)
+	t.Setenv("ZAI_BASE_URL", "")
+
+	host := newFakeHost()
+	host.live.Model = "glm-5.4"
+	host.live.ProviderName = "zai"
+	host.live.BaseURL = ""
+	host.live.Protocol = ""
+
+	var buf bytes.Buffer
+	RunStatus(&buf, host)
+	output := buf.String()
+
+	if strings.Contains(output, "base URL: (default)") || strings.Contains(output, "endpoint: (default)") || strings.Contains(output, "protocol: (default)") {
+		t.Fatalf("status must not show (default) for built-in provider:\n%s", output)
+	}
+	if !strings.Contains(output, "base URL: https://api.z.ai/api/coding/paas/v4") {
+		t.Errorf("missing resolved base URL in:\n%s", output)
+	}
+	if !strings.Contains(output, "protocol: openai/chat") {
+		t.Errorf("missing resolved protocol in:\n%s", output)
+	}
+	if !strings.Contains(output, "endpoint: https://api.z.ai/api/coding/paas/v4") {
+		t.Errorf("missing resolved endpoint in:\n%s", output)
+	}
+	if !strings.Contains(output, "api key: set (env ZAI_API_KEY, ••••abcd)") {
+		t.Errorf("missing credential source + mask in:\n%s", output)
+	}
+	if strings.Contains(output, rawSecret) {
+		t.Fatal("raw API key leaked into /status output")
+	}
+
+	// Ollama shows local endpoint and not required (local).
+	hostOllama := newFakeHost()
+	hostOllama.live.Model = "ollama/llama3.3"
+	hostOllama.live.ProviderName = "ollama"
+	buf.Reset()
+	RunStatus(&buf, hostOllama)
+	ollamaOut := buf.String()
+	if !strings.Contains(ollamaOut, "base URL: http://localhost:11434/v1") || !strings.Contains(ollamaOut, "api key: not required (local)") {
+		t.Errorf("unexpected ollama status:\n%s", ollamaOut)
+	}
+}

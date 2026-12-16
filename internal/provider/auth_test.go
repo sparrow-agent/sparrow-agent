@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -287,5 +289,49 @@ func TestCredentialStoreActiveOverrideIsolation(t *testing.T) {
 	store.ClearActiveOverride()
 	if got := store.GetAPIKey(context.Background(), "anthropic"); got != "sk-ant-env" {
 		t.Fatalf("anthropic after clear = %q, want sk-ant-env", got)
+	}
+}
+
+func TestInspectCredentialAndNamedCredential(t *testing.T) {
+	t.Setenv("ZAI_API_KEY", "sk-zai-secret-1234")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	store := NewCredentialStore(nil)
+	store.SetOverrideWithSource("deepseek", "sk-cli-secret-9999", "cli --api-key")
+	store.SetActiveOverride("openai", "sk-active-secret-5678", `config credential "gw-main"`)
+
+	// OAuth > active > startup > env > config.
+	infoZai := store.InspectCredential(context.Background(), "zai", os.Getenv)
+	if !infoZai.Set || infoZai.Source != "env ZAI_API_KEY" || infoZai.MaskedKey != "••••1234" {
+		t.Fatalf("zai info = %+v", infoZai)
+	}
+	infoDS := store.InspectCredential(context.Background(), "deepseek", os.Getenv)
+	if !infoDS.Set || infoDS.Source != "cli --api-key" || infoDS.MaskedKey != "••••9999" {
+		t.Fatalf("deepseek info = %+v", infoDS)
+	}
+	infoOpenAI := store.InspectCredential(context.Background(), "openai", os.Getenv)
+	if !infoOpenAI.Set || infoOpenAI.Source != `config credential "gw-main"` || infoOpenAI.MaskedKey != "••••5678" {
+		t.Fatalf("openai info = %+v", infoOpenAI)
+	}
+	infoOllama := store.InspectCredential(context.Background(), "ollama", os.Getenv)
+	if !infoOllama.NotNeeded || infoOllama.Set || infoOllama.Source != "local, no API key" {
+		t.Fatalf("ollama info = %+v", infoOllama)
+	}
+	infoMissing := (*CredentialStore)(nil).InspectCredential(context.Background(), "groq", func(string) string { return "" })
+	if infoMissing.Set || infoMissing.NotNeeded {
+		t.Fatalf("missing nil store info = %+v", infoMissing)
+	}
+
+	credFile := filepath.Join(t.TempDir(), ".credentials.yaml")
+	if err := os.WriteFile(credFile, []byte("gw-main: sk-named-secret-abcd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	named := InspectNamedCredential(credFile, "gw-main")
+	if !named.Set || named.Source != `config credential "gw-main"` || named.MaskedKey != "••••abcd" {
+		t.Fatalf("named info = %+v", named)
+	}
+	namedMissing := InspectNamedCredential(credFile, "nope")
+	if namedMissing.Set || namedMissing.MaskedKey != "" {
+		t.Fatalf("missing named info = %+v", namedMissing)
 	}
 }

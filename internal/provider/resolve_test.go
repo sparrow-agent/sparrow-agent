@@ -527,3 +527,40 @@ func TestResolveProviderOpenRouterVendorPrefixNotHijacked(t *testing.T) {
 		t.Errorf("bare openrouter should preserve OpenRouter headers, got %T", orProv)
 	}
 }
+
+func TestEffectiveEndpoint(t *testing.T) {
+	noEnv := func(string) string { return "" }
+
+	if url, proto := EffectiveEndpoint("zai", "", "", noEnv); url != "https://api.z.ai/api/coding/paas/v4" || proto != "openai/chat" {
+		t.Errorf("zai default = (%q, %q)", url, proto)
+	}
+	if url, proto := EffectiveEndpoint("deepseek", "", "", noEnv); url != "https://api.deepseek.com" || proto != "openai/resp_api" {
+		t.Errorf("deepseek default = (%q, %q)", url, proto)
+	}
+	if url, proto := EffectiveEndpoint("minimax", "", "", noEnv); url != "https://api.minimax.io/anthropic/v1" || proto != "anthropic" {
+		t.Errorf("minimax default = (%q, %q)", url, proto)
+	}
+	if url, proto := EffectiveEndpoint("ollama", "", "", noEnv); url != "http://localhost:11434/v1" || proto != "openai/chat" {
+		t.Errorf("ollama default = (%q, %q)", url, proto)
+	}
+
+	envWithURL := func(k string) string {
+		switch k {
+		case "ZAI_BASE_URL":
+			return "https://env-zai.example/v4"
+		case "OLLAMA_BASE_URL":
+			return "http://192.168.1.10:11434/v1"
+		default:
+			return ""
+		}
+	}
+	if url, _ := EffectiveEndpoint("zai", "", "", envWithURL); url != "https://env-zai.example/v4" {
+		t.Errorf("zai env override = %q", url)
+	}
+	if url, _ := EffectiveEndpoint("zai", "https://flag-zai.example/v4", "", envWithURL); url != "https://flag-zai.example/v4" {
+		t.Errorf("zai explicit override = %q", url)
+	}
+	if url, _ := EffectiveEndpoint("ollama", "", "", envWithURL); url != "http://192.168.1.10:11434/v1" {
+		t.Errorf("ollama env override = %q", url)
+	}
+}

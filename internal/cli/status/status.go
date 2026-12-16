@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
@@ -56,11 +58,12 @@ func printRuntimeConfig(out io.Writer, color bool, host cli.Host) {
 	if providerName == "" {
 		providerName = header.Provider
 	}
+	baseURL, protocol = provider.EffectiveEndpoint(providerName, baseURL, protocol, os.Getenv)
 	if baseURL == "" {
-		baseURL = "(default)"
+		baseURL = "(unknown)"
 	}
 	if protocol == "" {
-		protocol = "(default)"
+		protocol = "(unknown)"
 	}
 	if thinkingLevel == "" {
 		thinkingLevel = "(default)"
@@ -205,35 +208,41 @@ func printCredentialsStatus(out io.Writer, color bool, host cli.Host) {
 	fmt.Fprintf(out, "%s\n", ui.Colorize(color, ui.Bold, "credentials & connectivity:"))
 	live := host.Live()
 	creds := host.Creds()
-	provider := live.ProviderName
-	if creds != nil && creds.HasCredential(context.Background(), provider) {
-		key := creds.GetAPIKey(context.Background(), provider)
+	providerName := live.ProviderName
+	if providerName == "" {
+		providerName = host.Header().Provider
+	}
+	info := creds.InspectCredential(context.Background(), providerName, os.Getenv)
+	if info.NotNeeded {
+		fmt.Fprintf(out, "  %s %s\n",
+			ui.Colorize(color, ui.Dim, "api key:"),
+			ui.Colorize(color, ui.Green, "not required (local)"))
+	} else if info.Set {
+		detail := info.MaskedKey
+		if info.Source != "" && info.MaskedKey != "" {
+			detail = fmt.Sprintf("(%s, %s)", info.Source, info.MaskedKey)
+		} else if info.Source != "" {
+			detail = fmt.Sprintf("(%s)", info.Source)
+		}
 		fmt.Fprintf(out, "  %s %s %s\n",
 			ui.Colorize(color, ui.Dim, "api key:"),
 			ui.Colorize(color, ui.Green, "set"),
-			ui.Colorize(color, ui.Dim, maskKey(key)))
+			ui.Colorize(color, ui.Dim, detail))
 	} else {
 		fmt.Fprintf(out, "  %s %s\n",
 			ui.Colorize(color, ui.Dim, "api key:"),
 			ui.Colorize(color, ui.Yellow, "not set"))
 	}
-	endpoint := live.BaseURL
+	endpoint, _ := provider.EffectiveEndpoint(providerName, live.BaseURL, live.Protocol, os.Getenv)
 	if endpoint == "" {
-		endpoint = "(default)"
+		endpoint = "(unknown)"
 	}
 	fmt.Fprintf(out, "  %s %s\n", ui.Colorize(color, ui.Dim, "endpoint:"), endpoint)
 }
 
-// maskKey returns a masked hint of an API key showing only the last 4 chars
-// (e.g. "••••abcd"). A key of 4 chars or fewer is masked entirely. It never
-// returns the full key.
+// maskKey returns a masked hint of an API key showing only the last 4 chars.
 func maskKey(key string) string {
-	const tail = 4
-	r := []rune(key)
-	if len(r) <= tail {
-		return strings.Repeat("•", len(r))
-	}
-	return strings.Repeat("•", tail) + string(r[len(r)-tail:])
+	return provider.MaskAPIKey(key)
 }
 
 // printTelemetryStatus prints the telemetry section with two sub-blocks -

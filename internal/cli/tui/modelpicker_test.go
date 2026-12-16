@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -128,5 +130,37 @@ func TestModelPickerScrollWindow(t *testing.T) {
 	}
 	if strings.Contains(rendered, "model-00") {
 		t.Fatalf("scrolled view should have scrolled past model-00:\n%s", rendered)
+	}
+}
+
+func TestModelPickerShowsCredentialReadinessWithoutLeakingSecrets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	const rawZai = "sk-zai-never-leak-1111"
+	const rawGw = "sk-gw-never-leak-2222"
+	t.Setenv("ZAI_API_KEY", rawZai)
+	if err := os.WriteFile(filepath.Join(home, ".credentials.yaml"), []byte("gw-ready: "+rawGw+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := Options{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		Models: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "gw-ready", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "gw-ready"},
+			{ID: "gw-missing", BaseURL: "https://gw2.example/v1", Protocol: "openai", Credential: "missing-cred"},
+		},
+	}
+	m := NewModel(opts)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	next, _ = next.(Model).runSlash("/model")
+	rendered := next.(Model).picker.view(100)
+
+	if !strings.Contains(rendered, "key: set") || !strings.Contains(rendered, "key: not set") {
+		t.Fatalf("expected credential readiness badges in picker:\n%s", rendered)
+	}
+	if strings.Contains(rendered, rawZai) || strings.Contains(rendered, rawGw) {
+		t.Fatal("raw secret leaked in picker view")
 	}
 }

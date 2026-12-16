@@ -59,16 +59,49 @@ func LoadAPIKeyConfigFile(path string) (*APIKeyConfig, error) {
 // back to a generic <PROVIDER>_API_KEY when the provider is unknown or none of
 // its registered vars are set. Returns "" when no value is present.
 func envAPIKey(provider string) string {
+	val, _ := envAPIKeyWithSource(provider, os.Getenv)
+	return val
+}
+
+func envAPIKeyWithSource(provider string, env func(string) string) (val, varName string) {
+	if env == nil {
+		env = os.Getenv
+	}
 	if spec, ok := LookupProviderSpec(provider); ok {
 		for _, name := range spec.EnvVars {
-			if v := os.Getenv(name); v != "" {
-				return v
+			if v := env(name); v != "" {
+				return v, name
 			}
 		}
 	}
 	// Generic fallback for unknown providers or when no registered var is set.
 	generic := strings.ToUpper(provider) + "_API_KEY"
-	return os.Getenv(generic)
+	if v := env(generic); v != "" {
+		return v, generic
+	}
+	return "", ""
+}
+
+// MaskAPIKey returns a masked hint of an API key showing only the last 4 runes
+// (e.g. "••••abcd"). Keys of 4 runes or fewer are masked completely so a short
+// secret is never leaked. Empty input returns "".
+func MaskAPIKey(key string) string {
+	const tail = 4
+	r := []rune(key)
+	if len(r) <= tail {
+		return strings.Repeat("•", len(r))
+	}
+	return strings.Repeat("•", tail) + string(r[len(r)-tail:])
+}
+
+// CredentialInfo summarizes credential readiness, non-secret source, and the
+// masked key suffix for display in /models and /status. It never holds a
+// plaintext secret.
+type CredentialInfo struct {
+	Set       bool
+	NotNeeded bool
+	Source    string
+	MaskedKey string
 }
 
 // TokenSource yields an access token, refreshing it when expired. It models an
@@ -313,4 +346,99 @@ func (c *CredentialStore) GetAPIKey(ctx context.Context, provider string) string
 // for a provider, without exposing the value.
 func (c *CredentialStore) HasCredential(ctx context.Context, provider string) bool {
 	return c.GetAPIKey(ctx, provider) != ""
+}
+
+// InspectCredential returns the resolved credential readiness, source label,
+// and masked suffix for providerName, mirroring GetAPIKey's exact resolution
+// order without ever exposing the full API key. Safe to call on a nil store.
+func (c *CredentialStore) InspectCredential(ctx context.Context, providerName string, env func(string) string) CredentialInfo {
+	return c.inspectCredential(ctx, providerName, env, true)
+}
+
+// InspectBaseCredential mirrors InspectCredential but ignores any active
+// single-entry override, checking only OAuth, startup/global override, env,
+// and config file. Used when inspecting a non-credential [[models]] choice so
+// another entry's active override does not falsely mark it ready.
+func (c *CredentialStore) InspectBaseCredential(ctx context.Context, providerName string, env func(string) string) CredentialInfo {
+	return c.inspectCredential(ctx, providerName, env, false)
+}
+
+func (c *CredentialStore) inspectCredential(ctx context.Context, providerName string, env func(string) string, includeActive bool) CredentialInfo {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if env == nil {
+		env = os.Getenv
+	}
+	if c != nil {
+		c.mu.RLock()
+		src := c.sources[providerName]
+		var activeKey, activeSource string
+		if includeActive && c.activeProvider == providerName {
+			activeKey = c.activeKey
+			activeSource = c.activeSource
+		}
+		override := c.overrides[providerName]
+		overrideSource := c.overrideSources[providerName]
+		cfgKey := ""
+		if c.config != nil {
+			cfgKey = c.config.Keys[providerName]
+		}
+		c.mu.RUnlock()
+
+		if src != nil {
+			if tok, err := src.Token(ctx); err == nil && tok != "" {
+				return CredentialInfo{Set: true, Source: "oauth", MaskedKey: MaskAPIKey(tok)}
+			}
+		}
+		if activeKey != "" {
+			if activeSource == "" {
+				activeSource = "override"
+			}
+			return CredentialInfo{Set: true, Source: activeSource, MaskedKey: MaskAPIKey(activeKey)}
+		}
+		if override != "" {
+			if overrideSource == "" {
+				overrideSource = "override"
+			}
+			return CredentialInfo{Set: true, Source: overrideSource, MaskedKey: MaskAPIKey(override)}
+		}
+		if val, varName := envAPIKeyWithSource(providerName, env); val != "" {
+			return CredentialInfo{Set: true, Source: "env " + varName, MaskedKey: MaskAPIKey(val)}
+		}
+		if cfgKey != "" {
+			return CredentialInfo{Set: true, Source: "config file", MaskedKey: MaskAPIKey(cfgKey)}
+		}
+	} else {
+		if val, varName := envAPIKeyWithSource(providerName, env); val != "" {
+			return CredentialInfo{Set: true, Source: "env " + varName, MaskedKey: MaskAPIKey(val)}
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(providerName), "ollama") {
+		return CredentialInfo{NotNeeded: true, Source: "local, no API key"}
+	}
+	return CredentialInfo{}
+}
+
+// InspectNamedCredential inspects a named credential reference inside
+// .credentials.yaml (such as a [[models]] entry's `credential` field) and
+// returns non-secret readiness + masked suffix metadata.
+func InspectNamedCredential(path, name string) CredentialInfo {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return CredentialInfo{}
+	}
+	key, err := ResolveCredentialReference(path, name)
+	if err != nil {
+		return CredentialInfo{
+			Set:    false,
+			Source: fmt.Sprintf("config credential %q (missing)", name),
+		}
+	}
+	return CredentialInfo{
+		Set:       true,
+		Source:    fmt.Sprintf("config credential %q", name),
+		MaskedKey: MaskAPIKey(key),
+	}
 }
