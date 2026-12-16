@@ -263,11 +263,9 @@ func main() {
 		applyFileConfig(&opts, cfg, flag.CommandLine.Changed)
 	}
 
-	// A bare provider name ("zai", "deepseek") means that provider's default
-	// model (issue #564): canonicalize once here so every downstream consumer —
-	// SetupEnv, the REPL/TUI live seeds, sub-agent children — carries a real
-	// model id instead of routing the literal name to OpenRouter.
-	opts.model = provider.CanonicalizeModel(opts.model)
+	// Note: bare provider names ("zai", "minimax-cn") and "<provider>/<model>"
+	// shorthands are resolved directly inside run.SetupEnv / dream.NewLLMConsolidator
+	// so provider identity is preserved before canonicalizing the wire model id.
 
 	// Resolve a credential reference into an API key (issue #568): the config
 	// carries only a NAME; the literal secret lives in
@@ -443,6 +441,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return setupExitCode(err)
 		}
+		opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
 		}
@@ -519,6 +518,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
+	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
@@ -570,6 +570,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
+	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}

@@ -337,6 +337,24 @@ func TestParseSkillWarnsOnInvalidNameAndLongDescription(t *testing.T) {
 	}
 }
 
+func TestLoadSkillsDirKeepsWarnedSkills(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bad_name.md"), []byte("---\nname: Bad_Name\ndescription: ok\n---\nbody1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longDesc := strings.Repeat("b", 1200)
+	if err := os.WriteFile(filepath.Join(dir, "long-desc.md"), []byte("---\nname: long-desc\ndescription: "+longDesc+"\n---\nbody2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := LoadSkillsDir(dir)
+	if err == nil {
+		t.Fatal("LoadSkillsDir should return warning error for invalid name / long description")
+	}
+	if len(skills) != 2 {
+		t.Fatalf("LoadSkillsDir loaded %d skills, want 2: %+v", len(skills), skills)
+	}
+}
+
 // TestFormatSkillsForPrompt verifies the <available_skills> block lists visible
 // skills with name/description/location and excludes disabled ones.
 func TestFormatSkillsForPrompt(t *testing.T) {

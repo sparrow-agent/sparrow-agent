@@ -459,6 +459,8 @@ func TestResolveProviderSlashPrefix(t *testing.T) {
 		{"moonshotai-cn/kimi-k3.1-pro", "moonshotai-cn", "kimi-k3.1-pro"},
 		{"minimax/MiniMax-M3.1-Flash", "minimax", "MiniMax-M3.1-Flash"},
 		{"openrouter/openai/gpt-6.3-astra", "openrouter", "openai/gpt-6.3-astra"},
+		{"openrouter/free", "openrouter", "openrouter/free"},
+		{"openrouter/auto", "openrouter", "openrouter/auto"},
 		{"openai/gpt-4o", "openrouter", "openai/gpt-4o"},
 	}
 	for _, tc := range cases {
@@ -472,5 +474,56 @@ func TestResolveProviderSlashPrefix(t *testing.T) {
 		if models := prov.Models(); len(models) != 1 || models[0].ID != tc.wantModel {
 			t.Errorf("ResolveProvider(%q) models = %+v, want ID %q", tc.input, models, tc.wantModel)
 		}
+	}
+}
+
+func TestResolveProviderBareCNPreservedWhenBothKeysSet(t *testing.T) {
+	both := func(key string) string { return "key-" + key }
+	for _, tc := range []struct {
+		input        string
+		wantProvider string
+		wantModel    string
+	}{
+		{"minimax-cn", "minimax-cn", "MiniMax-M4"},
+		{"zai-coding-cn", "zai-coding-cn", "glm-5.4"},
+	} {
+		prov, name, err := ResolveProvider(tc.input, "", "", "", both)
+		if err != nil {
+			t.Fatalf("ResolveProvider(%q): %v", tc.input, err)
+		}
+		if name != tc.wantProvider {
+			t.Errorf("ResolveProvider(%q) provider = %q, want %q", tc.input, name, tc.wantProvider)
+		}
+		if got := ResolvedModelID(prov, name, tc.input); got != tc.wantModel {
+			t.Errorf("ResolvedModelID(%q) = %q, want %q", tc.input, got, tc.wantModel)
+		}
+	}
+}
+
+func TestResolveProviderOpenRouterVendorPrefixNotHijacked(t *testing.T) {
+	openRouterOnly := func(key string) string {
+		if key == "OPENROUTER_API_KEY" {
+			return "or-key"
+		}
+		return ""
+	}
+	prov, name, err := ResolveProvider("google/gemini-4-carbon", "", "", "", openRouterOnly)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	if name != "openrouter" {
+		t.Errorf("provider = %q, want openrouter when only OPENROUTER_API_KEY is set", name)
+	}
+	if got := ResolvedModelID(prov, name, "google/gemini-4-carbon"); got != "google/gemini-4-carbon" {
+		t.Errorf("model = %q, want google/gemini-4-carbon", got)
+	}
+
+	// Bare "openrouter" preserves the dedicated OpenRouter constructor.
+	orProv, orName, err := ResolveProvider("openrouter", "", "", "", openRouterOnly)
+	if err != nil || orName != "openrouter" {
+		t.Fatalf("ResolveProvider(openrouter) = (%q, %v), want (openrouter, nil)", orName, err)
+	}
+	if d, ok := orProv.(*openAICompatDriver); !ok || d.extraHeaders["X-Title"] != "sparrow" {
+		t.Errorf("bare openrouter should preserve OpenRouter headers, got %T", orProv)
 	}
 }

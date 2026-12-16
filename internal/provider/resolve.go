@@ -78,34 +78,25 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 		// fall through to heuristic resolution
 	}
 
-	// 0.5 A bare provider name (e.g. "zai", "deepseek") is a common shorthand for
-	//     "that provider's default model" (issue #564): /model zai and --model zai
-	//     previously fell through to OpenRouter with the literal id "zai", failing
-	//     there with a misleading "openrouter: missing API key". Substitute the
-	//     provider's first preset id so both the driver and the wire request carry
-	//     a real model id. Any other id is returned unchanged.
-	if canon := CanonicalizeModel(model); canon != model {
-		model = canon
+	// 0.5 A bare provider name (e.g. "zai", "minimax-cn", "deepseek") is a
+	//     common shorthand for "that provider's default model" (issue #564).
+	//     Resolve it directly via buildPresetProvider BEFORE LookupPresetForEnv
+	//     so provider-specific CN variants like "minimax-cn" and "zai-coding-cn"
+	//     preserve their explicit provider identity even when both international
+	//     and CN credentials are configured, while "openrouter"/"nvidia" retain
+	//     their dedicated constructors.
+	if bare := strings.ToLower(strings.TrimSpace(model)); IsProviderName(bare) {
+		if presets := PresetsByProvider(bare); len(presets) > 0 {
+			return buildPresetProvider(bare, presets[0].ID, baseURL, protocol, env)
+		}
+		return nil, "", fmt.Errorf("%q names a provider, not a model id; pass a model id (see /models) or select it with --provider %s", model, bare)
 	}
 
 	// 1. Preset catalog wins: a curated id knows its own provider. When multiple
 	//    providers share an id (e.g. minimax vs minimax-cn), prefer the one with
 	//    configured credentials in env.
 	if p, ok := LookupPresetForEnv(model, env); ok {
-		switch p.Provider {
-		case "nvidia":
-			return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: model, SupportsImages: true}}), "nvidia", nil
-		case "ollama":
-			id := strings.TrimPrefix(model, "ollama/")
-			return NewOllamaProvider(baseURL, []Model{{Provider: "ollama", ID: id, SupportsImages: true}}), "ollama", nil
-		case "", "openrouter":
-			return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: model, SupportsImages: true}}), "openrouter", nil
-		default:
-			// Any other preset provider is a named built-in (e.g. deepseek,
-			// qianfan, dashscope): build it from the registry so the correct
-			// base URL, protocol, and API-key env var are used — not OpenRouter's.
-			return ResolveNamedProvider(p.Provider, model, baseURL, protocol, env)
-		}
+		return buildPresetProvider(p.Provider, model, baseURL, protocol, env)
 	}
 
 	// 1.5 Explicit "<provider>/<model-id>" shorthand (mirrors pi's
@@ -114,12 +105,10 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 	//     provider and either it is a non-OpenRouter-vendor provider (like
 	//     minimax-cn, zai-coding-cn, moonshotai-cn) or the suffix matches one of
 	//     that provider's own presets, so OpenRouter's "vendor/model" ids (such
-	//     as "openai/gpt-4o") continue to fall through to OpenRouter.
-	if provName, modelID, ok := splitProviderPrefix(model); ok {
-		if provName == "openrouter" {
-			return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: modelID, SupportsImages: true}}), "openrouter", nil
-		}
-		return ResolveNamedProvider(provName, modelID, baseURL, protocol, env)
+	//     as "openai/gpt-4o" and "openrouter/free") continue to fall through to
+	//     OpenRouter intact.
+	if provName, modelID, ok := splitProviderPrefix(model, env); ok {
+		return buildPresetProvider(provName, modelID, baseURL, protocol, env)
 	}
 
 	// 2. Local Ollama by prefix or port.
@@ -167,10 +156,26 @@ var openRouterVendorPrefixes = map[string]bool{
 	"moonshotai": true,
 	"openai":     true,
 	"xiaomi":     true,
-	"zai":        true,
 }
 
-func splitProviderPrefix(model string) (providerName, modelID string, ok bool) {
+func buildPresetProvider(providerName, model, baseURL, protocol string, env func(string) string) (Provider, string, error) {
+	switch providerName {
+	case "nvidia":
+		return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: model, SupportsImages: true}}), "nvidia", nil
+	case "ollama":
+		id := strings.TrimPrefix(model, "ollama/")
+		return NewOllamaProvider(baseURL, []Model{{Provider: "ollama", ID: id, SupportsImages: true}}), "ollama", nil
+	case "", "openrouter":
+		return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: model, SupportsImages: true}}), "openrouter", nil
+	default:
+		// Any other preset provider is a named built-in (e.g. deepseek,
+		// qianfan, dashscope): build it from the registry so the correct
+		// base URL, protocol, and API-key env var are used — not OpenRouter's.
+		return ResolveNamedProvider(providerName, model, baseURL, protocol, env)
+	}
+}
+
+func splitProviderPrefix(model string, env func(string) string) (providerName, modelID string, ok bool) {
 	slash := strings.IndexByte(model, '/')
 	if slash <= 0 || slash == len(model)-1 {
 		return "", "", false
@@ -183,7 +188,22 @@ func splitProviderPrefix(model string) (providerName, modelID string, ok bool) {
 	if !IsProviderName(prefix) {
 		return "", "", false
 	}
+	if prefix == "openrouter" {
+		// Keep OpenRouter meta-routes like "openrouter/free" and "openrouter/auto"
+		// intact; only strip "openrouter/" when wrapping a "<vendor>/<model>" id.
+		if !strings.Contains(rest, "/") {
+			return "", "", false
+		}
+		return prefix, rest, true
+	}
 	if openRouterVendorPrefixes[prefix] {
+		// If the user has OPENROUTER_API_KEY configured but NOT the first-party
+		// provider's key, keep OpenRouter "<vendor>/<model>" ids (such as
+		// "google/gemini-4-carbon") routed to OpenRouter rather than hijacking
+		// them to an unconfigured direct provider.
+		if env != nil && !hasProviderAPIKey(prefix, env) && hasProviderAPIKey("openrouter", env) {
+			return "", "", false
+		}
 		for _, p := range PresetsByProvider(prefix) {
 			if p.ID == rest {
 				return prefix, rest, true
@@ -192,6 +212,20 @@ func splitProviderPrefix(model string) (providerName, modelID string, ok bool) {
 		return "", "", false
 	}
 	return prefix, rest, true
+}
+
+// ResolvedModelID returns the canonical wire model id produced by ResolveProvider
+// (stripping "<provider>/" prefixes such as "minimax-cn/MiniMax-M3.1-Flash" and
+// resolving bare provider names to their default model), while preserving
+// "ollama/<model>" display ids expected by the Ollama/REPL layer.
+func ResolvedModelID(prov Provider, providerName, fallback string) string {
+	if providerName == "ollama" || prov == nil {
+		return fallback
+	}
+	if ms := prov.Models(); len(ms) > 0 && ms[0].ID != "" {
+		return ms[0].ID
+	}
+	return fallback
 }
 
 // CanonicalizeModel maps a bare built-in provider name (e.g. "zai", "DEEPSEEK")
