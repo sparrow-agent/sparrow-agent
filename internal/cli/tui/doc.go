@@ -7,7 +7,8 @@
 // This node is the skeleton: a root Model (Init/Update/View) built on Bubble
 // Tea v2 (charm.land/bubbletea/v2) that renders an empty shell — a placeholder
 // status bar, an empty transcript area, and an empty input line — starts on the
-// alt-screen, and quits cleanly on Ctrl+C / Ctrl+D, restoring the terminal.
+// alt-screen, and quits cleanly on double Ctrl+C (or Ctrl+D on an empty idle
+// input), restoring the terminal.
 // Session assembly, the run bridge, tool cards, and slash-command completion
 // land in downstream nodes; Options already mirrors repl.Options so those nodes
 // can wire real behavior without changing the entry seam.

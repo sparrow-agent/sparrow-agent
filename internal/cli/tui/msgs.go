@@ -82,3 +82,8 @@ type runEndMsg struct{ err error }
 // bridge's RemoteInput channel and emits one per submission, re-issued after each
 // so successive remote prompts keep arriving.
 type remoteInputMsg struct{ text string }
+
+// quitArmExpireMsg is emitted by tea.Tick when the double-Ctrl+C confirmation
+// window expires. Its sequence number prevents a stale timer from disarming a
+// newer Ctrl+C arm.
+type quitArmExpireMsg struct{ seq int }

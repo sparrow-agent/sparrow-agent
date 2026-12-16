@@ -11,22 +11,43 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
-// TestModelQuitKeys verifies the root model returns tea.Quit on the standard
-// exit keys (Ctrl+C / Ctrl+D), which is how Bubble Tea tears down the program
-// and restores the terminal from the alt-screen.
+// TestModelQuitKeys verifies the exit keys: Ctrl+D quits immediately when
+// idle with an empty input buffer, and double Ctrl+C within the confirmation
+// window quits cleanly.
 func TestModelQuitKeys(t *testing.T) {
-	for _, key := range []string{"ctrl+c", "ctrl+d"} {
-		m := NewModel(Options{})
-		got, cmd := m.Update(keyPress(key))
-		if cmd == nil {
-			t.Fatalf("%s: expected a quit command, got nil", key)
-		}
-		if msg := cmd(); msg != (tea.QuitMsg{}) {
-			t.Errorf("%s: cmd produced %T, want tea.QuitMsg", key, msg)
-		}
-		if !got.(Model).quitting {
-			t.Errorf("%s: model should be marked quitting", key)
-		}
+	// Ctrl+D on idle empty input quits immediately.
+	m := NewModel(Options{})
+	got, cmd := m.Update(keyPress("ctrl+d"))
+	if cmd == nil {
+		t.Fatalf("ctrl+d: expected a quit command, got nil")
+	}
+	if msg := cmd(); msg != (tea.QuitMsg{}) {
+		t.Errorf("ctrl+d: cmd produced %T, want tea.QuitMsg", msg)
+	}
+	if !got.(Model).quitting {
+		t.Errorf("ctrl+d: model should be marked quitting")
+	}
+
+	// Ctrl+C requires two presses within the confirmation window.
+	now := time.Unix(1000, 0)
+	m2 := NewModel(Options{})
+	m2.nowFn = func() time.Time { return now }
+	next, cmd1 := m2.Update(keyPress("ctrl+c"))
+	if next.(Model).quitting {
+		t.Fatal("first ctrl+c must not quit")
+	}
+	if cmd1 == nil {
+		t.Fatal("first ctrl+c should schedule expiration tick")
+	}
+	got2, cmd2 := next.Update(keyPress("ctrl+c"))
+	if cmd2 == nil {
+		t.Fatal("second ctrl+c within window should return quit command")
+	}
+	if msg := cmd2(); msg != (tea.QuitMsg{}) {
+		t.Errorf("second ctrl+c: cmd produced %T, want tea.QuitMsg", msg)
+	}
+	if !got2.(Model).quitting {
+		t.Errorf("second ctrl+c: model should be marked quitting")
 	}
 }
 
@@ -106,15 +127,26 @@ func TestModelSelectionCopy(t *testing.T) {
 	}
 }
 
-// TestModelCtrlCFallsBackToQuit verifies Ctrl+C with no selection keeps its
-// interrupt/quit role (idle → quit).
+// TestModelCtrlCFallsBackToQuit verifies Ctrl+C with no selection arms quit on
+// the first press (showing the confirmation hint) and quits on the second press
+// within the confirmation window.
 func TestModelCtrlCFallsBackToQuit(t *testing.T) {
-	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
-	next, cmd := m.Update(keyPress("ctrl+c"))
-	if cmd == nil || cmd() != (tea.QuitMsg{}) {
-		t.Fatal("ctrl+c without a selection should quit when idle")
+	now := time.Unix(1000, 0)
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 60, Height: 12})
+	m.nowFn = func() time.Time { return now }
+	next, _ := m.Update(keyPress("ctrl+c"))
+	nm := next.(Model)
+	if nm.quitting || !nm.quitArmed {
+		t.Fatalf("first ctrl+c should arm quit without quitting: quitting=%v armed=%v", nm.quitting, nm.quitArmed)
 	}
-	if !next.(Model).quitting {
+	if !strings.Contains(nm.statusBar.Render(60), quitConfirmHint) {
+		t.Fatalf("status bar missing confirmation hint: %q", nm.statusBar.Render(60))
+	}
+	next2, cmd := nm.Update(keyPress("ctrl+c"))
+	if cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatal("second ctrl+c without a selection should quit when armed")
+	}
+	if !next2.(Model).quitting {
 		t.Error("model should be marked quitting")
 	}
 }
@@ -515,5 +547,176 @@ func TestModelPromptHistoryDedupsAndStashesDraft(t *testing.T) {
 	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 	if got := m.input.Value(); got != "draft" {
 		t.Errorf("↓ should restore the stashed draft %q, got %q", "draft", got)
+	}
+}
+
+func TestModelEscNeverQuitsAndClearsContextualState(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+
+	// Idle Esc is a no-op and never quits.
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if next.(Model).quitting || cmd != nil {
+		t.Fatalf("idle Esc should be a no-op, got quitting=%v cmd=%v", next.(Model).quitting, cmd)
+	}
+
+	// Idle Esc with slash menu open closes menu and does not quit.
+	m = typeInto(t, m, "/mo").(Model)
+	if !m.menu.active {
+		t.Fatal("expected slash menu active")
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if next.(Model).menu.active || next.(Model).quitting || cmd != nil {
+		t.Fatalf("Esc should only close slash menu: active=%v quitting=%v", next.(Model).menu.active, next.(Model).quitting)
+	}
+
+	// Idle Esc with mouse selection clears selection and does not quit.
+	m = next.(Model)
+	m.sel = selection{active: true, anchor: point{0, 0}, cursor: point{4, 0}}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if !next.(Model).sel.empty() || next.(Model).quitting || cmd != nil {
+		t.Fatalf("Esc should clear mouse selection without quitting")
+	}
+
+	// Running Esc interrupts without arming quit; repeating Esc still does not quit.
+	m = next.(Model)
+	interrupted := 0
+	m.running = true
+	m.interruptFn = func() { interrupted++ }
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	nm := next.(Model)
+	if interrupted != 1 || nm.quitting || nm.quitArmed || cmd != nil {
+		t.Fatalf("running Esc: interrupted=%d quitting=%v armed=%v cmd=%v", interrupted, nm.quitting, nm.quitArmed, cmd)
+	}
+	next2, cmd2 := nm.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if next2.(Model).quitting || cmd2 != nil {
+		t.Fatal("second Esc while running must never quit")
+	}
+}
+
+func TestModelCtrlCDoublePressWindowTimeoutAndDisarm(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+	m.nowFn = func() time.Time { return now }
+
+	// 1st Ctrl+C arms and sets hint.
+	next, _ := m.Update(keyPress("ctrl+c"))
+	nm := next.(Model)
+	if !nm.quitArmed || nm.quitting {
+		t.Fatalf("expected armed=true quitting=false, got armed=%v quitting=%v", nm.quitArmed, nm.quitting)
+	}
+	if !strings.Contains(nm.View().Content, quitConfirmHint) {
+		t.Fatalf("expected quit hint in rendered view:\n%s", nm.View().Content)
+	}
+
+	// Stale seq expiration message does not disarm.
+	next, _ = nm.Update(quitArmExpireMsg{seq: nm.quitArmSeq - 1})
+	if !next.(Model).quitArmed {
+		t.Fatal("stale quitArmExpireMsg must not disarm")
+	}
+
+	// Matching seq expiration message disarms and clears hint.
+	next, _ = next.Update(quitArmExpireMsg{seq: nm.quitArmSeq})
+	nm = next.(Model)
+	if nm.quitArmed || strings.Contains(nm.statusBar.Render(80), quitConfirmHint) {
+		t.Fatal("matching quitArmExpireMsg must disarm and clear hint")
+	}
+
+	// Clock expiry (even before tick arrives) re-arms instead of quitting.
+	next, _ = nm.Update(keyPress("ctrl+c"))
+	nm = next.(Model)
+	now = now.Add(quitConfirmWindow + time.Millisecond)
+	next2, cmd2 := nm.Update(keyPress("ctrl+c"))
+	nm2 := next2.(Model)
+	if nm2.quitting || !nm2.quitArmed {
+		t.Fatalf("ctrl+c after timeout must re-arm, not quit: quitting=%v armed=%v", nm2.quitting, nm2.quitArmed)
+	}
+	if cmd2 == nil {
+		t.Fatal("re-arming should emit a new tick cmd")
+	}
+
+	// Any non-ctrl+c key immediately disarms.
+	next3, _ := nm2.Update(runeKey('a'))
+	nm3 := next3.(Model)
+	if nm3.quitArmed || strings.Contains(nm3.statusBar.Render(80), quitConfirmHint) {
+		t.Fatal("typing a rune while armed must disarm and hide hint")
+	}
+}
+
+func TestModelCtrlCClearsNonEmptyDraftBeforeArming(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+	m.nowFn = func() time.Time { return now }
+
+	// Seed draft + paste + image + slash menu.
+	m.pastes[1] = "multi\nline"
+	m.images[1] = "/tmp/x.png"
+	m = typeInto(t, m, "/mo").(Model)
+
+	// 1st Ctrl+C clears draft/attachments/menu without arming or quitting.
+	next, cmd := m.Update(keyPress("ctrl+c"))
+	nm := next.(Model)
+	if nm.input.Value() != "" || len(nm.pastes) != 0 || len(nm.images) != 0 || nm.menu.active || nm.quitArmed || nm.quitting || cmd != nil {
+		t.Fatalf("1st ctrl+c with draft should clear everything cleanly: val=%q pastes=%d images=%d menu=%v armed=%v quitting=%v",
+			nm.input.Value(), len(nm.pastes), len(nm.images), nm.menu.active, nm.quitArmed, nm.quitting)
+	}
+
+	// 2nd Ctrl+C arms quit.
+	next2, _ := nm.Update(keyPress("ctrl+c"))
+	nm2 := next2.(Model)
+	if !nm2.quitArmed || nm2.quitting {
+		t.Fatalf("2nd ctrl+c on cleared input should arm, not quit")
+	}
+
+	// 3rd Ctrl+C within window quits.
+	next3, cmd3 := nm2.Update(keyPress("ctrl+c"))
+	if !next3.(Model).quitting || cmd3 == nil || cmd3() != (tea.QuitMsg{}) {
+		t.Fatal("3rd ctrl+c within window should quit")
+	}
+}
+
+func TestModelCtrlCRunningDoublePressQuitsAcrossTransition(t *testing.T) {
+	now := time.Unix(1000, 0)
+	interrupted := 0
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+	m.nowFn = func() time.Time { return now }
+	m.running = true
+	m.interruptFn = func() { interrupted++ }
+
+	// 1st Ctrl+C interrupts and arms quit.
+	next, _ := m.Update(keyPress("ctrl+c"))
+	nm := next.(Model)
+	if interrupted != 1 || !nm.quitArmed || nm.quitting {
+		t.Fatalf("running 1st ctrl+c: interrupted=%d armed=%v quitting=%v", interrupted, nm.quitArmed, nm.quitting)
+	}
+
+	// Even if runEndMsg arrives immediately and flips running->false, 2nd Ctrl+C within 2s still quits.
+	nextAfterEnd, _ := nm.Update(runEndMsg{})
+	nm2 := nextAfterEnd.(Model)
+	if nm2.running || !nm2.quitArmed {
+		t.Fatalf("expected running=false and quitArmed=true after runEndMsg")
+	}
+	now = now.Add(time.Second)
+	nextQuit, cmd := nm2.Update(keyPress("ctrl+c"))
+	if !nextQuit.(Model).quitting || cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatal("2nd ctrl+c within 2s after interrupt should quit")
+	}
+}
+
+func TestModelCtrlDOnlyQuitsWhenIdleAndEmpty(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 12})
+
+	// Draft non-empty: Ctrl+D is ignored.
+	m = typeInto(t, m, "unsent draft").(Model)
+	next, cmd := m.Update(keyPress("ctrl+d"))
+	if next.(Model).quitting || cmd != nil {
+		t.Fatal("ctrl+d with non-empty draft must not quit")
+	}
+
+	// Running: Ctrl+D is ignored even if input is empty.
+	m2 := NewModel(Options{})
+	m2.running = true
+	next2, cmd2 := m2.Update(keyPress("ctrl+d"))
+	if next2.(Model).quitting || cmd2 != nil {
+		t.Fatal("ctrl+d while running must not quit")
 	}
 }

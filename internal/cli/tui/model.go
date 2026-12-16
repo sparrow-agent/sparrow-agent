@@ -170,7 +170,20 @@ type Model struct {
 	images map[int]string
 	// imageSeq is the monotonic counter behind the image placeholder ids.
 	imageSeq int
+
+	// Double-Ctrl+C quit confirmation state: first Ctrl+C (when idle+empty, or
+	// while interrupting a running turn) arms quitArmed within quitConfirmWindow;
+	// a second Ctrl+C within the window exits. nowFn is injectable for tests.
+	nowFn       func() time.Time
+	quitArmed   bool
+	quitArmedAt time.Time
+	quitArmSeq  int
 }
+
+const (
+	quitConfirmWindow = 2 * time.Second
+	quitConfirmHint   = "Press Ctrl+C again to exit"
+)
 
 // NewModel builds the root model from the assembled Options. It reads the
 // current working directory (for the status bar's path display and git probe)
@@ -261,6 +274,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.relayout()
+		return m, nil
+
+	case quitArmExpireMsg:
+		if msg.seq == m.quitArmSeq {
+			m.disarmQuit()
+		}
 		return m, nil
 
 	case gitInfoMsg:
@@ -572,6 +591,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // newline) to the input editor while idle. Keys are matched via KeyPressMsg
 // .String() so the mapping is terminal-independent.
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// Any key other than Ctrl+C immediately cancels an armed double-Ctrl+C
+	// quit window so resuming work never accidentally exits on a later Ctrl+C.
+	if msg.String() != "ctrl+c" && m.quitArmed {
+		m.disarmQuit()
+	}
+
 	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Esc
 	// drive the picker instead of the transcript or textarea.
 	if !m.running && m.picker.active {
@@ -662,19 +687,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch msg.String() {
 	case "ctrl+c":
-		// Ctrl+C copies the current mouse selection when there is one (over OSC52),
-		// clearing it afterward; with no selection it keeps its interrupt-or-quit
-		// role. Copying works even mid-run, so grabbing streamed output never
-		// interrupts the run.
-		if !m.sel.empty() {
-			text := m.selectedText()
-			m.sel = selection{}
-			if text != "" {
-				return m, tea.SetClipboard(text)
-			}
-			return m, nil
-		}
-		return m.interruptOrQuit()
+		return m.handleCtrlC()
 	case "super+c":
 		// Cmd+C on macOS is the platform-standard copy: copy the mouse selection
 		// when there is one (clearing it), else the whole input buffer. Unlike
@@ -696,7 +709,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "esc":
-		return m.interruptOrQuit()
+		return m.handleEsc()
 	case "ctrl+o":
 		// Toggle the most-recent tool card between its capped preview and the full
 		// response tree, then re-flow so the change shows inline (#389).
@@ -706,9 +719,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+d":
-		// Ctrl+D quits only when idle; mid-run it is ignored so a run is never
-		// dropped by a stray EOF key.
-		if !m.running {
+		// Ctrl+D quits only when idle and the input buffer is empty, avoiding
+		// accidental exit with an unsent draft or mid-run.
+		if !m.running && m.input.Value() == "" {
 			m.shutdownRemote()
 			m.quitting = true
 			return m, tea.Quit
@@ -1096,10 +1109,41 @@ func (m Model) tickSpinner() tea.Cmd {
 	})
 }
 
-// interruptOrQuit is the shared Esc / bare-Ctrl+C action: a two-stage interrupt
-// (FR-14) that stops an in-flight run on the first press and stays in the
-// program, or quits when idle.
-func (m Model) interruptOrQuit() (tea.Model, tea.Cmd) {
+func (m Model) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m Model) isQuitArmed() bool {
+	return m.quitArmed && m.now().Sub(m.quitArmedAt) < quitConfirmWindow
+}
+
+func (m *Model) armQuit() tea.Cmd {
+	m.quitArmSeq++
+	seq := m.quitArmSeq
+	m.quitArmed = true
+	m.quitArmedAt = m.now()
+	m.statusBar.SetHint(quitConfirmHint)
+	return tea.Tick(quitConfirmWindow, func(time.Time) tea.Msg {
+		return quitArmExpireMsg{seq: seq}
+	})
+}
+
+func (m *Model) disarmQuit() {
+	m.quitArmed = false
+	m.quitArmedAt = time.Time{}
+	m.statusBar.SetHint("")
+}
+
+// handleEsc cancels contextual overlays/selections or interrupts an in-flight
+// run, and never exits the program.
+func (m Model) handleEsc() (tea.Model, tea.Cmd) {
+	if !m.sel.empty() {
+		m.sel = selection{}
+		return m, nil
+	}
 	if m.running {
 		if m.interruptFn != nil {
 			m.interruptFn()
@@ -1107,9 +1151,49 @@ func (m Model) interruptOrQuit() (tea.Model, tea.Cmd) {
 		m.transcript.addSystem("(interrupting the current run…)")
 		return m, nil
 	}
-	m.shutdownRemote()
-	m.quitting = true
-	return m, tea.Quit
+	return m, nil
+}
+
+// handleCtrlC copies any active mouse selection, otherwise enforces two-press
+// confirmation to quit (clearing any idle draft first, or interrupting a live
+// run on the first press while arming the confirmation window).
+func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
+	if !m.sel.empty() {
+		text := m.selectedText()
+		m.sel = selection{}
+		m.disarmQuit()
+		if text != "" {
+			return m, tea.SetClipboard(text)
+		}
+		return m, nil
+	}
+	if m.isQuitArmed() {
+		m.shutdownRemote()
+		m.quitting = true
+		return m, tea.Quit
+	}
+	if m.running {
+		if m.interruptFn != nil {
+			m.interruptFn()
+		}
+		m.transcript.addSystem("(interrupting the current run…)")
+		return m, m.armQuit()
+	}
+	if m.picker.active {
+		m.picker.close()
+		m.relayout()
+	}
+	if m.input.Value() != "" {
+		m.input.Clear()
+		m.pastes = make(map[int]string)
+		m.images = make(map[int]string)
+		m.menu.close()
+		m.histIdx = len(m.history)
+		m.histDraft = ""
+		m.relayout()
+		return m, nil
+	}
+	return m, m.armQuit()
 }
 
 // shutdownRemote stops the remote-control server on quit so the listener and
