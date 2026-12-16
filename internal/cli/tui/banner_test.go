@@ -88,3 +88,13 @@ func TestRenderBannerProtocolLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderBannerShowsSparrowLogo(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	out := renderBanner(DefaultTheme(), Options{Version: "v0.1.0"}, "/tmp/proj")
+	for _, want := range []string{"__", "(o>", `/ \`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("banner missing sparrow ASCII art %q: %q", want, out)
+		}
+	}
+}
