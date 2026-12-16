@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
 // TestAnthropicProtocolProviderRegistrySpecs asserts the registry metadata for
@@ -196,4 +198,124 @@ func keysOf(m map[string]any) []string {
 		ks = append(ks, k)
 	}
 	return ks
+}
+
+// TestEncodeAnthropicMessageToolUseInputAlwaysObject verifies that replaying
+// AssistantMessage ToolCallContent blocks via encodeAnthropicRequest always
+// emits a JSON object for tool_use.input (never null, string, array, or scalar),
+// even when Arguments came from a truncated/malformed stream or a reloaded
+// session where ToolCallContent.MarshalJSON wrapped invalid bytes in a string.
+func TestEncodeAnthropicMessageToolUseInputAlwaysObject(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     json.RawMessage
+		wantJSON string
+	}{
+		{
+			name:     "valid object",
+			args:     json.RawMessage(`{"command":"ls -la"}`),
+			wantJSON: `{"command":"ls -la"}`,
+		},
+		{
+			name:     "empty object",
+			args:     json.RawMessage(`{}`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "nil arguments",
+			args:     nil,
+			wantJSON: `{}`,
+		},
+		{
+			name:     "whitespace arguments",
+			args:     json.RawMessage("  \n\t "),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "truncated JSON",
+			args:     json.RawMessage(`{"command":"ls`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "malformed trailing tokens",
+			args:     json.RawMessage(`{"a":1} trailing`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "json null",
+			args:     json.RawMessage(`null`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "reloaded invalid string",
+			args:     json.RawMessage(`"{\"broken"`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "json array",
+			args:     json.RawMessage(`[1,2]`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "json number",
+			args:     json.RawMessage(`42`),
+			wantJSON: `{}`,
+		},
+		{
+			name:     "json boolean",
+			args:     json.RawMessage(`true`),
+			wantJSON: `{}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := CompletionRequest{
+				Model: "claude-sonnet-4-5",
+				Context: LlmContext{
+					Messages: agentcore.MessageList{
+						agentcore.AssistantMessage{
+							RoleField: agentcore.RoleAssistant,
+							Content: agentcore.ContentList{
+								agentcore.NewToolCallContent("call_1", "bash", tc.args),
+							},
+						},
+					},
+				},
+			}
+			body, err := encodeAnthropicRequest(req, nil)
+			if err != nil {
+				t.Fatalf("encodeAnthropicRequest: %v", err)
+			}
+
+			var wire struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content []struct {
+						Type  string          `json:"type"`
+						ID    string          `json:"id"`
+						Name  string          `json:"name"`
+						Input json.RawMessage `json:"input"`
+					} `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &wire); err != nil {
+				t.Fatalf("unmarshal wire body: %v\nbody=%s", err, body)
+			}
+			if len(wire.Messages) != 1 || len(wire.Messages[0].Content) != 1 {
+				t.Fatalf("unexpected encoded message shape: %s", body)
+			}
+			block := wire.Messages[0].Content[0]
+			if block.Type != "tool_use" {
+				t.Fatalf("block.Type = %q, want tool_use", block.Type)
+			}
+			if string(block.Input) != tc.wantJSON {
+				t.Errorf("tool_use.input = %s, want %s", block.Input, tc.wantJSON)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(block.Input, &obj); err != nil || obj == nil {
+				t.Errorf("tool_use.input %s is not a JSON object (err=%v)", block.Input, err)
+			}
+		})
+	}
 }
