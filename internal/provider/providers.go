@@ -445,8 +445,16 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 				}
 				blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
 			case agentcore.ToolCallContent:
-				var input any
-				_ = json.Unmarshal(b.Arguments, &input)
+				// Anthropic Messages API strictly requires tool_use.input to be a JSON
+				// object (dictionary). Malformed/truncated JSON (e.g. max_tokens cutoff),
+				// empty bytes, JSON null, or non-object JSON (e.g. a string wrapped by
+				// ToolCallContent.MarshalJSON on reload) must fall back to an empty object
+				// rather than sending null or a non-object value that permanently poisons
+				// every subsequent turn with HTTP 400.
+				input := map[string]any{}
+				if err := json.Unmarshal(b.Arguments, &input); err != nil || input == nil {
+					input = map[string]any{}
+				}
 				blocks = append(blocks, map[string]any{
 					"type": "tool_use", "id": b.ID, "name": b.Name, "input": input,
 				})
