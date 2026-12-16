@@ -86,6 +86,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	if err != nil {
 		return Env{}, err
 	}
+	model = provider.ResolvedModelID(prov, resolvedName, model)
 	appends, err := resolveAppendInstructions(appendSystemPrompt)
 	if err != nil {
 		return Env{}, err
