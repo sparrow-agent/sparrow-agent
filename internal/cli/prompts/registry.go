@@ -293,6 +293,11 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			if err != nil {
 				return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
 			}
+			if providerName != "ollama" {
+				if models := prov.Models(); len(models) > 0 && models[0].ID != "" {
+					model = models[0].ID
+				}
+			}
 			live.Model = model
 			live.ProviderName = providerName
 			live.Provider = prov

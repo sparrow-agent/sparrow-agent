@@ -88,8 +88,10 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 		model = canon
 	}
 
-	// 1. Preset catalog wins: a curated id knows its own provider.
-	if p, ok := LookupPreset(model); ok {
+	// 1. Preset catalog wins: a curated id knows its own provider. When multiple
+	//    providers share an id (e.g. minimax vs minimax-cn), prefer the one with
+	//    configured credentials in env.
+	if p, ok := LookupPresetForEnv(model, env); ok {
 		switch p.Provider {
 		case "nvidia":
 			return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: model, SupportsImages: true}}), "nvidia", nil
@@ -104,6 +106,20 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 			// base URL, protocol, and API-key env var are used — not OpenRouter's.
 			return ResolveNamedProvider(p.Provider, model, baseURL, protocol, env)
 		}
+	}
+
+	// 1.5 Explicit "<provider>/<model-id>" shorthand (mirrors pi's
+	//     provider/model syntax, e.g. "minimax-cn/MiniMax-M3.1-Flash" or
+	//     "zai-coding-cn/glm-5.4"). Only split when the prefix names a built-in
+	//     provider and either it is a non-OpenRouter-vendor provider (like
+	//     minimax-cn, zai-coding-cn, moonshotai-cn) or the suffix matches one of
+	//     that provider's own presets, so OpenRouter's "vendor/model" ids (such
+	//     as "openai/gpt-4o") continue to fall through to OpenRouter.
+	if provName, modelID, ok := splitProviderPrefix(model); ok {
+		if provName == "openrouter" {
+			return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: modelID, SupportsImages: true}}), "openrouter", nil
+		}
+		return ResolveNamedProvider(provName, modelID, baseURL, protocol, env)
 	}
 
 	// 2. Local Ollama by prefix or port.
@@ -136,6 +152,46 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 		return nil, "", fmt.Errorf("%q names a provider, not a model id; pass a model id (see /models) or select it with --provider %s", model, name)
 	}
 	return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: model, SupportsImages: true}}), "openrouter", nil
+}
+
+// openRouterVendorPrefixes are built-in provider names that also appear as
+// upstream vendor prefixes in OpenRouter model ids (e.g. "openai/gpt-4o").
+// For these, "<prefix>/<rest>" only splits to the first-party provider when
+// <rest> is a curated preset of that provider.
+var openRouterVendorPrefixes = map[string]bool{
+	"anthropic":  true,
+	"deepseek":   true,
+	"google":     true,
+	"minimax":    true,
+	"mistral":    true,
+	"moonshotai": true,
+	"openai":     true,
+	"xiaomi":     true,
+	"zai":        true,
+}
+
+func splitProviderPrefix(model string) (providerName, modelID string, ok bool) {
+	slash := strings.IndexByte(model, '/')
+	if slash <= 0 || slash == len(model)-1 {
+		return "", "", false
+	}
+	prefix := strings.ToLower(strings.TrimSpace(model[:slash]))
+	rest := strings.TrimSpace(model[slash+1:])
+	if rest == "" || prefix == "ollama" || prefix == "nvidia" {
+		return "", "", false
+	}
+	if !IsProviderName(prefix) {
+		return "", "", false
+	}
+	if openRouterVendorPrefixes[prefix] {
+		for _, p := range PresetsByProvider(prefix) {
+			if p.ID == rest {
+				return prefix, rest, true
+			}
+		}
+		return "", "", false
+	}
+	return prefix, rest, true
 }
 
 // CanonicalizeModel maps a bare built-in provider name (e.g. "zai", "DEEPSEEK")

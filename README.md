@@ -32,6 +32,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式 REPL**，可�
 - [自更新](#自更新)
 - [发布release](#发布release)
 - [目录与环境变量](#目录与环境变量)
+- [常见问题 FAQ](docs/faq.md)
 - [安全说明](#安全说明)
 - [致谢与来源](#致谢与来源)
 - [许可证](#许可证)
@@ -113,9 +114,12 @@ curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/in
 | `GITHUB_TOKEN` | 可选，用于提高 GitHub API 速率限制 |
 
 ```bash
+# 仅指定版本（环境变量放在 sh 前面，才能传给安装脚本子进程）
+curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | SPARROW_VERSION=v0.1.0 sh
+
 # 指定版本与安装目录
-SPARROW_VERSION=v0.2.0 SPARROW_INSTALL_DIR="$HOME/bin" \
-  curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | \
+  SPARROW_VERSION=v0.1.0 SPARROW_INSTALL_DIR="$HOME/bin" sh
 ```
 
 > Windows 请使用下方 PowerShell 一键安装脚本，或从 Releases 页面下载 `.zip`。
@@ -137,8 +141,11 @@ powershell -c "irm https://raw.githubusercontent.com/sparrow-agent/sparrow-agent
 | `GITHUB_TOKEN` | 可选，用于提高 GitHub API 速率限制 |
 
 ```powershell
+# 仅指定版本
+powershell -c "$env:SPARROW_VERSION='v0.1.0'; irm https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.ps1 | iex"
+
 # 指定版本与安装目录
-$env:SPARROW_VERSION="v0.2.0"; $env:SPARROW_INSTALL_DIR="$HOME\bin"
+$env:SPARROW_VERSION="v0.1.0"; $env:SPARROW_INSTALL_DIR="$HOME\bin"
 powershell -c "irm https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.ps1 | iex"
 ```
 

@@ -321,15 +321,19 @@ func TestValidateSkillDescription(t *testing.T) {
 	}
 }
 
-// TestParseSkillRejectsInvalidName verifies an invalid name (including one
-// derived from the file base name) makes ParseSkill fail, so LoadSkillsDir
-// skips it and accumulates the reason rather than surfacing a bad skill.
-func TestParseSkillRejectsInvalidName(t *testing.T) {
-	if _, err := ParseSkill("x.md", []byte("---\nname: Bad_Name\ndescription: d\n---\nbody")); err == nil {
-		t.Error("invalid explicit name must error")
+// TestParseSkillWarnsOnInvalidNameAndLongDescription verifies spec violations
+// (non-conforming name or >1024-char description) surface a warning error while
+// still returning the parsed Skill (matching pi's lenient skill loading).
+func TestParseSkillWarnsOnInvalidNameAndLongDescription(t *testing.T) {
+	if sk, err := ParseSkill("x.md", []byte("---\nname: Bad_Name\ndescription: d\n---\nbody")); err == nil || sk == nil {
+		t.Errorf("invalid explicit name: got (sk=%v, err=%v), want non-nil skill and warning error", sk, err)
 	}
-	if _, err := ParseSkill("/skills/My_Skill.md", []byte("---\ndescription: d\n---\nbody")); err == nil {
-		t.Error("invalid file-derived name must error")
+	if sk, err := ParseSkill("/skills/My_Skill.md", []byte("---\ndescription: d\n---\nbody")); err == nil || sk == nil {
+		t.Errorf("invalid file-derived name: got (sk=%v, err=%v), want non-nil skill and warning error", sk, err)
+	}
+	longDesc := strings.Repeat("a", 1200)
+	if sk, err := ParseSkill("x.md", []byte("---\nname: valid-name\ndescription: "+longDesc+"\n---\nbody")); err == nil || sk == nil || len(sk.Frontmatter.Description) != 1200 {
+		t.Errorf("long description: got (sk=%v, err=%v), want full 1200-char skill and warning error", sk, err)
 	}
 }
 
