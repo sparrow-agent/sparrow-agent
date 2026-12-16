@@ -98,3 +98,23 @@ no_skills = false
 # enabled = true          # set false to disable auto-trigger
 # interval_days = 7       # minimum days between automatic consolidations
 # recent_sessions = 20    # number of recent sessions inspected per pass
+
+# --- Curated model list for `/model` selector and custom gateways ---
+# When `model` above is unset, the first `[[models]]` entry becomes the startup
+# default. Entries take precedence over heuristic model-id routing, so custom
+# gateway IDs are never misrouted to OpenRouter.
+#
+# [[models]]
+# id = "glm-5.4"
+# label = "GLM 5.4"          # optional display name (defaults to id)
+#
+# [[models]]
+# id = "deepseek-flash"
+# provider = "deepseek"      # optional explicit built-in provider
+#
+# [[models]]
+# id = "my-model"
+# label = "My Gateway Model"
+# base_url = "https://my-gateway.example.com/v1"
+# protocol = "openai"        # openai | openai/resp_api | anthropic
+# credential = "my-gateway-main" # optional ~/.sparrow/.credentials.yaml reference

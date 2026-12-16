@@ -163,8 +163,13 @@ type cliOptions struct {
 	// the tool-registration layer in run.SetupEnv, strictly before the
 	// BeforeToolCall confirmation gate, so --approve waives confirmation prompts
 	// but can never widen the boundary.
-	allowedTools    []string
-	disallowedTools []string
+	allowedTools     []string
+	disallowedTools  []string
+	models           []config.ModelConfig
+	defaultBaseURL   string
+	defaultProtocol  string
+	apiKeySource     string
+	activeCredential string
 }
 
 func main() {
@@ -263,26 +268,19 @@ func main() {
 		applyFileConfig(&opts, cfg, flag.CommandLine.Changed)
 	}
 
+	// If the selected startup model matches a configured [[models]] entry,
+	// apply its provider/base_url/protocol/credential overrides (CLI flags win).
+	applySelectedModelConfig(&opts, flag.CommandLine.Changed, os.Getenv)
+
 	// Note: bare provider names ("zai", "minimax-cn") and "<provider>/<model>"
 	// shorthands are resolved directly inside run.SetupEnv / dream.NewLLMConsolidator
 	// so provider identity is preserved before canonicalizing the wire model id.
 
-	// Resolve a credential reference into an API key (issue #568): the config
-	// carries only a NAME; the literal secret lives in
+	// Resolve credential references into an API key (issue #568 & #9): the
+	// config carries only a NAME; the literal secret lives in
 	// $SPARROW_HOME/.credentials.yaml (0600). A missing reference warns rather
 	// than aborts — the provider may authenticate from the ambient environment.
-	if opts.credentialRef != "" && opts.apiKey == "" {
-		path := provider.CredentialFilePath()
-		if provider.CredentialFilePermissionsWarn(path) {
-			fmt.Fprintf(os.Stderr, "sparrow: warning: %s is readable by group/other; chmod 600 recommended\n", path)
-		}
-		key, err := provider.ResolveCredentialReference(path, opts.credentialRef)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "sparrow: credential %q: %v\n", opts.credentialRef, err)
-		} else {
-			opts.apiKey = key
-		}
-	}
+	resolveStartupCredentials(&opts, flag.CommandLine.Changed, os.Stderr)
 
 	// --version is a standalone action: print build metadata and exit.
 	if opts.showVersion {
@@ -303,20 +301,27 @@ func main() {
 // explicitly passed). This yields the precedence: CLI flag > config file >
 // default. Zero-valued config fields never override.
 func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(string) bool) {
+	opts.models = config.NormalizeModels(cfg.Models)
 	if cfg.Model != "" && !changed("model") {
 		opts.model = cfg.Model
+	} else if cfg.Model == "" && !changed("model") && len(opts.models) > 0 {
+		opts.model = opts.models[0].ID
 	}
 	if cfg.BaseURL != "" && !changed("base-url") {
 		opts.baseURL = cfg.BaseURL
 	}
-	if cfg.APIKey != "" && !changed("api-key") {
+	if changed("api-key") && opts.apiKey != "" {
+		opts.apiKeySource = "cli --api-key"
+	} else if cfg.APIKey != "" && !changed("api-key") {
 		opts.apiKey = cfg.APIKey
+		opts.apiKeySource = "config api_key"
 	}
 	if cfg.Credential != "" && !changed("api-key") {
 		// A direct api_key in the file wins over a reference when both are set;
 		// a reference only fills the gap (issue #568).
 		if cfg.APIKey == "" {
 			opts.credentialRef = cfg.Credential
+			opts.apiKeySource = fmt.Sprintf("config credential %q", cfg.Credential)
 		}
 	}
 	if cfg.Protocol != "" && !changed("protocol") {
@@ -325,6 +330,8 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	if cfg.Provider != "" && !changed("provider") {
 		opts.provider = cfg.Provider
 	}
+	opts.defaultBaseURL = opts.baseURL
+	opts.defaultProtocol = opts.protocol
 	if cfg.ThinkingLevel != "" && !changed("thinking-level") {
 		opts.thinkingLevel = cfg.ThinkingLevel
 	}
@@ -370,6 +377,71 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	// the table is absent) so the interactive startup trigger has a resolved
 	// Config. NewConfig treats a nil enabled as true, so dream is on by default.
 	opts.dreamCfg = dream.NewConfig(cfg.Dream.Enabled, cfg.Dream.IntervalDays, cfg.Dream.RecentSessions)
+}
+
+// applySelectedModelConfig overlays a matching `[[models]]` entry onto opts
+// for startup resolution (TUI, REPL, headless, dream), while preserving explicit
+// CLI flags.
+func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env func(string) string) {
+	entry, ok := config.LookupModel(opts.models, opts.model)
+	if !ok {
+		return
+	}
+	explicitProv, baseURL, protocol := cli.EffectiveEntryRouting(entry, opts.defaultBaseURL, opts.defaultProtocol, env)
+	if !changed("provider") {
+		opts.provider = explicitProv
+	}
+	if !changed("base-url") {
+		opts.baseURL = baseURL
+	}
+	if !changed("protocol") {
+		opts.protocol = protocol
+	}
+	if entry.Credential != "" && !changed("api-key") {
+		opts.activeCredential = entry.Credential
+	}
+}
+
+// resolveStartupCredentials resolves named credential references from
+// $SPARROW_HOME/.credentials.yaml. An entry-level `[[models]]` credential wins
+// over top-level config `api_key`/`credential`, while an explicit CLI `--api-key`
+// always wins.
+func resolveStartupCredentials(opts *cliOptions, changed func(string) bool, errOut io.Writer) {
+	if changed("api-key") && opts.apiKey != "" {
+		opts.apiKeySource = "cli --api-key"
+		opts.activeCredential = ""
+		return
+	}
+	path := provider.CredentialFilePath()
+	warned := false
+	warnPerm := func() {
+		if !warned && provider.CredentialFilePermissionsWarn(path) {
+			fmt.Fprintf(errOut, "sparrow: warning: %s is readable by group/other; chmod 600 recommended\n", path)
+			warned = true
+		}
+	}
+	if opts.activeCredential != "" {
+		warnPerm()
+		key, err := provider.ResolveCredentialReference(path, opts.activeCredential)
+		if err != nil {
+			fmt.Fprintf(errOut, "sparrow: credential %q: %v\n", opts.activeCredential, err)
+			opts.activeCredential = ""
+		} else {
+			opts.apiKey = key
+			opts.apiKeySource = fmt.Sprintf("config credential %q", opts.activeCredential)
+			return
+		}
+	}
+	if opts.credentialRef != "" && opts.apiKey == "" {
+		warnPerm()
+		key, err := provider.ResolveCredentialReference(path, opts.credentialRef)
+		if err != nil {
+			fmt.Fprintf(errOut, "sparrow: credential %q: %v\n", opts.credentialRef, err)
+		} else {
+			opts.apiKey = key
+			opts.apiKeySource = fmt.Sprintf("config credential %q", opts.credentialRef)
+		}
+	}
 }
 
 // dispatch runs the resolved command and returns a process exit code, writing
@@ -464,7 +536,12 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				Provider:          env.Provider,
 				BaseURL:           opts.baseURL,
 				APIKey:            opts.apiKey,
+				APIKeySource:      opts.apiKeySource,
+				ActiveCredential:  opts.activeCredential,
 				Protocol:          opts.protocol,
+				DefaultBaseURL:    opts.defaultBaseURL,
+				DefaultProtocol:   opts.defaultProtocol,
+				Models:            opts.models,
 				Version:           version,
 				ThinkingLevel:     thinking,
 				Tools:             env.Tools,
@@ -488,7 +565,12 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			Provider:          env.Provider,
 			BaseURL:           opts.baseURL,
 			APIKey:            opts.apiKey,
+			APIKeySource:      opts.apiKeySource,
+			ActiveCredential:  opts.activeCredential,
 			Protocol:          opts.protocol,
+			DefaultBaseURL:    opts.defaultBaseURL,
+			DefaultProtocol:   opts.defaultProtocol,
+			Models:            opts.models,
 			ThinkingLevel:     thinking,
 			Tools:             env.Tools,
 			SysPrompt:         env.SysPrompt,

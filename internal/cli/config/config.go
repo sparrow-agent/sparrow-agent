@@ -67,6 +67,68 @@ type FileConfig struct {
 	// internal/dream (Config). See tasks/spec-dream-memory-consolidation.md
 	// §3.3.
 	Dream DreamConfig `toml:"dream"`
+	// Models is the config.toml `[[models]]` array of tables declaring a user's
+	// curated model list for `/model` selection and custom gateway routing.
+	Models []ModelConfig `toml:"models"`
+}
+
+// ModelConfig is one `[[models]]` entry in config.toml. ID is required; empty
+// optional fields fall back to top-level config values or the resolved
+// provider's built-in defaults.
+type ModelConfig struct {
+	ID         string `toml:"id"`
+	Label      string `toml:"label"`
+	Provider   string `toml:"provider"`
+	BaseURL    string `toml:"base_url"`
+	Protocol   string `toml:"protocol"`
+	Credential string `toml:"credential"`
+}
+
+// NormalizeModels trims fields on each configured model entry, drops entries
+// with an empty ID, and deduplicates by ID while preserving declaration order
+// (first entry wins).
+func NormalizeModels(models []ModelConfig) []ModelConfig {
+	if len(models) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(models))
+	out := make([]ModelConfig, 0, len(models))
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, ModelConfig{
+			ID:         id,
+			Label:      strings.TrimSpace(m.Label),
+			Provider:   strings.TrimSpace(m.Provider),
+			BaseURL:    strings.TrimSpace(m.BaseURL),
+			Protocol:   strings.TrimSpace(m.Protocol),
+			Credential: strings.TrimSpace(m.Credential),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// LookupModel returns the first configured ModelConfig matching id (trimmed).
+func LookupModel(models []ModelConfig, id string) (ModelConfig, bool) {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return ModelConfig{}, false
+	}
+	for _, m := range models {
+		if strings.TrimSpace(m.ID) == target {
+			return m, true
+		}
+	}
+	return ModelConfig{}, false
 }
 
 // DreamConfig is the [dream] TOML table for /dream memory consolidation.

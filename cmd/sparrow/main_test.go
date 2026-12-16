@@ -348,3 +348,127 @@ func TestApplyFileConfig_MemoryOverride(t *testing.T) {
 		t.Errorf("max_context 50%% of 200000 = %d, want 100000", got)
 	}
 }
+
+func TestApplyFileConfig_ModelsDefaultFallback(t *testing.T) {
+	opts := cliOptions{model: "openrouter/free", outputFmt: "text"}
+	cfg := config.FileConfig{
+		Models: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "my-gw", BaseURL: "https://gw.example/v1", Protocol: "openai"},
+		},
+	}
+	applyFileConfig(&opts, cfg, changedSet())
+	if opts.model != "glm-5.4" {
+		t.Fatalf("default model fallback = %q, want glm-5.4 (first [[models]] entry)", opts.model)
+	}
+	if len(opts.models) != 2 {
+		t.Fatalf("opts.models len = %d, want 2", len(opts.models))
+	}
+
+	// Explicit top-level model wins over [[models]][0].
+	opts2 := cliOptions{model: "openrouter/free"}
+	cfg2 := config.FileConfig{
+		Model:  "deepseek-flash",
+		Models: cfg.Models,
+	}
+	applyFileConfig(&opts2, cfg2, changedSet())
+	if opts2.model != "deepseek-flash" {
+		t.Fatalf("explicit top-level model = %q, want deepseek-flash", opts2.model)
+	}
+
+	// CLI --model wins over both.
+	opts3 := cliOptions{model: "cli-model"}
+	applyFileConfig(&opts3, cfg2, changedSet("model"))
+	if opts3.model != "cli-model" {
+		t.Fatalf("CLI model = %q, want cli-model", opts3.model)
+	}
+}
+
+func TestApplySelectedModelConfigAndCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	credPath := filepath.Join(home, ".credentials.yaml")
+	if err := os.WriteFile(credPath, []byte("top-ref: sk-top\ngw-ref: sk-gw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.FileConfig{
+		BaseURL:    "https://top-gateway.example/v1",
+		Protocol:   "openai",
+		Credential: "top-ref",
+		Models: []config.ModelConfig{
+			{ID: "glm-5.4"},
+			{ID: "deepseek-flash", Provider: "deepseek"},
+			{ID: "gw-only-id"},
+			{ID: "gw-explicit", BaseURL: "https://custom.example/v1", Protocol: "anthropic", Credential: "gw-ref"},
+		},
+	}
+
+	t.Run("built-in model ignores unrelated top-level base_url and protocol", func(t *testing.T) {
+		opts := cliOptions{model: "openrouter/free"}
+		applyFileConfig(&opts, cfg, changedSet())
+		applySelectedModelConfig(&opts, changedSet(), os.Getenv)
+		if opts.model != "glm-5.4" {
+			t.Fatalf("model = %q, want glm-5.4", opts.model)
+		}
+		if opts.baseURL != "" || opts.protocol != "" {
+			t.Fatalf("built-in model inherited top-level gateway: baseURL=%q protocol=%q", opts.baseURL, opts.protocol)
+		}
+		if opts.defaultBaseURL != "https://top-gateway.example/v1" || opts.defaultProtocol != "openai" {
+			t.Fatalf("defaultBaseURL/defaultProtocol lost: %q / %q", opts.defaultBaseURL, opts.defaultProtocol)
+		}
+	})
+
+	t.Run("explicit provider entry ignores unrelated top-level protocol", func(t *testing.T) {
+		opts := cliOptions{model: "deepseek-flash"}
+		applyFileConfig(&opts, cfg, changedSet("model"))
+		applySelectedModelConfig(&opts, changedSet("model"), os.Getenv)
+		if opts.provider != "deepseek" || opts.baseURL != "" || opts.protocol != "" {
+			t.Fatalf("got provider=%q baseURL=%q protocol=%q, want deepseek / empty / empty", opts.provider, opts.baseURL, opts.protocol)
+		}
+	})
+
+	t.Run("unknown custom model falls back to top-level base_url and protocol", func(t *testing.T) {
+		opts := cliOptions{model: "gw-only-id"}
+		applyFileConfig(&opts, cfg, changedSet("model"))
+		applySelectedModelConfig(&opts, changedSet("model"), os.Getenv)
+		if opts.baseURL != "https://top-gateway.example/v1" || opts.protocol != "openai" {
+			t.Fatalf("got baseURL=%q protocol=%q, want top-level fallback", opts.baseURL, opts.protocol)
+		}
+	})
+
+	t.Run("entry credential overrides top-level credential", func(t *testing.T) {
+		opts := cliOptions{model: "gw-explicit"}
+		applyFileConfig(&opts, cfg, changedSet("model"))
+		applySelectedModelConfig(&opts, changedSet("model"), os.Getenv)
+		var errBuf bytes.Buffer
+		resolveStartupCredentials(&opts, changedSet("model"), &errBuf)
+		if errBuf.Len() > 0 {
+			t.Fatalf("unexpected stderr: %s", errBuf.String())
+		}
+		if opts.apiKey != "sk-gw" || opts.activeCredential != "gw-ref" {
+			t.Fatalf("apiKey=%q activeCredential=%q, want sk-gw / gw-ref", opts.apiKey, opts.activeCredential)
+		}
+	})
+
+	t.Run("CLI --api-key wins over entry credential", func(t *testing.T) {
+		opts := cliOptions{model: "gw-explicit", apiKey: "sk-cli"}
+		applyFileConfig(&opts, cfg, changedSet("model", "api-key"))
+		applySelectedModelConfig(&opts, changedSet("model", "api-key"), os.Getenv)
+		var errBuf bytes.Buffer
+		resolveStartupCredentials(&opts, changedSet("model", "api-key"), &errBuf)
+		if opts.apiKey != "sk-cli" || opts.activeCredential != "" {
+			t.Fatalf("apiKey=%q activeCredential=%q, want sk-cli / empty", opts.apiKey, opts.activeCredential)
+		}
+	})
+
+	t.Run("CLI --base-url and --protocol win over [[models]] entry", func(t *testing.T) {
+		opts := cliOptions{model: "gw-explicit", baseURL: "https://cli.example/v1", protocol: "openai"}
+		changed := changedSet("model", "base-url", "protocol")
+		applyFileConfig(&opts, cfg, changed)
+		applySelectedModelConfig(&opts, changed, os.Getenv)
+		if opts.baseURL != "https://cli.example/v1" || opts.protocol != "openai" {
+			t.Fatalf("CLI flags should win, got baseURL=%q protocol=%q", opts.baseURL, opts.protocol)
+		}
+	})
+}

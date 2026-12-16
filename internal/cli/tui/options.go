@@ -2,6 +2,7 @@ package tui
 
 import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -14,12 +15,17 @@ import (
 // the TUI without reshaping the entry seam. This skeleton node does not yet
 // consume most fields — they are here to lock the contract.
 type Options struct {
-	Model        string
-	ProviderName string
-	Provider     provider.Provider
-	BaseURL      string
-	APIKey       string
-	Protocol     string
+	Model            string
+	ProviderName     string
+	Provider         provider.Provider
+	BaseURL          string
+	APIKey           string
+	APIKeySource     string
+	ActiveCredential string
+	Protocol         string
+	DefaultBaseURL   string
+	DefaultProtocol  string
+	Models           []config.ModelConfig
 	// Version is the running build version (main.version), shown in the startup
 	// banner. Empty or "dev"/"unknown" renders as-is with no update hint.
 	Version string

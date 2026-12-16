@@ -23,6 +23,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -137,7 +138,11 @@ func newRunSession(opts Options) (*runSession, []agentcore.Message, error) {
 // fresh session).
 func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []agentcore.Message, error) {
 	creds := provider.NewCredentialStore(nil)
-	creds.SetOverride(opts.ProviderName, opts.APIKey)
+	if opts.ActiveCredential != "" {
+		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	} else if opts.APIKey != "" {
+		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	}
 
 	// cwd is the launch directory, captured once: it stamps fresh sessions, is
 	// the trust key, and feeds /status's environment section and the hook layer.
@@ -186,14 +191,20 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		}
 	}
 
+	_, entryScoped := config.LookupModel(opts.Models, opts.Model)
 	live := &cli.LiveConfig{
-		Model:         opts.Model,
-		ProviderName:  opts.ProviderName,
-		Provider:      opts.Provider,
-		BaseURL:       opts.BaseURL,
-		Protocol:      opts.Protocol,
-		ThinkingLevel: opts.ThinkingLevel,
-		ContextWindow: cli.DefaultContextWindow,
+		Model:            opts.Model,
+		ProviderName:     opts.ProviderName,
+		Provider:         opts.Provider,
+		BaseURL:          opts.BaseURL,
+		Protocol:         opts.Protocol,
+		DefaultBaseURL:   opts.DefaultBaseURL,
+		DefaultProtocol:  opts.DefaultProtocol,
+		ConfiguredModels: opts.Models,
+		ActiveCredential: opts.ActiveCredential,
+		EntryScoped:      entryScoped,
+		ThinkingLevel:    opts.ThinkingLevel,
+		ContextWindow:    cli.DefaultContextWindow,
 	}
 
 	// Project trust (US-018, #134): load the persisted trust store for the
@@ -221,7 +232,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		creds:      creds,
 		cwd:        cwd,
 		trust:      mgr,
-		slash:      newSlashRegistry(opts, live),
+		slash:      newSlashRegistry(opts, live, creds),
 		telemetry:  cli.NewTelemetryHolder(),
 		curLeaf:    curLeaf,
 		persisted:  len(history),

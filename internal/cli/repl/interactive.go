@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -37,12 +38,17 @@ func sessionStore() (*session.Store, error) {
 // Options carries the resolved run configuration plus optional
 // resume state into Run.
 type Options struct {
-	Model        string
-	ProviderName string
-	Provider     provider.Provider
-	BaseURL      string
-	APIKey       string
-	Protocol     string
+	Model            string
+	ProviderName     string
+	Provider         provider.Provider
+	BaseURL          string
+	APIKey           string
+	APIKeySource     string
+	ActiveCredential string
+	Protocol         string
+	DefaultBaseURL   string
+	DefaultProtocol  string
+	Models           []config.ModelConfig
 	// ThinkingLevel is the resolved reasoning-effort level (US-023): it seeds the
 	// live run config so every REPL turn requests it, until a control command
 	// changes it.
@@ -89,7 +95,11 @@ type Options struct {
 // in repl.go).
 func Run(opts Options) error {
 	creds := provider.NewCredentialStore(nil)
-	creds.SetOverride(opts.ProviderName, opts.APIKey)
+	if opts.ActiveCredential != "" {
+		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	} else if opts.APIKey != "" {
+		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	}
 	reg := run.ToolRegistry(opts.Tools)
 
 	store, err := sessionStore()
@@ -151,14 +161,20 @@ func Run(opts Options) error {
 	// mutate mid-session. streamRun reads it on each prompt so a model switch
 	// takes effect on the next turn; header is updated so the switch is persisted
 	// with the session.
+	_, entryScoped := config.LookupModel(opts.Models, opts.Model)
 	live := &cli.LiveConfig{
-		Model:         opts.Model,
-		ProviderName:  opts.ProviderName,
-		Provider:      opts.Provider,
-		BaseURL:       opts.BaseURL,
-		Protocol:      opts.Protocol,
-		ThinkingLevel: opts.ThinkingLevel,
-		ContextWindow: cli.DefaultContextWindow,
+		Model:            opts.Model,
+		ProviderName:     opts.ProviderName,
+		Provider:         opts.Provider,
+		BaseURL:          opts.BaseURL,
+		Protocol:         opts.Protocol,
+		DefaultBaseURL:   opts.DefaultBaseURL,
+		DefaultProtocol:  opts.DefaultProtocol,
+		ConfiguredModels: opts.Models,
+		ActiveCredential: opts.ActiveCredential,
+		EntryScoped:      entryScoped,
+		ThinkingLevel:    opts.ThinkingLevel,
+		ContextWindow:    cli.DefaultContextWindow,
 	}
 
 	// Project trust (US-018, #134): load the persisted trust store for the

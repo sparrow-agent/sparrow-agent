@@ -14,7 +14,9 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/memstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
@@ -113,6 +115,9 @@ type Model struct {
 	// It filters slash by the typed prefix; the model intercepts arrow/Tab/Enter
 	// keys to drive it before delegating to the textarea.
 	menu slashMenu
+	// picker is the interactive model-selection overlay opened by bare `/model`
+	// when `[[models]]` entries are configured in config.toml.
+	picker modelPicker
 
 	// toolCards indexes the rich tool-call cards (#389, US-006) by tool-call id so
 	// a toolEndMsg can locate the card started earlier and flip its state / attach
@@ -176,14 +181,20 @@ func NewModel(opts Options) Model {
 		cwd = ""
 	}
 	theme := DefaultTheme()
+	_, entryScoped := config.LookupModel(opts.Models, opts.Model)
 	live := &cli.LiveConfig{
-		Model:         opts.Model,
-		ProviderName:  opts.ProviderName,
-		Provider:      opts.Provider,
-		BaseURL:       opts.BaseURL,
-		Protocol:      opts.Protocol,
-		ThinkingLevel: opts.ThinkingLevel,
-		ContextWindow: cli.DefaultContextWindow,
+		Model:            opts.Model,
+		ProviderName:     opts.ProviderName,
+		Provider:         opts.Provider,
+		BaseURL:          opts.BaseURL,
+		Protocol:         opts.Protocol,
+		DefaultBaseURL:   opts.DefaultBaseURL,
+		DefaultProtocol:  opts.DefaultProtocol,
+		ConfiguredModels: opts.Models,
+		ActiveCredential: opts.ActiveCredential,
+		EntryScoped:      entryScoped,
+		ThinkingLevel:    opts.ThinkingLevel,
+		ContextWindow:    cli.DefaultContextWindow,
 	}
 	return Model{
 		opts:       opts,
@@ -193,9 +204,10 @@ func NewModel(opts Options) Model {
 		cwd:        cwd,
 		statusBar:  newStatusBar(theme, opts, cwd),
 		toolCards:  make(map[string]*toolCard),
-		slash:      newSlashRegistry(opts, live),
+		slash:      newSlashRegistry(opts, live, nil),
 		live:       live,
 		menu:       newSlashMenu(theme),
+		picker:     newModelPicker(theme),
 		spinner:    newSpinner(theme),
 		pastes:     make(map[int]string),
 		images:     make(map[int]string),
@@ -552,6 +564,35 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // newline) to the input editor while idle. Keys are matched via KeyPressMsg
 // .String() so the mapping is terminal-independent.
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Esc
+	// drive the picker instead of the transcript or textarea.
+	if !m.running && m.picker.active {
+		switch msg.String() {
+		case "up", "k":
+			m.picker.moveUp()
+			return m, nil
+		case "down", "j":
+			m.picker.moveDown()
+			return m, nil
+		case "esc":
+			m.picker.close()
+			m.relayout()
+			return m, nil
+		case "enter":
+			c, ok := m.picker.current()
+			m.picker.close()
+			m.relayout()
+			if ok {
+				return m.runSlash("/model " + c.ID)
+			}
+			return m, nil
+		case "ctrl+c", "ctrl+d":
+			// Fall through to standard quit/interrupt handling below.
+		default:
+			return m, nil
+		}
+	}
+
 	// While idle with the autocomplete popup open, the arrow / Tab / Esc keys
 	// drive the menu instead of the transcript or textarea (FR-15). Enter is left
 	// to the main switch below, which routes through submit → runSlash so the
@@ -898,6 +939,15 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// listener Cmd) a string→string slash Action cannot hold.
 	if line == "/remote-control" || strings.HasPrefix(line, "/remote-control ") {
 		return m.runRemoteControl(line)
+	}
+	// Bare `/model` opens the interactive picker overlay in the TUI when
+	// `[[models]]` entries are configured in config.toml.
+	if line == "/model" && m.live != nil && len(m.live.ConfiguredModels) > 0 {
+		m.input.Clear()
+		m.menu.close()
+		m.picker.open(prompts.BuildModelChoices(m.live))
+		m.relayout()
+		return m, nil
 	}
 	m.transcript.addUser(line)
 	m.input.Clear()
@@ -1246,10 +1296,12 @@ func (m Model) renderContent() string {
 			b.WriteByte('\n')
 		}
 	}
-	// The autocomplete popup, when open, renders just above the input line as an
-	// overlay (it contributes no rows while idle, so the empty-shell layout is
-	// unchanged).
-	if menu := m.menu.view(width); menu != "" {
+	// The autocomplete popup or model picker, when open, renders just above the
+	// input line as an overlay (contributing no rows while idle).
+	if picker := m.picker.view(width); picker != "" {
+		b.WriteString(picker)
+		b.WriteByte('\n')
+	} else if menu := m.menu.view(width); menu != "" {
 		b.WriteString(menu)
 		b.WriteByte('\n')
 	}
@@ -1328,7 +1380,11 @@ func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	rows := m.height - 1 - m.input.Height() - m.menu.rows()
+	overlayRows := m.picker.rows()
+	if overlayRows == 0 {
+		overlayRows = m.menu.rows()
+	}
+	rows := m.height - 1 - m.input.Height() - overlayRows
 	if m.running {
 		rows-- // the working spinner occupies the row just above the input
 		// The sub-agent panel reserves one status row per live sub-agent, plus the

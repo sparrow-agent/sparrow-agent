@@ -253,3 +253,39 @@ func TestCredentialStoreOAuthRefreshFallback(t *testing.T) {
 		t.Errorf("refresh-failed fallback = %q, want sk-cfg-fallback", got)
 	}
 }
+
+func TestCredentialStoreActiveOverrideIsolation(t *testing.T) {
+	store := NewCredentialStore(nil)
+	t.Setenv("OPENAI_API_KEY", "sk-openai-env")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+
+	// Startup override on openai.
+	store.SetOverrideWithSource("openai", "sk-startup", "config api_key")
+	if got := store.GetAPIKey(context.Background(), "openai"); got != "sk-startup" {
+		t.Fatalf("startup override = %q, want sk-startup", got)
+	}
+
+	// Active model-entry override wins for its provider, without affecting others.
+	store.SetActiveOverride("openai", "sk-gw-a", `config credential "gw-a"`)
+	if got := store.GetAPIKey(context.Background(), "openai"); got != "sk-gw-a" {
+		t.Fatalf("active override openai = %q, want sk-gw-a", got)
+	}
+	if got := store.GetAPIKey(context.Background(), "anthropic"); got != "sk-ant-env" {
+		t.Fatalf("anthropic should still use env, got %q", got)
+	}
+
+	// Switching to gateway B on anthropic replaces A's override cleanly.
+	store.SetActiveOverride("anthropic", "sk-gw-b", `config credential "gw-b"`)
+	if got := store.GetAPIKey(context.Background(), "openai"); got != "sk-startup" {
+		t.Fatalf("openai after switching away = %q, want sk-startup", got)
+	}
+	if got := store.GetAPIKey(context.Background(), "anthropic"); got != "sk-gw-b" {
+		t.Fatalf("anthropic after switching to gw-b = %q, want sk-gw-b", got)
+	}
+
+	// Clearing restores startup/env behavior.
+	store.ClearActiveOverride()
+	if got := store.GetAPIKey(context.Background(), "anthropic"); got != "sk-ant-env" {
+		t.Fatalf("anthropic after clear = %q, want sk-ant-env", got)
+	}
+}

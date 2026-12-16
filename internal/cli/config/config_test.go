@@ -174,3 +174,71 @@ func TestLoadFileConfig_DreamTableAbsent(t *testing.T) {
 		t.Errorf("absent dream table = %+v, want zero-value", cfg.Dream)
 	}
 }
+
+func TestLoadFileConfig_ModelsArray(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `
+[[models]]
+id = "glm-5.4"
+label = "GLM 5.4"
+
+[[models]]
+id = "deepseek-flash"
+provider = "deepseek"
+
+[[models]]
+id = "my-model"
+label = "My Gateway Model"
+base_url = "https://my-gateway.example.com/v1"
+protocol = "openai"
+credential = "my-gateway-main"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	want := []ModelConfig{
+		{ID: "glm-5.4", Label: "GLM 5.4"},
+		{ID: "deepseek-flash", Provider: "deepseek"},
+		{
+			ID:         "my-model",
+			Label:      "My Gateway Model",
+			BaseURL:    "https://my-gateway.example.com/v1",
+			Protocol:   "openai",
+			Credential: "my-gateway-main",
+		},
+	}
+	if !reflect.DeepEqual(cfg.Models, want) {
+		t.Fatalf("Models = %+v, want %+v", cfg.Models, want)
+	}
+}
+
+func TestNormalizeAndLookupModels(t *testing.T) {
+	in := []ModelConfig{
+		{ID: "  "},
+		{ID: " glm-5.4 ", Label: " GLM 5.4 "},
+		{ID: "glm-5.4", Label: "Duplicate"},
+		{ID: "my-gw", BaseURL: " https://gw.example/v1 ", Protocol: " openai ", Credential: " gw-key "},
+	}
+	got := NormalizeModels(in)
+	want := []ModelConfig{
+		{ID: "glm-5.4", Label: "GLM 5.4"},
+		{ID: "my-gw", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "gw-key"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("NormalizeModels = %+v, want %+v", got, want)
+	}
+
+	if m, ok := LookupModel(got, " my-gw "); !ok || m.Credential != "gw-key" {
+		t.Fatalf("LookupModel(my-gw) = (%+v, %v), want credential gw-key", m, ok)
+	}
+	if _, ok := LookupModel(got, "missing"); ok {
+		t.Fatal("LookupModel(missing) should return false")
+	}
+	if NormalizeModels([]ModelConfig{{ID: ""}}) != nil {
+		t.Fatal("NormalizeModels with only empty IDs should return nil")
+	}
+}
