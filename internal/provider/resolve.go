@@ -410,9 +410,6 @@ func EffectiveEndpoint(providerName, explicitBaseURL, explicitProtocol string, e
 	if name == "ollama" {
 		baseURL = explicitBaseURL
 		if baseURL == "" {
-			baseURL = strings.TrimSpace(env("OLLAMA_BASE_URL"))
-		}
-		if baseURL == "" {
 			baseURL = ollamaBaseURL
 		}
 		proto := explicitProtocol

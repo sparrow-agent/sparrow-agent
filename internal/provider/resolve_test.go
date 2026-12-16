@@ -548,8 +548,6 @@ func TestEffectiveEndpoint(t *testing.T) {
 		switch k {
 		case "ZAI_BASE_URL":
 			return "https://env-zai.example/v4"
-		case "OLLAMA_BASE_URL":
-			return "http://192.168.1.10:11434/v1"
 		default:
 			return ""
 		}
@@ -560,7 +558,7 @@ func TestEffectiveEndpoint(t *testing.T) {
 	if url, _ := EffectiveEndpoint("zai", "https://flag-zai.example/v4", "", envWithURL); url != "https://flag-zai.example/v4" {
 		t.Errorf("zai explicit override = %q", url)
 	}
-	if url, _ := EffectiveEndpoint("ollama", "", "", envWithURL); url != "http://192.168.1.10:11434/v1" {
-		t.Errorf("ollama env override = %q", url)
+	if url, _ := EffectiveEndpoint("ollama", "http://192.168.1.10:11434/v1", "", envWithURL); url != "http://192.168.1.10:11434/v1" {
+		t.Errorf("ollama explicit override = %q", url)
 	}
 }

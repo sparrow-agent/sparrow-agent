@@ -122,4 +122,15 @@ func TestModelsCommandEndpointAndCredentialVisibility(t *testing.T) {
 	if !strings.Contains(nonPresetOut.Message, "https://opencode.ai/zen") || !strings.Contains(nonPresetOut.Message, "no built-in preset models") {
 		t.Errorf("unexpected /models opencode output:\n%s", nonPresetOut.Message)
 	}
+
+	// An active [[models]] entry credential on "openai" must not mark built-in openai presets [set].
+	t.Setenv("OPENAI_API_KEY", "")
+	creds.SetActiveOverride("openai", "sk-gw-only-secret-0000", `config credential "gw-only"`)
+	openaiOut, err := reg.ResolveOutcome("/models openai")
+	if err != nil {
+		t.Fatalf("/models openai: %v", err)
+	}
+	if !strings.Contains(openaiOut.Message, "api key: not set") {
+		t.Errorf("active entry override must not leak into built-in /models openai:\n%s", openaiOut.Message)
+	}
 }

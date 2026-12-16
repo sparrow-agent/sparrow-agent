@@ -676,7 +676,7 @@ func presetListingWithDeps(filter string, verbose bool, live *cli.LiveConfig, cr
 }
 
 func writeProviderHeader(b *strings.Builder, providerName, envVar string, detail bool, live *cli.LiveConfig, creds *provider.CredentialStore) {
-	cred := creds.InspectCredential(context.Background(), providerName, os.Getenv)
+	cred := creds.InspectBaseCredential(context.Background(), providerName, os.Getenv)
 	b.WriteString(providerName)
 	if cred.NotNeeded {
 		b.WriteString(" (local, no API key)")
