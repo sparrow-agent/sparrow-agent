@@ -44,12 +44,7 @@ func newSlashRegistry(opts Options, live *cli.LiveConfig, creds *provider.Creden
 	// "/models fetch" (issue #566) and /model credential switching can
 	// authenticate against the live endpoint.
 	if creds == nil {
-		creds = provider.NewCredentialStore(nil)
-		if opts.ActiveCredential != "" {
-			creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-		} else if opts.APIKey != "" {
-			creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-		}
+		creds = newCredentialStoreFromOptions(opts)
 	}
 	reg, err := prompts.BuildSlashRegistry(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
 		Settings: opts.ConfigPrompts,
@@ -60,6 +55,16 @@ func newSlashRegistry(opts Options, live *cli.LiveConfig, creds *provider.Creden
 		fmt.Fprintf(os.Stderr, "sparrow: slash-commands: %v\n", err)
 	}
 	return reg
+}
+
+func newCredentialStoreFromOptions(opts Options) *provider.CredentialStore {
+	creds := provider.NewCredentialStore(nil)
+	if opts.ActiveCredential != "" {
+		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	} else if opts.APIKey != "" {
+		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+	}
+	return creds
 }
 
 // slashMenu is the autocomplete popup state. It holds the candidates matching

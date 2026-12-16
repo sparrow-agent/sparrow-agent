@@ -146,12 +146,15 @@ func (mp modelPicker) view(width int) string {
 }
 
 func formatChoiceMeta(c prompts.ModelChoice) string {
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if c.Provider != "" {
 		parts = append(parts, c.Provider)
 	}
 	if c.BaseURL != "" {
 		parts = append(parts, c.BaseURL)
+	}
+	if c.CredStatus != "" {
+		parts = append(parts, "key: "+c.CredStatus)
 	}
 	return strings.Join(parts, ", ")
 }

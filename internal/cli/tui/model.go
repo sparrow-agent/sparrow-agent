@@ -20,6 +20,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
@@ -111,6 +112,9 @@ type Model struct {
 	// session-bound model it is the SAME pointer the run loop reads (set by
 	// withSession), so a switch takes effect on the next turn.
 	live *cli.LiveConfig
+	// creds is the shared credential store backing /models, /model picker, and
+	// live agent turns.
+	creds *provider.CredentialStore
 	// menu is the autocomplete popup shown while a "/name" is being typed (#391).
 	// It filters slash by the typed prefix; the model intercepts arrow/Tab/Enter
 	// keys to drive it before delegating to the textarea.
@@ -197,6 +201,7 @@ func NewModel(opts Options) Model {
 		ThinkingLevel:    opts.ThinkingLevel,
 		ContextWindow:    cli.DefaultContextWindow,
 	}
+	creds := newCredentialStoreFromOptions(opts)
 	return Model{
 		opts:       opts,
 		theme:      theme,
@@ -205,8 +210,9 @@ func NewModel(opts Options) Model {
 		cwd:        cwd,
 		statusBar:  newStatusBar(theme, opts, cwd),
 		toolCards:  make(map[string]*toolCard),
-		slash:      newSlashRegistry(opts, live, nil),
+		slash:      newSlashRegistry(opts, live, creds),
 		live:       live,
+		creds:      creds,
 		menu:       newSlashMenu(theme),
 		picker:     newModelPicker(theme),
 		spinner:    newSpinner(theme),
@@ -229,6 +235,7 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	// config, /trust reaches the session's trust manager (registered in
 	// newRunSessionWithStore), and /status can list skill/plugin/user commands.
 	m.live = s.live
+	m.creds = s.creds
 	m.slash = s.slash
 	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
 	seedTranscript(&m.transcript, history)
@@ -946,7 +953,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	if line == "/model" && m.live != nil && len(m.live.ConfiguredModels) > 0 {
 		m.input.Clear()
 		m.menu.close()
-		m.picker.open(prompts.BuildModelChoices(m.live))
+		m.picker.open(prompts.BuildModelChoices(m.live, m.creds))
 		m.relayout()
 		return m, nil
 	}

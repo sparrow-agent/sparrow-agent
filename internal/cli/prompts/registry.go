@@ -265,6 +265,7 @@ type ModelChoice struct {
 	BaseURL    string
 	Protocol   string
 	Credential string
+	CredStatus string // "set" | "not set" | "local"
 	Active     bool
 }
 
@@ -277,8 +278,8 @@ func (c ModelChoice) DisplayLabel() string {
 }
 
 // BuildModelChoices converts live.ConfiguredModels into display-ready choices
-// with resolved provider/endpoint metadata and active-model status.
-func BuildModelChoices(live *cli.LiveConfig) []ModelChoice {
+// with resolved provider/endpoint metadata, credential readiness, and active-model status.
+func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []ModelChoice {
 	if live == nil || len(live.ConfiguredModels) == 0 {
 		return nil
 	}
@@ -297,6 +298,20 @@ func BuildModelChoices(live *cli.LiveConfig) []ModelChoice {
 				protocol = res.Protocol
 			}
 		}
+		effURL, effProto := provider.EffectiveEndpoint(provName, baseURL, protocol, os.Getenv)
+		if baseURL == "" {
+			baseURL = effURL
+		}
+		if protocol == "" {
+			protocol = effProto
+		}
+		credInfo := inspectEntryCredential(entry, provName, creds)
+		credStatus := "not set"
+		if credInfo.NotNeeded {
+			credStatus = "local"
+		} else if credInfo.Set {
+			credStatus = "set"
+		}
 		choices = append(choices, ModelChoice{
 			ID:         entry.ID,
 			Label:      entry.Label,
@@ -304,10 +319,21 @@ func BuildModelChoices(live *cli.LiveConfig) []ModelChoice {
 			BaseURL:    baseURL,
 			Protocol:   protocol,
 			Credential: entry.Credential,
+			CredStatus: credStatus,
 			Active:     isActiveModelChoice(entry, res, err, live),
 		})
 	}
 	return choices
+}
+
+func inspectEntryCredential(entry config.ModelConfig, provName string, creds *provider.CredentialStore) provider.CredentialInfo {
+	if entry.Credential != "" {
+		if creds != nil && creds.HasOverrideSource(provName, "cli --api-key") {
+			return creds.InspectCredential(context.Background(), provName, os.Getenv)
+		}
+		return provider.InspectNamedCredential(provider.CredentialFilePath(), entry.Credential)
+	}
+	return creds.InspectBaseCredential(context.Background(), provName, os.Getenv)
 }
 
 func isActiveModelChoice(entry config.ModelConfig, res cli.ConfiguredModelResolution, resolveErr error, live *cli.LiveConfig) bool {
@@ -338,8 +364,8 @@ func isActiveModelChoice(entry config.ModelConfig, res cli.ConfiguredModelResolu
 
 // FormatModelList renders the configured `[[models]]` catalog as plain text for
 // REPL (`--no-tui`) and fallback `/model` invocations.
-func FormatModelList(live *cli.LiveConfig) string {
-	choices := BuildModelChoices(live)
+func FormatModelList(live *cli.LiveConfig, creds *provider.CredentialStore) string {
+	choices := BuildModelChoices(live, creds)
 	if len(choices) == 0 {
 		if live == nil {
 			return "no models configured"
@@ -357,16 +383,18 @@ func FormatModelList(live *cli.LiveConfig) string {
 		if c.Label != "" && c.Label != c.ID {
 			name = fmt.Sprintf("%s (%s)", c.Label, c.ID)
 		}
-		meta := c.Provider
-		if c.BaseURL != "" {
-			if meta != "" {
-				meta += ", " + c.BaseURL
-			} else {
-				meta = c.BaseURL
-			}
+		var metaParts []string
+		if c.Provider != "" {
+			metaParts = append(metaParts, c.Provider)
 		}
-		if meta != "" {
-			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, meta)
+		if c.BaseURL != "" {
+			metaParts = append(metaParts, c.BaseURL)
+		}
+		if c.CredStatus != "" {
+			metaParts = append(metaParts, "key: "+c.CredStatus)
+		}
+		if len(metaParts) > 0 {
+			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, strings.Join(metaParts, ", "))
 		} else {
 			fmt.Fprintf(&b, "\n  %s %s", marker, name)
 		}
@@ -389,7 +417,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			id := strings.TrimSpace(args)
 			if id == "" {
 				if live != nil && len(live.ConfiguredModels) > 0 {
-					return FormatModelList(live)
+					return FormatModelList(live, creds)
 				}
 				return fmt.Sprintf("model: %s (provider: %s)\nrun /models to see presets, or /model <id> to switch", live.Model, live.ProviderName)
 			}
@@ -471,12 +499,13 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 	})
 	reg.AddBuiltin(runtime.SlashCommand{
 		Name:        "models",
-		Description: "list preset providers and models you can switch to; /models fetch queries the live endpoint for its real catalog",
+		Description: "list preset providers and models (-v or <provider> shows base URL & key status; fetch queries live endpoint)",
 		Action: func(args string) string {
-			if strings.TrimSpace(args) == "fetch" {
+			fetch, verbose, filter := parseModelsArgs(args)
+			if fetch {
 				return fetchModelCatalog(live, creds)
 			}
-			return presetListing(strings.TrimSpace(args))
+			return presetListingWithDeps(filter, verbose, live, creds)
 		},
 	})
 	// thinkAction views or switches the reasoning-effort level. It backs both
@@ -576,13 +605,36 @@ func validThinkingLevel(s string) (agentcore.ThinkingLevel, bool) {
 	}
 }
 
-// presetListing renders the preset provider/model catalog for /models. With an
-// argument it filters to a single provider (e.g. "/models nvidia"). Providers
-// are grouped and shown with the env var their API key is read from (referenced
-// by name only, never a value). The output guides the user to `/model <id>`.
+func parseModelsArgs(args string) (fetch, verbose bool, filter string) {
+	fields := strings.Fields(args)
+	if len(fields) == 1 && fields[0] == "fetch" {
+		return true, false, ""
+	}
+	var rest []string
+	for _, f := range fields {
+		if f == "-v" || f == "--verbose" {
+			verbose = true
+			continue
+		}
+		rest = append(rest, f)
+	}
+	return false, verbose, strings.Join(rest, " ")
+}
+
+// presetListing renders the preset provider/model catalog for /models. Kept as
+// a thin wrapper for callers without live state.
 func presetListing(filter string) string {
+	return presetListingWithDeps(filter, false, nil, nil)
+}
+
+// presetListingWithDeps renders the preset provider/model catalog for /models.
+// Default listing shows concise [set] / [not set] badges per provider; passing
+// `-v` or filtering to `<provider>` expands resolved base URL, protocol, and
+// credential source + masked last 4 chars (never plaintext).
+func presetListingWithDeps(filter string, verbose bool, live *cli.LiveConfig, creds *provider.CredentialStore) string {
 	var b strings.Builder
 	b.WriteString("preset providers & models (switch with /model <id>):")
+	detail := verbose || filter != ""
 	shown := 0
 	for _, pv := range provider.PresetProviders {
 		if filter != "" && !strings.EqualFold(filter, pv.Name) {
@@ -594,14 +646,7 @@ func presetListing(filter string) string {
 		}
 		shown++
 		b.WriteString("\n\n")
-		b.WriteString(pv.Name)
-		if pv.EnvVar != "" {
-			b.WriteString(" (API key: $")
-			b.WriteString(pv.EnvVar)
-			b.WriteString(")")
-		} else {
-			b.WriteString(" (local, no API key)")
-		}
+		writeProviderHeader(&b, pv.Name, pv.EnvVar, detail, live, creds)
 		for _, m := range models {
 			b.WriteString("\n  ")
 			b.WriteString(m.ID)
@@ -613,9 +658,79 @@ func presetListing(filter string) string {
 	}
 	if shown == 0 {
 		if filter != "" {
+			if spec, ok := provider.LookupProviderSpec(strings.ToLower(strings.TrimSpace(filter))); ok {
+				b.WriteString("\n\n")
+				envVar := ""
+				if len(spec.EnvVars) > 0 {
+					envVar = spec.EnvVars[0]
+				}
+				writeProviderHeader(&b, spec.Name, envVar, true, live, creds)
+				b.WriteString("\n  (no built-in preset models)")
+				return b.String()
+			}
 			return fmt.Sprintf("no preset provider named %q (try openrouter, nvidia, or ollama)", filter)
 		}
 		return "no presets configured"
 	}
 	return b.String()
+}
+
+func writeProviderHeader(b *strings.Builder, providerName, envVar string, detail bool, live *cli.LiveConfig, creds *provider.CredentialStore) {
+	cred := creds.InspectBaseCredential(context.Background(), providerName, os.Getenv)
+	b.WriteString(providerName)
+	if cred.NotNeeded {
+		b.WriteString(" (local, no API key)")
+	} else if envVar != "" {
+		b.WriteString(" (API key: $")
+		b.WriteString(envVar)
+		b.WriteString(")")
+	}
+	if !detail {
+		if !cred.NotNeeded {
+			if cred.Set {
+				b.WriteString(" [set]")
+			} else {
+				b.WriteString(" [not set]")
+			}
+		}
+		return
+	}
+	explicitURL, explicitProto := "", ""
+	if live != nil && strings.EqualFold(providerName, live.ProviderName) {
+		explicitURL = live.BaseURL
+		explicitProto = live.Protocol
+	}
+	effURL, effProto := provider.EffectiveEndpoint(providerName, explicitURL, explicitProto, os.Getenv)
+	if effURL == "" {
+		effURL = "(none)"
+	}
+	if effProto == "" {
+		effProto = "(unknown)"
+	}
+	b.WriteString("\n  base URL: ")
+	b.WriteString(effURL)
+	b.WriteString("\n  protocol: ")
+	b.WriteString(effProto)
+	b.WriteString("\n  api key: ")
+	b.WriteString(formatCredentialSummary(cred))
+}
+
+func formatCredentialSummary(cred provider.CredentialInfo) string {
+	if cred.NotNeeded {
+		return "local, no API key"
+	}
+	if !cred.Set {
+		return "not set"
+	}
+	var meta []string
+	if cred.Source != "" {
+		meta = append(meta, cred.Source)
+	}
+	if cred.MaskedKey != "" {
+		meta = append(meta, cred.MaskedKey)
+	}
+	if len(meta) == 0 {
+		return "set"
+	}
+	return fmt.Sprintf("set (%s)", strings.Join(meta, ", "))
 }
