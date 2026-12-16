@@ -38,11 +38,19 @@ const maxMenuRows = 8
 // the run loop reads), user/plugin/skill/template commands from disk. A load
 // error is non-fatal — BuildSlashRegistry still returns a registry with the
 // built-ins, so the TUI stays usable and the failure is surfaced on stderr.
-func newSlashRegistry(opts Options, live *cli.LiveConfig) *runtime.SlashRegistry {
+// When creds is nil, a fresh CredentialStore seeded from opts is created.
+func newSlashRegistry(opts Options, live *cli.LiveConfig, creds *provider.CredentialStore) *runtime.SlashRegistry {
 	// A credentials store resolved from the same flags the run uses, so
-	// "/models fetch" (issue #566) can authenticate against the live endpoint.
-	creds := provider.NewCredentialStore(nil)
-	creds.SetOverride(opts.ProviderName, opts.APIKey)
+	// "/models fetch" (issue #566) and /model credential switching can
+	// authenticate against the live endpoint.
+	if creds == nil {
+		creds = provider.NewCredentialStore(nil)
+		if opts.ActiveCredential != "" {
+			creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+		} else if opts.APIKey != "" {
+			creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
+		}
+	}
 	reg, err := prompts.BuildSlashRegistry(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
 		Settings: opts.ConfigPrompts,
 		CLI:      opts.CliPrompts,

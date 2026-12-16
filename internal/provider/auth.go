@@ -163,16 +163,21 @@ func (t *TokenSource) Token(ctx context.Context) (string, error) {
 	return t.accessToken, nil
 }
 
-// CredentialStore resolves API keys per provider from three layers, in order:
-// OAuth token source (if registered), environment variable, config file. It
-// implements the LoopConfig.GetAPIKey shape via GetAPIKey.
+// CredentialStore resolves API keys per provider from four layers, in order:
+// OAuth token source (if registered), active model-entry override, startup/global
+// override, environment variable, config file. It implements the
+// LoopConfig.GetAPIKey shape via GetAPIKey.
 //
 // It is safe for concurrent use.
 type CredentialStore struct {
-	mu        sync.RWMutex
-	config    *APIKeyConfig
-	sources   map[string]*TokenSource // provider → OAuth token source
-	overrides map[string]string       // provider → explicit key (highest static priority)
+	mu              sync.RWMutex
+	config          *APIKeyConfig
+	sources         map[string]*TokenSource // provider → OAuth token source
+	overrides       map[string]string       // provider → explicit key (startup/global)
+	overrideSources map[string]string       // provider → source label (e.g. "cli --api-key")
+	activeProvider  string
+	activeKey       string
+	activeSource    string
 }
 
 // NewCredentialStore builds a store over an optional config file. A nil config
@@ -182,9 +187,10 @@ func NewCredentialStore(config *APIKeyConfig) *CredentialStore {
 		config = &APIKeyConfig{Keys: make(map[string]string)}
 	}
 	return &CredentialStore{
-		config:    config,
-		sources:   make(map[string]*TokenSource),
-		overrides: make(map[string]string),
+		config:          config,
+		sources:         make(map[string]*TokenSource),
+		overrides:       make(map[string]string),
+		overrideSources: make(map[string]string),
 	}
 }
 
@@ -193,12 +199,65 @@ func NewCredentialStore(config *APIKeyConfig) *CredentialStore {
 // auto-refreshed). It is the seam for a CLI --api-key flag: an empty key is
 // ignored so a bare flag does not clobber env/config resolution.
 func (c *CredentialStore) SetOverride(provider, key string) {
+	c.SetOverrideWithSource(provider, key, "override")
+}
+
+// SetOverrideWithSource records an explicit API key for a provider together
+// with a non-secret source label (e.g. "cli --api-key", "config api_key"). An
+// empty key is ignored.
+func (c *CredentialStore) SetOverrideWithSource(provider, key, source string) {
 	if key == "" {
 		return
 	}
+	if strings.TrimSpace(source) == "" {
+		source = "override"
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.overrideSources == nil {
+		c.overrideSources = make(map[string]string)
+	}
 	c.overrides[provider] = key
+	c.overrideSources[provider] = source
+}
+
+// SetActiveOverride sets a single active model-entry override (e.g. from a
+// [[models]] entry's `credential` reference). Unlike SetOverride, switching to
+// another entry replaces or clears it so keys never leak across models sharing
+// the same provider name (such as multiple "openai" custom gateways).
+func (c *CredentialStore) SetActiveOverride(provider, key, source string) {
+	if key == "" {
+		c.ClearActiveOverride()
+		return
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "override"
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.activeProvider = provider
+	c.activeKey = key
+	c.activeSource = source
+}
+
+// ClearActiveOverride removes the active model-entry override.
+func (c *CredentialStore) ClearActiveOverride() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.activeProvider = ""
+	c.activeKey = ""
+	c.activeSource = ""
+}
+
+// HasOverrideSource reports whether provider has a startup/global override
+// recorded with the given source label (for example "cli --api-key").
+func (c *CredentialStore) HasOverrideSource(provider, source string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.overrides[provider] != "" && c.overrideSources[provider] == source
 }
 
 // RegisterOAuth registers an OAuth TokenSource for a provider. Once registered,
@@ -210,9 +269,10 @@ func (c *CredentialStore) RegisterOAuth(provider string, src *TokenSource) {
 }
 
 // GetAPIKey resolves the API key for a provider. Resolution order: OAuth token
-// (refreshed on expiry) → explicit override (--api-key) → environment variable
-// → config file. Returns "" when no credential is available. This matches
-// LoopConfig.GetAPIKey so it can be assigned directly.
+// (refreshed on expiry) → active model-entry override → startup/global override
+// (--api-key / config) → environment variable → config file. Returns "" when no
+// credential is available. This matches LoopConfig.GetAPIKey so it can be
+// assigned directly.
 //
 // On OAuth refresh failure it falls back to override/env/config rather than
 // returning a secret-bearing error; the empty return lets the caller fall back
@@ -220,6 +280,10 @@ func (c *CredentialStore) RegisterOAuth(provider string, src *TokenSource) {
 func (c *CredentialStore) GetAPIKey(ctx context.Context, provider string) string {
 	c.mu.RLock()
 	src := c.sources[provider]
+	activeKey := ""
+	if c.activeProvider == provider {
+		activeKey = c.activeKey
+	}
 	override := c.overrides[provider]
 	cfgKey := ""
 	if c.config != nil {
@@ -232,6 +296,9 @@ func (c *CredentialStore) GetAPIKey(ctx context.Context, provider string) string
 			return tok
 		}
 		// Refresh failed → fall through to static layers.
+	}
+	if activeKey != "" {
+		return activeKey
 	}
 	if override != "" {
 		return override

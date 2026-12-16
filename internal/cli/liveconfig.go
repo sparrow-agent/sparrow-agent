@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
@@ -23,6 +24,19 @@ type LiveConfig struct {
 	Provider     provider.Provider
 	BaseURL      string
 	Protocol     string
+	// DefaultBaseURL and DefaultProtocol capture the startup top-level/CLI
+	// base_url and protocol so switching away from an entry-scoped [[models]]
+	// item restores the startup baseline instead of leaking the old entry's URL.
+	DefaultBaseURL  string
+	DefaultProtocol string
+	// ConfiguredModels holds the normalized [[models]] entries from config.toml.
+	ConfiguredModels []config.ModelConfig
+	// ActiveCredential is the named credential reference of the active [[models]]
+	// entry (if any), used for status reporting.
+	ActiveCredential string
+	// EntryScoped is true when the active model came from a [[models]] entry,
+	// so switching to a heuristic model restores DefaultBaseURL/DefaultProtocol.
+	EntryScoped bool
 	// ThinkingLevel is the reasoning-effort level applied to each turn. It is
 	// seeded from the resolved config chain and read on every prompt.
 	ThinkingLevel agentcore.ThinkingLevel

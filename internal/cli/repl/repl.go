@@ -260,6 +260,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		}
 	}
 	editor := newREPLLineEditor(in, deps.in, out, deps.slash, priorInputs)
+	if len(deps.live.ConfiguredModels) > 0 {
+		cfgIDs := make([]string, 0, len(deps.live.ConfiguredModels))
+		for _, m := range deps.live.ConfiguredModels {
+			cfgIDs = append(cfgIDs, m.ID)
+		}
+		editor.models = append(cfgIDs, editor.models...)
+	}
 	editor.models = append([]string{deps.live.Model}, editor.models...)
 
 	// A SIGINT during a run cancels only that run; the handler is installed for

@@ -21,6 +21,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -255,6 +256,124 @@ func formatNotifications(notes []plugin.CommandNotification) string {
 	return b.String()
 }
 
+// ModelChoice describes one configured `[[models]]` item for both the TUI
+// model picker and the REPL `/model` listing.
+type ModelChoice struct {
+	ID         string
+	Label      string
+	Provider   string
+	BaseURL    string
+	Protocol   string
+	Credential string
+	Active     bool
+}
+
+// DisplayLabel returns the user-facing name for the choice, falling back to ID.
+func (c ModelChoice) DisplayLabel() string {
+	if c.Label != "" {
+		return c.Label
+	}
+	return c.ID
+}
+
+// BuildModelChoices converts live.ConfiguredModels into display-ready choices
+// with resolved provider/endpoint metadata and active-model status.
+func BuildModelChoices(live *cli.LiveConfig) []ModelChoice {
+	if live == nil || len(live.ConfiguredModels) == 0 {
+		return nil
+	}
+	choices := make([]ModelChoice, 0, len(live.ConfiguredModels))
+	for _, entry := range live.ConfiguredModels {
+		res, err := cli.ResolveConfiguredModel(entry, live.DefaultBaseURL, live.DefaultProtocol, os.Getenv)
+		provName := entry.Provider
+		baseURL := entry.BaseURL
+		protocol := entry.Protocol
+		if err == nil {
+			provName = res.ProviderName
+			if res.BaseURL != "" {
+				baseURL = res.BaseURL
+			}
+			if res.Protocol != "" {
+				protocol = res.Protocol
+			}
+		}
+		choices = append(choices, ModelChoice{
+			ID:         entry.ID,
+			Label:      entry.Label,
+			Provider:   provName,
+			BaseURL:    baseURL,
+			Protocol:   protocol,
+			Credential: entry.Credential,
+			Active:     isActiveModelChoice(entry, res, err, live),
+		})
+	}
+	return choices
+}
+
+func isActiveModelChoice(entry config.ModelConfig, res cli.ConfiguredModelResolution, resolveErr error, live *cli.LiveConfig) bool {
+	if live == nil {
+		return false
+	}
+	matchID := live.Model == entry.ID || (resolveErr == nil && res.ModelID != "" && live.Model == res.ModelID)
+	if !matchID {
+		return false
+	}
+	if resolveErr == nil && res.ProviderName != "" && live.ProviderName != "" && res.ProviderName != live.ProviderName {
+		return false
+	}
+	if live.EntryScoped && resolveErr == nil && res.BaseURL != live.BaseURL {
+		return false
+	}
+	if entry.BaseURL != "" && live.BaseURL != "" && entry.BaseURL != live.BaseURL {
+		return false
+	}
+	if live.ActiveCredential != "" && entry.Credential != live.ActiveCredential {
+		return false
+	}
+	if entry.Credential != "" && live.ActiveCredential != "" && entry.Credential != live.ActiveCredential {
+		return false
+	}
+	return true
+}
+
+// FormatModelList renders the configured `[[models]]` catalog as plain text for
+// REPL (`--no-tui`) and fallback `/model` invocations.
+func FormatModelList(live *cli.LiveConfig) string {
+	choices := BuildModelChoices(live)
+	if len(choices) == 0 {
+		if live == nil {
+			return "no models configured"
+		}
+		return fmt.Sprintf("model: %s (provider: %s)\nrun /models to see presets, or /model <id> to switch", live.Model, live.ProviderName)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "configured models (active: %s, switch with /model <id>):", live.Model)
+	for _, c := range choices {
+		marker := " "
+		if c.Active {
+			marker = "*"
+		}
+		name := c.DisplayLabel()
+		if c.Label != "" && c.Label != c.ID {
+			name = fmt.Sprintf("%s (%s)", c.Label, c.ID)
+		}
+		meta := c.Provider
+		if c.BaseURL != "" {
+			if meta != "" {
+				meta += ", " + c.BaseURL
+			} else {
+				meta = c.BaseURL
+			}
+		}
+		if meta != "" {
+			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, meta)
+		} else {
+			fmt.Fprintf(&b, "\n  %s %s", marker, name)
+		}
+	}
+	return b.String()
+}
+
 // RegisterLiveCommands installs the built-in action commands that need live
 // runtime state. /model views or switches the active model; /help lists the
 // available commands. These are instance built-ins (AddBuiltin) because their
@@ -269,12 +388,49 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		Action: func(args string) string {
 			id := strings.TrimSpace(args)
 			if id == "" {
+				if live != nil && len(live.ConfiguredModels) > 0 {
+					return FormatModelList(live)
+				}
 				return fmt.Sprintf("model: %s (provider: %s)\nrun /models to see presets, or /model <id> to switch", live.Model, live.ProviderName)
 			}
-			// A bare provider name ("zai") selects that provider's default
-			// model (issue #564): carry the canonical id into live.Model so
-			// the wire request and status bar show a real model id.
-			// An id from the fetched online catalog (issue #566) stays on the
+			// 1. Configured [[models]] entries take priority over heuristics so
+			// custom gateway ids are never hijacked to OpenRouter.
+			if live != nil {
+				if entry, ok := config.LookupModel(live.ConfiguredModels, id); ok {
+					res, err := cli.ResolveConfiguredModel(entry, live.DefaultBaseURL, live.DefaultProtocol, os.Getenv)
+					if err != nil {
+						return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
+					}
+					cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
+					if entry.Credential != "" && !cliKeyWins {
+						key, err := provider.ResolveCredentialReference(provider.CredentialFilePath(), entry.Credential)
+						if err != nil {
+							return fmt.Sprintf("model: cannot switch to %q: credential %q: %v", id, entry.Credential, err)
+						}
+						if creds != nil {
+							creds.SetActiveOverride(res.ProviderName, key, fmt.Sprintf("config credential %q", entry.Credential))
+						}
+					} else if creds != nil {
+						creds.ClearActiveOverride()
+					}
+					live.Model = res.ModelID
+					live.ProviderName = res.ProviderName
+					live.Provider = res.Provider
+					live.BaseURL = res.BaseURL
+					live.Protocol = res.Protocol
+					if cliKeyWins {
+						live.ActiveCredential = ""
+					} else {
+						live.ActiveCredential = entry.Credential
+					}
+					live.EntryScoped = true
+					if res.BaseURL != "" {
+						return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL)
+					}
+					return fmt.Sprintf("model switched to %s (provider: %s)", res.ModelID, res.ProviderName)
+				}
+			}
+			// 2. An id from the fetched online catalog (issue #566) stays on the
 			// gateway that served it: resolve with the live provider name
 			// explicit instead of the heuristic chain, which could route a
 			// gateway-specific id to OpenRouter.
@@ -288,14 +444,28 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 				live.Provider = prov
 				return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name)
 			}
-			prov, providerName, err := provider.ResolveProvider(id, live.BaseURL, live.Protocol, "", os.Getenv)
+			// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
+			// selection, restore the startup default base URL / protocol so an
+			// earlier custom gateway URL does not bleed into built-in presets.
+			baseURL, protocol := live.BaseURL, live.Protocol
+			if live.EntryScoped {
+				baseURL, protocol = live.DefaultBaseURL, live.DefaultProtocol
+			}
+			prov, providerName, err := provider.ResolveProvider(id, baseURL, protocol, "", os.Getenv)
 			if err != nil {
 				return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
+			}
+			if creds != nil {
+				creds.ClearActiveOverride()
 			}
 			model := provider.ResolvedModelID(prov, providerName, provider.CanonicalizeModel(id))
 			live.Model = model
 			live.ProviderName = providerName
 			live.Provider = prov
+			live.BaseURL = baseURL
+			live.Protocol = protocol
+			live.ActiveCredential = ""
+			live.EntryScoped = false
 			return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName)
 		},
 	})

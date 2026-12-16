@@ -1,12 +1,16 @@
 package prompts
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -141,5 +145,129 @@ func TestModelsFetchDegrades(t *testing.T) {
 	}
 	if live.Model != "openrouter/free" {
 		t.Errorf("live.Model = %q, want unchanged", live.Model)
+	}
+}
+
+func TestModelCommandConfiguredListAndPriority(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("OPENAI_API_KEY", "sk-openai-env")
+	t.Setenv("ZAI_API_KEY", "sk-zai-env")
+	if err := os.WriteFile(filepath.Join(home, ".credentials.yaml"), []byte("gw-a: sk-gw-a\ngw-b: sk-gw-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	live := &cli.LiveConfig{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		ConfiguredModels: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "deepseek-flash", Provider: "deepseek"},
+			{ID: "my-model", Label: "My Gateway", BaseURL: "https://gw-a.example/v1", Protocol: "openai", Credential: "gw-a"},
+			{ID: "my-ant", Label: "My Ant Gateway", BaseURL: "https://gw-b.example/v1", Protocol: "anthropic", Credential: "gw-b"},
+			{ID: "broken-cred", BaseURL: "https://gw-c.example/v1", Protocol: "openai", Credential: "does-not-exist"},
+		},
+		EntryScoped: true,
+	}
+	creds := provider.NewCredentialStore(nil)
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, creds)
+
+	// Bare /model lists configured models with active marker.
+	out, err := reg.ResolveOutcome("/model")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model: %v", err)
+	}
+	if !strings.Contains(out.Message, "* GLM 5.4 (glm-5.4)") || !strings.Contains(out.Message, "My Gateway (my-model)") {
+		t.Fatalf("unexpected bare /model listing:\n%s", out.Message)
+	}
+
+	// Switch to custom gateway entry: must route to custom base_url and bind gw-a credential.
+	out, err = reg.ResolveOutcome("/model my-model")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model my-model: %v", err)
+	}
+	if live.Model != "my-model" || live.ProviderName != "openai" || live.BaseURL != "https://gw-a.example/v1" {
+		t.Fatalf("live after my-model = (%q, %q, %q)", live.Model, live.ProviderName, live.BaseURL)
+	}
+	if got := creds.GetAPIKey(context.Background(), "openai"); got != "sk-gw-a" {
+		t.Fatalf("GetAPIKey(openai) = %q, want sk-gw-a", got)
+	}
+
+	// Missing credential must fail without mutating live or active override.
+	out, err = reg.ResolveOutcome("/model broken-cred")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model broken-cred: %v", err)
+	}
+	if !strings.Contains(out.Message, "cannot switch") || live.Model != "my-model" {
+		t.Fatalf("broken-cred should fail cleanly leaving live unchanged; msg=%q model=%q", out.Message, live.Model)
+	}
+
+	// Switch to second gateway using anthropic + gw-b credential.
+	_, err = reg.ResolveOutcome("/model my-ant")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model my-ant: %v", err)
+	}
+	if live.ProviderName != "anthropic" || live.BaseURL != "https://gw-b.example/v1" {
+		t.Fatalf("live after my-ant = (%q, %q)", live.ProviderName, live.BaseURL)
+	}
+	if got := creds.GetAPIKey(context.Background(), "openai"); got != "sk-openai-env" {
+		t.Fatalf("openai key leaked after switching away: got %q, want sk-openai-env", got)
+	}
+	if got := creds.GetAPIKey(context.Background(), "anthropic"); got != "sk-gw-b" {
+		t.Fatalf("GetAPIKey(anthropic) = %q, want sk-gw-b", got)
+	}
+
+	// Switch to a non-configured heuristic preset: must clear custom gateway URL/protocol and active credential.
+	out, err = reg.ResolveOutcome("/model glm-5.3")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model glm-5.3: %v", err)
+	}
+	if live.Model != "glm-5.3" || live.ProviderName != "zai" || live.BaseURL != "" || live.Protocol != "" {
+		t.Fatalf("live after heuristic switch = (%q, %q, %q, %q)", live.Model, live.ProviderName, live.BaseURL, live.Protocol)
+	}
+	if live.EntryScoped || live.ActiveCredential != "" {
+		t.Fatalf("entry-scoped state not cleared: %+v", live)
+	}
+}
+
+func TestModelCommandCLIKeyWinsOverEntryCredential(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	live := &cli.LiveConfig{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		ConfiguredModels: []config.ModelConfig{
+			// Even with a missing credential ref, CLI --api-key for openai must win and succeed.
+			{ID: "my-model", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "missing-ref"},
+		},
+	}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetOverrideWithSource("openai", "sk-cli-override", "cli --api-key")
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, creds)
+
+	out, err := reg.ResolveOutcome("/model my-model")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model my-model: %v", err)
+	}
+	if live.Model != "my-model" || live.ProviderName != "openai" {
+		t.Fatalf("live = (%q, %q), want (my-model, openai): msg=%q", live.Model, live.ProviderName, out.Message)
+	}
+	if got := creds.GetAPIKey(context.Background(), "openai"); got != "sk-cli-override" {
+		t.Fatalf("GetAPIKey(openai) = %q, want sk-cli-override", got)
+	}
+}
+
+func TestModelCommandBareEmptyConfiguredFallsBack(t *testing.T) {
+	live := &cli.LiveConfig{Model: "openrouter/free", ProviderName: "openrouter"}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, provider.NewCredentialStore(nil))
+
+	out, err := reg.ResolveOutcome("/model")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model: %v", err)
+	}
+	if !strings.Contains(out.Message, "model: openrouter/free (provider: openrouter)") {
+		t.Fatalf("unexpected fallback message: %q", out.Message)
 	}
 }

@@ -263,6 +263,33 @@ func IsProviderName(id string) bool {
 	return ok
 }
 
+// IsBuiltinModelID reports whether id resolves to a built-in provider target
+// without falling through to the generic OpenRouter default: a bare provider
+// name, a curated preset catalog entry, an explicit "<provider>/<model>"
+// built-in prefix (or "openrouter/" prefix), an "ollama/" or "nvidia/" prefix,
+// or a confident InferProviderFromModel prefix.
+func IsBuiltinModelID(id string, env func(string) string) bool {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if IsProviderName(lower) {
+		return true
+	}
+	if _, ok := LookupPresetForEnv(trimmed, env); ok {
+		return true
+	}
+	if strings.HasPrefix(lower, "openrouter/") || strings.HasPrefix(trimmed, "ollama/") || strings.HasPrefix(trimmed, "nvidia/") {
+		return true
+	}
+	if _, _, ok := splitProviderPrefix(trimmed, env); ok {
+		return true
+	}
+	_, ok := InferProviderFromModel(trimmed)
+	return ok
+}
+
 // ResolveNamedProvider builds the driver for an explicit --provider selection.
 // It looks the name up in the built-in registry and constructs the wire driver
 // matching the spec's Protocol: "openai" → an OpenAI-compatible (Bearer) driver,
