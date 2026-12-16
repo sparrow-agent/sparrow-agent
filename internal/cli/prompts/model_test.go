@@ -231,6 +231,33 @@ func TestModelCommandConfiguredListAndPriority(t *testing.T) {
 	}
 }
 
+func TestModelCommandCLIKeyWinsOverEntryCredential(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	live := &cli.LiveConfig{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		ConfiguredModels: []config.ModelConfig{
+			// Even with a missing credential ref, CLI --api-key for openai must win and succeed.
+			{ID: "my-model", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "missing-ref"},
+		},
+	}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetOverrideWithSource("openai", "sk-cli-override", "cli --api-key")
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, creds)
+
+	out, err := reg.ResolveOutcome("/model my-model")
+	if err != nil {
+		t.Fatalf("ResolveOutcome /model my-model: %v", err)
+	}
+	if live.Model != "my-model" || live.ProviderName != "openai" {
+		t.Fatalf("live = (%q, %q), want (my-model, openai): msg=%q", live.Model, live.ProviderName, out.Message)
+	}
+	if got := creds.GetAPIKey(context.Background(), "openai"); got != "sk-cli-override" {
+		t.Fatalf("GetAPIKey(openai) = %q, want sk-cli-override", got)
+	}
+}
+
 func TestModelCommandBareEmptyConfiguredFallsBack(t *testing.T) {
 	live := &cli.LiveConfig{Model: "openrouter/free", ProviderName: "openrouter"}
 	reg := runtime.NewSlashRegistry()

@@ -401,7 +401,8 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 					if err != nil {
 						return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
 					}
-					if entry.Credential != "" {
+					cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
+					if entry.Credential != "" && !cliKeyWins {
 						key, err := provider.ResolveCredentialReference(provider.CredentialFilePath(), entry.Credential)
 						if err != nil {
 							return fmt.Sprintf("model: cannot switch to %q: credential %q: %v", id, entry.Credential, err)
@@ -417,7 +418,11 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 					live.Provider = res.Provider
 					live.BaseURL = res.BaseURL
 					live.Protocol = res.Protocol
-					live.ActiveCredential = entry.Credential
+					if cliKeyWins {
+						live.ActiveCredential = ""
+					} else {
+						live.ActiveCredential = entry.Credential
+					}
 					live.EntryScoped = true
 					if res.BaseURL != "" {
 						return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL)

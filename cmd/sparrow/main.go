@@ -425,12 +425,17 @@ func resolveStartupCredentials(opts *cliOptions, changed func(string) bool, errO
 		key, err := provider.ResolveCredentialReference(path, opts.activeCredential)
 		if err != nil {
 			fmt.Fprintf(errOut, "sparrow: credential %q: %v\n", opts.activeCredential, err)
+			// Never send an unrelated top-level api_key/credential to an entry
+			// whose explicit credential failed to resolve.
 			opts.activeCredential = ""
-		} else {
-			opts.apiKey = key
-			opts.apiKeySource = fmt.Sprintf("config credential %q", opts.activeCredential)
+			opts.credentialRef = ""
+			opts.apiKey = ""
+			opts.apiKeySource = ""
 			return
 		}
+		opts.apiKey = key
+		opts.apiKeySource = fmt.Sprintf("config credential %q", opts.activeCredential)
+		return
 	}
 	if opts.credentialRef != "" && opts.apiKey == "" {
 		warnPerm()

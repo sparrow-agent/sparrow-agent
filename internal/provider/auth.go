@@ -249,6 +249,17 @@ func (c *CredentialStore) ClearActiveOverride() {
 	c.activeSource = ""
 }
 
+// HasOverrideSource reports whether provider has a startup/global override
+// recorded with the given source label (for example "cli --api-key").
+func (c *CredentialStore) HasOverrideSource(provider, source string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.overrides[provider] != "" && c.overrideSources[provider] == source
+}
+
 // RegisterOAuth registers an OAuth TokenSource for a provider. Once registered,
 // GetAPIKey prefers the (auto-refreshing) OAuth token over static keys.
 func (c *CredentialStore) RegisterOAuth(provider string, src *TokenSource) {

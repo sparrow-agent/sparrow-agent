@@ -471,4 +471,26 @@ func TestApplySelectedModelConfigAndCredentials(t *testing.T) {
 			t.Fatalf("CLI flags should win, got baseURL=%q protocol=%q", opts.baseURL, opts.protocol)
 		}
 	})
+
+	t.Run("missing entry credential never falls back to top-level api_key or credential", func(t *testing.T) {
+		cfgWithBroken := config.FileConfig{
+			APIKey:     "sk-top-secret",
+			Credential: "top-ref",
+			Models: []config.ModelConfig{
+				{ID: "gw-broken", BaseURL: "https://custom.example/v1", Protocol: "openai", Credential: "missing-ref"},
+			},
+		}
+		opts := cliOptions{model: "gw-broken"}
+		applyFileConfig(&opts, cfgWithBroken, changedSet("model"))
+		applySelectedModelConfig(&opts, changedSet("model"), os.Getenv)
+		var errBuf bytes.Buffer
+		resolveStartupCredentials(&opts, changedSet("model"), &errBuf)
+		if !strings.Contains(errBuf.String(), "missing-ref") {
+			t.Fatalf("expected warning mentioning missing-ref, got %q", errBuf.String())
+		}
+		if opts.apiKey != "" || opts.credentialRef != "" || opts.activeCredential != "" {
+			t.Fatalf("must not leak top-level key when entry credential fails: apiKey=%q credRef=%q activeCred=%q",
+				opts.apiKey, opts.credentialRef, opts.activeCredential)
+		}
+	})
 }
