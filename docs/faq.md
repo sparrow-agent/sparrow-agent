@@ -26,7 +26,8 @@
      ```sh
      sparrow --provider minimax-cn -m MiniMax-M3.1-Flash
      ```
-   - `zai-coding-cn/glm-5.4`、`moonshotai-cn/kimi-k3.1-pro` 同理。
+   - `zai-coding-cn/glm-5.4` 同理。
+   - **Moonshot / Kimi 注意**：由于 `moonshotai` 与 `moonshotai-cn` 共用同一个环境变量 `MOONSHOT_API_KEY`，无法通过 Key 环境变量名自动区分国内/国际区；若使用国内区 Key，**必须**显式指定前缀 `/model moonshotai-cn/kimi-k3.1-pro`（或 `--provider moonshotai-cn`），否则裸写 `kimi-k3.1-pro` 会默认路由到国际区 `moonshotai`。
 
 2. **不确定手头的 MiniMax Key 属于国内区还是国际区怎么办？**
    - 从 `platform.minimaxi.com` 创建的是国内区 Key；从 `platform.minimax.io` 创建的是国际区 Key。
