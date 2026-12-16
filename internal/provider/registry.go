@@ -167,14 +167,14 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "minimax",
 		EnvVars:        []string{"MINIMAX_API_KEY"},
-		DefaultBaseURL: "https://api.minimax.io/anthropic",
+		DefaultBaseURL: "https://api.minimax.io/anthropic/v1",
 		Protocol:       ProtocolAnthropic,
 		AuthScheme:     AuthXAPIKey,
 	},
 	{
 		Name:           "minimax-cn",
 		EnvVars:        []string{"MINIMAX_CN_API_KEY"},
-		DefaultBaseURL: "https://api.minimaxi.com/anthropic",
+		DefaultBaseURL: "https://api.minimaxi.com/anthropic/v1",
 		Protocol:       ProtocolAnthropic,
 		AuthScheme:     AuthXAPIKey,
 	},

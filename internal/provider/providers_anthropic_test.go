@@ -24,8 +24,8 @@ func TestAnthropicProtocolProviderRegistrySpecs(t *testing.T) {
 		wantEnv     string
 	}{
 		{"anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"},
-		{"minimax", "https://api.minimax.io/anthropic", "MINIMAX_API_KEY"},
-		{"minimax-cn", "https://api.minimaxi.com/anthropic", "MINIMAX_CN_API_KEY"},
+		{"minimax", "https://api.minimax.io/anthropic/v1", "MINIMAX_API_KEY"},
+		{"minimax-cn", "https://api.minimaxi.com/anthropic/v1", "MINIMAX_CN_API_KEY"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

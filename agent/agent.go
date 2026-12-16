@@ -98,8 +98,9 @@ func New(opts ...Option) (*Session, error) {
 		creds.SetOverride(env.ProviderName, c.apiKey)
 	}
 
+	model := provider.ResolvedModelID(env.Provider, env.ProviderName, c.model)
 	runCfg := run.NewConfig(
-		c.model, env.ProviderName, thinking, env.Provider, creds,
+		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
 	)
 
@@ -110,7 +111,7 @@ func New(opts ...Option) (*Session, error) {
 			SystemPrompt: env.SysPrompt,
 			Tools:        env.Tools,
 		},
-		model: c.model,
+		model: model,
 	}, nil
 }
 

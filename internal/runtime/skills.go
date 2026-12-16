@@ -138,8 +138,11 @@ type Skill struct {
 
 // ParseSkill parses a skill's raw file content into a Skill. The file must open
 // with a YAML frontmatter block delimited by lines containing only "---"; the
-// remainder is the markdown body. A missing or malformed frontmatter block is
-// an error, since name/description drive discovery.
+// remainder is the markdown body. Missing/malformed frontmatter or an empty
+// description is a hard error (returning a nil Skill). Spec-style warnings
+// (invalid name characters, description > 1024 chars) still return the parsed
+// Skill alongside the warning error so callers can load it while surfacing
+// diagnostics (matching pi's skill loader).
 func ParseSkill(path string, content []byte) (*Skill, error) {
 	fm, body, err := splitFrontmatter(content)
 	if err != nil {
@@ -153,13 +156,17 @@ func ParseSkill(path string, content []byte) (*Skill, error) {
 		base := filepath.Base(path)
 		meta.Name = strings.TrimSuffix(base, filepath.Ext(base))
 	}
+	if strings.TrimSpace(meta.Description) == "" {
+		return nil, fmt.Errorf("skill %s: frontmatter missing required 'description'", path)
+	}
+	var warns []error
 	if err := validateSkillName(meta.Name); err != nil {
-		return nil, fmt.Errorf("skill %s: %w", path, err)
+		warns = append(warns, fmt.Errorf("skill %s: %w", path, err))
 	}
 	if err := validateSkillDescription(meta.Description); err != nil {
-		return nil, fmt.Errorf("skill %s: %w", path, err)
+		warns = append(warns, fmt.Errorf("skill %s: %w", path, err))
 	}
-	return &Skill{Frontmatter: meta, Body: strings.TrimSpace(string(body)), Path: path}, nil
+	return &Skill{Frontmatter: meta, Body: strings.TrimSpace(string(body)), Path: path}, errors.Join(warns...)
 }
 
 // splitFrontmatter separates a leading "---"-delimited YAML block from the rest
@@ -236,7 +243,9 @@ func LoadSkillsDir(dir string) ([]*Skill, error) {
 		skill, parseErr := ParseSkill(path, content)
 		if parseErr != nil {
 			errs = append(errs, parseErr)
-			continue
+			if skill == nil {
+				continue
+			}
 		}
 		skills = append(skills, skill)
 	}

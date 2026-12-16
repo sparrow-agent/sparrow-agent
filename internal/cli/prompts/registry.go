@@ -288,11 +288,11 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 				live.Provider = prov
 				return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name)
 			}
-			model := provider.CanonicalizeModel(id)
-			prov, providerName, err := provider.ResolveProvider(model, live.BaseURL, live.Protocol, "", os.Getenv)
+			prov, providerName, err := provider.ResolveProvider(id, live.BaseURL, live.Protocol, "", os.Getenv)
 			if err != nil {
 				return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
 			}
+			model := provider.ResolvedModelID(prov, providerName, provider.CanonicalizeModel(id))
 			live.Model = model
 			live.ProviderName = providerName
 			live.Provider = prov

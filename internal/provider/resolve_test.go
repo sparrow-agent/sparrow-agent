@@ -303,11 +303,11 @@ func TestCanonicalizeModelBareProviderName(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"zai", "glm-4.7"},
-		{"ZAI", "glm-4.7"},
-		{"  deepseek  ", "deepseek-v4-flash"},
-		{"glm-4.7", "glm-4.7"},
-		{"openai/gpt-4o", "openai/gpt-4o"},
+		{"zai", "glm-5.4"},
+		{"ZAI", "glm-5.4"},
+		{"  deepseek  ", "deepseek-flash"},
+		{"glm-5.4", "glm-5.4"},
+		{"openai/gpt-6.3-astra", "openai/gpt-6.3-astra"},
 		{"not-a-provider", "not-a-provider"},
 		{"", ""},
 	}
@@ -330,8 +330,8 @@ func TestResolveProviderBareProviderNameUsesDefaultModel(t *testing.T) {
 		t.Errorf("provider name = %q, want %q", name, "zai")
 	}
 	models := prov.Models()
-	if len(models) != 1 || models[0].ID != "glm-4.7" || models[0].Provider != "zai" {
-		t.Errorf("models = %+v, want one zai/glm-4.7 entry", models)
+	if len(models) != 1 || models[0].ID != "glm-5.4" || models[0].Provider != "zai" {
+		t.Errorf("models = %+v, want one zai/glm-5.4 entry", models)
 	}
 }
 
@@ -363,7 +363,7 @@ func TestResolveProviderBareProviderWithoutPresetsErrors(t *testing.T) {
 // that the bare provider name "anthropic" defaults to the newest Fable (the
 // anthropic section is ordered newest-first to feed CanonicalizeModel).
 func TestResolveProviderAnthropicPresets(t *testing.T) {
-	for _, id := range []string{"claude-fable-5", "claude-fable-5-1"} {
+	for _, id := range []string{"claude-fable-5-2", "claude-sonnet-5-5"} {
 		prov, name, err := ResolveProvider(id, "", "", "", os.Getenv)
 		if err != nil {
 			t.Fatalf("ResolveProvider(%q): %v", id, err)
@@ -376,8 +376,8 @@ func TestResolveProviderAnthropicPresets(t *testing.T) {
 			t.Errorf("ResolveProvider(%q) models = %+v, want one anthropic entry with the same id", id, models)
 		}
 	}
-	if got := CanonicalizeModel("anthropic"); got != "claude-fable-5-1" {
-		t.Errorf("CanonicalizeModel(anthropic) = %q, want claude-fable-5-1 (newest-first)", got)
+	if got := CanonicalizeModel("anthropic"); got != "claude-fable-5-2" {
+		t.Errorf("CanonicalizeModel(anthropic) = %q, want claude-fable-5-2 (newest-first)", got)
 	}
 }
 
@@ -385,7 +385,7 @@ func TestResolveProviderAnthropicPresets(t *testing.T) {
 // the first-party openai provider (bare "openai" defaults to the newest
 // flagship, newest-first order), and the new xiaomi/xai ids resolve unchanged.
 func TestResolveProviderOpenAIAndNewPresets(t *testing.T) {
-	for _, id := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-5.5"} {
+	for _, id := range []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"} {
 		prov, name, err := ResolveProvider(id, "", "", "", os.Getenv)
 		if err != nil {
 			t.Fatalf("ResolveProvider(%q): %v", id, err)
@@ -398,8 +398,8 @@ func TestResolveProviderOpenAIAndNewPresets(t *testing.T) {
 			t.Errorf("ResolveProvider(%q) models = %+v, want one openai entry with the same id", id, models)
 		}
 	}
-	if got := CanonicalizeModel("openai"); got != "gpt-6-astra" {
-		t.Errorf("CanonicalizeModel(openai) = %q, want gpt-6-astra (newest-first)", got)
+	if got := CanonicalizeModel("openai"); got != "gpt-6.3-astra" {
+		t.Errorf("CanonicalizeModel(openai) = %q, want gpt-6.3-astra (newest-first)", got)
 	}
 	provGoogle, googleName, gerr := ResolveProvider("google", "", "", "", os.Getenv)
 	if gerr != nil {
@@ -408,13 +408,13 @@ func TestResolveProviderOpenAIAndNewPresets(t *testing.T) {
 	if googleName != "google" {
 		t.Errorf("ResolveProvider(google) provider = %q, want google", googleName)
 	}
-	if models := provGoogle.Models(); len(models) != 1 || models[0].ID != "gemini-3.8-flash" {
-		t.Errorf("ResolveProvider(google) models = %+v, want one gemini-3.8-flash entry", models)
+	if models := provGoogle.Models(); len(models) != 1 || models[0].ID != "gemini-4-neon" {
+		t.Errorf("ResolveProvider(google) models = %+v, want one gemini-4-neon entry", models)
 	}
 	for _, tc := range []struct{ id, provider string }{
-		{"gemini-3.8-flash", "google"},
-		{"mimo-v2-flash", "xiaomi"},
-		{"grok-4.6", "xai"},
+		{"gemini-4-neon", "google"},
+		{"mimo-v2.6-flash", "xiaomi"},
+		{"grok-4.7", "xai"},
 		{"glm-5.3-flash", "zai"},
 		{"deepseek-flash", "deepseek"},
 	} {
@@ -425,5 +425,105 @@ func TestResolveProviderOpenAIAndNewPresets(t *testing.T) {
 		if name != tc.provider {
 			t.Errorf("ResolveProvider(%q) provider = %q, want %q", tc.id, name, tc.provider)
 		}
+	}
+}
+
+func TestResolveProviderCredentialTieBreaker(t *testing.T) {
+	cnOnly := func(key string) string {
+		switch key {
+		case "MINIMAX_CN_API_KEY":
+			return "cn-key"
+		case "ZAI_CODING_CN_API_KEY":
+			return "zai-cn-key"
+		default:
+			return ""
+		}
+	}
+	if _, name, err := ResolveProvider("MiniMax-M3.1-Flash", "", "", "", cnOnly); err != nil || name != "minimax-cn" {
+		t.Errorf("ResolveProvider(MiniMax-M3.1-Flash, cnOnly) = (%q, %v), want (minimax-cn, nil)", name, err)
+	}
+	if _, name, err := ResolveProvider("glm-5.4", "", "", "", cnOnly); err != nil || name != "zai-coding-cn" {
+		t.Errorf("ResolveProvider(glm-5.4, cnOnly) = (%q, %v), want (zai-coding-cn, nil)", name, err)
+	}
+}
+
+func TestResolveProviderSlashPrefix(t *testing.T) {
+	cases := []struct {
+		input        string
+		wantProvider string
+		wantModel    string
+	}{
+		{"minimax-cn/MiniMax-M3.1-Flash", "minimax-cn", "MiniMax-M3.1-Flash"},
+		{"minimax-cn/DeepSeek-Flash", "minimax-cn", "DeepSeek-Flash"},
+		{"zai-coding-cn/glm-5.4", "zai-coding-cn", "glm-5.4"},
+		{"moonshotai-cn/kimi-k3.1-pro", "moonshotai-cn", "kimi-k3.1-pro"},
+		{"minimax/MiniMax-M3.1-Flash", "minimax", "MiniMax-M3.1-Flash"},
+		{"openrouter/openai/gpt-6.3-astra", "openrouter", "openai/gpt-6.3-astra"},
+		{"openrouter/free", "openrouter", "openrouter/free"},
+		{"openrouter/auto", "openrouter", "openrouter/auto"},
+		{"openai/gpt-4o", "openrouter", "openai/gpt-4o"},
+	}
+	for _, tc := range cases {
+		prov, name, err := ResolveProvider(tc.input, "", "", "", func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("ResolveProvider(%q): %v", tc.input, err)
+		}
+		if name != tc.wantProvider {
+			t.Errorf("ResolveProvider(%q) provider = %q, want %q", tc.input, name, tc.wantProvider)
+		}
+		if models := prov.Models(); len(models) != 1 || models[0].ID != tc.wantModel {
+			t.Errorf("ResolveProvider(%q) models = %+v, want ID %q", tc.input, models, tc.wantModel)
+		}
+	}
+}
+
+func TestResolveProviderBareCNPreservedWhenBothKeysSet(t *testing.T) {
+	both := func(key string) string { return "key-" + key }
+	for _, tc := range []struct {
+		input        string
+		wantProvider string
+		wantModel    string
+	}{
+		{"minimax-cn", "minimax-cn", "MiniMax-M4"},
+		{"zai-coding-cn", "zai-coding-cn", "glm-5.4"},
+	} {
+		prov, name, err := ResolveProvider(tc.input, "", "", "", both)
+		if err != nil {
+			t.Fatalf("ResolveProvider(%q): %v", tc.input, err)
+		}
+		if name != tc.wantProvider {
+			t.Errorf("ResolveProvider(%q) provider = %q, want %q", tc.input, name, tc.wantProvider)
+		}
+		if got := ResolvedModelID(prov, name, tc.input); got != tc.wantModel {
+			t.Errorf("ResolvedModelID(%q) = %q, want %q", tc.input, got, tc.wantModel)
+		}
+	}
+}
+
+func TestResolveProviderOpenRouterVendorPrefixNotHijacked(t *testing.T) {
+	openRouterOnly := func(key string) string {
+		if key == "OPENROUTER_API_KEY" {
+			return "or-key"
+		}
+		return ""
+	}
+	prov, name, err := ResolveProvider("google/gemini-4-carbon", "", "", "", openRouterOnly)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	if name != "openrouter" {
+		t.Errorf("provider = %q, want openrouter when only OPENROUTER_API_KEY is set", name)
+	}
+	if got := ResolvedModelID(prov, name, "google/gemini-4-carbon"); got != "google/gemini-4-carbon" {
+		t.Errorf("model = %q, want google/gemini-4-carbon", got)
+	}
+
+	// Bare "openrouter" preserves the dedicated OpenRouter constructor.
+	orProv, orName, err := ResolveProvider("openrouter", "", "", "", openRouterOnly)
+	if err != nil || orName != "openrouter" {
+		t.Fatalf("ResolveProvider(openrouter) = (%q, %v), want (openrouter, nil)", orName, err)
+	}
+	if d, ok := orProv.(*openAICompatDriver); !ok || d.extraHeaders["X-Title"] != "sparrow" {
+		t.Errorf("bare openrouter should preserve OpenRouter headers, got %T", orProv)
 	}
 }

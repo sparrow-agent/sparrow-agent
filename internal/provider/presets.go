@@ -14,6 +14,8 @@
 // here or logged.
 package provider
 
+import "strings"
+
 // PresetModel is one entry in the preset catalog: a model the user can select by
 // id, the provider that serves it, and a short human label for the picker.
 type PresetModel struct {
@@ -51,11 +53,16 @@ var PresetProviders = []struct {
 	{Name: "cerebras", EnvVar: "CEREBRAS_API_KEY"},
 	{Name: "mistral", EnvVar: "MISTRAL_API_KEY"},
 	{Name: "moonshotai", EnvVar: "MOONSHOT_API_KEY"},
+	{Name: "moonshotai-cn", EnvVar: "MOONSHOT_API_KEY"},
+	{Name: "kimi-coding", EnvVar: "KIMI_API_KEY"},
 	{Name: "zai", EnvVar: "ZAI_API_KEY"},
+	{Name: "zai-coding-cn", EnvVar: "ZAI_CODING_CN_API_KEY"},
 	{Name: "fireworks", EnvVar: "FIREWORKS_API_KEY"},
 	{Name: "together", EnvVar: "TOGETHER_API_KEY"},
 	{Name: "novita", EnvVar: "NOVITA_API_KEY"},
+	{Name: "huggingface", EnvVar: "HF_TOKEN"},
 	{Name: "minimax", EnvVar: "MINIMAX_API_KEY"},
+	{Name: "minimax-cn", EnvVar: "MINIMAX_CN_API_KEY"},
 	{Name: "xiaomi", EnvVar: "XIAOMI_API_KEY"},
 	{Name: "qianfan", EnvVar: "QIANFAN_API_KEY"},
 	{Name: "volcengine", EnvVar: "ARK_API_KEY"},
@@ -70,150 +77,177 @@ var PresetProviders = []struct {
 // exhaustive — any valid id for a known provider still works.
 var PresetCatalog = []PresetModel{
 	// --- OpenRouter (routes to many upstreams via one OpenAI-compatible API) ---
-	{Provider: "openrouter", ID: "openai/gpt-4o", DisplayName: "GPT-4o (OpenRouter)"},
-	{Provider: "openrouter", ID: "openai/gpt-4o-mini", DisplayName: "GPT-4o mini (OpenRouter)"},
-	{Provider: "openrouter", ID: "anthropic/claude-3.5-sonnet", DisplayName: "Claude 3.5 Sonnet (OpenRouter)"},
-	{Provider: "openrouter", ID: "anthropic/claude-3.7-sonnet", DisplayName: "Claude 3.7 Sonnet (OpenRouter)"},
-	{Provider: "openrouter", ID: "google/gemini-2.0-flash-001", DisplayName: "Gemini 2.0 Flash (OpenRouter)"},
-	{Provider: "openrouter", ID: "google/gemini-2.5-pro", DisplayName: "Gemini 2.5 Pro (OpenRouter)"},
-	{Provider: "openrouter", ID: "meta-llama/llama-3.3-70b-instruct", DisplayName: "Llama 3.3 70B (OpenRouter)"},
-	{Provider: "openrouter", ID: "deepseek/deepseek-chat", DisplayName: "DeepSeek V3 (OpenRouter)"},
-	{Provider: "openrouter", ID: "deepseek/deepseek-r1", DisplayName: "DeepSeek R1 (OpenRouter)"},
-	{Provider: "openrouter", ID: "qwen/qwen-2.5-72b-instruct", DisplayName: "Qwen 2.5 72B (OpenRouter)"},
-	{Provider: "openrouter", ID: "mistralai/mistral-large", DisplayName: "Mistral Large (OpenRouter)"},
-	{Provider: "openrouter", ID: "x-ai/grok-2-1212", DisplayName: "Grok 2 (OpenRouter)"},
+	{Provider: "openrouter", ID: "openai/gpt-6.3-astra", DisplayName: "GPT-6.3 Astra (OpenRouter)"},
+	{Provider: "openrouter", ID: "openai/gpt-6.2-sol-pro", DisplayName: "GPT-6.2 Sol Pro (OpenRouter)"},
+	{Provider: "openrouter", ID: "anthropic/claude-fable-5.2", DisplayName: "Claude Fable 5.2 (OpenRouter)"},
+	{Provider: "openrouter", ID: "anthropic/claude-sonnet-5.5", DisplayName: "Claude Sonnet 5.5 (OpenRouter)"},
+	{Provider: "openrouter", ID: "google/gemini-4-neon", DisplayName: "Gemini 4 Neon (OpenRouter)"},
+	{Provider: "openrouter", ID: "google/gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen (OpenRouter)"},
+	{Provider: "openrouter", ID: "deepseek/deepseek-v4.1-flash", DisplayName: "DeepSeek V4.1 Flash (OpenRouter)"},
+	{Provider: "openrouter", ID: "x-ai/grok-4.7", DisplayName: "Grok 4.7 (OpenRouter)"},
+	{Provider: "openrouter", ID: "qwen/qwen4-max", DisplayName: "Qwen4 Max (OpenRouter)"},
+	{Provider: "openrouter", ID: "moonshotai/kimi-k3.1-pro", DisplayName: "Kimi K3.1 Pro (OpenRouter)"},
+	{Provider: "openrouter", ID: "z-ai/glm-5.4", DisplayName: "GLM 5.4 (OpenRouter)"},
+	{Provider: "openrouter", ID: "minimax/minimax-m4", DisplayName: "MiniMax M4 (OpenRouter)"},
+	{Provider: "openrouter", ID: "mistralai/mistral-large-4-0", DisplayName: "Mistral Large 4 (OpenRouter)"},
+	{Provider: "openrouter", ID: "meta-llama/llama-4-maverick", DisplayName: "Llama 4 Maverick (OpenRouter)"},
 
 	// --- OpenRouter free tier (":free" ids are rate-limited but cost nothing) ---
-	{Provider: "openrouter", ID: "deepseek/deepseek-r1:free", DisplayName: "DeepSeek R1 · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "deepseek/deepseek-chat-v3-0324:free", DisplayName: "DeepSeek V3 · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "meta-llama/llama-3.3-70b-instruct:free", DisplayName: "Llama 3.3 70B · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "google/gemini-2.0-flash-exp:free", DisplayName: "Gemini 2.0 Flash · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "qwen/qwen-2.5-72b-instruct:free", DisplayName: "Qwen 2.5 72B · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "qwen/qwq-32b:free", DisplayName: "QwQ 32B · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "mistralai/mistral-small-3.1-24b-instruct:free", DisplayName: "Mistral Small 3.1 24B · free (OpenRouter)"},
-	{Provider: "openrouter", ID: "meta-llama/llama-4-maverick:free", DisplayName: "Llama 4 Maverick · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "z-ai/glm-5.3:free", DisplayName: "GLM 5.3 · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "nvidia/nemotron-3.5-super-vl:free", DisplayName: "Nemotron 3.5 Super VL · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "nvidia/nemotron-3.5-lightning:free", DisplayName: "Nemotron 3.5 Lightning · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "nvidia/nemotron-3-ultra-550b-a55b:free", DisplayName: "Nemotron 3 Ultra · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "meta/muse-ember-1.1:free", DisplayName: "Muse Ember 1.1 · free (OpenRouter)"},
+	{Provider: "openrouter", ID: "recursive/flint-v1.1:free", DisplayName: "Flint 1.1 · free (OpenRouter)"},
 
-	// --- Anthropic (first-party Messages API; ids from pi anthropic.models.ts).
-	// Newest flagship first: this order also fixes the bare-name default, so
-	// "anthropic" resolves to the latest Fable (see CanonicalizeModel). ---
+	// --- Anthropic (first-party Messages API; newest flagship first so
+	// "anthropic" resolves to the latest Fable via CanonicalizeModel). ---
+	{Provider: "anthropic", ID: "claude-fable-5-2", DisplayName: "Claude Fable 5.2"},
+	{Provider: "anthropic", ID: "claude-sonnet-5-5", DisplayName: "Claude Sonnet 5.5"},
+	{Provider: "anthropic", ID: "claude-opus-5-5", DisplayName: "Claude Opus 5.5"},
+	{Provider: "anthropic", ID: "claude-haiku-5-5", DisplayName: "Claude Haiku 5.5"},
 	{Provider: "anthropic", ID: "claude-fable-5-1", DisplayName: "Claude Fable 5.1"},
-	{Provider: "anthropic", ID: "claude-fable-5", DisplayName: "Claude Fable 5"},
 
-	// --- OpenAI (first-party Responses/Chat Completions; ids from Azure's
-	// model list, 2026-09). Newest flagship first: this order also fixes the
-	// bare-name default, so "openai" resolves to gpt-6-astra. ---
+	// --- OpenAI (first-party Responses/Chat Completions; newest flagship first
+	// so "openai" resolves to gpt-6.3-astra via CanonicalizeModel). ---
+	{Provider: "openai", ID: "gpt-6.3-astra", DisplayName: "GPT-6.3 Astra"},
+	{Provider: "openai", ID: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra"},
+	{Provider: "openai", ID: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+	{Provider: "openai", ID: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra"},
+	{Provider: "openai", ID: "gpt-6-luna", DisplayName: "GPT-6 Luna"},
 	{Provider: "openai", ID: "gpt-6-astra", DisplayName: "GPT-6 Astra"},
-	{Provider: "openai", ID: "gpt-5.6", DisplayName: "GPT-5.6"},
-	{Provider: "openai", ID: "gpt-5.6-sol", DisplayName: "GPT-5.6 Sol"},
-	{Provider: "openai", ID: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra"},
-	{Provider: "openai", ID: "gpt-5.6-luna", DisplayName: "GPT-5.6 Luna"},
-	{Provider: "openai", ID: "gpt-5.6-cyber", DisplayName: "GPT-5.6 Cyber"},
-	{Provider: "openai", ID: "gpt-5.5", DisplayName: "GPT-5.5"},
 
 	// --- Google Gemini (first-party Gemini API via generativelanguage;
-	// ids as tracked by LiteLLM's direct-entry model registry). Newest first
-	// so the bare "google" shorthand defaults to the newest flash flagship;
-	// the -latest aliases track Google's rolling newest. ---
+	// newest first so bare "google" defaults to gemini-4-neon). ---
+	{Provider: "google", ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+	{Provider: "google", ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen"},
+	{Provider: "google", ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon"},
+	{Provider: "google", ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon"},
 	{Provider: "google", ID: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"},
-	{Provider: "google", ID: "gemini-3.7-flash", DisplayName: "Gemini 3.7 Flash"},
-	{Provider: "google", ID: "gemini-3.5-flash", DisplayName: "Gemini 3.5 Flash"},
-	{Provider: "google", ID: "gemini-3.1-pro-preview", DisplayName: "Gemini 3.1 Pro (preview)"},
 	{Provider: "google", ID: "gemini-flash-latest", DisplayName: "Gemini Flash (latest)"},
 	{Provider: "google", ID: "gemini-pro-latest", DisplayName: "Gemini Pro (latest)"},
 
 	// --- NVIDIA NIM (hosted, OpenAI-compatible) ---
+	{Provider: "nvidia", ID: "deepseek-ai/deepseek-v4.1-flash", DisplayName: "DeepSeek V4.1 Flash (NVIDIA)"},
+	{Provider: "nvidia", ID: "qwen/qwen4-35b-a3b", DisplayName: "Qwen4 35B A3B (NVIDIA)"},
+	{Provider: "nvidia", ID: "thinkingmachines/inkling-2-small", DisplayName: "Inkling 2 Small (NVIDIA)"},
+	{Provider: "nvidia", ID: "thinkingmachines/inkling-2-mini", DisplayName: "Inkling 2 Mini (NVIDIA)"},
+	{Provider: "nvidia", ID: "nvidia/nemotron-3.5-decision-8b", DisplayName: "Nemotron 3.5 Decision 8B (NVIDIA)"},
 	{Provider: "nvidia", ID: "meta/llama-3.3-70b-instruct", DisplayName: "Llama 3.3 70B (NVIDIA)"},
-	{Provider: "nvidia", ID: "meta/llama-3.1-405b-instruct", DisplayName: "Llama 3.1 405B (NVIDIA)"},
-	{Provider: "nvidia", ID: "deepseek-ai/deepseek-r1", DisplayName: "DeepSeek R1 (NVIDIA)"},
-	{Provider: "nvidia", ID: "qwen/qwen2.5-coder-32b-instruct", DisplayName: "Qwen 2.5 Coder 32B (NVIDIA)"},
-	{Provider: "nvidia", ID: "nvidia/llama-3.1-nemotron-70b-instruct", DisplayName: "Nemotron 70B (NVIDIA)"},
-	{Provider: "nvidia", ID: "mistralai/mixtral-8x22b-instruct-v0.1", DisplayName: "Mixtral 8x22B (NVIDIA)"},
-	// NVIDIA's hosted NIM endpoint is free to call with a build.nvidia.com key.
-	{Provider: "nvidia", ID: "meta/llama-3.1-8b-instruct", DisplayName: "Llama 3.1 8B (NVIDIA)"},
-	{Provider: "nvidia", ID: "meta/llama-3.1-70b-instruct", DisplayName: "Llama 3.1 70B (NVIDIA)"},
-	{Provider: "nvidia", ID: "deepseek-ai/deepseek-v3", DisplayName: "DeepSeek V3 (NVIDIA)"},
-	{Provider: "nvidia", ID: "qwen/qwen2.5-7b-instruct", DisplayName: "Qwen 2.5 7B (NVIDIA)"},
-	{Provider: "nvidia", ID: "google/gemma-2-9b-it", DisplayName: "Gemma 2 9B (NVIDIA)"},
-	{Provider: "nvidia", ID: "microsoft/phi-3.5-mini-instruct", DisplayName: "Phi-3.5 Mini (NVIDIA)"},
 
-	// --- DeepSeek (direct, OpenAI-compatible; ids from pi deepseek.models.ts) ---
-	{Provider: "deepseek", ID: "deepseek-v4-flash", DisplayName: "DeepSeek V4 Flash"},
+	// --- DeepSeek (direct, OpenAI-compatible; deepseek-flash resolves to DeepSeek-V4.1-Flash-1214) ---
+	{Provider: "deepseek", ID: "deepseek-flash", DisplayName: "DeepSeek Flash (V4.1)"},
 	{Provider: "deepseek", ID: "deepseek-v4-pro", DisplayName: "DeepSeek V4 Pro"},
-	{Provider: "deepseek", ID: "deepseek-flash", DisplayName: "DeepSeek Flash"},
 
-	// --- Groq (fast inference; ids from pi groq.models.ts) ---
-	{Provider: "groq", ID: "llama-3.3-70b-versatile", DisplayName: "Llama 3.3 70B (Groq)"},
+	// --- Groq (fast inference) ---
+	{Provider: "groq", ID: "qwen/qwen3.8-27b", DisplayName: "Qwen 3.8 27B (Groq)"},
 	{Provider: "groq", ID: "openai/gpt-oss-120b", DisplayName: "GPT OSS 120B (Groq)"},
-	{Provider: "groq", ID: "qwen/qwen3-32b", DisplayName: "Qwen3 32B (Groq)"},
+	{Provider: "groq", ID: "openai/gpt-oss-20b", DisplayName: "GPT OSS 20B (Groq)"},
+	{Provider: "groq", ID: "llama-3.3-70b-versatile", DisplayName: "Llama 3.3 70B (Groq)"},
 
-	// --- xAI Grok (ids from pi xai.models.ts) ---
+	// --- xAI Grok ---
+	{Provider: "xai", ID: "grok-4.7", DisplayName: "Grok 4.7"},
 	{Provider: "xai", ID: "grok-4.6", DisplayName: "Grok 4.6"},
 	{Provider: "xai", ID: "grok-4.5", DisplayName: "Grok 4.5"},
-	{Provider: "xai", ID: "grok-4.3", DisplayName: "Grok 4.3"},
 
-	// --- Cerebras (fast inference; ids from pi cerebras.models.ts) ---
+	// --- Cerebras (fast inference) ---
+	{Provider: "cerebras", ID: "qwen-3.8-27b", DisplayName: "Qwen 3.8 27B (Cerebras)"},
 	{Provider: "cerebras", ID: "gpt-oss-120b", DisplayName: "GPT OSS 120B (Cerebras)"},
-	{Provider: "cerebras", ID: "zai-glm-4.7", DisplayName: "Z.AI GLM-4.7 (Cerebras)"},
-	{Provider: "cerebras", ID: "gemma-4-31b", DisplayName: "Gemma 4 31B (Cerebras)"},
+	{Provider: "cerebras", ID: "inkling-2-small", DisplayName: "Inkling 2 Small (Cerebras)"},
 
-	// --- Mistral (ids from pi mistral.models.ts) ---
+	// --- Mistral ---
 	{Provider: "mistral", ID: "mistral-large-latest", DisplayName: "Mistral Large (latest)"},
+	{Provider: "mistral", ID: "devstral-latest", DisplayName: "Devstral (latest)"},
 	{Provider: "mistral", ID: "mistral-medium-latest", DisplayName: "Mistral Medium (latest)"},
 	{Provider: "mistral", ID: "codestral-latest", DisplayName: "Codestral (latest)"},
 	{Provider: "mistral", ID: "devstral-medium-latest", DisplayName: "Devstral Medium (latest)"},
 
-	// --- Moonshot AI Kimi (ids from pi moonshotai.models.ts) ---
-	{Provider: "moonshotai", ID: "kimi-k2-thinking", DisplayName: "Kimi K2 Thinking"},
-	{Provider: "moonshotai", ID: "kimi-k2.6", DisplayName: "Kimi K2.6"},
+	// --- Moonshot AI Kimi ---
+	{Provider: "moonshotai", ID: "kimi-k3.1-pro", DisplayName: "Kimi K3.1 Pro"},
 	{Provider: "moonshotai", ID: "kimi-k3", DisplayName: "Kimi K3"},
+	{Provider: "moonshotai", ID: "kimi-k2.7-code", DisplayName: "Kimi K2.7 Code"},
 
-	// --- Z.AI GLM (ids from pi zai.models.ts; glm-5.3-flash is the vision-capable tier) ---
-	{Provider: "zai", ID: "glm-4.7", DisplayName: "GLM-4.7"},
-	{Provider: "zai", ID: "glm-5.1", DisplayName: "GLM-5.1"},
-	{Provider: "zai", ID: "glm-5.2", DisplayName: "GLM-5.2"},
+	// --- Moonshot AI China ---
+	{Provider: "moonshotai-cn", ID: "kimi-k3.1-pro", DisplayName: "Kimi K3.1 Pro (CN)"},
+	{Provider: "moonshotai-cn", ID: "kimi-k3", DisplayName: "Kimi K3 (CN)"},
+
+	// --- Kimi Coding ---
+	{Provider: "kimi-coding", ID: "kimi-for-coding", DisplayName: "Kimi for Coding"},
+
+	// --- Z.AI GLM ---
+	{Provider: "zai", ID: "glm-5.4", DisplayName: "GLM-5.4"},
+	{Provider: "zai", ID: "glm-5.3-prime", DisplayName: "GLM-5.3 Prime"},
 	{Provider: "zai", ID: "glm-5.3", DisplayName: "GLM-5.3"},
 	{Provider: "zai", ID: "glm-5.3-flash", DisplayName: "GLM-5.3 Flash"},
 
-	// --- Fireworks (ids from pi fireworks.models.ts) ---
+	// --- Z.AI Coding CN (BigModel) ---
+	{Provider: "zai-coding-cn", ID: "glm-5.4", DisplayName: "GLM-5.4 (Coding CN)"},
+	{Provider: "zai-coding-cn", ID: "glm-5.3", DisplayName: "GLM-5.3 (Coding CN)"},
+
+	// --- Fireworks ---
+	{Provider: "fireworks", ID: "accounts/fireworks/models/deepseek-v4.1-flash-1017-ultrafast", DisplayName: "DeepSeek V4.1 Flash Ultrafast (Fireworks)"},
 	{Provider: "fireworks", ID: "accounts/fireworks/models/deepseek-v4-pro", DisplayName: "DeepSeek V4 Pro (Fireworks)"},
+	{Provider: "fireworks", ID: "accounts/fireworks/models/qwen3p8-27b", DisplayName: "Qwen 3.8 27B (Fireworks)"},
 	{Provider: "fireworks", ID: "accounts/fireworks/models/gpt-oss-120b", DisplayName: "GPT OSS 120B (Fireworks)"},
-	{Provider: "fireworks", ID: "accounts/fireworks/models/kimi-k2p7-code", DisplayName: "Kimi K2.7 Code (Fireworks)"},
 
-	// --- Together AI (ids from pi together.models.ts) ---
-	{Provider: "together", ID: "deepseek-ai/DeepSeek-V4-Pro", DisplayName: "DeepSeek V4 Pro (Together)"},
-	{Provider: "together", ID: "Qwen/Qwen3.7-Max", DisplayName: "Qwen3.7 Max (Together)"},
-	{Provider: "together", ID: "meta-llama/Llama-3.3-70B-Instruct-Turbo", DisplayName: "Llama 3.3 70B Turbo (Together)"},
+	// --- Together AI ---
+	{Provider: "together", ID: "deepseek-ai/DeepSeek-V4.1-Flash-1017-spot", DisplayName: "DeepSeek V4.1 Flash (Together)"},
+	{Provider: "together", ID: "moonshot/kimi-k3.1-pro", DisplayName: "Kimi K3.1 Pro (Together)"},
+	{Provider: "together", ID: "zai-org/GLM-5.3", DisplayName: "GLM-5.3 (Together)"},
+	{Provider: "together", ID: "Qwen/Qwen3.8-27B", DisplayName: "Qwen 3.8 27B (Together)"},
 
-	// --- Novita AI (OpenAI-compatible gateway; ids from novita.ai/docs/guides/llm-recommended) ---
-	{Provider: "novita", ID: "deepseek/deepseek-v4-pro", DisplayName: "DeepSeek V4 Pro (Novita)"},
+	// --- Novita AI ---
+	{Provider: "novita", ID: "deepseek/deepseek-v4.1-flash-1017", DisplayName: "DeepSeek V4.1 Flash (Novita)"},
+	{Provider: "novita", ID: "minimax/minimax-m3.1-flash", DisplayName: "MiniMax M3.1 Flash (Novita)"},
 	{Provider: "novita", ID: "zai-org/glm-5.2", DisplayName: "GLM 5.2 (Novita)"},
-	{Provider: "novita", ID: "moonshotai/kimi-k3", DisplayName: "Kimi K3 (Novita)"},
 
-	// --- MiniMax (Anthropic-protocol; ids from pi minimax.models.ts) ---
-	{Provider: "minimax", ID: "MiniMax-M2.7", DisplayName: "MiniMax-M2.7"},
+	// --- Hugging Face Inference Providers ---
+	{Provider: "huggingface", ID: "deepseek-ai/DeepSeek-V4.1-Flash", DisplayName: "DeepSeek V4.1 Flash (Hugging Face)"},
+	{Provider: "huggingface", ID: "Qwen/Qwen4-35B-A3B", DisplayName: "Qwen4 35B A3B (Hugging Face)"},
+	{Provider: "huggingface", ID: "moonshotai/Kimi-K3.1-Pro", DisplayName: "Kimi K3.1 Pro (Hugging Face)"},
+
+	// --- MiniMax (Anthropic-protocol) ---
+	{Provider: "minimax", ID: "MiniMax-M4", DisplayName: "MiniMax-M4"},
+	{Provider: "minimax", ID: "MiniMax-M4-Highspeed", DisplayName: "MiniMax-M4-Highspeed"},
+	{Provider: "minimax", ID: "MiniMax-M3.1-Flash", DisplayName: "MiniMax-M3.1-Flash"},
 	{Provider: "minimax", ID: "MiniMax-M3", DisplayName: "MiniMax-M3"},
+	{Provider: "minimax", ID: "DeepSeek-Flash", DisplayName: "DeepSeek-Flash (MiniMax)"},
 
-	// --- Xiaomi MiMo (ids from pi xiaomi.models.ts) ---
-	{Provider: "xiaomi", ID: "mimo-v2-pro", DisplayName: "MiMo-V2-Pro"},
-	{Provider: "xiaomi", ID: "mimo-v2-flash", DisplayName: "MiMo-V2-Flash"},
-	{Provider: "xiaomi", ID: "mimo-v2.5", DisplayName: "MiMo-V2.5"},
+	// --- MiniMax China (Anthropic-protocol) ---
+	{Provider: "minimax-cn", ID: "MiniMax-M4", DisplayName: "MiniMax-M4 (CN)"},
+	{Provider: "minimax-cn", ID: "MiniMax-M4-Highspeed", DisplayName: "MiniMax-M4-Highspeed (CN)"},
+	{Provider: "minimax-cn", ID: "MiniMax-M3.1-Flash", DisplayName: "MiniMax-M3.1-Flash (CN)"},
+	{Provider: "minimax-cn", ID: "MiniMax-M3", DisplayName: "MiniMax-M3 (CN)"},
+	{Provider: "minimax-cn", ID: "DeepSeek-Flash", DisplayName: "DeepSeek-Flash (MiniMax CN)"},
+
+	// --- Xiaomi MiMo ---
+	{Provider: "xiaomi", ID: "mimo-v2.6-pro", DisplayName: "MiMo-V2.6-Pro"},
+	{Provider: "xiaomi", ID: "mimo-v2.6-flash", DisplayName: "MiMo-V2.6-Flash"},
 	{Provider: "xiaomi", ID: "mimo-v2.5-pro", DisplayName: "MiMo-V2.5-Pro"},
 
 	// --- Baidu AI Cloud Qianfan (OpenAI-compatible; ERNIE family) ---
-	{Provider: "qianfan", ID: "ernie-4.5-turbo-32k", DisplayName: "ERNIE 4.5 Turbo (Baidu Qianfan)"},
+	{Provider: "qianfan", ID: "ernie-5.5-flash-preview", DisplayName: "ERNIE 5.5 Flash (Baidu Qianfan)"},
+	{Provider: "qianfan", ID: "ernie-light-dt-1.0", DisplayName: "ERNIE Light DT 1.0 (Baidu Qianfan)"},
+	{Provider: "qianfan", ID: "ernie-5.1", DisplayName: "ERNIE 5.1 (Baidu Qianfan)"},
 
 	// --- ByteDance Volcengine Ark (OpenAI-compatible; Doubao family) ---
 	// Some Ark models require an "inference endpoint ID (endpoint id)" instead of a model
-	// name — use --base-url / -m to target those; this preset uses a model name.
-	{Provider: "volcengine", ID: "doubao-seed-1-6", DisplayName: "Doubao Seed 1.6 (Volcengine Ark)"},
+	// name — use --base-url / -m to target those; this preset uses model names.
+	{Provider: "volcengine", ID: "doubao-seed-2-1-pro-260628", DisplayName: "Doubao Seed 2.1 Pro (Volcengine Ark)"},
+	{Provider: "volcengine", ID: "doubao-seed-2-1-turbo", DisplayName: "Doubao Seed 2.1 Turbo (Volcengine Ark)"},
+	{Provider: "volcengine", ID: "doubao-seed-2-1-lite", DisplayName: "Doubao Seed 2.1 Lite (Volcengine Ark)"},
 
 	// --- Alibaba Cloud DashScope (OpenAI-compatible; Qwen family) ---
-	{Provider: "dashscope", ID: "qwen-max", DisplayName: "Qwen Max (Alibaba DashScope)"},
+	{Provider: "dashscope", ID: "qwen4-max", DisplayName: "Qwen4 Max (Alibaba DashScope)"},
+	{Provider: "dashscope", ID: "qwen3.8-max", DisplayName: "Qwen3.8 Max (Alibaba DashScope)"},
+	{Provider: "dashscope", ID: "qwen3.8-flash", DisplayName: "Qwen3.8 Flash (Alibaba DashScope)"},
 
 	// --- Tencent Hunyuan (OpenAI-compatible) ---
-	{Provider: "hunyuan", ID: "hunyuan-turbos-latest", DisplayName: "Hunyuan TurboS (Tencent Hunyuan)"},
+	{Provider: "hunyuan", ID: "hy4", DisplayName: "Hunyuan 4 (Tencent Hunyuan)"},
+	{Provider: "hunyuan", ID: "hy3", DisplayName: "Hunyuan 3 (Tencent Hunyuan)"},
 
 	// --- Ollama (local, no API key) ---
+	{Provider: "ollama", ID: "ollama/qwen4:35b-a3b", DisplayName: "Qwen4 35B A3B (local Ollama)"},
 	{Provider: "ollama", ID: "ollama/llama3.3", DisplayName: "Llama 3.3 (local Ollama)"},
 	{Provider: "ollama", ID: "ollama/qwen2.5-coder", DisplayName: "Qwen 2.5 Coder (local Ollama)"},
 }
@@ -221,12 +255,46 @@ var PresetCatalog = []PresetModel{
 // LookupPreset returns the preset entry for a model id, if the id is in the
 // catalog. Used to resolve a selected id to its owning provider.
 func LookupPreset(id string) (PresetModel, bool) {
+	return LookupPresetForEnv(id, nil)
+}
+
+// LookupPresetForEnv returns the preset entry for a model id, breaking ties
+// when multiple providers share the same id (e.g. minimax vs minimax-cn, zai vs
+// zai-coding-cn) by preferring the first provider whose API key is configured
+// in env (mirrors pi's usable tie-breaker). Falls back to the first catalog
+// match when env is nil or no matching provider has credentials.
+func LookupPresetForEnv(id string, env func(string) string) (PresetModel, bool) {
+	var first PresetModel
+	var found bool
 	for _, p := range PresetCatalog {
-		if p.ID == id {
+		if p.ID != id {
+			continue
+		}
+		if !found {
+			first = p
+			found = true
+		}
+		if env == nil || p.Provider == "ollama" {
+			return first, true
+		}
+		if hasProviderAPIKey(p.Provider, env) {
 			return p, true
 		}
 	}
-	return PresetModel{}, false
+	return first, found
+}
+
+func hasProviderAPIKey(providerName string, env func(string) string) bool {
+	spec, ok := LookupProviderSpec(providerName)
+	if !ok {
+		return false
+	}
+	for _, name := range spec.EnvVars {
+		if strings.TrimSpace(env(name)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // PresetsByProvider returns the presets served by a given provider name, in
