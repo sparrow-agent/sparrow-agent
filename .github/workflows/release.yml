@@ -23,11 +23,18 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          prev_tag=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          PREV_TAG="${prev_tag}" bash scripts/extract-release-notes.sh "${GITHUB_REF_NAME}" CHANGELOG.md > "${RUNNER_TEMP}/release_notes.md"
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: release --clean --release-notes "${{ runner.temp }}/release_notes.md"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
