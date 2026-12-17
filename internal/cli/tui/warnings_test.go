@@ -70,3 +70,39 @@ func TestWithSessionNoSkillWarnings(t *testing.T) {
 		t.Fatalf("transcript blocks = %+v, want only the banner", m.transcript.blocks)
 	}
 }
+
+func TestNewModelWithSessionRendersStartupAndSkillWarnings(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	store := newTestStore(t)
+	opts := Options{
+		Model:           "m",
+		ProviderName:    "p",
+		StartupWarnings: []string{"invalid context_window \"50%\" (ignoring top-level context_window)"},
+		CliPrompts:      []string{"/nonexistent/prompt/template.md"},
+		SkillWarnings: []runtime.SkillWarning{
+			{Path: "/skills/bad/SKILL.md", Reason: "name invalid"},
+		},
+	}
+	s, history, err := newRunSessionWithStore(store, opts)
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+	m := newModelWithSession(opts, s, history)
+	if m.slash != s.slash || m.live != s.live || m.creds != s.creds {
+		t.Fatal("newModelWithSession should reuse session slash/live/creds directly")
+	}
+	if len(m.transcript.blocks) != 3 {
+		t.Fatalf("transcript blocks = %d, want 3 (banner, startup warnings, skill warnings)", len(m.transcript.blocks))
+	}
+	if m.transcript.blocks[1].role != roleWarning || !strings.Contains(m.transcript.blocks[1].text, "[Startup warnings]") {
+		t.Fatalf("blocks[1] = %+v, want [Startup warnings]", m.transcript.blocks[1])
+	}
+	for _, want := range []string{"ignoring top-level context_window", "/nonexistent/prompt/template.md"} {
+		if !strings.Contains(m.transcript.blocks[1].text, want) {
+			t.Errorf("startup warning block missing %q:\n%s", want, m.transcript.blocks[1].text)
+		}
+	}
+	if m.transcript.blocks[2].role != roleWarning || !strings.Contains(m.transcript.blocks[2].text, "[Skill warnings]") {
+		t.Fatalf("blocks[2] = %+v, want [Skill warnings]", m.transcript.blocks[2])
+	}
+}

@@ -312,8 +312,14 @@ func setTOMLTopLevelString(content, key, value string) string {
 	}
 
 	insertAt := -1
+	inMultiBasic, inMultiLit := false, false
+	arrayDepth := 0
 	for i, raw := range lines {
 		line := strings.TrimRight(raw, "\r\n")
+		if inMultiBasic || inMultiLit || arrayDepth > 0 {
+			inMultiBasic, inMultiLit, arrayDepth = advanceTOMLState(line, inMultiBasic, inMultiLit, arrayDepth)
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") {
 			insertAt = i
@@ -327,6 +333,7 @@ func setTOMLTopLevelString(content, key, value string) string {
 			lines[i] = encoded + ending
 			return strings.Join(lines, "")
 		}
+		inMultiBasic, inMultiLit, arrayDepth = advanceTOMLState(line, false, false, 0)
 	}
 	if insertAt < 0 {
 		insertAt = len(lines)
@@ -338,12 +345,92 @@ func setTOMLTopLevelString(content, key, value string) string {
 	return strings.Join(lines, "")
 }
 
+func advanceTOMLState(line string, inBasic, inLit bool, depth int) (bool, bool, int) {
+	for j := 0; j < len(line); {
+		switch {
+		case inBasic:
+			if line[j] == '\\' {
+				j += 2
+				continue
+			}
+			if strings.HasPrefix(line[j:], `"""`) && (j+3 >= len(line) || line[j+3] != '"') {
+				inBasic = false
+				j += 3
+				continue
+			}
+			j++
+		case inLit:
+			if strings.HasPrefix(line[j:], "'''") && (j+3 >= len(line) || line[j+3] != '\'') {
+				inLit = false
+				j += 3
+				continue
+			}
+			j++
+		default:
+			switch {
+			case line[j] == '#':
+				return false, false, depth
+			case strings.HasPrefix(line[j:], `"""`):
+				inBasic = true
+				j += 3
+			case strings.HasPrefix(line[j:], "'''"):
+				inLit = true
+				j += 3
+			case line[j] == '"':
+				j++
+				for j < len(line) {
+					if line[j] == '\\' {
+						j += 2
+						continue
+					}
+					if line[j] == '"' {
+						j++
+						break
+					}
+					j++
+				}
+			case line[j] == '\'':
+				j++
+				for j < len(line) {
+					if line[j] == '\'' {
+						j++
+						break
+					}
+					j++
+				}
+			case line[j] == '[':
+				depth++
+				j++
+			case line[j] == ']':
+				if depth > 0 {
+					depth--
+				}
+				j++
+			default:
+				j++
+			}
+		}
+	}
+	return inBasic, inLit, depth
+}
+
 func lineDefinesTOMLKey(line, key string) bool {
 	trimmed := strings.TrimLeft(line, " \t")
-	if !strings.HasPrefix(trimmed, key) {
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return false
 	}
-	rest := strings.TrimLeft(trimmed[len(key):], " \t")
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, `"`+key+`"`):
+		rest = trimmed[len(key)+2:]
+	case strings.HasPrefix(trimmed, "'"+key+"'"):
+		rest = trimmed[len(key)+2:]
+	case strings.HasPrefix(trimmed, key):
+		rest = trimmed[len(key):]
+	default:
+		return false
+	}
+	rest = strings.TrimLeft(rest, " \t")
 	return strings.HasPrefix(rest, "=")
 }
 

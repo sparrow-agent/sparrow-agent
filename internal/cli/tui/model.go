@@ -218,32 +218,21 @@ const (
 // derived from Options; withSession rebinds it to the session's live config so a
 // /model switch reaches the run loop.
 func NewModel(opts Options) Model {
+	live := cli.NewLiveConfig(opts.liveConfigParams())
+	creds := cli.NewCredentialStore(opts.ProviderName, opts.APIKey, opts.APIKeySource, opts.ActiveCredential)
+	return newModelFromParts(opts, live, creds, newSlashRegistry(opts, live, creds))
+}
+
+func newModelWithSession(opts Options, s *runSession, history []agentcore.Message) Model {
+	return newModelFromParts(opts, s.live, s.creds, s.slash).withSession(s, history)
+}
+
+func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.CredentialStore, slash *runtime.SlashRegistry) Model {
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = ""
 	}
 	theme := DefaultTheme()
-	_, matched := config.LookupModel(opts.Models, opts.Model)
-	entryScoped := opts.EntryScoped || matched
-	live := &cli.LiveConfig{
-		Model:                 opts.Model,
-		ProviderName:          opts.ProviderName,
-		Provider:              opts.Provider,
-		BaseURL:               opts.BaseURL,
-		Protocol:              opts.Protocol,
-		DefaultBaseURL:        opts.DefaultBaseURL,
-		DefaultProtocol:       opts.DefaultProtocol,
-		ConfiguredModels:      opts.Models,
-		ActiveCredential:      opts.ActiveCredential,
-		EntryScoped:           entryScoped,
-		ThinkingLevel:         opts.ThinkingLevel,
-		ContextWindow:         resolveInitialContextWindow(opts),
-		ContextWindowOverride: opts.ContextWindowOverride,
-		DefaultContextWindow:  opts.DefaultContextWindow,
-		MaxContext:            opts.MaxContext,
-		OnModelSwitch:         opts.OnModelSwitch,
-	}
-	creds := newCredentialStoreFromOptions(opts)
 	return Model{
 		opts:         opts,
 		theme:        theme,
@@ -252,7 +241,7 @@ func NewModel(opts Options) Model {
 		cwd:          cwd,
 		statusBar:    newStatusBar(theme, opts, cwd),
 		toolCards:    make(map[string]*toolCard),
-		slash:        newSlashRegistry(opts, live, creds),
+		slash:        slash,
 		live:         live,
 		creds:        creds,
 		menu:         newSlashMenu(theme),
@@ -281,11 +270,29 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.creds = s.creds
 	m.slash = s.slash
 	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
+	if warnings := formatStartupWarnings(m.opts.StartupWarnings, s.startupWarnings); warnings != "" {
+		m.transcript.addWarning(warnings)
+	}
 	if warnings := runtime.FormatSkillWarnings(m.opts.SkillWarnings); warnings != "" {
 		m.transcript.addWarning(warnings)
 	}
 	seedTranscript(&m.transcript, history)
 	return m
+}
+
+func formatStartupWarnings(groups ...[]string) string {
+	var lines []string
+	for _, g := range groups {
+		for _, w := range g {
+			if t := strings.TrimSpace(w); t != "" {
+				lines = append(lines, t)
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "[Startup warnings]\n  " + strings.Join(lines, "\n  ")
 }
 
 // Init implements tea.Model. It kicks off the async git probe so the status bar
@@ -1131,6 +1138,9 @@ func (m Model) selectAndSetDefaultModel(id string) (Model, tea.Cmd) {
 		return m, cmd
 	}
 	m.defaultModel = id
+	if m.live != nil {
+		m.live.DefaultModel = id
+	}
 	m.transcript.addSystem(fmt.Sprintf("default model set to %s (saved to %s)", id, path))
 	m.relayout()
 	return m, cmd

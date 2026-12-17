@@ -66,6 +66,11 @@ type Options struct {
 	// stderr before the alt-screen (where they would only appear on exit).
 	SkillWarnings []runtime.SkillWarning
 
+	// StartupWarnings carries non-fatal config/startup diagnostics (e.g. invalid
+	// context_window or compaction.max_context) so the TUI renders them at the
+	// top of the transcript instead of printing to stderr behind the alt-screen.
+	StartupWarnings []string
+
 	// Plugins holds the loaded plugin manager so the TUI can deliver lifecycle
 	// events to subscribed plugins (US-017, #133). It may be nil (no plugins).
 	Plugins *plugin.Manager
@@ -79,4 +84,26 @@ type Options struct {
 	// settings, CLI); built-in slash commands are unaffected. Independent of
 	// --no-skills.
 	NoPromptTemplates bool
+}
+
+func (o Options) liveConfigParams() cli.LiveConfigParams {
+	return cli.LiveConfigParams{
+		Model:                 o.Model,
+		ProviderName:          o.ProviderName,
+		Provider:              o.Provider,
+		BaseURL:               o.BaseURL,
+		Protocol:              o.Protocol,
+		DefaultBaseURL:        o.DefaultBaseURL,
+		DefaultProtocol:       o.DefaultProtocol,
+		Models:                o.Models,
+		DefaultModel:          o.DefaultModel,
+		ActiveCredential:      o.ActiveCredential,
+		EntryScoped:           o.EntryScoped,
+		ThinkingLevel:         o.ThinkingLevel,
+		ContextWindow:         o.ContextWindow,
+		ContextWindowOverride: o.ContextWindowOverride,
+		DefaultContextWindow:  o.DefaultContextWindow,
+		MaxContext:            o.MaxContext,
+		OnModelSwitch:         o.OnModelSwitch,
+	}
 }

@@ -584,4 +584,7 @@ func TestWarnInvalidContextConfig(t *testing.T) {
 			t.Errorf("warnings missing %q:\n%s", want, out)
 		}
 	}
+	if warns := collectContextConfigWarnings(cfg); len(warns) != 3 {
+		t.Errorf("collectContextConfigWarnings len = %d, want 3 (%v)", len(warns), warns)
+	}
 }

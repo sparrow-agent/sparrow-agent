@@ -463,3 +463,61 @@ func TestSetDefaultModel_PreservesCRLFAndEscapes(t *testing.T) {
 		t.Errorf("cfg.Model = %q, want %q", cfg.Model, weird)
 	}
 }
+
+func TestSetDefaultModel_TopLevelMultilineStringsArraysAndQuotedKeys(t *testing.T) {
+	// Multi-line top-level array and multi-line string containing "[" lines must
+	// not be mistaken for a table header when replacing or inserting `model`.
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `prompts = [
+"[not-a-table]",
+"./p.md",
+]
+system_prompt = """
+[still-not-a-table]
+"""
+"model" = "old-model"
+
+[[models]]
+id = "new-model"
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultModel(path, "new-model"); err != nil {
+		t.Fatalf("SetDefaultModel(quoted key): %v", err)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != "new-model" {
+		t.Errorf("cfg.Model = %q, want new-model", cfg.Model)
+	}
+
+	// Now test insertion before [[models]] when no top-level model key exists,
+	// after multi-line array + literal string containing "[".
+	path2 := filepath.Join(t.TempDir(), "config2.toml")
+	content2 := `prompts = [
+"[ignored]"
+]
+system_prompt = '''
+[also-ignored]
+'''
+
+[[models]]
+id = "m2"
+`
+	if err := os.WriteFile(path2, []byte(content2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultModel(path2, "m2"); err != nil {
+		t.Fatalf("SetDefaultModel(insert after multiline): %v", err)
+	}
+	cfg2, err := LoadFileConfig(path2)
+	if err != nil {
+		t.Fatalf("LoadFileConfig2: %v", err)
+	}
+	if cfg2.Model != "m2" {
+		t.Errorf("cfg2.Model = %q, want m2", cfg2.Model)
+	}
+}

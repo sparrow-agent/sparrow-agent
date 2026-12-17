@@ -176,6 +176,7 @@ type cliOptions struct {
 	contextWindowOverride int
 	defaultContextWindow  int
 	entryContextWindow    int
+	startupWarnings       []string
 }
 
 func main() {
@@ -277,7 +278,7 @@ func main() {
 	if cfg, err := config.LoadFileConfig(config.FileConfigPath()); err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: %v\n", err)
 	} else {
-		warnInvalidContextConfig(cfg, os.Stderr)
+		opts.startupWarnings = collectContextConfigWarnings(cfg)
 		applyFileConfig(&opts, cfg, flag.CommandLine.Changed)
 	}
 
@@ -435,19 +436,34 @@ func parseCLIContextWindow(opts *cliOptions) error {
 	return nil
 }
 
-func warnInvalidContextConfig(cfg config.FileConfig, errOut io.Writer) {
+func collectContextConfigWarnings(cfg config.FileConfig) []string {
+	var warnings []string
 	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
-		fmt.Fprintf(errOut, "sparrow: config warning: %v (ignoring top-level context_window)\n", err)
+		warnings = append(warnings, fmt.Sprintf("%v (ignoring top-level context_window)", err))
 	}
 	for _, m := range cfg.Models {
 		if _, err := m.ContextWindow.ResolveContextWindow(); err != nil {
-			fmt.Fprintf(errOut, "sparrow: config warning: model %q: %v (ignoring context_window)\n", strings.TrimSpace(m.ID), err)
+			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring context_window)", strings.TrimSpace(m.ID), err))
 		}
 	}
 	if strings.TrimSpace(cfg.Compaction.MaxContext) != "" {
 		if _, err := cfg.Compaction.ResolveMaxContext(); err != nil {
-			fmt.Fprintf(errOut, "sparrow: config warning: %v (ignoring compaction.max_context)\n", err)
+			warnings = append(warnings, fmt.Sprintf("%v (ignoring compaction.max_context)", err))
 		}
+	}
+	return warnings
+}
+
+func warnInvalidContextConfig(cfg config.FileConfig, errOut io.Writer) {
+	writeStartupWarnings(errOut, collectContextConfigWarnings(cfg))
+}
+
+func writeStartupWarnings(errOut io.Writer, warnings []string) {
+	if errOut == nil {
+		return
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(errOut, "sparrow: config warning: %s\n", w)
 	}
 }
 
@@ -507,6 +523,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	// protocol over stdio and exit. It is the subprocess end of process-isolated
 	// sub-agents and shares nothing with the interactive/headless paths.
 	if opts.subagentRPC {
+		writeStartupWarnings(errOut, opts.startupWarnings)
 		return headless.RunSubAgentRPC(ctx, os.Stdin, out, errOut)
 	}
 
@@ -517,17 +534,20 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	// for the project scope (applied above via os.Chdir). It shares nothing with
 	// the REPL/headless paths.
 	if opts.dream {
+		writeStartupWarnings(errOut, opts.startupWarnings)
 		return runDream(ctx, opts, out, errOut)
 	}
 
 	// --github-review is a standalone long-running mode: the isolated webhook
 	// listener (issue #567). It shares nothing with interactive/headless paths.
 	if opts.githubReview {
+		writeStartupWarnings(errOut, opts.startupWarnings)
 		return runGitHubReview(ctx, opts, errOut)
 	}
 
 	// --list-sessions is a standalone action: print and exit.
 	if opts.listSessions {
+		writeStartupWarnings(errOut, opts.startupWarnings)
 		if err := headless.PrintSessions(out); err != nil {
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 1
@@ -540,10 +560,12 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	if opts.continueLast && resumeID == "" {
 		id, err := headless.MostRecentSessionID()
 		if err != nil {
+			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 1
 		}
 		if id == "" {
+			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintln(errOut, "sparrow: no sessions to continue")
 			return 1
 		}
@@ -559,11 +581,13 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	if opts.prompt == "" {
 		isTTY := ui.StdoutIsTerminal()
 		if resumeID == "" && !isTTY {
+			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintln(errOut, "sparrow: no prompt (use -p \"...\" or positional args)")
 			return 2
 		}
 		env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "")
 		if err != nil {
+			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return setupExitCode(err)
 		}
@@ -584,6 +608,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		}
 		thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
 		if err != nil {
+			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 2
 		}
@@ -619,6 +644,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				Approve:               opts.approve,
 				Skills:                env.Skills,
 				SkillWarnings:         env.SkillWarnings,
+				StartupWarnings:       opts.startupWarnings,
 				Plugins:               env.Plugins,
 				ConfigPrompts:         opts.configPrompts,
 				CliPrompts:            opts.promptTemplates,
@@ -633,6 +659,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			}
 			return 0
 		}
+		writeStartupWarnings(errOut, opts.startupWarnings)
 		run.WriteSkillWarnings(errOut, env.SkillWarnings)
 		if err := repl.Run(repl.Options{
 			Model:                 opts.model,
@@ -647,6 +674,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			DefaultProtocol:       opts.defaultProtocol,
 			EntryScoped:           opts.entryScoped,
 			Models:                opts.models,
+			DefaultModel:          opts.defaultModel,
 			ContextWindow:         contextWindow,
 			ContextWindowOverride: opts.contextWindowOverride,
 			DefaultContextWindow:  opts.defaultContextWindow,
@@ -670,6 +698,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 0
 	}
 
+	writeStartupWarnings(errOut, opts.startupWarnings)
 	mode, err := headless.ParseOutputMode(opts.outputFmt)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)

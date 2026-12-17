@@ -50,6 +50,7 @@ type Options struct {
 	DefaultProtocol       string
 	EntryScoped           bool
 	Models                []config.ModelConfig
+	DefaultModel          string
 	ContextWindow         int
 	ContextWindowOverride int
 	DefaultContextWindow  int
@@ -100,12 +101,7 @@ type Options struct {
 // saves the session's messages after each run completes (see runREPL/streamRun
 // in repl.go).
 func Run(opts Options) error {
-	creds := provider.NewCredentialStore(nil)
-	if opts.ActiveCredential != "" {
-		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	} else if opts.APIKey != "" {
-		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	}
+	creds := cli.NewCredentialStore(opts.ProviderName, opts.APIKey, opts.APIKeySource, opts.ActiveCredential)
 	reg := run.ToolRegistry(opts.Tools)
 
 	store, err := sessionStore()
@@ -167,17 +163,7 @@ func Run(opts Options) error {
 	// mutate mid-session. streamRun reads it on each prompt so a model switch
 	// takes effect on the next turn; header is updated so the switch is persisted
 	// with the session.
-	entry, matched := config.LookupModel(opts.Models, opts.Model)
-	entryScoped := opts.EntryScoped || matched
-	initWindow := opts.ContextWindow
-	if initWindow <= 0 {
-		entryWindow := 0
-		if matched {
-			entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
-		}
-		initWindow = cli.ResolveContextWindow(opts.ContextWindowOverride, entryWindow, opts.ProviderName, opts.Model, opts.DefaultContextWindow)
-	}
-	live := &cli.LiveConfig{
+	live := cli.NewLiveConfig(cli.LiveConfigParams{
 		Model:                 opts.Model,
 		ProviderName:          opts.ProviderName,
 		Provider:              opts.Provider,
@@ -185,16 +171,17 @@ func Run(opts Options) error {
 		Protocol:              opts.Protocol,
 		DefaultBaseURL:        opts.DefaultBaseURL,
 		DefaultProtocol:       opts.DefaultProtocol,
-		ConfiguredModels:      opts.Models,
+		Models:                opts.Models,
+		DefaultModel:          opts.DefaultModel,
 		ActiveCredential:      opts.ActiveCredential,
-		EntryScoped:           entryScoped,
+		EntryScoped:           opts.EntryScoped,
 		ThinkingLevel:         opts.ThinkingLevel,
-		ContextWindow:         initWindow,
+		ContextWindow:         opts.ContextWindow,
 		ContextWindowOverride: opts.ContextWindowOverride,
 		DefaultContextWindow:  opts.DefaultContextWindow,
 		MaxContext:            opts.MaxContext,
 		OnModelSwitch:         opts.OnModelSwitch,
-	}
+	})
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}
