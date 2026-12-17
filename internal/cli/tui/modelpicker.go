@@ -12,6 +12,11 @@ import (
 // long lists scroll within a compact window above the input box.
 const maxPickerRows = 10
 
+// modelPickerHint is rendered in the status bar while the /model picker is open
+// (mirroring Pi's selector footer). The status bar keeps the hint at the highest
+// priority, so Enter/Ctrl+S/Esc stay visible even on narrow terminals.
+const modelPickerHint = "↑/↓ move · Enter select · Ctrl+S set default · Esc cancel"
+
 // modelPicker is the interactive TUI overlay opened by bare `/model` when
 // `[[models]]` is configured in config.toml.
 type modelPicker struct {
@@ -118,7 +123,7 @@ func (mp modelPicker) view(width int) string {
 		rowWidth = width
 	}
 	var b strings.Builder
-	header := TruncateToWidth("Select model (↑/↓ move, Enter select, Ctrl+S set as default, Esc cancel):", width)
+	header := TruncateToWidth("Select model:", width)
 	b.WriteString(mp.theme.ToolHeader.Render(header))
 
 	start, end := mp.window()
@@ -135,11 +140,11 @@ func (mp modelPicker) view(width int) string {
 		}
 		meta := formatChoiceMeta(c)
 		line := label
-		if meta != "" {
-			line += "  [" + meta + "]"
-		}
 		if c.ID == mp.defaultModel {
 			line += " · default"
+		}
+		if meta != "" {
+			line += "  [" + meta + "]"
 		}
 		line = TruncateToWidth(line, rowWidth)
 		if i == mp.selected {

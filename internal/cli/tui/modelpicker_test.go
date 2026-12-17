@@ -42,8 +42,11 @@ func TestModelPickerOpensNavigationCancelAndSwitch(t *testing.T) {
 	if !strings.Contains(view.Content, "Select model") || !strings.Contains(view.Content, "My Gateway") {
 		t.Fatalf("picker view missing header or item:\n%s", view.Content)
 	}
+	if !strings.Contains(view.Content, "Enter select") || !strings.Contains(view.Content, "Ctrl+S set default") {
+		t.Fatalf("status bar hint missing while picker is open:\n%s", view.Content)
+	}
 
-	// Esc closes without switching.
+	// Esc closes without switching and removes the picker hint.
 	m, _ = gm.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	gm = m.(Model)
 	if gm.picker.active {
@@ -51,6 +54,9 @@ func TestModelPickerOpensNavigationCancelAndSwitch(t *testing.T) {
 	}
 	if gm.live.Model != "glm-5.4" {
 		t.Fatalf("model changed on Esc: got %q, want glm-5.4", gm.live.Model)
+	}
+	if strings.Contains(gm.View().Content, modelPickerHint) {
+		t.Fatalf("picker hint should disappear after Esc:\n%s", gm.View().Content)
 	}
 
 	// Re-open with /model, wrap Up from 0 -> 2 ("my-model"), and press Enter to switch.
@@ -210,10 +216,11 @@ func TestModelPickerCtrlSSetsDefault(t *testing.T) {
 	if !gm.picker.active {
 		t.Fatal("expected model picker to open on bare /model")
 	}
-	rendered := gm.picker.view(100)
-	if !strings.Contains(rendered, "Ctrl+S set as default") {
-		t.Fatalf("picker hint missing Ctrl+S action:\n%s", rendered)
+	view := gm.View().Content
+	if !strings.Contains(view, "Enter select") || !strings.Contains(view, "Ctrl+S set default") {
+		t.Fatalf("status bar hint missing while picker is open:\n%s", view)
 	}
+	rendered := gm.picker.view(100)
 	if !strings.Contains(rendered, "· default") {
 		t.Fatalf("picker should mark the configured default model:\n%s", rendered)
 	}
@@ -224,6 +231,9 @@ func TestModelPickerCtrlSSetsDefault(t *testing.T) {
 	gm = next.(Model)
 	if gm.picker.active {
 		t.Fatal("Ctrl+S should close the picker")
+	}
+	if strings.Contains(gm.View().Content, modelPickerHint) {
+		t.Fatalf("picker hint should disappear after Ctrl+S:\n%s", gm.View().Content)
 	}
 	if gm.live.Model != "deepseek-flash" || gm.live.ProviderName != "deepseek" {
 		t.Fatalf("live after Ctrl+S = (%q, %q), want (deepseek-flash, deepseek)", gm.live.Model, gm.live.ProviderName)
@@ -332,5 +342,30 @@ func TestModelPickerCtrlSDoesNotPersistWhenSwitchFails(t *testing.T) {
 	}
 	if strings.Contains(joined, "default model set to") {
 		t.Fatalf("failed switch should not report default persisted:\n%s", joined)
+	}
+}
+
+func TestModelPickerStatusHintAndDefaultMarkerAtNarrowWidth(t *testing.T) {
+	opts := Options{
+		Model:        "my-model",
+		ProviderName: "openai",
+		DefaultModel: "my-model",
+		Models: []config.ModelConfig{
+			{ID: "my-model", Label: "My Gateway", BaseURL: "https://very-long-gateway.example/v1", Protocol: "openai"},
+		},
+	}
+	m := NewModel(opts)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+	next, _ = next.(Model).runSlash("/model")
+	gm := next.(Model)
+	if !gm.picker.active {
+		t.Fatal("expected model picker to open on bare /model")
+	}
+	view := gm.View().Content
+	if !strings.Contains(view, "Enter select") || !strings.Contains(view, "Ctrl+S set default") {
+		t.Fatalf("status bar hint should survive narrow width:\n%s", view)
+	}
+	if rendered := gm.picker.view(40); !strings.Contains(rendered, "· default") {
+		t.Fatalf("default marker should appear before meta and survive truncation:\n%s", rendered)
 	}
 }
