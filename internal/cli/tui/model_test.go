@@ -1288,4 +1288,43 @@ func TestModelQueueRestoredOnPickerCtrlCRebuildQuitArmedAndMenuHint(t *testing.T
 	if got := m3.spinnerHint(); got != "Tab complete · Enter queue" {
 		t.Errorf("spinnerHint with active menu = %q, want %q", got, "Tab complete · Enter queue")
 	}
+
+	// 4. Queue preview omits ↑ edit when draft is non-empty or slash menu is open.
+	m4 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	m4.running = true
+	m4 = typeInto(t, m4, "queued first").(Model)
+	m4 = apply(t, m4, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m4 = typeInto(t, m4, "typing draft").(Model)
+	viewDraft := stripANSI(m4.renderContent())
+	if strings.Contains(viewDraft, "↑ edit") || !strings.Contains(viewDraft, "Tab interrupt & send · Enter queue") {
+		t.Errorf("queue preview with non-empty draft = %q", viewDraft)
+	}
+	m4.input.Clear()
+	m4 = typeInto(t, m4, "/he").(Model)
+	viewMenu := stripANSI(m4.renderContent())
+	if strings.Contains(viewMenu, "Tab interrupt & send") || !strings.Contains(viewMenu, "Tab complete · Enter queue") {
+		t.Errorf("queue preview with open menu = %q", viewMenu)
+	}
+
+	// 5. Tab redirect with non-empty composer prioritizes the newly typed message ahead of older queued items.
+	var started []string
+	m5 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m5.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+	m5.interruptFn = func() {}
+	m5 = typeInto(t, m5, "base").(Model)
+	m5 = apply(t, m5, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m5 = typeInto(t, m5, "older queued").(Model)
+	m5 = apply(t, m5, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m5 = typeInto(t, m5, "urgent new").(Model)
+	m5 = apply(t, m5, keyPress("tab"))
+	m5 = apply(t, m5, runEndMsg{err: fmt.Errorf("context canceled")})
+	if len(started) != 2 || started[1] != "urgent new" {
+		t.Fatalf("redirect should dispatch urgent new first, started=%v", started)
+	}
+	if len(m5.queued) != 1 || m5.queued[0].expanded != "older queued" {
+		t.Fatalf("older queued should remain in queue for next turn, queued=%+v", m5.queued)
+	}
 }

@@ -1350,7 +1350,7 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 			m.quitting = true
 			return m, tea.Quit
 		}
-		m.queued = append(m.queued, item)
+		m.queued = append([]queuedInput{item}, m.queued...)
 	}
 	if len(m.queued) == 0 {
 		return m, nil
@@ -1940,18 +1940,30 @@ func (m Model) queuedPreviewLines(width int) []string {
 	if len(m.queued) == 0 || width <= 0 {
 		return nil
 	}
-	allowUpEdit := !(m.running && m.subagents.active() > 0 && m.input.Value() == "" && m.subagents.hasSelection())
-	hint := "(↑ edit)"
+	canRecall := m.input.Value() == "" && !m.menu.active && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
+	hint := "(queued)"
+	if canRecall {
+		hint = "(↑ edit)"
+	}
 	switch {
 	case m.redirectQueued:
 		hint = "(switching now…)"
 	case m.rebuilding:
-		hint = "(runs after rebuild · ↑ edit)"
-	case m.running:
-		if allowUpEdit {
-			hint = "(Tab interrupt & send · ↑ edit)"
+		if canRecall {
+			hint = "(runs after rebuild · ↑ edit)"
 		} else {
+			hint = "(runs after rebuild)"
+		}
+	case m.running:
+		switch {
+		case m.menu.active:
+			hint = "(Tab complete · Enter queue)"
+		case canRecall:
+			hint = "(Tab interrupt & send · ↑ edit)"
+		case m.subagents.active() > 0 && m.input.Value() == "" && m.subagents.hasSelection():
 			hint = "(Tab interrupt & send · Esc panel)"
+		default:
+			hint = "(Tab interrupt & send · Enter queue)"
 		}
 	}
 
