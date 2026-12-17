@@ -5,7 +5,7 @@
 
 纯 Go Coding Agent 引擎、公开 SDK 与 CLI 应用（`sparrow` / `spw`），核心概念与语义对标 [`earendil-works/pi`](https://github.com/earendil-works/pi)，同时作为 `sparrow`（Web UI 与跨平台桌面端）的底层底座。
 
-CLI 同时支持**无头（headless）脚本模式**与**交互式 REPL**，可以读写文件、执行命令、检索代码、抓取网页，并兼容 OpenAI / Anthropic 等多种协议网关，支持会话续跑、项目信任、技能（Skills）、插件与包管理。
+CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默认全屏 TUI，可选行式 REPL）**，可以读写文件、执行命令、检索代码、抓取网页，并兼容 OpenAI / Anthropic 等多种协议网关，支持会话续跑、项目信任、技能（Skills）、插件与包管理。
 
 > 模块路径：`github.com/sparrow-agent/sparrow-agent` · Go 1.27+
 
@@ -41,11 +41,11 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式 REPL**，可�
 
 ## 特性一览
 
-- **两种模式**：无头 `-p` 一次性执行（适合脚本 / CI），或直接进入交互式 REPL。
-- **多 Provider**：OpenRouter（默认）、本地 Ollama、NVIDIA NIM、Anthropic、任意 OpenAI 兼容端点。
-- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash`）/ `todo` / `webfetch`。
-- **会话续跑**：`--list-sessions` / `--resume` / `--continue`，无头与 REPL 均可续跑。
-- **stream-json 输出**：逐行 JSON 事件，首个事件携带 `session_id`，便于调用方关联。
+- **两种模式**：无头 `-p` 一次性执行（适合脚本 / CI），或进入交互式界面（终端默认全屏 TUI，`--no-tui` 为行式 REPL）。
+- **多 Provider**：内置 38 个 Provider（OpenRouter 默认、Anthropic、OpenAI、DeepSeek、智谱、Moonshot、MiniMax、本地 Ollama 等），也支持任意 OpenAI / Anthropic 兼容端点。
+- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash`）/ `todo` / `webfetch` / `websearch` / `memory_search` / `task` / `schedule_*`（完整清单见[内置工具](#内置工具)）。
+- **会话续跑与导出**：`--list-sessions` / `--resume` / `--continue`，以及 `sparrow session export` 导出 Markdown / JSONL / HTML。
+- **stream-json 输出**：逐行 JSON 事件，首个 `agent_start` 事件携带 `sessionId`，便于调用方关联。
 - **系统提示词分层组装**：base 指令 + 环境块 + `AGENTS.md`（general→specific）+ `--append-system-prompt`。
 - **项目信任**：副作用工具（bash/write/edit）在未信任目录需确认，`--approve` 一次性授权。
 - **工具级准入**：`--allowed-tools` / `--disallowed-tools` 划定工具边界（黑名单优先、子 Agent 继承、`--approve` 不可绕过）。
@@ -99,7 +99,7 @@ spw --version
 
 ### 一键安装脚本（Linux / macOS）
 
-`install.sh` 会自动检测操作系统 / 架构，从 GitHub Releases 下载最新的预编译二进制并安装到常用的 PATH 目录（同时创建 `spw` 软链）：
+`install.sh` 会自动检测操作系统 / 架构（依赖 `curl` 或 `wget`、`tar`、`uname`、`awk`、`sha256sum` 或 `shasum`），从 GitHub Releases 下载最新的预编译二进制，校验 SHA256 后安装到常用的 PATH 目录（同时创建 `spw` 软链）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sparrow-agent/sparrow-agent/main/install.sh | sh
@@ -164,7 +164,7 @@ export OPENROUTER_API_KEY=sk-or-...
 # 2. 无头模式跑一个 prompt，打印最终回答
 sparrow -p "读取 README 并用三句话总结"
 
-# 3. 进入交互式 REPL（不带 -p 且 stdout 是终端时自动进入）
+# 3. 进入交互式全屏 TUI（不带 -p 且 stdout 是终端时自动进入；加 --no-tui 用行式 REPL）
 sparrow
 
 # 4. 用本地 Ollama 模型，无需联网
@@ -181,7 +181,10 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--model` | `-m` | `openrouter/free` | 使用的模型 id |
 | `--base-url` | `-u` | `""` | 覆盖 Provider 的 base URL（如本地 Ollama） |
 | `--api-key` | `-k` | `""` | 指定 Provider 的 API Key（覆盖 env/config，否则读 `<PROVIDER>_API_KEY`） |
-| `--protocol` | `-P` | `""` | 强制线路协议：`openai` \| `anthropic`（默认由 model id 推断） |
+| `--provider` | | `""` | 直接选中内置 Provider（如 `deepseek`、`zai`），使用其默认 base URL、协议与 API Key 环境变量；完整清单见 `--help` |
+| `--protocol` | `-P` | `""` | 强制线路协议：`openai`（别名 `openai/chat`）\| `openai/resp_api` \| `anthropic`（默认由 model id 推断；`openai` / `openai/resp_api` 需配合 `--base-url`） |
+| `--thinking-level` | | `""` | 推理强度：`off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`（覆盖 `SPARROW_THINKING_LEVEL` 与配置文件，默认 `medium`） |
+| `--cwd` | `-C` | `""` | 在指定目录下运行（类似 `git -C`）：工具文件根、项目信任、Hooks 与项目配置均相对该目录解析 |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
@@ -191,13 +194,14 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--continue` | `-c` | `false` | 续跑最近一次的会话 |
 | `--approve` | `-a` | `false` | 为本次运行信任工作目录：跳过首次信任提示，副作用工具免逐次确认 |
 | `--no-skills` | | `false` | 禁用技能发现（不加载 `~/.agents/skills` 为 `/skill-name` 命令） |
+| `--no-tui` | | `false` | 使用行式 REPL 而非全屏 TUI（非 TTY stdout 时自动回退到行式 REPL） |
 | `--no-prompt-templates` | | `false` | 禁用提示词模板发现（不加载 `~/.sparrow/{commands,prompts}`、`.sparrow/prompts`、config `prompts`、`--prompt-template`）；内置斜杠命令不受影响 |
 | `--prompt-template` | | `nil` | 从文件或目录（非递归）加载提示词模板；可重复（对标 pi `--prompt-template`） |
 | `--system-prompt` | | `""` | 用自定义系统提示词替换默认的 coding-assistant 提示词 |
 | `--append-system-prompt` | | `nil` | 向系统提示词末尾追加文本或文件内容；可重复 |
 | `--version` | `-v` | `false` | 打印版本信息并退出 |
 
-> `--subagent-rpc` 为内部参数（进程隔离子 Agent 的 JSON-RPC 服务端），不用于直接调用。
+> `--subagent-rpc`、`--dream` / `--dream-dry-run` 为内部参数（分别用于进程隔离子 Agent 的 JSON-RPC 服务端与记忆整合子进程），不用于直接调用。
 
 **使用例子：**
 
@@ -206,7 +210,7 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 sparrow "把 utils.go 里的 getUserName 重命名为 getUsername"
 
 # 指定模型
-sparrow -m anthropic/claude-3.5-sonnet -p "审查 foo.go 的并发安全性"
+sparrow -m claude-sonnet-5-5 -p "审查 foo.go 的并发安全性"
 
 # 自定义系统提示词（替换默认）
 sparrow --system-prompt "你是一个只用中文回答的 Go 专家" -p "什么是 goroutine 泄漏"
@@ -226,7 +230,7 @@ sparrow -a -p "运行 go test ./... 并修复失败的用例"
 
 模型 id 通过启发式规则映射到具体 Provider（`--protocol` 显式指定时优先级最高）：
 
-1. **`--protocol`** 显式选择 → `openai`（需配合 `--base-url`）或 `anthropic`（默认公有 Anthropic API）。
+1. **`--protocol`** 显式选择 → `openai` / `openai/resp_api`（需配合 `--base-url`）或 `anthropic`（默认公有 Anthropic API）。注意 `--provider` 与 `--protocol` 同时显式指定且协议不一致时会报错。
 2. **裸 Provider 名** → 视为该 Provider 的默认模型（取预置目录中该 Provider 的第一个预置 id，如 `zai` → `glm-5.4`、`deepseek` → `deepseek-flash`）。`/model zai`、`sparrow --model zai`、config.toml 的 `model = "zai"` 三种写法等价。
 3. **预置目录命中** → 使用预置声明的 Provider（REPL 中可用 `/models` 查看、`/model <id>` 切换；同名模型按已配置 Key 环境变量自动消歧）。
 4. **`<provider>/<model>` 前缀** → 显式指定内置 Provider（如 `minimax-cn/MiniMax-M3.1-Flash`、`moonshotai-cn/kimi-k3.1-pro`、`zai-coding-cn/glm-5.4`）；OpenRouter 的 `vendor/model` 及 `openrouter/free`、`openrouter/auto` 保持原样路由。
@@ -235,7 +239,7 @@ sparrow -a -p "运行 go test ./... 并修复失败的用例"
 7. **按模型名推断** → 未设 `--provider`/`--protocol`/`--base-url` 时，从模型名的知名前缀推断其第一方内置 Provider（如 `-m claude-opus-4-8` 直连 Anthropic，无需再写 `--provider`）。
 8. **其余** → OpenRouter（默认）。例外：裸 id 恰是内置 Provider 名但该 Provider 没有预置模型（如特殊认证网关）时，直接报错说明原因，而不是静默发往 OpenRouter。
 
-> **优先级**：显式 flag（`--provider` > `--protocol`）> 预置目录 > `<provider>/<model>` 前缀 > `ollama/`/`nvidia/` 前缀 > 模型名推断 > OpenRouter 默认。显式 `--provider` 始终胜出；给了 `--base-url` 会被视为自定义端点信号，跳过第 7 步推断。
+> **优先级**：显式 flag（`--provider` > `--protocol`）> 裸 Provider 名 > 预置目录 > `<provider>/<model>` 前缀 > `ollama/`/`nvidia/` 前缀 > 模型名推断 > OpenRouter 默认。显式 `--provider` 始终胜出；给了 `--base-url` 会被视为自定义端点信号，跳过第 7 步推断。
 
 **凭证引用**：config.toml 可以只写凭据的**名字**而非明文——`credential = "deepseek-main"`，真实 key 存放在 `~/.sparrow/.credentials.yaml`（权限应为 0600）：
 
@@ -266,7 +270,7 @@ deepseek-main: sk-xxx
 | `minimax-*` | minimax |
 | `mimo-*` | xiaomi |
 
-匹配大小写不敏感。推断命中后走与显式 `--provider` 相同的解析路径，使用该 Provider 的默认 base URL、协议与 `<PROVIDER>_API_KEY` 环境变量。
+匹配大小写不敏感。推断命中后走与显式 `--provider` 相同的解析路径，使用该 Provider 的默认 base URL、协议与注册表声明的 API Key 环境变量（无声明时回退 `<PROVIDER>_API_KEY`）。
 
 
 | Provider | 线路格式 | 默认 base URL | API Key 环境变量 |
@@ -274,10 +278,10 @@ deepseek-main: sk-xxx
 | OpenRouter（默认） | OpenAI Chat Completions | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
 | Ollama（本地） | OpenAI 兼容 | `http://localhost:11434/v1` | 无需（本地） |
 | NVIDIA NIM | OpenAI 兼容 | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` / `NVIDIA_NIM_API_KEY` |
-| OpenAI 兼容 | OpenAI Chat Completions | 需自行提供 `--base-url` | `OPENAI_API_KEY` |
-| Anthropic | Anthropic Messages | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` |
+| OpenAI（`--provider openai`） | OpenAI Chat Completions | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| Anthropic | Anthropic Messages | `https://api.anthropic.com/v1` | `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` |
 
-Key 解析顺序：OAuth token → `--api-key` → 环境变量 → 配置文件。其他 Provider（google/deepseek/xai/groq/mistral 等）遵循 `<PROVIDER>_API_KEY` 约定。
+Key 解析顺序（与凭证引用一节一致）：OAuth token → `--api-key` → `[[models]]` 条目 `credential` → config `api_key` → config `credential` → 环境变量（优先 Provider 专有变量，如 `GEMINI_API_KEY`、`ARK_API_KEY`、`MOONSHOT_API_KEY`；未声明时回退 `<PROVIDER>_API_KEY`）。此外 `--protocol openai` / `openai/resp_api` 自定义端点需显式提供 `--base-url`；`deepseek` 默认走 `openai/resp_api`。
 
 **使用例子：**
 
@@ -291,7 +295,7 @@ sparrow -P openai -u https://my-gateway.example.com/v1 -m my-model -k $MY_KEY -p
 
 # 公有 Anthropic API
 export ANTHROPIC_API_KEY=sk-ant-...
-sparrow -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
+sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 ```
 
 ---
@@ -311,10 +315,12 @@ sparrow -P anthropic -m claude-3-5-sonnet-20241022 -p "..."
 | `bash_output` | 读取后台 bash 任务的增量输出 |
 | `kill_bash` | 终止后台 bash 任务 |
 | `todo` | 记录/更新结构化任务清单，每次提交整份列表（pending/in_progress/completed） |
-| `webfetch` | 抓取 URL 并转为精简 Markdown 正文，HTTP 自动升级 HTTPS |
-| `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `allowed_domains`/`blocked_domains` 过滤 |
+| `webfetch` | 抓取 URL 并转为精简 Markdown 正文，HTTP 自动升级 HTTPS；支持可选 `prompt` 提取指令，跨域重定向会被拦截并返回目标 URL 供二次抓取 |
+| `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
-| `task` | 派发通用子 Agent，子 Agent 继承父级工具边界且不能再次派发 |
+| `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` 控制（默认 4） |
+| `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
+| `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
 
@@ -360,10 +366,10 @@ disallowed_tools = ["bash"]
 # 无头打印模式：只输出最终回答文本
 sparrow -p "总结这个仓库的架构"
 
-# stream-json：逐行 JSON 事件，首个事件带 session_id
+# stream-json：逐行 JSON 事件，首个 agent_start 事件带 sessionId
 sparrow -p "列出所有 Go 文件" --output-format stream-json
 
-# 交互式 REPL：不带 -p 且 stdout 为终端时进入
+# 交互式全屏 TUI：不带 -p 且 stdout 为终端时进入（--no-tui 进入行式 REPL）
 sparrow
 
 # 会话管理
@@ -385,7 +391,33 @@ Opt-in 模式：GitHub webhook 收到 PR `ready_for_review` 事件后，自动�
 - webhook secret 通过**环境变量名间接引用**（`--github-webhook-secret-env`），高熵值（`openssl rand -hex 32`），与 GitHub webhook 配置中的 secret 一致；
 - 事件验签（HMAC-SHA256）、按 delivery id 去重防重放；只处理 `pull_request` 的 `ready_for_review` action，其余事件 202 忽略。
 
-REPL 中的内置斜杠命令包括 `/model`、`/models`、`/think`、`/help`、`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/session`、`/status`、`/exit` 等。其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器、在 `--no-tui` 中打印清单；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
+### 会话导出子命令
+
+```bash
+# 列出会话（等价于 sparrow --list-sessions）
+sparrow session list
+
+# 导出会话：默认 Markdown（自动脱敏凭证形态的字符串，省略系统提示词）
+sparrow session export <session-id> [--format md|json|html] [--output path] \
+  [--no-redact] [--include-system-prompt]
+```
+
+不指定 `--output` 时输出到 stdout，便于接入管道；`--format json` 为无损 JSONL 归档（不支持脱敏，需加 `--no-redact`）。
+
+### 交互式斜杠命令
+
+内置斜杠命令按功能分组：
+
+- **模型与推理**：`/model`、`/models`、`/think`（别名 `/effect`）。
+- **会话管理**：`/session`、`/status`、`/export`、`/import`、`/copy`、`/fork`、`/clone`、`/tree`、`/rewind`、`/exit`（别名 `/quit`）。
+- **上下文与记忆**：`/compact`、`/memory`（持久化记忆与无限上下文报告，未列入 `/help` 与补全）、`/rebuild`（从 checkpoint 重建上下文，未列入 `/help` 与补全）、`/dream [--dry-run]`。
+- **自主任务与侧线**：`/goal [--tokens N] <objective> | pause | resume | clear`（自主循环，最多自动续跑 25 轮，连续 3 轮无工具调用自动暂停）、`/btw [question]`（基于主上下文副本回答侧线问题，不写入主会话）。
+- **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。
+- **帮助**：`/help`。
+
+> **TUI 限制**：上述会话/上下文类命令（`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/goal`、`/btw`、`/dream`）目前仅在 `--no-tui` 行式 REPL 中拦截执行；在全屏 TUI 中输入这些命令会被静默忽略（无输出），如需使用请加 `--no-tui`（`/memory`、`/rebuild`、`/remote-control`、`/status`、`/model`、`/think` 等已在 TUI 中实现）。另外 `/dream` 的后台自动整合也仅在 `--no-tui` REPL 启动时触发。
+
+其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器、在 `--no-tui` 中打印清单；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 
 在交互终端输入时，sparrow 会用灰色文字提示最近匹配的输入或斜杠命令；
 输入 `/model ` 时还会从最近使用的模型和内置模型目录中匹配。按 `Tab`
@@ -394,19 +426,30 @@ REPL 中的内置斜杠命令包括 `/model`、`/models`、`/think`、`/help`、
 
 在全屏 TUI 中：`Esc` 仅用于关闭弹窗、取消选区或中断当前运行中的任务，不会退出程序；`Ctrl+C` 在存在鼠标选区时复制文本，空闲且输入非空时先清空草稿，空闲且输入为空时首次按下显示 `Press Ctrl+C again to exit` 提示、2 秒内再按一次确认退出（运行中首次按下中断当前任务并进入同一 2 秒退出确认窗口）；`Ctrl+D` 仅在空闲且输入框为空时退出；`/exit` 与 `/quit` 仍立即退出。
 
+常用 TUI 快捷键：
+
+| 按键 | 作用 |
+|------|------|
+| `Shift+Enter` / `Ctrl+J` / `Alt+Enter` | 在输入框中插入换行 |
+| `Ctrl+V` / `Cmd+V` | 粘贴剪贴板图片（插入 `[Image #N]` 占位）；无图片时回退为文本粘贴 |
+| `Ctrl+O` | 展开 / 收起最近一张工具卡片预览 |
+| `Ctrl+Y` | 复制整个输入框内容 |
+| `PgUp` / `PgDn` | 滚动对话记录 |
+| `↑` / `↓` | 光标位于输入首/末行时回溯已提交输入历史；有子 Agent 运行时选择子 Agent 行，`Enter` 展开输出 |
+
 ---
 
 ## 作为 SDK 嵌入
 
 除命令行外，`sparrow-agent` 也提供一个公共、可导入的 SDK 包，方便把编码智能体嵌入到你自己的 Go 程序中。
 
-sparrow 的实现代码全部位于 `internal/` 下，Go 禁止外部模块导入；`agent` 包是官方支持的接口层，所有导出类型都是 Go 基本类型（`string`、`[]string`、`bool`、`func`），因此你的代码不会依赖任何 sparrow 内部类型。
+sparrow 的实现代码全部位于 `internal/` 下，Go 禁止外部模块导入；`agent` 包是官方支持的接口层，所有导出类型（基本类型以及 `agent.Tool`、`agent.Event`、`agent.Usage` 等）均为 SDK 自有类型，不包含任何 `internal/` 类型，因此你的代码不会依赖任何 sparrow 内部实现。
 
 ```go
 import "github.com/sparrow-agent/sparrow-agent/agent"
 
 sess, err := agent.New(
-    agent.WithModel("claude-opus-4-8"),
+    agent.WithModel("claude-sonnet-5-5"),
     agent.WithAPIKey(os.Getenv("ANTHROPIC_API_KEY")),
 )
 if err != nil {
@@ -418,9 +461,11 @@ reply, err := sess.Prompt(context.Background(), "用一句话介绍什么是编�
 fmt.Println(reply)
 ```
 
-- **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用工具）加以约束。
-- **技能与记忆默认关闭**：保持嵌入式会话“隔离”，不读写本机共享状态，可用 `WithSkills` / `WithMemory` 开启。
-- **多轮对话**：同一个 `Session` 会跨调用保留历史；`Reset` 可清空历史。`Session` 非并发安全。
+- **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用内置工具）加以约束；`WithCustomTools` 可注册调用方自有工具（配合 `WithoutTools` 得到「仅自定义工具」会话）。
+- **技能与记忆默认关闭，外部插件仍会加载**：`WithSkills` / `WithMemory` 默认关闭，不读写本机共享技能与记忆；但只要未使用 `WithoutTools`，`agent.New` 仍会按 `$SPARROW_HOME/plugins` 发现并启动外部插件进程。如需完全隔离，请将 `SPARROW_HOME` 指向空目录。
+- **常用 Option**：`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
+- **运行与事件**：`Prompt`（一次性文本）、`Stream`（文本增量回调）、`StreamEvents`（结构化事件流：`MessageDeltaEvent` / `MessageEndEvent` / `ThinkingDeltaEvent` / `ToolExecution*Event` / `UsageEvent`）。
+- **多轮对话与自省**：同一个 `Session` 会跨调用保留历史；`Reset` 清空历史；`ToolNames` / `Model` / `Provider` / `WorkingDir` 查询当前配置。`Session` 非并发安全。
 
 完整的可运行示例（01~07：最小调用、流式输出、模型与推理强度、系统提示词、工具策略、多轮对话、自定义 Provider）见 [`examples/sdk/`](examples/sdk/)，API 文档见 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
 
@@ -445,6 +490,23 @@ fmt.Println(reply)
 - 首次在某目录启动 REPL 时会提示是否信任。
 - `--approve` / `-a` 为本次运行一次性授予会话级信任，跳过首次提示并免逐次确认。
 - `--approve` **只免掉确认，不放大权限**：`--allowed-tools` / `--disallowed-tools` 划定的边界是硬边界（见[工具级准入](#工具级准入)），边界外的工具不在工具集中，`-a` 也无法调用。
+
+---
+
+## 技能 Skills
+
+技能是带 YAML frontmatter（`name`、`description`，可选 `allowed-tools`、`model`、`disable-model-invocation`）的 Markdown 文件，位于 `~/.agents/skills`（可用 `SPARROW_SKILLS_DIR` 覆盖）：
+
+- 支持扁平的 `*.md` 与嵌套的 `<name>/SKILL.md`。
+- 每个技能在 REPL 中暴露为 `/skill-name` 斜杠命令（展开正文为 prompt，支持 `$ARGUMENTS` 替换），也可作为子 Agent 工具运行。
+- `--no-skills` 禁用技能发现；格式错误的技能会被非致命地跳过。
+
+### 模型自动调用（渐进式披露）
+
+除了手动的 `/skill-name` 调用，技能还可被模型**自动调用**。sparrow 采用渐进式披露：仅将每个技能的 `name`、`description` 和文件路径（location）注入系统提示的 `<available_skills>` 块，模型在任务匹配某技能的描述时，用 `read` 工具按需加载 `SKILL.md` 正文，而非把所有技能正文常驻上下文。
+
+- **仅当 `read` 工具可用时**自动调用才生效（`--no-tools` 或屏蔽 `read` 时不注入 `<available_skills>`），因为模型需要 `read` 才能加载技能正文。
+- 在 frontmatter 中设置 `disable-model-invocation: true` 可将某技能排除出 `<available_skills>`（模型不会自动调用它），但它仍可通过 `/skill-name` 斜杠命令显式调用。
 
 ---
 
@@ -504,30 +566,13 @@ Review the PR at $1. Focus on:
 
 > 分词遵循 shell 引号规则：`Button "click handler"` 被切分为 `["Button", "click handler"]`。未闭合引号会回退为把原始串整体作为 `$ARGUMENTS`，保证可用。
 
-## 技能 Skills
-
-技能是带 YAML frontmatter（`name`、`description`，可选 `allowed-tools`、`model`、`disable-model-invocation`）的 Markdown 文件，位于 `~/.agents/skills`（可用 `SPARROW_SKILLS_DIR` 覆盖）：
-
-- 支持扁平的 `*.md` 与嵌套的 `<name>/SKILL.md`。
-- 每个技能在 REPL 中暴露为 `/skill-name` 斜杠命令（展开正文为 prompt，支持 `$ARGUMENTS` 替换），也可作为子 Agent 工具运行。
-- `--no-skills` 禁用技能发现；格式错误的技能会被非致命地跳过。
-
-### 模型自动调用（渐进式披露）
-
-除了手动的 `/skill-name` 调用，技能还可被模型**自动调用**。sparrow 采用渐进式披露：仅将每个技能的 `name`、`description` 和文件路径（location）注入系统提示的 `<available_skills>` 块，模型在任务匹配某技能的描述时，用 `read` 工具按需加载 `SKILL.md` 正文，而非把所有技能正文常驻上下文。
-
-- **仅当 `read` 工具可用时**自动调用才生效（`--no-tools` 或屏蔽 `read` 时不注入 `<available_skills>`），因为模型需要 `read` 才能加载技能正文。
-- 在 frontmatter 中设置 `disable-model-invocation: true` 可将某技能排除出 `<available_skills>`（模型不会自动调用它），但它仍可通过 `/skill-name` 斜杠命令显式调用。
-
----
-
 ## 插件
 
 外部插件从 `$SPARROW_HOME/plugins`（默认 `~/.sparrow/plugins`）发现：
 
-- 容错发现——启动失败的插件会被记录并跳过。
-- 插件可提供额外工具，并订阅 Agent 生命周期事件。
-- `--no-tools` 会整体跳过插件发现。
+- **形态与协议**：插件是位于该目录下的**可执行普通文件**（子目录与无执行位文件会被忽略），可用任意语言编写。sparrow 将其作为子进程启动，通过 stdin/stdout 走**按行 JSON-RPC 2.0**：`initialize` 握手返回 manifest（10s 超时），`tools/call` 调用工具，`event` 单向推送事件，`shutdown` 通知退出。
+- **可提供工具、斜杠命令与事件订阅**：manifest 中的 `tools[]` 注册额外工具（工具名不做命名空间隔离，与内置或其他插件重名时会被静默丢弃）；`commands[]` 注册 `/命令`（内建命令优先，重名会被压制并提示 shadowed）；`events[]` 声明订阅的生命周期事件（如 `agent_start`、`tool_execution_end` 等，单向 fire-and-forget，单次投递 2s 超时，不含凭证）。
+- **容错发现**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现。
 
 ---
 
@@ -547,11 +592,11 @@ Hooks 让你在 Agent 生命周期的关键节点运行**自定义 shell 命令*
 | `SessionStart` | 会话开始 / 恢复 | 注入 | `source`（`startup`/`resume`） |
 | `SessionEnd` | 会话结束 | 观察 | `stop_reason` |
 | `PreCompact` | 上下文压缩前 | 观察 | `trigger`（`manual`/`auto`） |
-| `Notification` | Agent 发出通知时 | 观察 | `message` |
+| `Notification` | Agent 发出通知时（当前实现保留了该事件类型，但生产路径暂未触发） | 观察 | `message` |
 
 ### 输入 JSON（写入 hook 的 stdin）
 
-sparrow 向 hook 命令的 stdin 写入**单行 JSON**。只包含可观察、非敏感字段，**绝不包含 API Key 或任何凭证**。按事件类型只携带相关字段：
+sparrow 通过 `sh -c` 启动 hook 命令（Windows 环境需自备 `sh`），工作目录设为当前项目目录（因此 `./.sparrow/hooks/...` 相对路径可直接使用）。除了向 stdin 写入**单行 JSON**，还会注入三个环境变量：`SPARROW_SESSION_ID`、`SPARROW_PROJECT_DIR`、`SPARROW_EVENT_TYPE`。stdin JSON 只包含可观察、非敏感字段，**绝不包含 API Key 或任何凭证**。按事件类型只携带相关字段：
 
 ```json
 {
@@ -594,7 +639,7 @@ hook 通过**退出码**给出决定：
 | `continue` | bool | `false` 等价于阻断 |
 | `updatedInput` | object | 仅 PreToolUse：改写工具入参后再执行 |
 
-多个 hook 命中同一事件时：任一阻断即阻断；`additionalContext` 按顺序累加；`updatedInput` 以最后一个为准。每个 hook 默认 60s 超时（`timeout` 字段可覆盖），超时按失败处理。
+多个 hook 命中同一事件时：任一阻断即阻断（`PreToolUse` 遇到首个阻断会立即短路，后续 hook 不再执行）；`additionalContext` 按顺序累加；`updatedInput` 以最后一个为准。每个 hook 默认 60s 超时（`timeout` 字段可覆盖），stdout/stderr 各上限 1MB，超时按失败处理。`Stop` / `SubagentStop` 连续阻断 5 次后会强制结束运行，避免死循环。
 
 ### Matcher 规则
 
@@ -609,7 +654,7 @@ hook 通过**退出码**给出决定：
 
 ### 分层配置
 
-hook 配置写在 `config.json` 的 `hooks` 字段，按 `event → [{matcher, hooks}]` 组织。多层配置**按事件追加合并**（默认 < 全局 < 项目 < 环境），优先级低的先执行：
+hook 配置写在 `config.json` 的 `hooks` 字段，按 `event → [{matcher, hooks}]` 组织。多层配置**按事件追加合并**（全局 < 项目，环境变量层目前不包含 hooks 字段），低层先执行：
 
 - **全局**：`$SPARROW_HOME/config.json`（默认 `~/.sparrow/config.json`），对所有项目生效。
 - **项目**：`./.sparrow/config.json`，**仅当项目被信任时加载**（见下方安全须知）。
@@ -709,7 +754,7 @@ sparrow update pi-mcp-adapter
 sparrow uninstall pi-mcp-adapter
 ```
 
-> 注意：不带包名的 `sparrow update`（以及 `sparrow update --check` 等仅带标志的调用）**不再更新全部已装包**，而是自更新 sparrow 二进制本身（见下文「自更新」）。更新全部包请逐个执行 `sparrow update <包名>`。
+> 注意：不带包名的 `sparrow update`（以及 `sparrow update --check` 等仅带标志的调用）**不再更新全部已装包**，而是自更新 sparrow 二进制本身（见下文「自更新」）。注意自更新目前不解析 `--check` 等标志，`--check` 也会真实下载并替换二进制；更新全部包请逐个执行 `sparrow update <包名>`。
 
 包类型（`extension` / `skill` / `prompt` / `theme`）会分别分发到对应目录，安装记录写入 lockfile。
 
@@ -725,8 +770,8 @@ sparrow update
 ```
 
 - 与包更新的路由区分完全由参数决定：任一不以 `-` 开头的参数视为包名 → 包更新；否则（无参数或仅标志）→ 自更新。
-- 进入交互式 TUI 时，sparrow 会在后台异步检查最新 Release（24h 缓存于 `$SPARROW_HOME/update-check.json`），有新版本时在启动横幅提示 `Run sparrow update to upgrade`；`dev` 构建不检查。
-- 自更新会下载对应平台的最新二进制并原地替换当前可执行文件（Windows 上通过 rename-then-replace 绕开运行中 exe 的文件锁，并在下次启动时清理 `.old` 残留）；若目标路径需要更高权限，macOS/Linux 会提示改用 `sudo` 重试，Windows 会提示使用管理员终端或安装到用户可写目录。
+- 进入交互式 TUI 时，sparrow 会在后台异步检查最新 Release（24h 缓存于 `$SPARROW_HOME/update-check.json`），有新版本时在启动横幅提示 `Run sparrow update to upgrade`；横幅自动检查会跳过 `dev` 构建，但显式执行 `sparrow update` 时 `dev` 构建会直接安装最新 Release。
+- 自更新会下载对应平台的最新二进制，校验 SHA256（可用 `GITHUB_TOKEN` 提高 GitHub API 限额），解析符号链接后原地替换真实可执行文件（Windows 上通过 rename-then-replace 绕开运行中 exe 的文件锁，并在下次启动时清理 `.old` 残留）；若目标路径需要更高权限，macOS/Linux 会提示改用 `sudo` 重试，Windows 会提示使用管理员终端或安装到用户可写目录。退出码 0 表示成功或已是最新，1 表示失败。
 
 ---
 
@@ -758,14 +803,29 @@ git push origin v0.2.0
 |-------------|------|
 | `SPARROW_HOME` | 覆盖 `~/.sparrow` 基础目录（影响 sessions、plugins、commands、prompts、trust 等） |
 | `SPARROW_SKILLS_DIR` | 覆盖技能目录（默认 `~/.agents/skills`） |
+| `SPARROW_THINKING_LEVEL` | 默认推理强度（`--thinking-level` 优先级更高，内置默认 `medium`） |
+| `SPARROW_MODEL` / `SPARROW_PROVIDER` | 环境变量层的默认模型 / Provider |
+| `SPARROW_TOOL_EXECUTION_MODE` | 环境变量层的工具执行模式 |
+| `SPARROW_MAX_SUBAGENTS` | `task` 子 Agent 并发上限（默认 4） |
+| `SPARROW_STREAM_IDLE_TIMEOUT` | 流式响应空闲超时（Go duration，默认 `5m`） |
+| `SPARROW_DEBUG` | 开启内置技能 bootstrap 调试日志 |
+| `XDG_CONFIG_HOME` | 覆盖配置目录（默认 `~/.config`，配置文件为 `$XDG_CONFIG_HOME/sparrow/config.toml`） |
+| `GITHUB_TOKEN` | 可选，提高安装 / 自更新时 GitHub API 速率限制 |
+| `NO_COLOR` | 设置即禁用终端颜色输出（遵循 no-color.org，含空值） |
 | `~/.sparrow/sessions` | 会话存储（JSONL） |
-| `~/.sparrow/plugins` | 外部插件 |
+| `~/.sparrow/plugins` | 外部插件可执行文件 |
 | `~/.sparrow/prompts` | 提示词模板（pi 对齐；`sparrow install` 的安装目标） |
 | `~/.sparrow/commands` | 用户自定义命令模板（legacy，仍加载） |
 | `.sparrow/prompts` | 项目级提示词模板（仅当项目受信任时加载） |
+| `~/.sparrow/themes` | 安装的主题包 |
+| `~/.sparrow/memory` | 持久化记忆索引（`index.db`） |
+| `~/.sparrow/.credentials.yaml` | 命名凭证存储（建议权限 `0600`） |
+| `~/.sparrow/trust.json` | 目录信任状态持久化 |
+| `~/.sparrow/packages.json` | 包管理 lockfile |
+| `~/.sparrow/config.json` / `.sparrow/config.json` | 全局 / 项目级 Hooks 配置（项目级仅受信任时加载） |
 | `~/.config/sparrow/config.toml` 的 `prompts` | 配置追加的模板来源（settings tier） |
 | `--prompt-template <path>` | CLI 追加的模板来源（cli tier，可重复） |
-| `<PROVIDER>_API_KEY` | 各 Provider 的 API Key（见[模型与 Provider](#模型与-provider)） |
+| `<PROVIDER>_API_KEY` | 各 Provider 的 API Key 回退约定（见[模型与 Provider](#模型与-provider)） |
 
 ### 内置 Provider 一览（`--provider`）
 
@@ -776,7 +836,7 @@ git push origin v0.2.0
 | `anthropic` | `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` | `https://api.anthropic.com/v1` | anthropic |
 | `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1` | openai |
 | `ant-ling` | `ANT_LING_API_KEY` | `https://api.ant-ling.com/v1` | openai |
-| `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | openai |
+| `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | openai/resp_api |
 | `nvidia` | `NVIDIA_API_KEY` / `NVIDIA_NIM_API_KEY` | `https://integrate.api.nvidia.com/v1` | openai |
 | `google` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` | openai |
 | `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | openai |
@@ -806,8 +866,8 @@ git push origin v0.2.0
 | `volcengine` | `ARK_API_KEY` / `VOLCENGINE_API_KEY` | `https://ark.cn-beijing.volces.com/api/v3` | openai |
 | `dashscope` | `DASHSCOPE_API_KEY` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | openai |
 | `hunyuan` | `HUNYUAN_API_KEY` | `https://api.hunyuan.cloud.tencent.com/v1` | openai |
-| `azure-openai-responses` | `AZURE_OPENAI_API_KEY`（+ `AZURE_OPENAI_BASE_URL` / `AZURE_OPENAI_RESOURCE_NAME`） | 由环境变量拼接 | openai（Azure） |
-| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`（或 `AWS_PROFILE` / `AWS_ACCESS_KEY_ID`+`AWS_SECRET_ACCESS_KEY`；`AWS_REGION` 默认 `us-east-1`） | `https://bedrock-runtime.{AWS_REGION}.amazonaws.com` | anthropic |
+| `azure-openai-responses` | `AZURE_OPENAI_API_KEY`（+ `AZURE_OPENAI_BASE_URL` / `AZURE_OPENAI_RESOURCE_NAME`；可选 `AZURE_OPENAI_API_VERSION` 默认 `v1`、`AZURE_OPENAI_DEPLOYMENT_NAME_MAP`） | 由环境变量拼接 | openai（Azure） |
+| `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`（`AWS_REGION` 默认 `us-east-1`；检测到 `AWS_PROFILE` / 静态 AK/SK 会报错，SigV4 签名暂未支持） | `https://bedrock-runtime.{AWS_REGION}.amazonaws.com` | anthropic |
 | `google-vertex` | `GOOGLE_CLOUD_API_KEY`（或 ADC）+ `GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION` | `https://{location}-aiplatform.googleapis.com` | openai |
 | `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` | `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` | openai |
 | `cloudflare-ai-gateway` | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` | `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/anthropic` | anthropic |
