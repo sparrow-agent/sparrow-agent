@@ -87,3 +87,8 @@ type remoteInputMsg struct{ text string }
 // window expires. Its sequence number prevents a stale timer from disarming a
 // newer Ctrl+C arm.
 type quitArmExpireMsg struct{ seq int }
+
+// copyHintExpireMsg is emitted by tea.Tick when the transient "Copied" status
+// bar notice expires. Its sequence number prevents a stale timer from clearing
+// a newer copy confirmation.
+type copyHintExpireMsg struct{ seq int }

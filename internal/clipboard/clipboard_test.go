@@ -59,3 +59,45 @@ func TestCopyUsesUtilityOnPath(t *testing.T) {
 		t.Errorf("Copy err = %v, want nil", err)
 	}
 }
+
+func TestCandidatesForOS(t *testing.T) {
+	darwin := candidatesForOS("darwin")
+	if len(darwin) != 1 || darwin[0].name != "pbcopy" {
+		t.Fatalf("darwin candidates = %+v, want [pbcopy]", darwin)
+	}
+
+	linux := candidatesForOS("linux")
+	if len(linux) != 3 || linux[0].name != "wl-copy" || linux[1].name != "xclip" || linux[2].name != "xsel" {
+		t.Fatalf("linux candidates = %+v, want [wl-copy, xclip, xsel]", linux)
+	}
+
+	win := candidatesForOS("windows")
+	if len(win) != 3 || win[0].name != "pwsh" || win[1].name != "powershell" || win[2].name != "clip" {
+		t.Fatalf("windows candidates = %+v, want [pwsh, powershell, clip]", win)
+	}
+	for i := 0; i < 2; i++ {
+		joined := ""
+		for _, a := range win[i].args {
+			joined += a + " "
+		}
+		if len(win[i].args) == 0 || !containsAll(joined, "UTF8", "Set-Clipboard") {
+			t.Errorf("windows candidate %q args = %v, want UTF8 Set-Clipboard command", win[i].name, win[i].args)
+		}
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

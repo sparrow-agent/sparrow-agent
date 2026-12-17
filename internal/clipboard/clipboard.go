@@ -28,11 +28,20 @@ type candidate struct {
 // for the current OS. On macOS pbcopy is always present; on Linux the Wayland
 // tool is preferred, then the two common X11 tools.
 func candidates() []candidate {
-	switch runtime.GOOS {
+	return candidatesForOS(runtime.GOOS)
+}
+
+func candidatesForOS(goos string) []candidate {
+	switch goos {
 	case "darwin":
 		return []candidate{{name: "pbcopy"}}
 	case "windows":
-		return []candidate{{name: "clip"}}
+		psArgs := []string{"-NoProfile", "-Command", "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::In.ReadToEnd() | Set-Clipboard"}
+		return []candidate{
+			{name: "pwsh", args: psArgs},
+			{name: "powershell", args: psArgs},
+			{name: "clip"},
+		}
 	default: // linux and other unixes
 		return []candidate{
 			{name: "wl-copy"},

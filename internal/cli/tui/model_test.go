@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
@@ -92,9 +93,14 @@ func TestModelNewlineKeys(t *testing.T) {
 }
 
 // TestModelSelectionCopy drives a mouse selection over a transcript line and
-// asserts Ctrl+C copies the selected text (over OSC52) and clears the selection.
+// asserts Ctrl+C copies the selected text (both OSC52 and native clipboard) and clears the selection.
 func TestModelSelectionCopy(t *testing.T) {
+	var nativeCopied string
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
 	m.transcript.addUser("hello world")
 
 	// Locate the rendered screen cell where the text begins so the test does not
@@ -116,11 +122,15 @@ func TestModelSelectionCopy(t *testing.T) {
 	// Select exactly "hello world" (11 display cells) on that row.
 	m.sel = selection{active: true, anchor: point{x, y}, cursor: point{x + 11, y}}
 	next, cmd := m.Update(keyPress("ctrl+c"))
-	if cmd == nil {
+	got, ok := extractSetClipboard(cmd)
+	if !ok {
 		t.Fatal("ctrl+c with a selection should emit a clipboard command")
 	}
-	if got := fmt.Sprintf("%s", cmd()); got != "hello world" {
-		t.Errorf("copied %q, want %q", got, "hello world")
+	if got != "hello world" {
+		t.Errorf("OSC52 copied %q, want %q", got, "hello world")
+	}
+	if nativeCopied != "hello world" {
+		t.Errorf("native copied %q, want %q", nativeCopied, "hello world")
 	}
 	if !next.(Model).sel.empty() {
 		t.Error("selection should be cleared after Ctrl+C copies it")
@@ -194,11 +204,13 @@ func TestModelExpandImagesUnknownID(t *testing.T) {
 }
 
 // keyPress builds a KeyPressMsg matching String()==s for the simple keys used
-// in these tests (ctrl+<letter>).
+// in these tests (ctrl+<letter>, ctrl+shift+<letter>, super+<letter>, tab, ctrl+enter).
 func keyPress(s string) tea.KeyPressMsg {
 	switch s {
 	case "ctrl+c":
 		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	case "ctrl+shift+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl | tea.ModShift}
 	case "ctrl+d":
 		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}
 	case "ctrl+y":
@@ -207,9 +219,57 @@ func keyPress(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModSuper}
 	case "super+v":
 		return tea.KeyPressMsg{Code: 'v', Mod: tea.ModSuper}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "ctrl+enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl}
 	default:
 		return tea.KeyPressMsg{}
 	}
+}
+
+// extractSetClipboard runs cmd (unwrapping tea.BatchMsg) with a short per-subcmd
+// timeout so blocking tea.Tick timers don't stall tests, while ensuring instant
+// SetClipboard and copyNativeFn sub-commands execute.
+func extractSetClipboard(cmd tea.Cmd) (string, bool) {
+	if cmd == nil {
+		return "", false
+	}
+	var walk func(c tea.Cmd, depth int) (string, bool)
+	walk = func(c tea.Cmd, depth int) (string, bool) {
+		if c == nil || depth > 4 {
+			return "", false
+		}
+		ch := make(chan tea.Msg, 1)
+		go func() {
+			ch <- c()
+		}()
+		var msg tea.Msg
+		select {
+		case msg = <-ch:
+		case <-time.After(30 * time.Millisecond):
+			return "", false
+		}
+		if msg == nil {
+			return "", false
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			var found string
+			var hasFound bool
+			for _, sub := range batch {
+				if s, ok := walk(sub, depth+1); ok {
+					found = s
+					hasFound = true
+				}
+			}
+			return found, hasFound
+		}
+		if fmt.Sprintf("%T", msg) == "tea.setClipboardMsg" {
+			return fmt.Sprintf("%s", msg), true
+		}
+		return "", false
+	}
+	return walk(cmd, 0)
 }
 
 // TestModelPasteSingleLineInsertsVerbatim verifies a single-line bracketed paste
@@ -261,10 +321,15 @@ func TestModelClipboardReadInsertsIntoInput(t *testing.T) {
 	}
 }
 
-// TestModelCopyToClipboard verifies Ctrl+Y emits an OSC52 SetClipboard command
-// carrying the current buffer, and is a no-op on an empty buffer.
+// TestModelCopyToClipboard verifies Ctrl+Y emits both OSC52 SetClipboard and
+// native clipboard copy carrying the current buffer, and is a no-op on an empty buffer.
 func TestModelCopyToClipboard(t *testing.T) {
+	var nativeCopied string
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
 
 	// Empty buffer: no command.
 	if _, cmd := m.Update(keyPress("ctrl+y")); cmd != nil {
@@ -273,13 +338,15 @@ func TestModelCopyToClipboard(t *testing.T) {
 
 	m = apply(t, m, tea.PasteMsg{Content: "copy me"})
 	_, cmd := m.Update(keyPress("ctrl+y"))
-	if cmd == nil {
+	got, ok := extractSetClipboard(cmd)
+	if !ok {
 		t.Fatal("ctrl+y with content should emit a clipboard command")
 	}
-	// SetClipboard yields an unexported string-underlying message; format it to
-	// read its payload without depending on the tea-internal type.
-	if got := fmt.Sprintf("%s", cmd()); got != "copy me" {
+	if got != "copy me" {
 		t.Errorf("clipboard command carried %q, want %q", got, "copy me")
+	}
+	if nativeCopied != "copy me" {
+		t.Errorf("native copied %q, want %q", nativeCopied, "copy me")
 	}
 }
 
@@ -287,7 +354,12 @@ func TestModelCopyToClipboard(t *testing.T) {
 // selection just like Ctrl+C, but with an empty buffer and no selection it is a
 // no-op rather than quitting — Cmd+C is "copy" on macOS, never interrupt/quit.
 func TestModelSuperCCopiesSelection(t *testing.T) {
+	var nativeCopied string
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
 
 	// No selection, empty buffer: no-op, and never a quit command.
 	if next, cmd := m.Update(keyPress("super+c")); cmd != nil {
@@ -298,10 +370,16 @@ func TestModelSuperCCopiesSelection(t *testing.T) {
 
 	// No selection, non-empty buffer: copies the whole buffer.
 	m = apply(t, m, tea.PasteMsg{Content: "buffer text"})
-	if _, cmd := m.Update(keyPress("super+c")); cmd == nil {
+	_, cmd := m.Update(keyPress("super+c"))
+	got, ok := extractSetClipboard(cmd)
+	if !ok {
 		t.Fatal("super+c with buffer content should emit a clipboard command")
-	} else if got := fmt.Sprintf("%s", cmd()); got != "buffer text" {
+	}
+	if got != "buffer text" {
 		t.Errorf("super+c copied %q, want %q", got, "buffer text")
+	}
+	if nativeCopied != "buffer text" {
+		t.Errorf("native copied %q, want %q", nativeCopied, "buffer text")
 	}
 }
 
@@ -718,5 +796,535 @@ func TestModelCtrlDOnlyQuitsWhenIdleAndEmpty(t *testing.T) {
 	next2, cmd2 := m2.Update(keyPress("ctrl+d"))
 	if next2.(Model).quitting || cmd2 != nil {
 		t.Fatal("ctrl+d while running must not quit")
+	}
+}
+
+func TestModelMouseReleaseAutoCopiesSelection(t *testing.T) {
+	var nativeCopied string
+	now := time.Unix(1000, 0)
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 50, Height: 12})
+	m.nowFn = func() time.Time { return now }
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
+	m.transcript.addUser("copy target line")
+
+	rows := strings.Split(m.renderContent(), "\n")
+	y, x := -1, -1
+	for i, r := range rows {
+		plain := stripANSI(r)
+		if idx := strings.Index(plain, "copy target line"); idx >= 0 {
+			y = i
+			x = ui.Width(plain[:idx])
+			break
+		}
+	}
+	if y < 0 {
+		t.Fatal("rendered screen missing target line")
+	}
+
+	m = apply(t, m, tea.MouseClickMsg{Button: tea.MouseLeft, X: x, Y: y})
+	m = apply(t, m, tea.MouseMotionMsg{X: x + 4, Y: y})
+	next, cmd := m.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft, X: x + 11, Y: y})
+	nm := next.(Model)
+	osc, ok := extractSetClipboard(cmd)
+	if !ok || osc != "copy target" {
+		t.Fatalf("release OSC52 = (%q, %v), want (%q, true)", osc, ok, "copy target")
+	}
+	if nativeCopied != "copy target" {
+		t.Errorf("release nativeCopied = %q, want %q", nativeCopied, "copy target")
+	}
+	if nm.sel.empty() || nm.sel.dragging {
+		t.Errorf("selection should remain highlighted and stop dragging after release: %+v", nm.sel)
+	}
+	if !nm.copyHintActive || !strings.Contains(nm.statusBar.Render(50), copyHintText) {
+		t.Errorf("status bar missing %q hint: %q", copyHintText, nm.statusBar.Render(50))
+	}
+
+	// Copy hint expiration clears "Copied" without touching quitArmed.
+	nm.quitArmed = true
+	nm.quitArmedAt = now
+	nm.syncStatusHint()
+	next2, _ := nm.Update(copyHintExpireMsg{seq: nm.copyHintSeq})
+	nm2 := next2.(Model)
+	if nm2.copyHintActive {
+		t.Error("copyHintExpireMsg should clear copyHintActive")
+	}
+	if !strings.Contains(nm2.statusBar.Render(50), quitConfirmHint) {
+		t.Errorf("quit hint should remain intact after copyHintExpireMsg: %q", nm2.statusBar.Render(50))
+	}
+}
+
+func TestModelCtrlShiftCCopiesSelectionAndBuffer(t *testing.T) {
+	var nativeCopied string
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 50, Height: 12})
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
+	m.transcript.addUser("linux copy")
+
+	rows := strings.Split(m.renderContent(), "\n")
+	y, x := -1, -1
+	for i, r := range rows {
+		plain := stripANSI(r)
+		if idx := strings.Index(plain, "linux copy"); idx >= 0 {
+			y = i
+			x = ui.Width(plain[:idx])
+			break
+		}
+	}
+	if y < 0 {
+		t.Fatal("rendered screen missing target text")
+	}
+
+	// Copy selection with ctrl+shift+c.
+	m.sel = selection{active: true, anchor: point{x, y}, cursor: point{x + 10, y}}
+	next, cmd := m.Update(keyPress("ctrl+shift+c"))
+	nm := next.(Model)
+	osc, ok := extractSetClipboard(cmd)
+	if !ok || osc != "linux copy" || nativeCopied != "linux copy" {
+		t.Fatalf("ctrl+shift+c selection copy = (%q, %v, native=%q)", osc, ok, nativeCopied)
+	}
+	if !nm.sel.empty() || nm.quitting {
+		t.Fatal("ctrl+shift+c should clear selection and never quit")
+	}
+
+	// Also works on input buffer while running.
+	nm.running = true
+	nm.input.SetValue("midrun draft")
+	nativeCopied = ""
+	next2, cmd2 := nm.Update(keyPress("ctrl+shift+c"))
+	osc2, ok2 := extractSetClipboard(cmd2)
+	if !ok2 || osc2 != "midrun draft" || nativeCopied != "midrun draft" {
+		t.Fatalf("ctrl+shift+c running buffer copy = (%q, %v, native=%q)", osc2, ok2, nativeCopied)
+	}
+	if next2.(Model).quitting {
+		t.Fatal("ctrl+shift+c must never quit")
+	}
+}
+
+func TestModelMidRunTypingAndQueueing(t *testing.T) {
+	var started []string
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+
+	// Start initial run; composer must remain focused.
+	m = typeInto(t, m, "first").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.running {
+		t.Fatal("model should be running after initial submit")
+	}
+	if !m.input.Focused() {
+		t.Fatal("composer must remain focused while running")
+	}
+
+	// Type and multi-line paste while running, then Enter to queue.
+	m = typeInto(t, m, "follow up ").(Model)
+	m = apply(t, m, tea.PasteMsg{Content: "a\nb"})
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+
+	if len(m.queued) != 1 || m.queued[0].expanded != "follow up a\nb" {
+		t.Fatalf("queued = %+v, want 1 item with expanded paste", m.queued)
+	}
+	if len(started) != 1 {
+		t.Fatalf("started = %v, should not launch queued item before runEndMsg", started)
+	}
+	view := stripANSI(m.renderContent())
+	if !strings.Contains(view, "↳ Queued:") || !strings.Contains(view, "Tab interrupt & send") {
+		t.Errorf("view missing queue preview / Tab hint:\n%s", view)
+	}
+	if got := strings.Count(m.View().Content, "\n"); got != 15 {
+		t.Errorf("view newline count = %d, want 15 (16 rows)", got)
+	}
+
+	// Normal runEndMsg dispatches queued item.
+	m = apply(t, m, runEndMsg{})
+	if len(started) != 2 || started[1] != "follow up a\nb" {
+		t.Fatalf("after runEndMsg started = %v, want second prompt dispatched", started)
+	}
+	if !m.running || len(m.queued) != 0 {
+		t.Fatalf("expected running=true and queued empty, got running=%v len(queued)=%d", m.running, len(m.queued))
+	}
+}
+
+func TestModelInterruptAndRedirectFromQueueAndComposer(t *testing.T) {
+	for _, keyName := range []string{"tab", "ctrl+enter"} {
+		t.Run(keyName, func(t *testing.T) {
+			var started []string
+			interrupted := 0
+			m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+			m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+				started = append(started, prompt)
+				return make(chan tea.Msg, 1), nil
+			}
+			m.interruptFn = func() { interrupted++ }
+
+			// Start run 1.
+			m = typeInto(t, m, "initial").(Model)
+			m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+
+			// Empty composer & empty queue -> Tab/Ctrl+Enter is a no-op.
+			m = apply(t, m, keyPress(keyName))
+			if interrupted != 0 || m.redirectQueued {
+				t.Fatalf("empty %s should be a no-op", keyName)
+			}
+
+			// Case A: Type directly in composer and press shortcut without Enter.
+			m = typeInto(t, m, "pivot now").(Model)
+			m = apply(t, m, keyPress(keyName))
+			if interrupted != 1 || !m.redirectQueued || len(m.queued) != 1 {
+				t.Fatalf("redirect from composer failed: interrupted=%d redirect=%v queued=%d", interrupted, m.redirectQueued, len(m.queued))
+			}
+
+			// Cancelled runEndMsg suppresses noisy error and immediately runs new prompt.
+			m = apply(t, m, runEndMsg{err: fmt.Errorf("context canceled")})
+			if len(started) != 2 || started[1] != "pivot now" {
+				t.Fatalf("started = %v, want [initial, pivot now]", started)
+			}
+			if hasSystemBlockContaining(m.transcript, "Run ended: context canceled") {
+				t.Errorf("redirect runEndMsg should suppress context canceled error line; blocks=%v", blockTexts(m.transcript))
+			}
+
+			// Case B: Already queued item -> shortcut interrupts and switches.
+			m = typeInto(t, m, "queued pivot").(Model)
+			m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+			m = apply(t, m, keyPress(keyName))
+			if interrupted != 2 || !m.redirectQueued {
+				t.Fatalf("redirect from queue failed: interrupted=%d redirect=%v", interrupted, m.redirectQueued)
+			}
+			m = apply(t, m, runEndMsg{err: fmt.Errorf("context canceled")})
+			if len(started) != 3 || started[2] != "queued pivot" {
+				t.Fatalf("started = %v, want queued pivot dispatched", started)
+			}
+		})
+	}
+}
+
+func TestModelUpRecallsQueuedMessageAndEscRestoresQueue(t *testing.T) {
+	var started []string
+	interrupted := 0
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+	m.interruptFn = func() { interrupted++ }
+
+	m = typeInto(t, m, "base").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+
+	// Queue two messages.
+	m = typeInto(t, m, "first q").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "second q").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queued) != 2 {
+		t.Fatalf("queued len = %d, want 2", len(m.queued))
+	}
+
+	// ↑ on empty composer pops the last queued item back for editing.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.input.Value() != "second q" || len(m.queued) != 1 {
+		t.Fatalf("after Up: input=%q len(queued)=%d, want %q / 1", m.input.Value(), len(m.queued), "second q")
+	}
+
+	// Esc interrupts and merges remaining queue back into composer (preserving draft).
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if interrupted != 1 || len(m.queued) != 0 {
+		t.Fatalf("after Esc: interrupted=%d len(queued)=%d, want 1 / 0", interrupted, len(m.queued))
+	}
+	if !strings.Contains(m.input.Value(), "first q") || !strings.Contains(m.input.Value(), "second q") {
+		t.Errorf("composer should hold restored queue + draft, got %q", m.input.Value())
+	}
+
+	// runEndMsg must NOT auto-dispatch after Esc restored queue.
+	m = apply(t, m, runEndMsg{err: fmt.Errorf("context canceled")})
+	if len(started) != 1 {
+		t.Fatalf("Esc must prevent auto-dispatch, started=%v", started)
+	}
+}
+
+func TestModelSpinnerContextualHints(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	m.running = true
+	m.spinner.begin(time.Now(), "")
+
+	if got := stripANSI(m.renderContent()); !strings.Contains(got, "· Esc interrupt") {
+		t.Errorf("running empty composer should show Esc interrupt hint:\n%s", got)
+	}
+
+	m = typeInto(t, m, "draft").(Model)
+	if got := stripANSI(m.renderContent()); !strings.Contains(got, "· Enter queue · Tab interrupt & send") {
+		t.Errorf("running with draft should show Enter queue · Tab interrupt & send hint:\n%s", got)
+	}
+
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := m.spinnerHint(); got != "" {
+		t.Errorf("spinnerHint with queued item should be empty (moved to queue preview), got %q", got)
+	}
+}
+
+func TestModelRunningSlashExitQuitsAndOtherSlashQueues(t *testing.T) {
+	interrupted := 0
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.running = true
+	m.interruptFn = func() { interrupted++ }
+
+	// Queue /help while running, then complete run -> /help executes on runEndMsg.
+	m = typeInto(t, m, "/help").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.quitting || len(m.queued) != 1 || m.queued[0].expanded != "/help" {
+		t.Fatalf("expected /help queued, got quitting=%v queued=%+v", m.quitting, m.queued)
+	}
+	m = apply(t, m, runEndMsg{})
+	if len(m.queued) != 0 || !hasSystemBlockContaining(m.transcript, "/help") {
+		t.Errorf("expected queued /help executed after runEndMsg; queued=%d blocks=%v", len(m.queued), blockTexts(m.transcript))
+	}
+
+	// /rebuild queues input and ignores Tab redirect.
+	m.running = true
+	m.rebuilding = true
+	m = typeInto(t, m, "after rebuild").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, keyPress("tab"))
+	if interrupted != 0 || m.redirectQueued {
+		t.Fatalf("/rebuild must ignore Tab redirect: interrupted=%d redirect=%v", interrupted, m.redirectQueued)
+	}
+	m.queued = nil
+	m.rebuilding = false
+
+	// /exit while running interrupts and quits immediately.
+	m = typeInto(t, m, "/exit").(Model)
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if interrupted != 1 || !next.(Model).quitting || cmd == nil || cmd() != (tea.QuitMsg{}) {
+		t.Fatalf("/exit while running should interrupt and quit: interrupted=%d quitting=%v", interrupted, next.(Model).quitting)
+	}
+}
+
+func TestModelRunEndErrorRestoresQueuedToComposer(t *testing.T) {
+	var started []string
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+
+	m = typeInto(t, m, "initial").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "queued msg").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queued) != 1 {
+		t.Fatalf("queued len = %d, want 1", len(m.queued))
+	}
+
+	// Non-redirect run failure restores queued items into composer instead of stranding them.
+	m = apply(t, m, runEndMsg{err: fmt.Errorf("upstream 500")})
+	if len(m.queued) != 0 {
+		t.Errorf("queued should be empty after error restore, got %d", len(m.queued))
+	}
+	if m.input.Value() != "queued msg" {
+		t.Errorf("composer = %q, want %q", m.input.Value(), "queued msg")
+	}
+	if len(started) != 1 {
+		t.Errorf("started = %v, should not auto-dispatch after errored run", started)
+	}
+}
+
+func TestModelQueuedSlashPreservesLiveDraft(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.running = true
+
+	// Queue /help, then start typing a new draft before the active run finishes.
+	m = typeInto(t, m, "/help").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "unsent draft").(Model)
+
+	m = apply(t, m, runEndMsg{})
+	if len(m.queued) != 0 {
+		t.Fatalf("queued len = %d, want 0", len(m.queued))
+	}
+	if !hasSystemBlockContaining(m.transcript, "/help") {
+		t.Errorf("queued /help should have run: %v", blockTexts(m.transcript))
+	}
+	if m.input.Value() != "unsent draft" {
+		t.Errorf("live draft wiped by queued slash command: got %q, want %q", m.input.Value(), "unsent draft")
+	}
+}
+
+func TestModelQueuedPickerResumesRemainingQueue(t *testing.T) {
+	opts := Options{
+		Model:        "m1",
+		ProviderName: "p",
+		Models: []config.ModelConfig{
+			{ID: "m1", Provider: "p"},
+			{ID: "m2", Provider: "p"},
+		},
+	}
+	for _, closeWith := range []rune{tea.KeyEscape, tea.KeyEnter} {
+		var started []string
+		m := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 80, Height: 16})
+		m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+			started = append(started, prompt)
+			return make(chan tea.Msg, 1), nil
+		}
+		m.running = true
+
+		// Queue bare /model followed by a prompt.
+		m = typeInto(t, m, "/model").(Model)
+		m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+		m = typeInto(t, m, "after picker").(Model)
+		m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+
+		// runEndMsg opens the model picker and pauses remaining queue items.
+		m = apply(t, m, runEndMsg{})
+		if !m.picker.active || len(m.queued) != 1 || m.running {
+			t.Fatalf("expected picker open with 1 queued item: picker=%v queued=%d running=%v", m.picker.active, len(m.queued), m.running)
+		}
+
+		if closeWith == tea.KeyEnter {
+			m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+		}
+		m = apply(t, m, tea.KeyPressMsg{Code: closeWith})
+		if m.picker.active {
+			t.Fatal("picker should be closed")
+		}
+		if !m.running || len(m.queued) != 0 || len(started) != 1 || started[0] != "after picker" {
+			t.Fatalf("remaining queue should dispatch after picker closes: running=%v queued=%d started=%v", m.running, len(m.queued), started)
+		}
+	}
+}
+
+func TestModelSubagentAndQueuedUpRecall(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m.running = true
+	m.spinner.begin(time.Now(), "")
+	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "work"}})
+
+	// Queue a message while sub-agent is active.
+	m = typeInto(t, m, "queued item").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queued) != 1 {
+		t.Fatalf("queued len = %d, want 1", len(m.queued))
+	}
+
+	// Without subagent selection, Up recalls the queued item back into composer.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.input.Value() != "queued item" || len(m.queued) != 0 || m.subagents.hasSelection() {
+		t.Fatalf("Up without subagent selection should recall queued item: input=%q queued=%d hasSel=%v",
+			m.input.Value(), len(m.queued), m.subagents.hasSelection())
+	}
+
+	// Re-queue, then press Down to enter subagent panel: hint switches from ↑ edit to Esc panel.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if !m.subagents.hasSelection() {
+		t.Fatal("Down should enter subagent panel selection")
+	}
+	view := stripANSI(m.renderContent())
+	if strings.Contains(view, "↑ edit") || !strings.Contains(view, "Esc panel") {
+		t.Errorf("queue preview hint should reflect active subagent selection:\n%s", view)
+	}
+	// Up now navigates subagent panel instead of recalling queue until Esc clears selection.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if len(m.queued) != 1 || m.input.Value() != "" {
+		t.Fatalf("Up while subagent selected should stay in panel: queued=%d input=%q", len(m.queued), m.input.Value())
+	}
+}
+
+func TestModelQueueRestoredOnPickerCtrlCRebuildQuitArmedAndMenuHint(t *testing.T) {
+	// 1. Ctrl+C closing model picker restores queued items instead of stranding them.
+	opts := Options{
+		Model:        "m1",
+		ProviderName: "p",
+		Models: []config.ModelConfig{
+			{ID: "m1", Provider: "p"},
+			{ID: "m2", Provider: "p"},
+		},
+	}
+	m := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	m.running = true
+	m = typeInto(t, m, "/model").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "queued after picker").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, runEndMsg{})
+	if !m.picker.active || len(m.queued) != 1 {
+		t.Fatalf("expected picker open with 1 queued item: picker=%v queued=%d", m.picker.active, len(m.queued))
+	}
+	m = apply(t, m, keyPress("ctrl+c"))
+	if m.picker.active || len(m.queued) != 0 || m.input.Value() != "queued after picker" {
+		t.Fatalf("Ctrl+C on picker should close picker and restore queue: picker=%v queued=%d input=%q",
+			m.picker.active, len(m.queued), m.input.Value())
+	}
+
+	// 2. rebuildDoneMsg while quitArmed restores queued items to composer.
+	m2 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m2.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	m2.running = true
+	m2.rebuilding = true
+	m2 = typeInto(t, m2, "after rebuild").(Model)
+	m2 = apply(t, m2, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m2 = apply(t, m2, keyPress("ctrl+c"))
+	m2 = apply(t, m2, rebuildDoneMsg{summary: "rebuilt"})
+	if len(m2.queued) != 0 || m2.input.Value() != "after rebuild" {
+		t.Fatalf("rebuildDoneMsg with quitArmed should restore queue: queued=%d input=%q",
+			len(m2.queued), m2.input.Value())
+	}
+
+	// 3. Running slash menu shows Tab complete hint instead of Tab interrupt & send.
+	m3 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	m3.running = true
+	m3.spinner.begin(time.Now(), "")
+	m3 = typeInto(t, m3, "/he").(Model)
+	if !m3.menu.active {
+		t.Fatal("expected slash menu active for /he")
+	}
+	if got := m3.spinnerHint(); got != "Tab complete · Enter queue" {
+		t.Errorf("spinnerHint with active menu = %q, want %q", got, "Tab complete · Enter queue")
+	}
+
+	// 4. Queue preview omits ↑ edit when draft is non-empty or slash menu is open.
+	m4 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	m4.running = true
+	m4 = typeInto(t, m4, "queued first").(Model)
+	m4 = apply(t, m4, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m4 = typeInto(t, m4, "typing draft").(Model)
+	viewDraft := stripANSI(m4.renderContent())
+	if strings.Contains(viewDraft, "↑ edit") || !strings.Contains(viewDraft, "Tab interrupt & send · Enter queue") {
+		t.Errorf("queue preview with non-empty draft = %q", viewDraft)
+	}
+	m4.input.Clear()
+	m4 = typeInto(t, m4, "/he").(Model)
+	viewMenu := stripANSI(m4.renderContent())
+	if strings.Contains(viewMenu, "Tab interrupt & send") || !strings.Contains(viewMenu, "Tab complete · Enter queue") {
+		t.Errorf("queue preview with open menu = %q", viewMenu)
+	}
+
+	// 5. Tab redirect with non-empty composer prioritizes the newly typed message ahead of older queued items.
+	var started []string
+	m5 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m5.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+	m5.interruptFn = func() {}
+	m5 = typeInto(t, m5, "base").(Model)
+	m5 = apply(t, m5, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m5 = typeInto(t, m5, "older queued").(Model)
+	m5 = apply(t, m5, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m5 = typeInto(t, m5, "urgent new").(Model)
+	m5 = apply(t, m5, keyPress("tab"))
+	m5 = apply(t, m5, runEndMsg{err: fmt.Errorf("context canceled")})
+	if len(started) != 2 || started[1] != "urgent new" {
+		t.Fatalf("redirect should dispatch urgent new first, started=%v", started)
+	}
+	if len(m5.queued) != 1 || m5.queued[0].expanded != "older queued" {
+		t.Fatalf("older queued should remain in queue for next turn, queued=%+v", m5.queued)
 	}
 }

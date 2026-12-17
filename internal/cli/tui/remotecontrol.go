@@ -124,9 +124,15 @@ func blockRemoteToolCall(call agentcore.AgentToolCall, cwd string) *agentcore.Be
 // transcript, and returns the listener Cmd (waitRemoteInput) on a successful
 // start so browser-submitted prompts begin arriving.
 func (m Model) runRemoteControl(line string) (tea.Model, tea.Cmd) {
+	return m.runRemoteControlWithClear(line, true)
+}
+
+func (m Model) runRemoteControlWithClear(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	m.transcript.addUser(line)
-	m.input.Clear()
-	m.menu.close()
+	if clearComposer {
+		m.input.Clear()
+		m.menu.close()
+	}
 	defer m.relayout()
 
 	if m.session == nil {

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
 // TestFormatElapsed checks the compact duration formatting across the second,
@@ -120,5 +122,27 @@ func TestModelRunningShowsSpinnerRow(t *testing.T) {
 	}
 	if !strings.Contains(stripANSI(view), m.spinner.verb+"…") {
 		t.Errorf("running view should contain the spinner verb, got:\n%s", stripANSI(view))
+	}
+}
+
+func TestSpinnerViewWithHint(t *testing.T) {
+	s := newSpinner(DefaultTheme())
+	s.begin(time.Now(), "")
+
+	view := stripANSI(s.viewWithHint(120, "Esc interrupt"))
+	if !strings.Contains(view, "· Esc interrupt") {
+		t.Errorf("viewWithHint missing contextual hint: %q", view)
+	}
+	if plain := stripANSI(s.view(120)); strings.Contains(plain, "Esc interrupt") {
+		t.Errorf("plain view should not contain hint: %q", plain)
+	}
+
+	// Narrow width truncation must stay bounded and never leave an incomplete ANSI escape.
+	narrow := s.viewWithHint(30, "Enter queue · Tab interrupt & send")
+	if w := ui.Width(stripANSI(narrow)); w > 30 {
+		t.Errorf("narrow width = %d, want <= 30 (plain=%q)", w, stripANSI(narrow))
+	}
+	if strings.Count(narrow, "\x1b[") != strings.Count(narrow, "\x1b[0m") && !strings.HasSuffix(narrow, "m") {
+		t.Errorf("narrow spinner view appears to have truncated ANSI escape: %q", narrow)
 	}
 }
