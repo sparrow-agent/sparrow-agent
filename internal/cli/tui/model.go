@@ -192,7 +192,7 @@ type Model struct {
 	copyHintActive bool
 	copyHintSeq    int
 
-	// Mid-run input queueing and interrupt-and-redirect state:
+	// Mid-run input queueing and interrupt-and-redirect state (see queue.go):
 	// queued holds prompts/slash commands submitted while running (executed in
 	// FIFO order once the active run settles); rebuilding is true while /rebuild
 	// runs (allowing queueing while disallowing Tab interrupt-and-redirect);
@@ -201,16 +201,6 @@ type Model struct {
 	queued         []queuedInput
 	rebuilding     bool
 	redirectQueued bool
-}
-
-// queuedInput holds a composer entry queued while an agent run or /rebuild is
-// in flight, keeping both raw text (with placeholders, for ↑/Esc restoration)
-// and expanded text (for dispatch).
-type queuedInput struct {
-	raw      string
-	expanded string
-	pastes   map[int]string
-	images   map[int]string
 }
 
 const (
@@ -673,7 +663,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Ctrl+S/Esc
-	// drive the picker instead of the transcript or textarea.
+	// drive the picker instead of the transcript or textarea. Copy and page-scroll
+	// shortcuts plus Ctrl+C fall through so selection copy and dismissal work.
 	if !m.running && m.picker.active {
 		switch msg.String() {
 		case "up", "k":
@@ -684,43 +675,18 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "esc":
 			m.picker.close()
+			m.syncStatusHint()
 			if !m.quitting && !m.quitArmed && len(m.queued) > 0 {
 				return m.dispatchQueued()
 			}
 			m.relayout()
 			return m, nil
 		case "enter":
-			c, ok := m.picker.current()
-			m.picker.close()
-			m.relayout()
-			var next tea.Model = m
-			var cmd tea.Cmd
-			if ok {
-				next, cmd, _ = m.applyModelChoice(c.ID)
-			}
-			nm := next.(Model)
-			if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
-				next2, qCmd := nm.dispatchQueued()
-				return next2, tea.Batch(cmd, qCmd)
-			}
-			return next, cmd
+			return m.finishPickerChoice(false)
 		case "ctrl+s":
-			c, ok := m.picker.current()
-			m.picker.close()
-			m.relayout()
-			var next tea.Model = m
-			var cmd tea.Cmd
-			if ok {
-				next, cmd = m.selectAndSetDefaultModel(c.ID)
-			}
-			nm := next.(Model)
-			if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
-				next2, qCmd := nm.dispatchQueued()
-				return next2, tea.Batch(cmd, qCmd)
-			}
-			return next, cmd
-		case "ctrl+c", "ctrl+d":
-			// Fall through to standard quit/interrupt handling below.
+			return m.finishPickerChoice(true)
+		case "ctrl+c", "super+c", "ctrl+shift+c", "ctrl+shift+C", "pgup", "pgdown":
+			// Fall through to standard selection-copy, scroll, or picker-dismissal handling below.
 		default:
 			return m, nil
 		}
@@ -816,9 +782,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+d":
-		// Ctrl+D quits only when idle and the input buffer is empty, avoiding
-		// accidental exit with an unsent draft or mid-run.
-		if !m.running && m.input.Value() == "" {
+		// Ctrl+D quits only when idle, no overlay is active, and both the input
+		// buffer and follow-up queue are empty, avoiding accidental exit with an
+		// unsent draft, queued message, or mid-run.
+		if !m.running && !m.picker.active && len(m.queued) == 0 && m.input.Value() == "" {
 			m.shutdownRemote()
 			m.quitting = true
 			return m, tea.Quit
@@ -1076,6 +1043,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	if line == "/model" && m.live != nil && len(m.live.ConfiguredModels) > 0 {
 		clearIfInteractive()
 		m.picker.open(prompts.BuildModelChoices(m.live, m.creds), m.defaultModel)
+		m.syncStatusHint()
 		m.relayout()
 		return m, nil
 	}
@@ -1149,7 +1117,7 @@ func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 // the highlighted model for the current session and persists it as the startup
 // default in config.toml (mirroring Pi's "Ctrl+S to set as default"). If the
 // switch itself fails (e.g. a missing credential) nothing is persisted.
-func (m Model) selectAndSetDefaultModel(id string) (tea.Model, tea.Cmd) {
+func (m Model) selectAndSetDefaultModel(id string) (Model, tea.Cmd) {
 	next, cmd, ok := m.applyModelChoice(id)
 	m = next
 	if !ok {
@@ -1164,6 +1132,29 @@ func (m Model) selectAndSetDefaultModel(id string) (tea.Model, tea.Cmd) {
 	m.defaultModel = id
 	m.transcript.addSystem(fmt.Sprintf("default model set to %s (saved to %s)", id, path))
 	m.relayout()
+	return m, cmd
+}
+
+// finishPickerChoice closes the /model picker, applies the highlighted choice
+// (optionally persisting it as the startup default), and resumes any remaining
+// queued inputs once idle.
+func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
+	c, ok := m.picker.current()
+	m.picker.close()
+	m.syncStatusHint()
+	m.relayout()
+	var cmd tea.Cmd
+	if ok {
+		if setDefault {
+			m, cmd = m.selectAndSetDefaultModel(c.ID)
+		} else {
+			m, cmd, _ = m.applyModelChoice(c.ID)
+		}
+	}
+	if !m.running && !m.quitting && !m.picker.active && !m.quitArmed && len(m.queued) > 0 {
+		next, qCmd := m.dispatchQueued()
+		return next, tea.Batch(cmd, qCmd)
+	}
 	return m, cmd
 }
 
@@ -1245,153 +1236,6 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmd, m.tickSpinner())
 }
 
-// consumeComposer snapshots the current composer draft (raw + expanded text and
-// any stashed paste/image attachments), records it to browse history, and
-// clears the editor. Returns false when the expanded input is blank.
-func (m *Model) consumeComposer() (queuedInput, bool) {
-	raw := strings.TrimSpace(m.input.Value())
-	expanded := strings.TrimSpace(m.expandImages(m.expandPastes(m.input.Value())))
-	if expanded == "" {
-		return queuedInput{}, false
-	}
-	m.recordHistory(raw)
-	var pastesCopy map[int]string
-	if len(m.pastes) > 0 {
-		pastesCopy = make(map[int]string, len(m.pastes))
-		for k, v := range m.pastes {
-			pastesCopy[k] = v
-		}
-	}
-	var imagesCopy map[int]string
-	if len(m.images) > 0 {
-		imagesCopy = make(map[int]string, len(m.images))
-		for k, v := range m.images {
-			imagesCopy[k] = v
-		}
-	}
-	m.input.Clear()
-	m.pastes = make(map[int]string)
-	m.images = make(map[int]string)
-	m.menu.close()
-	return queuedInput{
-		raw:      raw,
-		expanded: expanded,
-		pastes:   pastesCopy,
-		images:   imagesCopy,
-	}, true
-}
-
-// restoreQueuedToComposer pushes items back into the composer along with their
-// stashed paste/image maps, preserving any draft already in the editor.
-func (m *Model) restoreQueuedToComposer(items []queuedInput) {
-	if len(items) == 0 {
-		return
-	}
-	if m.pastes == nil {
-		m.pastes = make(map[int]string)
-	}
-	if m.images == nil {
-		m.images = make(map[int]string)
-	}
-	parts := make([]string, 0, len(items)+1)
-	for _, it := range items {
-		for k, v := range it.pastes {
-			m.pastes[k] = v
-		}
-		for k, v := range it.images {
-			m.images[k] = v
-		}
-		if it.raw != "" {
-			parts = append(parts, it.raw)
-		}
-	}
-	if cur := strings.TrimSpace(m.input.Value()); cur != "" {
-		parts = append(parts, cur)
-	}
-	m.input.SetValue(strings.Join(parts, "\n\n"))
-	m.menu.refresh(m.input.Value(), m.slash)
-}
-
-// enqueueFromComposer appends the current composer contents to the mid-run
-// follow-up queue, or quits immediately if the user typed /exit or /quit.
-func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
-	item, ok := m.consumeComposer()
-	if !ok {
-		return m, nil
-	}
-	if item.expanded == "/exit" || item.expanded == "/quit" {
-		m.redirectQueued = false
-		if m.interruptFn != nil {
-			m.interruptFn()
-		}
-		m.shutdownRemote()
-		m.quitting = true
-		return m, tea.Quit
-	}
-	m.queued = append(m.queued, item)
-	m.relayout()
-	return m, nil
-}
-
-// triggerInterruptAndRedirect consumes any draft in the composer (unless empty),
-// interrupts the active run, and marks the run to immediately dispatch the
-// queued input as soon as cancellation completes.
-func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
-	if !m.running || m.rebuilding {
-		return m, nil
-	}
-	if item, ok := m.consumeComposer(); ok {
-		if item.expanded == "/exit" || item.expanded == "/quit" {
-			m.redirectQueued = false
-			if m.interruptFn != nil {
-				m.interruptFn()
-			}
-			m.shutdownRemote()
-			m.quitting = true
-			return m, tea.Quit
-		}
-		m.queued = append([]queuedInput{item}, m.queued...)
-	}
-	if len(m.queued) == 0 {
-		return m, nil
-	}
-	if !m.redirectQueued {
-		m.redirectQueued = true
-		if m.interruptFn != nil {
-			m.interruptFn()
-		}
-		m.transcript.addSystem("(interrupting current run to handle new message…)")
-		m.spinner.pin("Switching to new message")
-	}
-	m.relayout()
-	return m, nil
-}
-
-// dispatchQueued drains queued items in FIFO order while idle, stopping as soon
-// as an item starts a new run, opens the model picker, or triggers exit.
-func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
-	for len(m.queued) > 0 && !m.running && !m.quitting && !m.picker.active {
-		item := m.queued[0]
-		m.queued = m.queued[1:]
-		var next tea.Model
-		var cmd tea.Cmd
-		if strings.HasPrefix(item.expanded, "/") {
-			next, cmd = m.execSlash(item.expanded, false)
-		} else {
-			m.transcript.addUser(item.expanded)
-			m.remoteEcho("\n> " + item.expanded + "\n")
-			next, cmd = m.startPrompt(item.expanded)
-		}
-		m = next.(Model)
-		if cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-	}
-	m.relayout()
-	return m, tea.Batch(cmds...)
-}
-
 // thinkingLabel returns the current thinking-effort label for the spinner stats
 // (e.g. "medium"), or "" when no thinking level is configured so the stat is
 // omitted. It reads the live config the /model command mutates, falling back to
@@ -1434,15 +1278,21 @@ func (m Model) isQuitArmed() bool {
 	return m.quitArmed && m.now().Sub(m.quitArmedAt) < quitConfirmWindow
 }
 
-func (m *Model) syncStatusHint() {
+func (m Model) effectiveStatusHint() string {
 	switch {
 	case m.isQuitArmed():
-		m.statusBar.SetHint(quitConfirmHint)
+		return quitConfirmHint
 	case m.copyHintActive:
-		m.statusBar.SetHint(copyHintText)
+		return copyHintText
+	case m.picker.active:
+		return modelPickerHint
 	default:
-		m.statusBar.SetHint("")
+		return ""
 	}
+}
+
+func (m *Model) syncStatusHint() {
+	m.statusBar.SetHint(m.effectiveStatusHint())
 }
 
 func (m *Model) armQuit() tea.Cmd {
@@ -1535,7 +1385,11 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.running {
 		m.redirectQueued = false
-		if !m.rebuilding && m.interruptFn != nil {
+		if m.rebuilding {
+			m.transcript.addSystem("(rebuild in progress; press Ctrl+C again to exit)")
+			return m, m.armQuit()
+		}
+		if m.interruptFn != nil {
 			m.interruptFn()
 		}
 		m.transcript.addSystem("(interrupting the current run…)")
@@ -1543,13 +1397,13 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.picker.active {
 		m.picker.close()
-		if m.input.Value() == "" && len(m.queued) > 0 {
+		if len(m.queued) > 0 {
 			m.restoreQueuedToComposer(m.queued)
 			m.queued = nil
-			m.relayout()
-			return m, m.armQuit()
 		}
+		m.syncStatusHint()
 		m.relayout()
+		return m, nil
 	}
 	if m.input.Value() != "" {
 		m.input.Clear()
@@ -1726,9 +1580,7 @@ func (m Model) renderContent() string {
 	}
 
 	statusBar := m.statusBar
-	if m.picker.active && statusBar.hint == "" {
-		statusBar.SetHint(modelPickerHint)
-	}
+	statusBar.SetHint(m.effectiveStatusHint())
 	status := statusBar.Render(width)
 
 	// The input editor renders its own prompt column and cursor across as many
@@ -1919,95 +1771,4 @@ func (m Model) spinnerHint() string {
 		return "Enter queue · Tab interrupt & send"
 	}
 	return "Esc interrupt"
-}
-
-// queuedRows reports how many terminal rows the queued-input preview occupies
-// so relayout and renderContent stay in sync.
-func (m Model) queuedRows() int {
-	n := len(m.queued)
-	switch {
-	case n == 0:
-		return 0
-	case n == 1:
-		return 1
-	case n == 2:
-		return 3
-	default:
-		return 4
-	}
-}
-
-// queuedPreviewLines renders a compact preview of queued follow-up inputs along
-// with contextual action hints. Width truncation runs on plain text before
-// styling so ANSI sequences are never sliced.
-func (m Model) queuedPreviewLines(width int) []string {
-	if len(m.queued) == 0 || width <= 0 {
-		return nil
-	}
-	canRecall := m.input.Value() == "" && !m.menu.active && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
-	hint := "(queued)"
-	if canRecall {
-		hint = "(↑ edit)"
-	}
-	switch {
-	case m.redirectQueued:
-		hint = "(switching now…)"
-	case m.rebuilding:
-		if canRecall {
-			hint = "(runs after rebuild · ↑ edit)"
-		} else {
-			hint = "(runs after rebuild)"
-		}
-	case m.running:
-		switch {
-		case m.menu.active:
-			hint = "(Tab complete · Enter queue)"
-		case canRecall:
-			hint = "(Tab interrupt & send · ↑ edit)"
-		case m.subagents.active() > 0 && m.input.Value() == "" && m.subagents.hasSelection():
-			hint = "(Tab interrupt & send · Esc panel)"
-		default:
-			hint = "(Tab interrupt & send · Enter queue)"
-		}
-	}
-
-	if len(m.queued) == 1 {
-		const prefix = "↳ Queued: "
-		summary := singleLinePreview(m.queued[0].raw)
-		if summary == "" {
-			summary = singleLinePreview(m.queued[0].expanded)
-		}
-		suffix := "  " + hint
-		avail := width - ui.Width(prefix) - ui.Width(suffix)
-		if avail >= 12 {
-			summary = TruncateToWidth(summary, avail)
-		}
-		line := TruncateToWidth(prefix+summary+suffix, width)
-		return []string{m.theme.System.Render(line)}
-	}
-
-	lines := make([]string, 0, 4)
-	header := TruncateToWidth(fmt.Sprintf("↳ Queued (%d)  %s", len(m.queued), hint), width)
-	lines = append(lines, m.theme.System.Render(header))
-	limit := 2
-	if len(m.queued) < limit {
-		limit = len(m.queued)
-	}
-	for i := 0; i < limit; i++ {
-		summary := singleLinePreview(m.queued[i].raw)
-		if summary == "" {
-			summary = singleLinePreview(m.queued[i].expanded)
-		}
-		item := TruncateToWidth(fmt.Sprintf("  %d. %s", i+1, summary), width)
-		lines = append(lines, m.theme.System.Render(item))
-	}
-	if len(m.queued) > 2 {
-		more := TruncateToWidth(fmt.Sprintf("  … +%d more", len(m.queued)-2), width)
-		lines = append(lines, m.theme.System.Render(more))
-	}
-	return lines
-}
-
-func singleLinePreview(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

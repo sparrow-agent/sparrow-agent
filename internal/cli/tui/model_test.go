@@ -1328,3 +1328,122 @@ func TestModelQueueRestoredOnPickerCtrlCRebuildQuitArmedAndMenuHint(t *testing.T
 		t.Fatalf("older queued should remain in queue for next turn, queued=%+v", m5.queued)
 	}
 }
+
+func TestModelPickerQueueCopyCtrlCAndRebuild(t *testing.T) {
+	opts := Options{
+		Model:        "m1",
+		ProviderName: "p",
+		Models: []config.ModelConfig{
+			{ID: "m1", Provider: "p"},
+			{ID: "m2", Provider: "p"},
+		},
+	}
+
+	// 1. Queue preview while /model picker is open shows "(runs after model selection)" and never "↑ edit".
+	m := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 100, Height: 20})
+	m.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	m.transcript.addUser("copyable line")
+	m.running = true
+	m = typeInto(t, m, "/model").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "queued after picker").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, runEndMsg{})
+	if !m.picker.active || len(m.queued) != 1 {
+		t.Fatalf("expected picker open with 1 queued item: picker=%v queued=%d", m.picker.active, len(m.queued))
+	}
+	view := stripANSI(m.renderContent())
+	if strings.Contains(view, "↑ edit") || !strings.Contains(view, "(runs after model selection)") {
+		t.Fatalf("queue preview while picker open should show (runs after model selection) without ↑ edit:\n%s", view)
+	}
+	if !strings.Contains(view, modelPickerHint) {
+		t.Fatalf("status bar missing modelPickerHint:\n%s", view)
+	}
+
+	// 2. Cmd+C / Ctrl+Shift+C copies selection while picker is open without closing picker,
+	//    and shows "Copied" temporarily then restores modelPickerHint on expiry.
+	var nativeCopied string
+	m.copyNativeFn = func(s string) error {
+		nativeCopied = s
+		return nil
+	}
+	rows := strings.Split(m.renderContent(), "\n")
+	y, x := -1, -1
+	for i, r := range rows {
+		plain := stripANSI(r)
+		if idx := strings.Index(plain, "copyable line"); idx >= 0 {
+			y = i
+			x = ui.Width(plain[:idx])
+			break
+		}
+	}
+	if y < 0 {
+		t.Fatal("rendered screen missing target text")
+	}
+	m.sel = selection{active: true, anchor: point{x, y}, cursor: point{x + 13, y}}
+	next, cmd := m.Update(keyPress("ctrl+shift+c"))
+	m = next.(Model)
+	osc, ok := extractSetClipboard(cmd)
+	if !ok || osc != "copyable line" || nativeCopied != "copyable line" {
+		t.Fatalf("ctrl+shift+c while picker open = (%q, %v, native=%q)", osc, ok, nativeCopied)
+	}
+	if !m.picker.active {
+		t.Fatal("copy shortcut should not close /model picker")
+	}
+	if !m.copyHintActive || !strings.Contains(stripANSI(m.renderContent()), copyHintText) {
+		t.Fatalf("expected Copied hint while active:\n%s", stripANSI(m.renderContent()))
+	}
+	m = apply(t, m, copyHintExpireMsg{seq: m.copyHintSeq})
+	if m.copyHintActive || !strings.Contains(stripANSI(m.renderContent()), modelPickerHint) {
+		t.Fatalf("expected modelPickerHint restored after copy expiry:\n%s", stripANSI(m.renderContent()))
+	}
+
+	// 3. Ctrl+D must not quit while picker or queue is active.
+	m = apply(t, m, keyPress("ctrl+d"))
+	if m.quitting || !m.picker.active {
+		t.Fatalf("ctrl+d while picker active should be a no-op: quitting=%v picker=%v", m.quitting, m.picker.active)
+	}
+
+	// 4. Ctrl+C on picker with queued items restores them to composer and does NOT arm quit.
+	m = apply(t, m, keyPress("ctrl+c"))
+	if m.picker.active || len(m.queued) != 0 || m.input.Value() != "queued after picker" {
+		t.Fatalf("Ctrl+C on picker should close and restore queue: picker=%v queued=%d input=%q",
+			m.picker.active, len(m.queued), m.input.Value())
+	}
+	if m.isQuitArmed() || m.quitting {
+		t.Fatalf("Ctrl+C dismissing picker with restored queue must not arm quit: armed=%v quitting=%v",
+			m.isQuitArmed(), m.quitting)
+	}
+	// Next Ctrl+C clears the restored draft instead of quitting.
+	m = apply(t, m, keyPress("ctrl+c"))
+	if m.quitting || m.input.Value() != "" {
+		t.Fatalf("second Ctrl+C should clear restored draft without quitting: quitting=%v input=%q",
+			m.quitting, m.input.Value())
+	}
+
+	// 5. Ctrl+C on picker with existing composer draft closes picker without clearing draft or arming quit.
+	mDraft := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 100, Height: 20})
+	mDraft.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	nextDraft, _ := mDraft.runSlash("/model")
+	mDraft = nextDraft.(Model)
+	mDraft.input.SetValue("keep my draft")
+	mDraft = apply(t, mDraft, keyPress("ctrl+c"))
+	if mDraft.picker.active || mDraft.input.Value() != "keep my draft" || mDraft.isQuitArmed() {
+		t.Fatalf("Ctrl+C on picker should only close picker and preserve draft: picker=%v input=%q armed=%v",
+			mDraft.picker.active, mDraft.input.Value(), mDraft.isQuitArmed())
+	}
+
+	// 6. Ctrl+C during /rebuild prints "rebuild in progress" rather than "interrupting the current run".
+	mRebuild := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	mRebuild.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	mRebuild.running = true
+	mRebuild.rebuilding = true
+	mRebuild = apply(t, mRebuild, keyPress("ctrl+c"))
+	joined := strings.Join(blockTexts(mRebuild.transcript), "\n")
+	if strings.Contains(joined, "interrupting the current run") || !strings.Contains(joined, "rebuild in progress") {
+		t.Fatalf("Ctrl+C during /rebuild should note rebuild in progress:\n%s", joined)
+	}
+	if !mRebuild.isQuitArmed() {
+		t.Fatal("Ctrl+C during /rebuild should arm quit")
+	}
+}
