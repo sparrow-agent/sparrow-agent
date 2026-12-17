@@ -570,6 +570,12 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 		env.SetSubagentContext(contextWindow, cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext))
+		onModelSwitch := func(live *cli.LiveConfig, creds *provider.CredentialStore) {
+			if live == nil {
+				return
+			}
+			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings())
+		}
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
 		}
@@ -604,6 +610,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ContextWindowOverride: opts.contextWindowOverride,
 				DefaultContextWindow:  opts.defaultContextWindow,
 				MaxContext:            opts.memory.MaxContext,
+				OnModelSwitch:         onModelSwitch,
 				Version:               version,
 				ThinkingLevel:         thinking,
 				Tools:                 env.Tools,
@@ -644,6 +651,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			ContextWindowOverride: opts.contextWindowOverride,
 			DefaultContextWindow:  opts.defaultContextWindow,
 			MaxContext:            opts.memory.MaxContext,
+			OnModelSwitch:         onModelSwitch,
 			ThinkingLevel:         thinking,
 			Tools:                 env.Tools,
 			SysPrompt:             env.SysPrompt,
@@ -731,6 +739,9 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		return setupExitCode(err)
 	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
+	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
+	compSettings := cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext)
+	env.SetSubagentContext(contextWindow, compSettings)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
@@ -744,15 +755,17 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		return 1
 	}
 	srv := &webhook.Server{
-		Secret:       secret,
-		Repo:         opts.githubWebhookRepo,
-		Store:        store,
-		Workspace:    env.Cwd,
-		Model:        opts.model,
-		ProviderName: env.ProviderName,
-		SysPrompt:    env.SysPrompt,
-		Provider:     env.Provider,
-		Runner:       nil, // set below via DefaultRunner once srv is built
+		Secret:        secret,
+		Repo:          opts.githubWebhookRepo,
+		Store:         store,
+		Workspace:     env.Cwd,
+		Model:         opts.model,
+		ProviderName:  env.ProviderName,
+		SysPrompt:     env.SysPrompt,
+		Provider:      env.Provider,
+		ContextWindow: contextWindow,
+		Compaction:    compSettings,
+		Runner:        nil, // set below via DefaultRunner once srv is built
 	}
 	srv.Runner = srv.DefaultRunner()
 	fmt.Fprintf(errOut, "sparrow: github review webhook listening on %s (repo filter: %q; TLS reverse proxy required in front)\n", opts.githubWebhookAddr, opts.githubWebhookRepo)

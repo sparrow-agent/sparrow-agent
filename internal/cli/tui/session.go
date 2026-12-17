@@ -215,6 +215,10 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		ContextWindowOverride: opts.ContextWindowOverride,
 		DefaultContextWindow:  opts.DefaultContextWindow,
 		MaxContext:            opts.MaxContext,
+		OnModelSwitch:         opts.OnModelSwitch,
+	}
+	if live.OnModelSwitch != nil {
+		live.OnModelSwitch(live, creds)
 	}
 
 	// Project trust (US-018, #134): load the persisted trust store for the

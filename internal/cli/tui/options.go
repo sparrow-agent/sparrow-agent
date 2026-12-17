@@ -2,6 +2,7 @@ package tui
 
 import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -35,6 +36,7 @@ type Options struct {
 	ContextWindowOverride int
 	DefaultContextWindow  int
 	MaxContext            config.MaxContext
+	OnModelSwitch         func(*cli.LiveConfig, *provider.CredentialStore)
 	// Version is the running build version (main.version), shown in the startup
 	// banner. Empty or "dev"/"unknown" renders as-is with no update hint.
 	Version string

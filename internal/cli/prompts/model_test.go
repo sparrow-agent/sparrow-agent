@@ -337,3 +337,47 @@ func TestModelCommandUpdatesContextWindowAcrossAllBranches(t *testing.T) {
 		t.Errorf("CLI override = %d, want 500000", live.ContextWindow)
 	}
 }
+
+func TestSwitchModelInvokesOnModelSwitchOnlyOnSuccess(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+
+	var switched []string
+	live := &cli.LiveConfig{
+		Model:        "openrouter/free",
+		ProviderName: "openrouter",
+		ConfiguredModels: []config.ModelConfig{
+			{ID: "gw-entry", BaseURL: "https://gw.example/v1", Protocol: "openai"},
+			{ID: "broken-cred", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "missing-cred"},
+		},
+		FetchedModels: []string{"fetched-model"},
+		OnModelSwitch: func(l *cli.LiveConfig, _ *provider.CredentialStore) {
+			switched = append(switched, l.Model+":"+l.ProviderName)
+		},
+	}
+	creds := provider.NewCredentialStore(nil)
+
+	// 1. Configured [[models]] entry succeeds -> callback invoked.
+	if _, ok := SwitchModel(live, creds, "gw-entry"); !ok {
+		t.Fatal("SwitchModel(gw-entry) failed")
+	}
+	// 2. Failed switch (missing credential) -> callback NOT invoked.
+	if _, ok := SwitchModel(live, creds, "broken-cred"); ok {
+		t.Fatal("SwitchModel(broken-cred) unexpectedly succeeded")
+	}
+	// 3. Fetched catalog switch succeeds -> callback invoked.
+	if _, ok := SwitchModel(live, creds, "fetched-model"); !ok {
+		t.Fatal("SwitchModel(fetched-model) failed")
+	}
+	// 4. Heuristic switch succeeds -> callback invoked.
+	if _, ok := SwitchModel(live, creds, "deepseek-flash"); !ok {
+		t.Fatal("SwitchModel(deepseek-flash) failed")
+	}
+
+	if len(switched) != 3 {
+		t.Fatalf("OnModelSwitch call count = %d, want 3 (%v)", len(switched), switched)
+	}
+	if switched[0] != "gw-entry:openai" || switched[1] != "fetched-model:openai" || switched[2] != "deepseek-flash:deepseek" {
+		t.Fatalf("OnModelSwitch trace = %v", switched)
+	}
+}

@@ -241,6 +241,7 @@ func NewModel(opts Options) Model {
 		ContextWindowOverride: opts.ContextWindowOverride,
 		DefaultContextWindow:  opts.DefaultContextWindow,
 		MaxContext:            opts.MaxContext,
+		OnModelSwitch:         opts.OnModelSwitch,
 	}
 	creds := newCredentialStoreFromOptions(opts)
 	return Model{

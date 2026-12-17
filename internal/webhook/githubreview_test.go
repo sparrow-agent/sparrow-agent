@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
@@ -319,5 +320,32 @@ func TestDefaultRunnerPersistsReply(t *testing.T) {
 	}
 	if prov.calls != 1 {
 		t.Errorf("provider called %d times, want 1", prov.calls)
+	}
+}
+
+func TestServerBuildRunConfigAppliesContextWindowAndCompaction(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.Provider = &fakeStreamProvider{}
+	srv.Model = "gemini-4-neon"
+	srv.ProviderName = "google"
+
+	// Fallback resolves preset ContextWindow + default compaction.
+	cfgFallback := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
+	if cfgFallback.ContextWindow != 1_000_000 {
+		t.Errorf("fallback ContextWindow = %d, want 1000000", cfgFallback.ContextWindow)
+	}
+	if cfgFallback.Compaction != compaction.DefaultCompactionSettings {
+		t.Errorf("fallback Compaction = %+v, want default", cfgFallback.Compaction)
+	}
+
+	// Explicit Server.ContextWindow & Compaction take precedence.
+	custom := compaction.DefaultCompactionSettings
+	custom.MaxContext = 300_000
+	srv.ContextWindow = 500_000
+	srv.Compaction = custom
+	cfgExplicit := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
+	if cfgExplicit.ContextWindow != 500_000 || cfgExplicit.Compaction.MaxContext != 300_000 {
+		t.Errorf("explicit (window, maxContext) = (%d, %d), want (500000, 300000)",
+			cfgExplicit.ContextWindow, cfgExplicit.Compaction.MaxContext)
 	}
 }

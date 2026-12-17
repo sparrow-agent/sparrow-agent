@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -41,6 +43,9 @@ func New(opts ...Option) (*Session, error) {
 	c := config{model: "openrouter/free"}
 	for _, o := range opts {
 		o(&c)
+	}
+	if c.contextWindowSet && c.contextWindow < 0 {
+		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
 	}
 
 	// Validate the reasoning-effort level through the same layered config chain
@@ -103,10 +108,17 @@ func New(opts ...Option) (*Session, error) {
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, c.model)
+	contextWindow := c.contextWindow
+	if !c.contextWindowSet {
+		contextWindow = cli.ResolveContextWindow(0, 0, env.ProviderName, model, 0)
+	}
+	env.SetSubagentContext(contextWindow, compaction.DefaultCompactionSettings)
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
 	)
+	runCfg.ContextWindow = contextWindow
+	runCfg.Compaction = compaction.DefaultCompactionSettings
 
 	return &Session{
 		env:    env,

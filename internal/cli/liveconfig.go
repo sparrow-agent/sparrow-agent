@@ -66,6 +66,10 @@ type LiveConfig struct {
 	// successful fetch; never persisted.
 	FetchedModels []string
 	FetchedAt     time.Time
+
+	// OnModelSwitch is invoked after SwitchModel succeeds so drivers can keep
+	// dependent runtime components (e.g. task sub-agents) synced with live.
+	OnModelSwitch func(live *LiveConfig, creds *provider.CredentialStore)
 }
 
 // DefaultContextWindow is the fallback context-token budget used when a model's

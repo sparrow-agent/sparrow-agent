@@ -137,7 +137,7 @@ func TestParseMaxContext(t *testing.T) {
 }
 
 func TestParseMaxContext_Invalid(t *testing.T) {
-	for _, in := range []string{"0%", "150%", "-100%", "abc", "0", "-5", "12x"} {
+	for _, in := range []string{"0%", "150%", "-100%", "NaN%", "Inf%", "abc", "0", "-5", "12x", "NaN", "Inf", "1.5", "999999999999"} {
 		if _, err := ParseMaxContext(in); err == nil {
 			t.Errorf("ParseMaxContext(%q) should error", in)
 		}
