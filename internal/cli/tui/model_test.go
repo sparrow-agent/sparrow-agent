@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
@@ -1131,5 +1132,106 @@ func TestModelRunEndErrorRestoresQueuedToComposer(t *testing.T) {
 	}
 	if len(started) != 1 {
 		t.Errorf("started = %v, should not auto-dispatch after errored run", started)
+	}
+}
+
+func TestModelQueuedSlashPreservesLiveDraft(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.running = true
+
+	// Queue /help, then start typing a new draft before the active run finishes.
+	m = typeInto(t, m, "/help").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "unsent draft").(Model)
+
+	m = apply(t, m, runEndMsg{})
+	if len(m.queued) != 0 {
+		t.Fatalf("queued len = %d, want 0", len(m.queued))
+	}
+	if !hasSystemBlockContaining(m.transcript, "/help") {
+		t.Errorf("queued /help should have run: %v", blockTexts(m.transcript))
+	}
+	if m.input.Value() != "unsent draft" {
+		t.Errorf("live draft wiped by queued slash command: got %q, want %q", m.input.Value(), "unsent draft")
+	}
+}
+
+func TestModelQueuedPickerResumesRemainingQueue(t *testing.T) {
+	opts := Options{
+		Model:        "m1",
+		ProviderName: "p",
+		Models: []config.ModelConfig{
+			{ID: "m1", Provider: "p"},
+			{ID: "m2", Provider: "p"},
+		},
+	}
+	for _, closeWith := range []rune{tea.KeyEscape, tea.KeyEnter} {
+		var started []string
+		m := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 80, Height: 16})
+		m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+			started = append(started, prompt)
+			return make(chan tea.Msg, 1), nil
+		}
+		m.running = true
+
+		// Queue bare /model followed by a prompt.
+		m = typeInto(t, m, "/model").(Model)
+		m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+		m = typeInto(t, m, "after picker").(Model)
+		m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+
+		// runEndMsg opens the model picker and pauses remaining queue items.
+		m = apply(t, m, runEndMsg{})
+		if !m.picker.active || len(m.queued) != 1 || m.running {
+			t.Fatalf("expected picker open with 1 queued item: picker=%v queued=%d running=%v", m.picker.active, len(m.queued), m.running)
+		}
+
+		if closeWith == tea.KeyEnter {
+			m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+		}
+		m = apply(t, m, tea.KeyPressMsg{Code: closeWith})
+		if m.picker.active {
+			t.Fatal("picker should be closed")
+		}
+		if !m.running || len(m.queued) != 0 || len(started) != 1 || started[0] != "after picker" {
+			t.Fatalf("remaining queue should dispatch after picker closes: running=%v queued=%d started=%v", m.running, len(m.queued), started)
+		}
+	}
+}
+
+func TestModelSubagentAndQueuedUpRecall(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	m.running = true
+	m.spinner.begin(time.Now(), "")
+	m = apply(t, m, toolStartMsg{id: "task-1", name: "task", input: map[string]any{"description": "work"}})
+
+	// Queue a message while sub-agent is active.
+	m = typeInto(t, m, "queued item").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queued) != 1 {
+		t.Fatalf("queued len = %d, want 1", len(m.queued))
+	}
+
+	// Without subagent selection, Up recalls the queued item back into composer.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.input.Value() != "queued item" || len(m.queued) != 0 || m.subagents.hasSelection() {
+		t.Fatalf("Up without subagent selection should recall queued item: input=%q queued=%d hasSel=%v",
+			m.input.Value(), len(m.queued), m.subagents.hasSelection())
+	}
+
+	// Re-queue, then press Down to enter subagent panel: hint switches from ↑ edit to Esc panel.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if !m.subagents.hasSelection() {
+		t.Fatal("Down should enter subagent panel selection")
+	}
+	view := stripANSI(m.renderContent())
+	if strings.Contains(view, "↑ edit") || !strings.Contains(view, "Esc panel") {
+		t.Errorf("queue preview hint should reflect active subagent selection:\n%s", view)
+	}
+	// Up now navigates subagent panel instead of recalling queue until Esc clears selection.
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if len(m.queued) != 1 || m.input.Value() != "" {
+		t.Fatalf("Up while subagent selected should stay in panel: queued=%d input=%q", len(m.queued), m.input.Value())
 	}
 }

@@ -680,6 +680,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "esc":
 			m.picker.close()
+			if !m.quitting && !m.quitArmed && len(m.queued) > 0 {
+				return m.dispatchQueued()
+			}
 			m.relayout()
 			return m, nil
 		case "enter":
@@ -687,7 +690,16 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.picker.close()
 			m.relayout()
 			if ok {
-				return m.runSlash("/model " + c.ID)
+				next, cmd := m.execSlash("/model "+c.ID, false)
+				nm := next.(Model)
+				if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
+					next2, qCmd := nm.dispatchQueued()
+					return next2, tea.Batch(cmd, qCmd)
+				}
+				return next, cmd
+			}
+			if !m.quitting && !m.quitArmed && len(m.queued) > 0 {
+				return m.dispatchQueued()
 			}
 			return m, nil
 		case "ctrl+c", "ctrl+d":
@@ -726,17 +738,19 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// While a sub-agent run is streaming and the composer is empty, ↑/↓ drive a
-	// selection cursor over the live sub-agent status rows and Enter expands the
-	// selected row to show its accumulated output inline. Esc clears the selection
-	// and focuses the composer without interrupting. Once text is typed into the
-	// composer, arrows and Enter belong to editing/queuing again.
+	// While a sub-agent run is streaming and the composer is empty, ↓ enters
+	// the live sub-agent status panel, and ↑ also enters it unless queued items
+	// are waiting to be recalled (once a row is selected, ↑/↓/Enter/Esc stay on
+	// the panel). Once text is typed into the composer, arrows and Enter belong
+	// to editing/queuing again.
 	if m.running && m.subagents.active() > 0 && m.input.Value() == "" {
 		switch msg.String() {
 		case "up":
-			m.subagents.selectUp()
-			m.relayout()
-			return m, nil
+			if len(m.queued) == 0 || m.subagents.hasSelection() {
+				m.subagents.selectUp()
+				m.relayout()
+				return m, nil
+			}
 		case "down":
 			m.subagents.selectDown()
 			m.relayout()
@@ -933,6 +947,16 @@ func (m Model) submitSlashSelected() (tea.Model, tea.Cmd) {
 // run; a hybrid (plugin) command shows its notifications then runs its prompt.
 // An unknown command surfaces the resolver error as a system block.
 func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
+	return m.execSlash(line, true)
+}
+
+func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
+	clearIfInteractive := func() {
+		if clearComposer {
+			m.input.Clear()
+			m.menu.close()
+		}
+	}
 	// /exit and /quit terminate the TUI, mirroring the REPL loop which intercepts
 	// them before slash resolution. They register only as no-op /help builtins, so
 	// without this the registry would resolve them to an empty action.
@@ -947,8 +971,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// closure (string→string) cannot reach.
 	if line == "/memory" || strings.HasPrefix(line, "/memory ") {
 		m.transcript.addUser(line)
-		m.input.Clear()
-		m.menu.close()
+		clearIfInteractive()
 		var buf bytes.Buffer
 		var store *memory.Store
 		var memoryRoot, sessionID string
@@ -974,8 +997,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// REPL produce byte-identical output.
 	if line == "/status" || strings.HasPrefix(line, "/status ") {
 		m.transcript.addUser(line)
-		m.input.Clear()
-		m.menu.close()
+		clearIfInteractive()
 		if m.session == nil {
 			m.transcript.addSystem("(status unavailable: no active session)")
 			m.relayout()
@@ -993,8 +1015,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// slash Action closure cannot reach. The rendering is shared with the REPL.
 	if line == "/session" {
 		m.transcript.addUser(line)
-		m.input.Clear()
-		m.menu.close()
+		clearIfInteractive()
 		if m.session == nil {
 			m.transcript.addSystem("(session unavailable: no active session)")
 			m.relayout()
@@ -1014,8 +1035,7 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// the tea loop, and rebuildDoneMsg clears it and reports the result.
 	if line == "/rebuild" {
 		m.transcript.addUser(line)
-		m.input.Clear()
-		m.menu.close()
+		clearIfInteractive()
 		if m.session == nil {
 			m.transcript.addSystem("(rebuild unavailable: no active session)")
 			m.relayout()
@@ -1032,20 +1052,18 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 	// it starts/stops the LAN mirror server, which owns state (server, bridge,
 	// listener Cmd) a string→string slash Action cannot hold.
 	if line == "/remote-control" || strings.HasPrefix(line, "/remote-control ") {
-		return m.runRemoteControl(line)
+		return m.runRemoteControlWithClear(line, clearComposer)
 	}
 	// Bare `/model` opens the interactive picker overlay in the TUI when
 	// `[[models]]` entries are configured in config.toml.
 	if line == "/model" && m.live != nil && len(m.live.ConfiguredModels) > 0 {
-		m.input.Clear()
-		m.menu.close()
+		clearIfInteractive()
 		m.picker.open(prompts.BuildModelChoices(m.live, m.creds))
 		m.relayout()
 		return m, nil
 	}
 	m.transcript.addUser(line)
-	m.input.Clear()
-	m.menu.close()
+	clearIfInteractive()
 	m.relayout()
 	if m.slash == nil {
 		m.transcript.addSystem("Slash commands unavailable")
@@ -1294,7 +1312,7 @@ func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 		var next tea.Model
 		var cmd tea.Cmd
 		if strings.HasPrefix(item.expanded, "/") {
-			next, cmd = m.runSlash(item.expanded)
+			next, cmd = m.execSlash(item.expanded, false)
 		} else {
 			m.transcript.addUser(item.expanded)
 			m.remoteEcho("\n> " + item.expanded + "\n")
@@ -1844,6 +1862,7 @@ func (m Model) queuedPreviewLines(width int) []string {
 	if len(m.queued) == 0 || width <= 0 {
 		return nil
 	}
+	allowUpEdit := !(m.running && m.subagents.active() > 0 && m.input.Value() == "" && m.subagents.hasSelection())
 	hint := "(↑ edit)"
 	switch {
 	case m.redirectQueued:
@@ -1851,7 +1870,11 @@ func (m Model) queuedPreviewLines(width int) []string {
 	case m.rebuilding:
 		hint = "(runs after rebuild · ↑ edit)"
 	case m.running:
-		hint = "(Tab interrupt & send · ↑ edit)"
+		if allowUpEdit {
+			hint = "(Tab interrupt & send · ↑ edit)"
+		} else {
+			hint = "(Tab interrupt & send · Esc panel)"
+		}
 	}
 
 	if len(m.queued) == 1 {
