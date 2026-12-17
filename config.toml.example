@@ -15,6 +15,11 @@ model = "claude-opus-4-8"
 # Reasoning effort level: off | minimal | low | medium | high | xhigh | max
 # thinking_level = "medium"
 
+# Fallback context window size for unknown/custom models (integer or K/M suffix,
+# e.g. 200000, "200K", "1M"; percentages are not supported). Precedence:
+# --context-window > [[models]].context_window > built-in preset > context_window > 128000.
+# context_window = "200K"
+
 # API key for authentication.
 # Prefer supplying this via the <PROVIDER>_API_KEY environment variable
 # (e.g. ANTHROPIC_API_KEY) or a named `credential` reference instead of
@@ -118,3 +123,4 @@ no_skills = false
 # base_url = "https://my-gateway.example.com/v1"
 # protocol = "openai"        # openai | openai/resp_api | anthropic
 # credential = "my-gateway-main" # optional ~/.sparrow/.credentials.yaml reference
+# context_window = "1M"      # optional context window override (int or K/M suffix)
