@@ -242,15 +242,12 @@ func main() {
 	flag.BoolVar(&opts.noTUI, "no-tui", false, "use the line-based REPL instead of the full-screen TUI")
 	flag.StringVarP(&opts.cwd, "cwd", "C", "", "run as if sparrow was started in this directory (matches the Claude Agent SDK's cwd; like git -C): tool file access, trust, hooks, and project config all resolve against it")
 	flag.BoolVarP(&opts.showVersion, "version", "v", false, "print version information and exit")
-	// Extend the default pflag usage with a "Supported providers" block so
-	// `--help` documents the values accepted by --provider (name → env var →
-	// default base URL → protocol). The list is derived from the provider
-	// registry, so it never drifts from the code.
+	// Top-level --help: usage lines, positional subcommands (main dispatches
+	// them before pflag parsing, so they must be advertised explicitly), the
+	// flag block, and the derived "Supported providers" list (--provider
+	// values, so it never drifts from the registry).
 	flag.Usage = func() {
-		out := flag.CommandLine.Output()
-		fmt.Fprintf(out, "Usage of %s:\n", os.Args[0])
-		flag.PrintDefaults()
-		cli.PrintProviderHelp(out)
+		writeUsage(flag.CommandLine.Output(), os.Args[0], flag.PrintDefaults)
 	}
 	flag.Parse()
 
@@ -860,6 +857,33 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 // before calling this, so it only decides TUI-vs-REPL for the interactive case.
 func shouldUseTUI(opts cliOptions, isTTY bool) bool {
 	return isTTY && !opts.noTUI
+}
+
+// writeUsage prints the top-level help: usage lines, the positional
+// subcommands that main() dispatches before pflag parsing, the flag block
+// (printFlags), and the provider list. printFlags is a callback so tests can
+// exercise the command listing without the CLI's global flag set.
+func writeUsage(out io.Writer, prog string, printFlags func()) {
+	fmt.Fprintf(out, "Usage of %s:\n", prog)
+	fmt.Fprintf(out, "  %s [flags]\n", prog)
+	fmt.Fprintf(out, "  %s <command> [args]\n\n", prog)
+	fmt.Fprintln(out, "Commands:")
+	commands := []struct{ usage, desc string }{
+		{"install <pkg>...", "install packages from npm: sources (e.g. npm:pi-mcp-adapter)"},
+		{"list", "list installed packages"},
+		{"uninstall <pkg>...", "uninstall installed packages"},
+		{"update", "self-update the sparrow binary to the latest GitHub release"},
+		{"update <pkg>...", "update installed packages to their latest versions"},
+		{"session export <session-id>", "export a session as md, json, or html"},
+		{"session list", "list stored interactive sessions"},
+	}
+	for _, c := range commands {
+		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)
+	}
+	fmt.Fprintln(out, "\nFlags:")
+	printFlags()
+	fmt.Fprintln(out)
+	cli.PrintProviderHelp(out)
 }
 
 // updateIsSelfUpdate classifies the arguments that follow `sparrow update` (US-003)
