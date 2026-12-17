@@ -20,6 +20,42 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 )
 
+// --- help output ---
+
+// TestWriteUsageListsSubcommands guards the top-level help contract: the
+// positional subcommands are dispatched before pflag parsing, so they must be
+// advertised in --help explicitly alongside the flag block.
+func TestWriteUsageListsSubcommands(t *testing.T) {
+	var buf bytes.Buffer
+	writeUsage(&buf, "spw", func() { fmt.Fprintln(&buf, "  -p, --print string  prompt") })
+	out := buf.String()
+	for _, want := range []string{
+		"Usage of spw:",
+		"spw [flags]",
+		"spw <command> [args]",
+		"Commands:",
+		"install <pkg>...",
+		"install packages from npm: sources",
+		"list installed packages",
+		"uninstall <pkg>...",
+		"uninstall installed packages",
+		"update",
+		"self-update the sparrow binary to the latest GitHub release",
+		"update <pkg>...",
+		"update installed packages to their latest versions",
+		"session export <session-id>",
+		"export a session as md, json, or html",
+		"session list",
+		"list stored interactive sessions",
+		"Flags:",
+		"-p, --print string",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage output missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // --- dispatch seam ---
 
 // TestDispatchListSessionsEmpty verifies --list-sessions is a standalone action
