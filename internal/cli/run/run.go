@@ -7,6 +7,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,10 +28,45 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
-type subagentContextConfig struct {
+type subagentRuntimeConfig struct {
 	mu            sync.RWMutex
+	model         string
+	providerName  string
+	provider      provider.Provider
+	creds         *provider.CredentialStore
 	contextWindow int
 	compaction    compaction.CompactionSettings
+}
+
+func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) runtime.RunConfig {
+	childTools := ChildToolSet(cwd, policy)
+	c.mu.RLock()
+	m := c.model
+	pn := c.providerName
+	p := c.provider
+	creds := c.creds
+	cw := c.contextWindow
+	cs := c.compaction
+	c.mu.RUnlock()
+	var streamFn provider.StreamFn
+	if p != nil {
+		streamFn = provider.StreamFnFromProvider(p)
+	}
+	var getAPIKey func(context.Context, string) string
+	if creds != nil {
+		getAPIKey = creds.GetAPIKey
+	}
+	return runtime.RunConfig{
+		LoopConfig: runtime.LoopConfig{
+			Model:         m,
+			Provider:      pn,
+			Stream:        streamFn,
+			GetAPIKey:     getAPIKey,
+			ContextWindow: cw,
+			Compaction:    cs,
+		},
+		Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
+	}
 }
 
 // Env is the environment every run shares: the working directory, the tool set
@@ -76,7 +112,7 @@ type Env struct {
 	// agenttool.ScheduleFromTools.
 	Schedule *agenttool.Schedule
 
-	subagentCtx *subagentContextConfig
+	subagentCtx *subagentRuntimeConfig
 }
 
 // SetSubagentContext updates the ContextWindow and Compaction settings used by
@@ -86,6 +122,31 @@ func (e *Env) SetSubagentContext(contextWindow int, settings compaction.Compacti
 		return
 	}
 	e.subagentCtx.mu.Lock()
+	e.subagentCtx.contextWindow = contextWindow
+	e.subagentCtx.compaction = settings
+	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentRuntime updates the model, provider, credentials, ContextWindow,
+// and Compaction settings used by child sub-agents spawned via the `task` tool.
+// Empty model/providerName or nil prov/creds leave the existing values intact.
+func (e *Env) SetSubagentRuntime(model, providerName string, prov provider.Provider, creds *provider.CredentialStore, contextWindow int, settings compaction.CompactionSettings) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	if model != "" {
+		e.subagentCtx.model = model
+	}
+	if providerName != "" {
+		e.subagentCtx.providerName = providerName
+	}
+	if prov != nil {
+		e.subagentCtx.provider = prov
+	}
+	if creds != nil {
+		e.subagentCtx.creds = creds
+	}
 	e.subagentCtx.contextWindow = contextWindow
 	e.subagentCtx.compaction = settings
 	e.subagentCtx.mu.Unlock()
@@ -145,35 +206,24 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	if initWindow <= 0 {
 		initWindow = 128000
 	}
-	subCtx := &subagentContextConfig{
+	// The child resolves credentials the same way the parent does: env/OAuth via
+	// a fresh store, plus the CLI/config api key as an override. Without the
+	// override a child would get an empty key whenever auth comes from config.toml
+	// or --api-key (not an env var), leaving every sub-agent unauthenticated.
+	childCreds := provider.NewCredentialStore(nil)
+	childCreds.SetOverride(resolvedName, apiKey)
+	subCtx := &subagentRuntimeConfig{
+		model:         model,
+		providerName:  resolvedName,
+		provider:      prov,
+		creds:         childCreds,
 		contextWindow: initWindow,
 		compaction:    compaction.DefaultCompactionSettings,
 	}
 	if !noTools {
 		sem := runtime.NewSubagentSemaphore()
-		// The child resolves credentials the same way the parent does: env/OAuth via
-		// a fresh store, plus the CLI/config api key as an override. Without the
-		// override a child would get an empty key whenever auth comes from config.toml
-		// or --api-key (not an env var), leaving every sub-agent unauthenticated.
-		childCreds := provider.NewCredentialStore(nil)
-		childCreds.SetOverride(resolvedName, apiKey)
 		factory := func() runtime.RunConfig {
-			childTools := ChildToolSet(cwd, policy)
-			subCtx.mu.RLock()
-			cw := subCtx.contextWindow
-			cs := subCtx.compaction
-			subCtx.mu.RUnlock()
-			return runtime.RunConfig{
-				LoopConfig: runtime.LoopConfig{
-					Model:         model,
-					Provider:      resolvedName,
-					Stream:        provider.StreamFnFromProvider(prov),
-					GetAPIKey:     childCreds.GetAPIKey,
-					ContextWindow: cw,
-					Compaction:    cs,
-				},
-				Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
-			}
+			return subCtx.buildRunConfig(cwd, policy)
 		}
 		tools = append(tools, runtime.NewTaskTool(factory, sem))
 	}

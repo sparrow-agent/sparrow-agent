@@ -20,6 +20,8 @@ type config struct {
 	skills             bool
 	memory             bool
 	workingDir         string
+	contextWindow      int
+	contextWindowSet   bool
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -153,4 +155,15 @@ func WithMemory() Option {
 // session's Environment block or AGENTS.md context.
 func WithWorkingDir(dir string) Option {
 	return func(c *config) { c.workingDir = dir }
+}
+
+// WithContextWindow overrides the model's context window budget (in tokens)
+// for automatic compaction. Passing 0 disables auto-compaction; a negative
+// value fails Session construction. When unset, New resolves the window from
+// built-in model presets or falls back to the conservative 128000-token default.
+func WithContextWindow(tokens int) Option {
+	return func(c *config) {
+		c.contextWindow = tokens
+		c.contextWindowSet = true
+	}
 }

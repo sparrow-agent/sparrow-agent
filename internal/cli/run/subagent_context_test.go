@@ -1,10 +1,12 @@
 package run
 
 import (
+	"context"
 	"sync"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 func TestSetupEnvAndSetSubagentContextConcurrency(t *testing.T) {
@@ -33,19 +35,45 @@ func TestSetupEnvAndSetSubagentContextConcurrency(t *testing.T) {
 		}(i)
 		go func() {
 			defer wg.Done()
-			env.subagentCtx.mu.RLock()
-			_ = env.subagentCtx.contextWindow
-			_ = env.subagentCtx.compaction
-			env.subagentCtx.mu.RUnlock()
+			_ = env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
 		}()
 	}
 	wg.Wait()
 
-	env.subagentCtx.mu.RLock()
-	cw := env.subagentCtx.contextWindow
-	mc := env.subagentCtx.compaction.MaxContext
-	env.subagentCtx.mu.RUnlock()
-	if cw != 1_000_000 || mc < 100_000 {
-		t.Errorf("after concurrent updates: contextWindow=%d maxContext=%d", cw, mc)
+	rc := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
+	if rc.ContextWindow != 1_000_000 || rc.Compaction.MaxContext < 100_000 {
+		t.Errorf("after concurrent updates: contextWindow=%d maxContext=%d", rc.ContextWindow, rc.Compaction.MaxContext)
+	}
+}
+
+func TestSetSubagentRuntimeUpdatesModelProviderCredentialsAndWindow(t *testing.T) {
+	t.Setenv("KIMI_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	env, err := SetupEnv("k3.1-pro", "", "", "kimi-coding", "", false, true, "", nil, false, ToolPolicy{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("SetupEnv: %v", err)
+	}
+
+	newCreds := provider.NewCredentialStore(nil)
+	newCreds.SetActiveOverride("google", "sk-google-switched", "config")
+	newProv, _, err := provider.ResolveProvider("gemini-4-neon", "", "", "google", func(string) string { return "sk-google-switched" })
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	newSettings := compaction.DefaultCompactionSettings
+	newSettings.MaxContext = 400_000
+
+	env.SetSubagentRuntime("gemini-4-neon", "google", newProv, newCreds, 1_000_000, newSettings)
+
+	rc := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
+	if rc.Model != "gemini-4-neon" || rc.Provider != "google" {
+		t.Fatalf("subagent model/provider = (%q, %q), want (gemini-4-neon, google)", rc.Model, rc.Provider)
+	}
+	if rc.ContextWindow != 1_000_000 || rc.Compaction.MaxContext != 400_000 {
+		t.Fatalf("subagent window/maxContext = (%d, %d), want (1000000, 400000)", rc.ContextWindow, rc.Compaction.MaxContext)
+	}
+	if got := rc.GetAPIKey(context.Background(), "google"); got != "sk-google-switched" {
+		t.Fatalf("subagent GetAPIKey = %q, want sk-google-switched", got)
 	}
 }

@@ -134,6 +134,14 @@ func ParseContextWindow(s string) (int, error) {
 	if strings.HasSuffix(s, "%") {
 		return 0, fmt.Errorf("context_window: percentage %q is not supported; use an integer or K/M suffix", s)
 	}
+	return parseTokenCount("context_window", s)
+}
+
+// parseTokenCount parses a positive integer or K/M-suffixed token count
+// (e.g. "200000", "200K", "1.5M", case-insensitive). Rejects NaN, Inf,
+// non-positive values, fractional counts without a K/M suffix, and values
+// exceeding math.MaxInt32.
+func parseTokenCount(field, s string) (int, error) {
 	mult := 1.0
 	body := s
 	switch s[len(s)-1] {
@@ -144,21 +152,21 @@ func ParseContextWindow(s string) (int, error) {
 	}
 	n, err := strconv.ParseFloat(strings.TrimSpace(body), 64)
 	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
-		return 0, fmt.Errorf("context_window: invalid token count %q", s)
+		return 0, fmt.Errorf("%s: invalid token count %q", field, s)
 	}
 	if n <= 0 {
-		return 0, fmt.Errorf("context_window: must be positive %q", s)
+		return 0, fmt.Errorf("%s: must be positive %q", field, s)
 	}
 	if mult == 1.0 && math.Trunc(n) != n {
-		return 0, fmt.Errorf("context_window: fractional token count without K/M suffix %q", s)
+		return 0, fmt.Errorf("%s: fractional token count without K/M suffix %q", field, s)
 	}
 	scaled := n * mult
 	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt32) {
-		return 0, fmt.Errorf("context_window: value out of range %q", s)
+		return 0, fmt.Errorf("%s: value out of range %q", field, s)
 	}
 	tokens := int(scaled + 0.5)
 	if tokens <= 0 {
-		return 0, fmt.Errorf("context_window: must be positive %q", s)
+		return 0, fmt.Errorf("%s: must be positive %q", field, s)
 	}
 	return tokens, nil
 }
@@ -268,8 +276,8 @@ func ParseMaxContext(s string) (MaxContext, error) {
 	}
 	if strings.HasSuffix(s, "%") {
 		n, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
-		if err != nil {
-			return MaxContext{}, fmt.Errorf("max_context: invalid percent %q: %w", s, err)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return MaxContext{}, fmt.Errorf("max_context: invalid percent %q", s)
 		}
 		f := n / 100
 		if f <= 0 || f > 1 {
@@ -277,22 +285,11 @@ func ParseMaxContext(s string) (MaxContext, error) {
 		}
 		return MaxContext{set: true, fraction: f}, nil
 	}
-	mult := 1.0
-	body := s
-	switch last := s[len(s)-1]; last {
-	case 'k', 'K':
-		mult, body = 1_000, s[:len(s)-1]
-	case 'm', 'M':
-		mult, body = 1_000_000, s[:len(s)-1]
-	}
-	n, err := strconv.ParseFloat(strings.TrimSpace(body), 64)
+	tokens, err := parseTokenCount("max_context", s)
 	if err != nil {
-		return MaxContext{}, fmt.Errorf("max_context: invalid token count %q: %w", s, err)
+		return MaxContext{}, err
 	}
-	if n <= 0 {
-		return MaxContext{}, fmt.Errorf("max_context: must be positive %q", s)
-	}
-	return MaxContext{set: true, tokens: int(n*mult + 0.5)}, nil
+	return MaxContext{set: true, tokens: tokens}, nil
 }
 
 // MemorySettings bundles the resolved [memory]/[checkpoint]/[compaction] config

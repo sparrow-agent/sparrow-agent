@@ -41,7 +41,9 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
@@ -95,6 +97,9 @@ type Server struct {
 	SysPrompt    string
 	// Provider is the resolved provider the default runner streams from.
 	Provider provider.Provider
+	// ContextWindow and Compaction configure auto-compaction for review runs.
+	ContextWindow int
+	Compaction    compaction.CompactionSettings
 	// Runner is called (in its own goroutine) for each accepted event. Required.
 	Runner Runner
 	// Now is the clock for delivery-cache pruning and session stamps; tests pin it.
@@ -311,11 +316,7 @@ func (s *Server) DefaultRunner() Runner {
 		}
 		agentCtx := &agentcore.AgentContext{Messages: msgs, Tools: ReadOnlyTools(s.Workspace)}
 		creds := provider.NewCredentialStore(nil)
-		reg := agenttool.NewToolRegistry()
-		for _, t := range agentCtx.Tools {
-			_ = reg.Register(t)
-		}
-		cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil)
+		cfg := s.buildRunConfig(agentCtx.Tools, creds)
 		stream := runtime.StartRun(ctx, agentCtx, cfg)
 		if _, err := runtime.DrainStream(ctx, stream, runtime.StreamHandler{}); err != nil {
 			return err
@@ -325,4 +326,23 @@ func (s *Server) DefaultRunner() Runner {
 		}
 		return nil
 	}
+}
+
+func (s *Server) buildRunConfig(tools []agentcore.AgentTool, creds *provider.CredentialStore) runtime.RunConfig {
+	reg := agenttool.NewToolRegistry()
+	for _, t := range tools {
+		_ = reg.Register(t)
+	}
+	cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil)
+	window := s.ContextWindow
+	if window <= 0 {
+		window = cli.ResolveContextWindow(0, 0, s.ProviderName, s.Model, 0)
+	}
+	compSettings := s.Compaction
+	if compSettings == (compaction.CompactionSettings{}) {
+		compSettings = compaction.DefaultCompactionSettings
+	}
+	cfg.ContextWindow = window
+	cfg.Compaction = compSettings
+	return cfg
 }

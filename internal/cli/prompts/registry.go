@@ -457,6 +457,9 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			live.ActiveCredential = entry.Credential
 		}
 		live.EntryScoped = true
+		if live.OnModelSwitch != nil {
+			live.OnModelSwitch(live, creds)
+		}
 		if res.BaseURL != "" {
 			return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL), true
 		}
@@ -475,6 +478,9 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.ProviderName = name
 		live.Provider = prov
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
+		if live.OnModelSwitch != nil {
+			live.OnModelSwitch(live, creds)
+		}
 		return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name), true
 	}
 	// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
@@ -500,6 +506,9 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 	live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
 	live.ActiveCredential = ""
 	live.EntryScoped = false
+	if live.OnModelSwitch != nil {
+		live.OnModelSwitch(live, creds)
+	}
 	return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName), true
 }
 
