@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"strings"
 	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
 // This file implements the "working" spinner shown while an agent run is in
@@ -98,7 +100,8 @@ func (s spinner) view(width int) string {
 }
 
 // viewWithHint renders the spinner line and appends an optional muted
-// contextual shortcut hint when hint is non-empty.
+// contextual shortcut hint when hint is non-empty. Width truncation runs on
+// plain text before styling so ANSI sequences are never sliced on narrow terms.
 func (s spinner) viewWithHint(width int, hint string) string {
 	if !s.running || width <= 0 {
 		return ""
@@ -108,7 +111,15 @@ func (s spinner) viewWithHint(width int, hint string) string {
 	if s.pinned != "" {
 		verb = s.pinned
 	}
-	head := s.theme.Spinner.Render(glyph + " " + verb + "…")
+	headPlain := glyph + " " + verb + "…"
+	if ui.Width(headPlain) >= width {
+		return s.theme.Spinner.Render(TruncateToWidth(headPlain, width))
+	}
+	head := s.theme.Spinner.Render(headPlain)
+	rem := width - ui.Width(headPlain)
+	if rem <= 1 {
+		return head
+	}
 
 	var stats strings.Builder
 	fmt.Fprintf(&stats, "%s", formatElapsed(time.Since(s.start)))
@@ -118,11 +129,18 @@ func (s spinner) viewWithHint(width int, hint string) string {
 	if s.thinking != "" {
 		fmt.Fprintf(&stats, " · %s effort", s.thinking)
 	}
-	line := head + " " + s.theme.System.Render("("+stats.String()+")")
+	tail := "(" + stats.String() + ")"
 	if hint != "" {
-		line += " " + s.theme.System.Render("· "+hint)
+		fullTail := tail + " · " + hint
+		if ui.Width(fullTail) <= rem-1 {
+			tail = fullTail
+		} else {
+			tail = TruncateToWidth(fullTail, rem-1)
+		}
+	} else {
+		tail = TruncateToWidth(tail, rem-1)
 	}
-	return TruncateToWidth(line, width)
+	return head + " " + s.theme.System.Render(tail)
 }
 
 // randomVerb picks one of the built-in present-progressive verbs.

@@ -571,6 +571,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuilding = false
 		if msg.err != nil {
 			m.transcript.addSystem("rebuild failed: " + msg.err.Error() + " (context left unchanged)")
+			if len(m.queued) > 0 {
+				m.restoreQueuedToComposer(m.queued)
+				m.queued = nil
+			}
 		} else {
 			m.transcript.addSystem(msg.summary)
 		}
@@ -611,6 +615,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.queued) > 0 && !m.quitting && !m.quitArmed && (wasRedirect || msg.err == nil) {
 			next, qCmd := m.dispatchQueued()
 			return next, tea.Batch(focus, fetchGitCmd(m.cwd), qCmd)
+		}
+		if len(m.queued) > 0 && !m.quitting {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
 		}
 		m.relayout()
 		return m, tea.Batch(focus, fetchGitCmd(m.cwd))

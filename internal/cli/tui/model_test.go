@@ -1104,3 +1104,32 @@ func TestModelRunningSlashExitQuitsAndOtherSlashQueues(t *testing.T) {
 		t.Fatalf("/exit while running should interrupt and quit: interrupted=%d quitting=%v", interrupted, next.(Model).quitting)
 	}
 }
+
+func TestModelRunEndErrorRestoresQueuedToComposer(t *testing.T) {
+	var started []string
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.startRunFn = func(prompt string) (chan tea.Msg, tea.Cmd) {
+		started = append(started, prompt)
+		return make(chan tea.Msg, 1), nil
+	}
+
+	m = typeInto(t, m, "initial").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "queued msg").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if len(m.queued) != 1 {
+		t.Fatalf("queued len = %d, want 1", len(m.queued))
+	}
+
+	// Non-redirect run failure restores queued items into composer instead of stranding them.
+	m = apply(t, m, runEndMsg{err: fmt.Errorf("upstream 500")})
+	if len(m.queued) != 0 {
+		t.Errorf("queued should be empty after error restore, got %d", len(m.queued))
+	}
+	if m.input.Value() != "queued msg" {
+		t.Errorf("composer = %q, want %q", m.input.Value(), "queued msg")
+	}
+	if len(started) != 1 {
+		t.Errorf("started = %v, should not auto-dispatch after errored run", started)
+	}
+}
