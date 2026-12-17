@@ -574,15 +574,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuilding = false
 		if msg.err != nil {
 			m.transcript.addSystem("rebuild failed: " + msg.err.Error() + " (context left unchanged)")
-			if len(m.queued) > 0 {
-				m.restoreQueuedToComposer(m.queued)
-				m.queued = nil
-			}
 		} else {
 			m.transcript.addSystem(msg.summary)
 		}
-		if msg.err == nil && !m.quitArmed && len(m.queued) > 0 {
+		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
 			return m.dispatchQueued()
+		}
+		if len(m.queued) > 0 && !m.quitting {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
 		}
 		m.relayout()
 		return m, nil
@@ -1478,6 +1478,12 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.picker.active {
 		m.picker.close()
+		if m.input.Value() == "" && len(m.queued) > 0 {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
+			m.relayout()
+			return m, m.armQuit()
+		}
 		m.relayout()
 	}
 	if m.input.Value() != "" {
@@ -1487,6 +1493,10 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.menu.close()
 		m.histIdx = len(m.history)
 		m.histDraft = ""
+		if len(m.queued) > 0 {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
+		}
 		m.relayout()
 		return m, nil
 	}
@@ -1832,6 +1842,9 @@ func (m Model) spinnerHint() string {
 	}
 	if m.redirectQueued || len(m.queued) > 0 {
 		return ""
+	}
+	if m.menu.active {
+		return "Tab complete · Enter queue"
 	}
 	if strings.TrimSpace(m.input.Value()) != "" {
 		return "Enter queue · Tab interrupt & send"

@@ -1235,3 +1235,57 @@ func TestModelSubagentAndQueuedUpRecall(t *testing.T) {
 		t.Fatalf("Up while subagent selected should stay in panel: queued=%d input=%q", len(m.queued), m.input.Value())
 	}
 }
+
+func TestModelQueueRestoredOnPickerCtrlCRebuildQuitArmedAndMenuHint(t *testing.T) {
+	// 1. Ctrl+C closing model picker restores queued items instead of stranding them.
+	opts := Options{
+		Model:        "m1",
+		ProviderName: "p",
+		Models: []config.ModelConfig{
+			{ID: "m1", Provider: "p"},
+			{ID: "m2", Provider: "p"},
+		},
+	}
+	m := apply(t, NewModel(opts), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	m.running = true
+	m = typeInto(t, m, "/model").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = typeInto(t, m, "queued after picker").(Model)
+	m = apply(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = apply(t, m, runEndMsg{})
+	if !m.picker.active || len(m.queued) != 1 {
+		t.Fatalf("expected picker open with 1 queued item: picker=%v queued=%d", m.picker.active, len(m.queued))
+	}
+	m = apply(t, m, keyPress("ctrl+c"))
+	if m.picker.active || len(m.queued) != 0 || m.input.Value() != "queued after picker" {
+		t.Fatalf("Ctrl+C on picker should close picker and restore queue: picker=%v queued=%d input=%q",
+			m.picker.active, len(m.queued), m.input.Value())
+	}
+
+	// 2. rebuildDoneMsg while quitArmed restores queued items to composer.
+	m2 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 16})
+	m2.nowFn = func() time.Time { return time.Unix(1000, 0) }
+	m2.running = true
+	m2.rebuilding = true
+	m2 = typeInto(t, m2, "after rebuild").(Model)
+	m2 = apply(t, m2, tea.KeyPressMsg{Code: tea.KeyEnter})
+	m2 = apply(t, m2, keyPress("ctrl+c"))
+	m2 = apply(t, m2, rebuildDoneMsg{summary: "rebuilt"})
+	if len(m2.queued) != 0 || m2.input.Value() != "after rebuild" {
+		t.Fatalf("rebuildDoneMsg with quitArmed should restore queue: queued=%d input=%q",
+			len(m2.queued), m2.input.Value())
+	}
+
+	// 3. Running slash menu shows Tab complete hint instead of Tab interrupt & send.
+	m3 := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 16})
+	m3.running = true
+	m3.spinner.begin(time.Now(), "")
+	m3 = typeInto(t, m3, "/he").(Model)
+	if !m3.menu.active {
+		t.Fatal("expected slash menu active for /he")
+	}
+	if got := m3.spinnerHint(); got != "Tab complete · Enter queue" {
+		t.Errorf("spinnerHint with active menu = %q, want %q", got, "Tab complete · Enter queue")
+	}
+}
