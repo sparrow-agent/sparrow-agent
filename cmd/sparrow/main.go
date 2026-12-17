@@ -584,7 +584,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// can show an upgrade hint on this or the next launch without blocking
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
-			if err := tui.Run(tui.Options{
+			res, err := tui.Run(tui.Options{
 				Model:                 opts.model,
 				ProviderName:          env.ProviderName,
 				Provider:              env.Provider,
@@ -612,9 +612,13 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ConfigPrompts:         opts.configPrompts,
 				CliPrompts:            opts.promptTemplates,
 				NoPromptTemplates:     opts.noPromptTemplates,
-			}); err != nil {
+			})
+			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)
 				return 1
+			}
+			if hint := res.ResumeHint(); hint != "" {
+				fmt.Fprint(out, hint)
 			}
 			return 0
 		}

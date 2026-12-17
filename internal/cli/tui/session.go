@@ -92,6 +92,10 @@ type runSession struct {
 	// Messages[persisted:] as a branch from curLeaf (see cli.PersistTurn).
 	curLeaf   string
 	persisted int
+	// saved is true once the session exists in the store (loaded on resume or
+	// written by persist). resumable() uses it instead of persisted > 0 so a
+	// header-only session file is still advertised as resumable.
+	saved bool
 
 	// compacted is set when the run loop compacted the context (CompactionEvent):
 	// compaction rewrites Messages into a summary + recent tail, which both shrinks
@@ -154,6 +158,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		header   session.SessionHeader
 		history  []agentcore.Message
 		curLeaf  string
+		saved    bool
 	)
 	if opts.ResumeID != "" {
 		h, entries, err := store.LoadEntries(opts.ResumeID)
@@ -168,6 +173,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 			curLeaf = entries[len(entries)-1].ID
 		}
 		header = h
+		saved = true
 		sysPrompt := h.SystemPrompt
 		if sysPrompt == "" {
 			sysPrompt = opts.SysPrompt
@@ -240,6 +246,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		telemetry:  cli.NewTelemetryHolder(),
 		curLeaf:    curLeaf,
 		persisted:  len(history),
+		saved:      saved,
 		memoryRoot: run.MemoryRootFromTools(opts.Tools),
 		memstore:   run.MemoryStoreFromTools(opts.Tools),
 	}
@@ -459,6 +466,14 @@ func (s *runSession) interrupt() {
 	}
 }
 
+// resumable reports whether the session exists in the store and can be
+// continued with `sparrow --resume`. A fresh session only writes to the store
+// after its first persist, so exiting an untouched session yields no file to
+// load and must not advertise its id.
+func (s *runSession) resumable() bool {
+	return s != nil && s.header.ID != "" && s.saved
+}
+
 // persist writes the messages produced since the last persist as a new branch
 // descending from the active leaf, advancing the leaf and the persisted cursor.
 // It mirrors cli.PersistTurn: growing the on-disk tree with AppendBranch (rather
@@ -477,6 +492,7 @@ func (s *runSession) persist() error {
 		if err := s.store.Save(s.header, s.agentCtx.Messages); err != nil {
 			return err
 		}
+		s.saved = true
 		s.persisted = len(s.agentCtx.Messages)
 		s.curLeaf = ""
 		if _, entries, err := s.store.LoadEntries(s.header.ID); err == nil && len(entries) > 0 {
@@ -496,6 +512,7 @@ func (s *runSession) persist() error {
 	if err != nil {
 		return err
 	}
+	s.saved = true
 	s.curLeaf = leaf
 	s.persisted = len(s.agentCtx.Messages)
 	return nil
