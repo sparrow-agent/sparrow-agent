@@ -1435,7 +1435,11 @@ func (m Model) renderContent() string {
 		height = 24
 	}
 
-	status := m.statusBar.Render(width)
+	statusBar := m.statusBar
+	if m.picker.active && statusBar.hint == "" {
+		statusBar.SetHint(modelPickerHint)
+	}
+	status := statusBar.Render(width)
 
 	// The input editor renders its own prompt column and cursor across as many
 	// rows as the buffer currently spans (up to maxInputRows).
