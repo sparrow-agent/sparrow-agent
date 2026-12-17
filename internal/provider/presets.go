@@ -173,6 +173,7 @@ var PresetCatalog = []PresetModel{
 
 	// --- Kimi Coding ---
 	{Provider: "kimi-coding", ID: "kimi-for-coding", DisplayName: "Kimi for Coding"},
+	{Provider: "kimi-coding", ID: "k3.1-pro", DisplayName: "K3.1 Pro"},
 
 	// --- Z.AI GLM ---
 	{Provider: "zai", ID: "glm-5.4", DisplayName: "GLM-5.4"},
