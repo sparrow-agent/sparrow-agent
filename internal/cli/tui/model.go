@@ -255,6 +255,9 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.creds = s.creds
 	m.slash = s.slash
 	m.transcript.addBanner(renderBanner(m.theme, m.opts, m.cwd))
+	if warnings := runtime.FormatSkillWarnings(m.opts.SkillWarnings); warnings != "" {
+		m.transcript.addWarning(warnings)
+	}
 	seedTranscript(&m.transcript, history)
 	return m
 }

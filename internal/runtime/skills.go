@@ -90,9 +90,8 @@ func validateSkillDescription(description string) error {
 // stringList is a []string that unmarshals from either a YAML sequence
 // (- a\n- b) or a single scalar. A scalar is split on commas so the common
 // Claude Code form `allowed-tools: Bash(foo:*), Read` parses into two entries.
-// This tolerance matters: a strict []string field rejects the scalar form and,
-// because LoadSkillsDir aborts on the first parse error, one such skill would
-// hide every other skill in the directory.
+// This tolerance matters: a strict []string field rejects the scalar form,
+// which would make a skill written in that common convention fail to parse.
 type stringList []string
 
 // UnmarshalYAML accepts a scalar or a sequence node.
@@ -136,6 +135,54 @@ type Skill struct {
 	Path string
 }
 
+// SkillWarning is one non-fatal diagnostic discovered while loading a skill
+// file: a spec violation that still loads the skill, or a malformed/unreadable
+// file that was skipped. Path is the skill file (or skills directory for a
+// directory read failure) and Reason is a short user-facing explanation.
+type SkillWarning struct {
+	Path   string
+	Reason string
+}
+
+// singleLine flattens embedded line breaks and tabs so one warning always
+// occupies its own indented line in the grouped block.
+func singleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.ReplaceAll(s, "\t", " ")
+}
+
+// FormatSkillWarnings groups warnings by file path into a compact startup
+// block, matching pi's "[Skill warnings]" presentation. Paths are sorted so
+// the output is deterministic; an empty warning list yields "".
+func FormatSkillWarnings(warnings []SkillWarning) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	grouped := make(map[string][]string)
+	var paths []string
+	for _, w := range warnings {
+		path := singleLine(w.Path)
+		if _, ok := grouped[path]; !ok {
+			paths = append(paths, path)
+		}
+		grouped[path] = append(grouped[path], singleLine(w.Reason))
+	}
+	sort.Strings(paths)
+	var b strings.Builder
+	b.WriteString("[Skill warnings]")
+	for _, path := range paths {
+		b.WriteString("\n  ")
+		b.WriteString(path)
+		for _, reason := range grouped[path] {
+			b.WriteString("\n    ")
+			b.WriteString(reason)
+		}
+	}
+	return b.String()
+}
+
 // ParseSkill parses a skill's raw file content into a Skill. The file must open
 // with a YAML frontmatter block delimited by lines containing only "---"; the
 // remainder is the markdown body. Missing/malformed frontmatter or an empty
@@ -144,29 +191,47 @@ type Skill struct {
 // Skill alongside the warning error so callers can load it while surfacing
 // diagnostics (matching pi's skill loader).
 func ParseSkill(path string, content []byte) (*Skill, error) {
-	fm, body, err := splitFrontmatter(content)
+	sk, warns, err := parseSkill(path, content)
 	if err != nil {
 		return nil, fmt.Errorf("skill %s: %w", path, err)
 	}
+	if len(warns) > 0 {
+		errs := make([]error, 0, len(warns))
+		for _, w := range warns {
+			errs = append(errs, fmt.Errorf("skill %s: %s", w.Path, w.Reason))
+		}
+		return sk, errors.Join(errs...)
+	}
+	return sk, nil
+}
+
+// parseSkill is the structured core of ParseSkill: hard parse failures are
+// returned as err (with a nil skill), while spec violations come back as
+// non-fatal SkillWarnings alongside the parsed skill.
+func parseSkill(path string, content []byte) (*Skill, []SkillWarning, error) {
+	fm, body, err := splitFrontmatter(content)
+	if err != nil {
+		return nil, nil, err
+	}
 	var meta SkillFrontmatter
 	if err := yaml.Unmarshal(fm, &meta); err != nil {
-		return nil, fmt.Errorf("skill %s: parse frontmatter: %w", path, err)
+		return nil, nil, fmt.Errorf("parse frontmatter: %w", err)
 	}
 	if meta.Name == "" {
 		base := filepath.Base(path)
 		meta.Name = strings.TrimSuffix(base, filepath.Ext(base))
 	}
 	if strings.TrimSpace(meta.Description) == "" {
-		return nil, fmt.Errorf("skill %s: frontmatter missing required 'description'", path)
+		return nil, nil, errors.New("frontmatter missing required 'description'")
 	}
-	var warns []error
+	var warns []SkillWarning
 	if err := validateSkillName(meta.Name); err != nil {
-		warns = append(warns, fmt.Errorf("skill %s: %w", path, err))
+		warns = append(warns, SkillWarning{Path: path, Reason: err.Error()})
 	}
 	if err := validateSkillDescription(meta.Description); err != nil {
-		warns = append(warns, fmt.Errorf("skill %s: %w", path, err))
+		warns = append(warns, SkillWarning{Path: path, Reason: err.Error()})
 	}
-	return &Skill{Frontmatter: meta, Body: strings.TrimSpace(string(body)), Path: path}, errors.Join(warns...)
+	return &Skill{Frontmatter: meta, Body: strings.TrimSpace(string(body)), Path: path}, warns, nil
 }
 
 // splitFrontmatter separates a leading "---"-delimited YAML block from the rest
@@ -200,26 +265,41 @@ func splitFrontmatter(content []byte) (frontmatter, body []byte, err error) {
 }
 
 // LoadSkillsDir loads every "*.md" skill file in dir (non-recursively) plus any
-// "<name>/SKILL.md" nested layout (mirrors the SKILL.md convention). It returns the
-// parsed skills sorted by name. A missing directory yields no skills and no
+// "<name>/SKILL.md" nested layout (mirrors the SKILL.md convention). It returns
+// the parsed skills sorted by name. A missing directory yields no skills and no
 // error (skills are optional).
 //
-// A malformed skill file does NOT abort the load: the file is skipped and its
-// error accumulated, so one bad skill cannot hide every other skill in the
-// directory (a real ~/.agents/skills holds 100+ skills authored to varying
-// conventions). The successfully parsed skills are always returned; the error,
-// when non-nil, joins every skip reason for the caller to surface as a
-// non-fatal warning.
+// This wrapper keeps the older error-shaped API by joining each warning as
+// "skill <path>: <reason>". Callers that want grouped diagnostics should use
+// LoadSkillsDirWithWarnings.
 func LoadSkillsDir(dir string) ([]*Skill, error) {
+	skills, warnings := LoadSkillsDirWithWarnings(dir)
+	if len(warnings) == 0 {
+		return skills, nil
+	}
+	errs := make([]error, 0, len(warnings))
+	for _, w := range warnings {
+		errs = append(errs, fmt.Errorf("skill %s: %s", w.Path, w.Reason))
+	}
+	return skills, errors.Join(errs...)
+}
+
+// LoadSkillsDirWithWarnings loads skills like LoadSkillsDir and returns every
+// non-fatal diagnostic as structured SkillWarnings instead of one joined error:
+// malformed or unreadable files are skipped and reported, while spec violations
+// (invalid name, over-long description) are reported alongside the loaded skill.
+// A missing directory yields (nil, nil). Skills are sorted by name; warnings
+// are grouped per file by FormatSkillWarnings when displayed.
+func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("read skills dir %s: %w", dir, err)
+		return nil, []SkillWarning{{Path: dir, Reason: fmt.Sprintf("read skills dir: %v", err)}}
 	}
 	var skills []*Skill
-	var errs []error
+	var warnings []SkillWarning
 	for _, e := range entries {
 		var path string
 		switch {
@@ -237,22 +317,22 @@ func LoadSkillsDir(dir string) ([]*Skill, error) {
 		}
 		content, readErr := os.ReadFile(path)
 		if readErr != nil {
-			errs = append(errs, fmt.Errorf("read skill %s: %w", path, readErr))
+			warnings = append(warnings, SkillWarning{Path: path, Reason: fmt.Sprintf("read skill file: %v", readErr)})
 			continue
 		}
-		skill, parseErr := ParseSkill(path, content)
+		skill, warns, parseErr := parseSkill(path, content)
 		if parseErr != nil {
-			errs = append(errs, parseErr)
-			if skill == nil {
-				continue
-			}
+			// Hard parse failures return a nil skill, so record and skip it.
+			warnings = append(warnings, SkillWarning{Path: path, Reason: parseErr.Error()})
+			continue
 		}
+		warnings = append(warnings, warns...)
 		skills = append(skills, skill)
 	}
 	sort.Slice(skills, func(i, j int) bool {
 		return skills[i].Frontmatter.Name < skills[j].Frontmatter.Name
 	})
-	return skills, errors.Join(errs...)
+	return skills, warnings
 }
 
 // SubAgentSpec turns a skill into a sub-agent spec: the skill body becomes the
