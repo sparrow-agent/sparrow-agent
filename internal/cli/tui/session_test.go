@@ -232,3 +232,82 @@ func TestBuildConfigResolvesContextWindowAndMaxContext(t *testing.T) {
 		t.Errorf("cfg.Compaction.MaxContext = %d, want 500000", cfg.Compaction.MaxContext)
 	}
 }
+
+func TestSanitizeInterruptedMessages(t *testing.T) {
+	user := agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent("hi")},
+	}
+	tc1 := agentcore.ToolCallContent{Type: agentcore.ContentTypeToolCall, ID: "call_1", Name: "bash"}
+	tc2 := agentcore.ToolCallContent{Type: agentcore.ContentTypeToolCall, ID: "call_2", Name: "read_file"}
+
+	// Case 1: Assistant message with only a dangling tool call -> dropped entirely.
+	onlyDangling := agentcore.MessageList{
+		user,
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content:   agentcore.ContentList{tc1},
+		},
+	}
+	got1 := sanitizeInterruptedMessages(onlyDangling)
+	if len(got1) != 1 {
+		t.Fatalf("onlyDangling len = %d, want 1", len(got1))
+	}
+
+	// Case 2: Assistant message with text + dangling tool call -> text kept, tool call stripped.
+	mixed := agentcore.MessageList{
+		user,
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content:   agentcore.ContentList{agentcore.NewTextContent("partial"), tc1},
+		},
+	}
+	got2 := sanitizeInterruptedMessages(mixed)
+	if len(got2) != 2 {
+		t.Fatalf("mixed len = %d, want 2", len(got2))
+	}
+	asst2 := got2[1].(agentcore.AssistantMessage)
+	if len(asst2.Content) != 1 || agentcore.ContentToText(asst2.Content) != "partial" {
+		t.Fatalf("mixed sanitized content = %+v, want single partial text", asst2.Content)
+	}
+
+	// Case 3: Partial batch where call_1 has a ToolResultMessage and call_2 is dangling -> keep call_1, drop call_2.
+	partialBatch := agentcore.MessageList{
+		user,
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content:   agentcore.ContentList{tc1, tc2},
+		},
+		agentcore.ToolResultMessage{
+			RoleField:  agentcore.RoleToolResult,
+			ToolCallID: "call_1",
+			ToolName:   "bash",
+		},
+	}
+	got3 := sanitizeInterruptedMessages(partialBatch)
+	if len(got3) != 3 {
+		t.Fatalf("partialBatch len = %d, want 3", len(got3))
+	}
+	asst3 := got3[1].(agentcore.AssistantMessage)
+	if len(asst3.Content) != 1 || asst3.ToolCalls()[0].ID != "call_1" {
+		t.Fatalf("partialBatch sanitized tool calls = %+v, want only call_1", asst3.Content)
+	}
+
+	// Case 4: Completed tool turn -> preserved untouched.
+	complete := agentcore.MessageList{
+		user,
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content:   agentcore.ContentList{tc1},
+		},
+		agentcore.ToolResultMessage{
+			RoleField:  agentcore.RoleToolResult,
+			ToolCallID: "call_1",
+			ToolName:   "bash",
+		},
+	}
+	got4 := sanitizeInterruptedMessages(complete)
+	if len(got4) != 3 || len(got4[1].(agentcore.AssistantMessage).ToolCalls()) != 1 {
+		t.Fatalf("complete turn should remain untouched, got %+v", got4)
+	}
+}

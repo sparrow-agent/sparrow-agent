@@ -122,3 +122,16 @@ func TestModelRunningShowsSpinnerRow(t *testing.T) {
 		t.Errorf("running view should contain the spinner verb, got:\n%s", stripANSI(view))
 	}
 }
+
+func TestSpinnerViewWithHint(t *testing.T) {
+	s := newSpinner(DefaultTheme())
+	s.begin(time.Now(), "")
+
+	view := stripANSI(s.viewWithHint(120, "Esc interrupt"))
+	if !strings.Contains(view, "· Esc interrupt") {
+		t.Errorf("viewWithHint missing contextual hint: %q", view)
+	}
+	if plain := stripANSI(s.view(120)); strings.Contains(plain, "Esc interrupt") {
+		t.Errorf("plain view should not contain hint: %q", plain)
+	}
+}

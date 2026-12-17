@@ -28,12 +28,14 @@ type point struct{ x, y int }
 
 // selection is an in-progress or completed text selection. anchor is where the
 // drag began and cursor is the latest drag point; active is set between the
-// initial press and the next fresh press. It is a plain value so the Model can
-// hold and copy it cheaply.
+// initial press and the next fresh press, while dragging is true only while the
+// left button is held down. It is a plain value so the Model can hold and copy
+// it cheaply.
 type selection struct {
-	active bool
-	anchor point
-	cursor point
+	active   bool
+	dragging bool
+	anchor   point
+	cursor   point
 }
 
 // empty reports whether the selection covers no cells — either inactive or a

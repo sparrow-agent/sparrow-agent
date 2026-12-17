@@ -459,6 +459,71 @@ func (s *runSession) interrupt() {
 	}
 }
 
+// sanitizeInterrupted cleans up any dangling ToolCallContent blocks left at the
+// tail of agentCtx.Messages if an in-flight turn was interrupted mid-stream.
+func (s *runSession) sanitizeInterrupted() {
+	if s == nil || s.agentCtx == nil {
+		return
+	}
+	s.agentCtx.Messages = sanitizeInterruptedMessages(s.agentCtx.Messages)
+}
+
+// sanitizeInterruptedMessages scans trailing ToolResultMessages to collect
+// completed ToolCallIDs and strips any unmatched ToolCallContent blocks from the
+// immediately preceding AssistantMessage. If that leaves the AssistantMessage
+// with empty content, the partial assistant message is removed.
+func sanitizeInterruptedMessages(msgs agentcore.MessageList) agentcore.MessageList {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	toolResults := make(map[string]bool)
+	idx := len(msgs) - 1
+	for idx >= 0 {
+		tr, ok := msgs[idx].(agentcore.ToolResultMessage)
+		if !ok {
+			break
+		}
+		if tr.ToolCallID != "" {
+			toolResults[tr.ToolCallID] = true
+		}
+		idx--
+	}
+	if idx < 0 {
+		return msgs
+	}
+	asst, ok := msgs[idx].(agentcore.AssistantMessage)
+	if !ok {
+		return msgs
+	}
+	hasDangling := false
+	for _, block := range asst.Content {
+		if tc, isTC := block.(agentcore.ToolCallContent); isTC {
+			if tc.ID == "" || !toolResults[tc.ID] {
+				hasDangling = true
+				break
+			}
+		}
+	}
+	if !hasDangling {
+		return msgs
+	}
+	filtered := make(agentcore.ContentList, 0, len(asst.Content))
+	for _, block := range asst.Content {
+		if tc, isTC := block.(agentcore.ToolCallContent); isTC && (tc.ID == "" || !toolResults[tc.ID]) {
+			continue
+		}
+		filtered = append(filtered, block)
+	}
+	out := make(agentcore.MessageList, len(msgs))
+	copy(out, msgs)
+	if len(filtered) == 0 {
+		return append(out[:idx], out[idx+1:]...)
+	}
+	asst.Content = filtered
+	out[idx] = asst
+	return out
+}
+
 // persist writes the messages produced since the last persist as a new branch
 // descending from the active leaf, advancing the leaf and the persisted cursor.
 // It mirrors cli.PersistTurn: growing the on-disk tree with AppendBranch (rather

@@ -94,6 +94,12 @@ func (s *spinner) addTokens(delta string) {
 // medium effort)". It returns "" when not running or before a width is known.
 // The glyph and verb take the accent color; the parenthetical stats are dim.
 func (s spinner) view(width int) string {
+	return s.viewWithHint(width, "")
+}
+
+// viewWithHint renders the spinner line and appends an optional muted
+// contextual shortcut hint when hint is non-empty.
+func (s spinner) viewWithHint(width int, hint string) string {
 	if !s.running || width <= 0 {
 		return ""
 	}
@@ -113,6 +119,9 @@ func (s spinner) view(width int) string {
 		fmt.Fprintf(&stats, " · %s effort", s.thinking)
 	}
 	line := head + " " + s.theme.System.Render("("+stats.String()+")")
+	if hint != "" {
+		line += " " + s.theme.System.Render("· "+hint)
+	}
 	return TruncateToWidth(line, width)
 }
 
