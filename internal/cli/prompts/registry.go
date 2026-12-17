@@ -413,6 +413,96 @@ func FormatModelList(live *cli.LiveConfig, creds *provider.CredentialStore) stri
 	return b.String()
 }
 
+// SwitchModel switches live to the requested model id using the same
+// configured-entry / fetched-catalog / heuristic precedence as the /model
+// command. It returns the user-facing status message and whether the switch
+// succeeded (failed switches leave live untouched).
+func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id string) (string, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "model: missing model id", false
+	}
+	if live == nil {
+		return "model: unavailable", false
+	}
+	// 1. Configured [[models]] entries take priority over heuristics so
+	// custom gateway ids are never hijacked to OpenRouter.
+	if entry, ok := config.LookupModel(live.ConfiguredModels, id); ok {
+		res, err := cli.ResolveConfiguredModel(entry, live.DefaultBaseURL, live.DefaultProtocol, os.Getenv)
+		if err != nil {
+			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
+		}
+		cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
+		if entry.Credential != "" && !cliKeyWins {
+			key, err := provider.ResolveCredentialReference(provider.CredentialFilePath(), entry.Credential)
+			if err != nil {
+				return fmt.Sprintf("model: cannot switch to %q: credential %q: %v", id, entry.Credential, err), false
+			}
+			if creds != nil {
+				creds.SetActiveOverride(res.ProviderName, key, fmt.Sprintf("config credential %q", entry.Credential))
+			}
+		} else if creds != nil {
+			creds.ClearActiveOverride()
+		}
+		live.Model = res.ModelID
+		live.ProviderName = res.ProviderName
+		live.Provider = res.Provider
+		live.BaseURL = res.BaseURL
+		live.Protocol = res.Protocol
+		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
+		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
+		if cliKeyWins {
+			live.ActiveCredential = ""
+		} else {
+			live.ActiveCredential = entry.Credential
+		}
+		live.EntryScoped = true
+		if res.BaseURL != "" {
+			return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL), true
+		}
+		return fmt.Sprintf("model switched to %s (provider: %s)", res.ModelID, res.ProviderName), true
+	}
+	// 2. An id from the fetched online catalog (issue #566) stays on the
+	// gateway that served it: resolve with the live provider name
+	// explicit instead of the heuristic chain, which could route a
+	// gateway-specific id to OpenRouter.
+	if providerName := live.ProviderName; len(live.FetchedModels) > 0 && slices.Contains(live.FetchedModels, id) {
+		prov, name, err := provider.ResolveProvider(id, live.BaseURL, live.Protocol, providerName, os.Getenv)
+		if err != nil {
+			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
+		}
+		live.Model = id
+		live.ProviderName = name
+		live.Provider = prov
+		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
+		return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name), true
+	}
+	// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
+	// selection, restore the startup default base URL / protocol so an
+	// earlier custom gateway URL does not bleed into built-in presets.
+	baseURL, protocol := live.BaseURL, live.Protocol
+	if live.EntryScoped {
+		baseURL, protocol = live.DefaultBaseURL, live.DefaultProtocol
+	}
+	prov, providerName, err := provider.ResolveProvider(id, baseURL, protocol, "", os.Getenv)
+	if err != nil {
+		return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
+	}
+	if creds != nil {
+		creds.ClearActiveOverride()
+	}
+	model := provider.ResolvedModelID(prov, providerName, provider.CanonicalizeModel(id))
+	live.Model = model
+	live.ProviderName = providerName
+	live.Provider = prov
+	live.BaseURL = baseURL
+	live.Protocol = protocol
+	live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
+	live.ActiveCredential = ""
+	live.EntryScoped = false
+	return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName), true
+}
+
 // RegisterLiveCommands installs the built-in action commands that need live
 // runtime state. /model views or switches the active model; /help lists the
 // available commands. These are instance built-ins (AddBuiltin) because their
@@ -432,84 +522,8 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 				}
 				return fmt.Sprintf("model: %s (provider: %s)\nrun /models to see presets, or /model <id> to switch", live.Model, live.ProviderName)
 			}
-			// 1. Configured [[models]] entries take priority over heuristics so
-			// custom gateway ids are never hijacked to OpenRouter.
-			if live != nil {
-				if entry, ok := config.LookupModel(live.ConfiguredModels, id); ok {
-					res, err := cli.ResolveConfiguredModel(entry, live.DefaultBaseURL, live.DefaultProtocol, os.Getenv)
-					if err != nil {
-						return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
-					}
-					cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
-					if entry.Credential != "" && !cliKeyWins {
-						key, err := provider.ResolveCredentialReference(provider.CredentialFilePath(), entry.Credential)
-						if err != nil {
-							return fmt.Sprintf("model: cannot switch to %q: credential %q: %v", id, entry.Credential, err)
-						}
-						if creds != nil {
-							creds.SetActiveOverride(res.ProviderName, key, fmt.Sprintf("config credential %q", entry.Credential))
-						}
-					} else if creds != nil {
-						creds.ClearActiveOverride()
-					}
-					live.Model = res.ModelID
-					live.ProviderName = res.ProviderName
-					live.Provider = res.Provider
-					live.BaseURL = res.BaseURL
-					live.Protocol = res.Protocol
-					entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
-					live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
-					if cliKeyWins {
-						live.ActiveCredential = ""
-					} else {
-						live.ActiveCredential = entry.Credential
-					}
-					live.EntryScoped = true
-					if res.BaseURL != "" {
-						return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL)
-					}
-					return fmt.Sprintf("model switched to %s (provider: %s)", res.ModelID, res.ProviderName)
-				}
-			}
-			// 2. An id from the fetched online catalog (issue #566) stays on the
-			// gateway that served it: resolve with the live provider name
-			// explicit instead of the heuristic chain, which could route a
-			// gateway-specific id to OpenRouter.
-			if providerName := live.ProviderName; len(live.FetchedModels) > 0 && slices.Contains(live.FetchedModels, id) {
-				prov, name, err := provider.ResolveProvider(id, live.BaseURL, live.Protocol, providerName, os.Getenv)
-				if err != nil {
-					return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
-				}
-				live.Model = id
-				live.ProviderName = name
-				live.Provider = prov
-				live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
-				return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name)
-			}
-			// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
-			// selection, restore the startup default base URL / protocol so an
-			// earlier custom gateway URL does not bleed into built-in presets.
-			baseURL, protocol := live.BaseURL, live.Protocol
-			if live.EntryScoped {
-				baseURL, protocol = live.DefaultBaseURL, live.DefaultProtocol
-			}
-			prov, providerName, err := provider.ResolveProvider(id, baseURL, protocol, "", os.Getenv)
-			if err != nil {
-				return fmt.Sprintf("model: cannot switch to %q: %v", id, err)
-			}
-			if creds != nil {
-				creds.ClearActiveOverride()
-			}
-			model := provider.ResolvedModelID(prov, providerName, provider.CanonicalizeModel(id))
-			live.Model = model
-			live.ProviderName = providerName
-			live.Provider = prov
-			live.BaseURL = baseURL
-			live.Protocol = protocol
-			live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
-			live.ActiveCredential = ""
-			live.EntryScoped = false
-			return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName)
+			msg, _ := SwitchModel(live, creds, id)
+			return msg
 		},
 	})
 	reg.AddBuiltin(runtime.SlashCommand{

@@ -15,18 +15,22 @@ import (
 // the TUI without reshaping the entry seam. This skeleton node does not yet
 // consume most fields — they are here to lock the contract.
 type Options struct {
-	Model                 string
-	ProviderName          string
-	Provider              provider.Provider
-	BaseURL               string
-	APIKey                string
-	APIKeySource          string
-	ActiveCredential      string
-	Protocol              string
-	DefaultBaseURL        string
-	DefaultProtocol       string
-	EntryScoped           bool
-	Models                []config.ModelConfig
+	Model            string
+	ProviderName     string
+	Provider         provider.Provider
+	BaseURL          string
+	APIKey           string
+	APIKeySource     string
+	ActiveCredential string
+	Protocol         string
+	DefaultBaseURL   string
+	DefaultProtocol  string
+	EntryScoped      bool
+	Models           []config.ModelConfig
+	// DefaultModel is the startup default model id implied by config.toml
+	// (top-level model, or the first [[models]] entry when omitted). The /model
+	// picker marks it "default"; Ctrl+S persists the highlighted model here.
+	DefaultModel          string
 	ContextWindow         int
 	ContextWindowOverride int
 	DefaultContextWindow  int
