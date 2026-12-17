@@ -381,3 +381,24 @@ func TestSwitchModelInvokesOnModelSwitchOnlyOnSuccess(t *testing.T) {
 		t.Fatalf("OnModelSwitch trace = %v", switched)
 	}
 }
+
+func TestFormatModelListMarksDefaultModel(t *testing.T) {
+	live := &cli.LiveConfig{
+		Model:        "deepseek-flash",
+		ProviderName: "deepseek",
+		DefaultModel: "glm-5.4",
+		ConfiguredModels: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "deepseek-flash", Provider: "deepseek"},
+		},
+	}
+	out := FormatModelList(live, provider.NewCredentialStore(nil))
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "glm-5.4") && !strings.Contains(line, "· default") {
+			t.Errorf("expected default marker on glm-5.4 line: %q", line)
+		}
+		if strings.Contains(line, "deepseek-flash") && strings.Contains(line, "· default") {
+			t.Errorf("unexpected default marker on deepseek-flash line: %q", line)
+		}
+	}
+}

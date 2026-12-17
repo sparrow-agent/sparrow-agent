@@ -49,14 +49,23 @@ type PromptTemplateSources struct {
 }
 
 // LoadPromptPaths loads prompt templates from each path (file or dir), skipping
-// and warning on paths that don't exist or fail to read. It is tier-agnostic;
-// the caller registers each result at the desired tier (AddSettings/AddCLI).
+// and warning on stderr for paths that don't exist or fail to read. It is
+// tier-agnostic; the caller registers each result at the desired tier.
 func LoadPromptPaths(paths []string) []runtime.SlashCommand {
+	cmds, warns := loadPromptPathsWithWarnings(paths)
+	for _, w := range warns {
+		fmt.Fprintf(os.Stderr, "sparrow: %s\n", w)
+	}
+	return cmds
+}
+
+func loadPromptPathsWithWarnings(paths []string) ([]runtime.SlashCommand, []string) {
 	var out []runtime.SlashCommand
+	var warnings []string
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "sparrow: prompts path %q not found, skipping\n", p)
+			warnings = append(warnings, fmt.Sprintf("prompts path %q not found, skipping", p))
 			continue
 		}
 		var cmds []runtime.SlashCommand
@@ -71,29 +80,32 @@ func LoadPromptPaths(paths []string) []runtime.SlashCommand {
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "sparrow: prompts path %q: %v\n", p, err)
+			warnings = append(warnings, fmt.Sprintf("prompts path %q: %v", p, err))
 			continue
 		}
 		out = append(out, cmds...)
 	}
-	return out
+	return out, warnings
 }
 
-// BuildSlashRegistry assembles the slash-command registry: compile-time
-// built-ins seeded by runtime.NewSlashRegistry, the live-state action commands
-// (/model, /help) bound to live, user declarative templates loaded from
-// ~/.sparrow/commands (or $SPARROW_HOME/commands), plugin-declared commands from the
-// loaded Manager, plus the pre-loaded skills — each surfaced as a "/skill-name"
-// command (mirrors Claude Code's /skill invocation). A missing directory is not an
-// error. Names that collide with a built-in are shadowed (the built-in wins) and
-// reported on stderr. The skills slice is loaded once by setupAgentEnv (empty
-// under --no-skills), so no /skill-name commands are registered when it is
-// empty. mgr may be nil (no plugins loaded). creds may be nil, which disables
-// "/models fetch" online discovery.
+// BuildSlashRegistry assembles the slash-command registry and prints any
+// non-fatal diagnostics (missing prompt paths, shadowed commands) to stderr.
 func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, skills []*runtime.Skill, mgr *plugin.Manager, srcs PromptTemplateSources) (*runtime.SlashRegistry, error) {
+	reg, warns, err := BuildSlashRegistryWithWarnings(live, creds, skills, mgr, srcs)
+	for _, w := range warns {
+		fmt.Fprintf(os.Stderr, "sparrow: %s\n", w)
+	}
+	return reg, err
+}
+
+// BuildSlashRegistryWithWarnings assembles the slash-command registry and
+// returns non-fatal diagnostics (missing prompt paths, shadowed commands) instead
+// of writing them to stderr, so TUI callers can render them inside the session.
+func BuildSlashRegistryWithWarnings(live *cli.LiveConfig, creds *provider.CredentialStore, skills []*runtime.Skill, mgr *plugin.Manager, srcs PromptTemplateSources) (*runtime.SlashRegistry, []string, error) {
 	reg := runtime.NewSlashRegistry()
 	RegisterLiveCommands(reg, live, creds)
 	RegisterPluginCommands(reg, mgr)
+	var warnings []string
 	// --no-prompt-templates disables all prompt-template discovery (global,
 	// settings, CLI); built-in slash commands and skills are unaffected.
 	if !srcs.Disable {
@@ -101,7 +113,7 @@ func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, s
 		if dir == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
-				return reg, nil // built-ins only
+				return reg, warnings, nil // built-ins only
 			}
 			dir = filepath.Join(home, ".sparrow")
 		}
@@ -114,7 +126,7 @@ func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, s
 		for _, sub := range []string{"commands", "prompts"} {
 			cmds, err := runtime.LoadUserCommandsDir(filepath.Join(dir, sub))
 			if err != nil {
-				return reg, err
+				return reg, warnings, err
 			}
 			for _, c := range cmds {
 				reg.AddUser(c)
@@ -123,10 +135,14 @@ func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, s
 		// Settings-tier templates from the config.toml `prompts` array, then
 		// CLI-tier templates from --prompt-template. Each entry is a file or
 		// dir; missing paths are warned and skipped.
-		for _, c := range LoadPromptPaths(srcs.Settings) {
+		settingsCmds, settingsWarns := loadPromptPathsWithWarnings(srcs.Settings)
+		warnings = append(warnings, settingsWarns...)
+		for _, c := range settingsCmds {
 			reg.AddSettings(c)
 		}
-		for _, c := range LoadPromptPaths(srcs.CLI) {
+		cliCmds, cliWarns := loadPromptPathsWithWarnings(srcs.CLI)
+		warnings = append(warnings, cliWarns...)
+		for _, c := range cliCmds {
 			reg.AddCLI(c)
 		}
 		// Project-tier templates from .sparrow/prompts in the working directory,
@@ -135,7 +151,7 @@ func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, s
 		if srcs.ProjectTrusted && srcs.ProjectDir != "" {
 			cmds, err := runtime.LoadUserCommandsDir(srcs.ProjectDir)
 			if err != nil {
-				return reg, err
+				return reg, warnings, err
 			}
 			for _, c := range cmds {
 				reg.AddProject(c)
@@ -155,9 +171,9 @@ func BuildSlashRegistry(live *cli.LiveConfig, creds *provider.CredentialStore, s
 		for i, e := range sh {
 			parts[i] = e.String()
 		}
-		fmt.Fprintf(os.Stderr, "sparrow: commands shadowed by higher-priority source (rename to use): %v\n", parts)
+		warnings = append(warnings, fmt.Sprintf("commands shadowed by higher-priority source (rename to use): %v", parts))
 	}
-	return reg, nil
+	return reg, warnings, nil
 }
 
 // RegisterPluginCommands installs each plugin-declared slash command
@@ -268,6 +284,7 @@ type ModelChoice struct {
 	CredStatus    string // "set" | "not set" | "local"
 	ContextWindow int
 	Active        bool
+	Default       bool
 }
 
 // DisplayLabel returns the user-facing name for the choice, falling back to ID.
@@ -276,6 +293,34 @@ func (c ModelChoice) DisplayLabel() string {
 		return c.Label
 	}
 	return c.ID
+}
+
+// FormattedName returns "Label (ID)" when a distinct label is configured, else
+// DisplayLabel().
+func (c ModelChoice) FormattedName() string {
+	if c.Label != "" && c.Label != c.ID {
+		return fmt.Sprintf("%s (%s)", c.Label, c.ID)
+	}
+	return c.DisplayLabel()
+}
+
+// FormatMeta renders the bracketed metadata summary (provider, base URL, key
+// status, context window) shared by the TUI picker and REPL `/model` listing.
+func (c ModelChoice) FormatMeta() string {
+	parts := make([]string, 0, 4)
+	if c.Provider != "" {
+		parts = append(parts, c.Provider)
+	}
+	if c.BaseURL != "" {
+		parts = append(parts, c.BaseURL)
+	}
+	if c.CredStatus != "" {
+		parts = append(parts, "key: "+c.CredStatus)
+	}
+	if c.ContextWindow > 0 {
+		parts = append(parts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // BuildModelChoices converts live.ConfiguredModels into display-ready choices
@@ -329,6 +374,7 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 			CredStatus:    credStatus,
 			ContextWindow: ctxWindow,
 			Active:        isActiveModelChoice(entry, res, err, live),
+			Default:       live.DefaultModel != "" && entry.ID == live.DefaultModel,
 		})
 	}
 	return choices
@@ -387,25 +433,13 @@ func FormatModelList(live *cli.LiveConfig, creds *provider.CredentialStore) stri
 		if c.Active {
 			marker = "*"
 		}
-		name := c.DisplayLabel()
-		if c.Label != "" && c.Label != c.ID {
-			name = fmt.Sprintf("%s (%s)", c.Label, c.ID)
+		name := c.FormattedName()
+		if c.Default {
+			name += " · default"
 		}
-		var metaParts []string
-		if c.Provider != "" {
-			metaParts = append(metaParts, c.Provider)
-		}
-		if c.BaseURL != "" {
-			metaParts = append(metaParts, c.BaseURL)
-		}
-		if c.CredStatus != "" {
-			metaParts = append(metaParts, "key: "+c.CredStatus)
-		}
-		if c.ContextWindow > 0 {
-			metaParts = append(metaParts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
-		}
-		if len(metaParts) > 0 {
-			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, strings.Join(metaParts, ", "))
+		meta := c.FormatMeta()
+		if meta != "" {
+			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, meta)
 		} else {
 			fmt.Fprintf(&b, "\n  %s %s", marker, name)
 		}

@@ -1,10 +1,8 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
-	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 )
 
@@ -134,16 +132,11 @@ func (mp modelPicker) view(width int) string {
 		if c.Active {
 			mark = "● "
 		}
-		label := c.DisplayLabel()
-		if c.Label != "" && c.Label != c.ID {
-			label = fmt.Sprintf("%s (%s)", c.Label, c.ID)
-		}
-		meta := formatChoiceMeta(c)
-		line := label
-		if c.ID == mp.defaultModel {
+		line := c.FormattedName()
+		if c.Default || (mp.defaultModel != "" && c.ID == mp.defaultModel) {
 			line += " · default"
 		}
-		if meta != "" {
+		if meta := c.FormatMeta(); meta != "" {
 			line += "  [" + meta + "]"
 		}
 		line = TruncateToWidth(line, rowWidth)
@@ -154,21 +147,4 @@ func (mp modelPicker) view(width int) string {
 		}
 	}
 	return b.String()
-}
-
-func formatChoiceMeta(c prompts.ModelChoice) string {
-	parts := make([]string, 0, 4)
-	if c.Provider != "" {
-		parts = append(parts, c.Provider)
-	}
-	if c.BaseURL != "" {
-		parts = append(parts, c.BaseURL)
-	}
-	if c.CredStatus != "" {
-		parts = append(parts, "key: "+c.CredStatus)
-	}
-	if c.ContextWindow > 0 {
-		parts = append(parts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
-	}
-	return strings.Join(parts, ", ")
 }

@@ -23,7 +23,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
-	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -120,6 +119,10 @@ type runSession struct {
 	// nil when /remote-control is off. buildConfig reads it to install the remote
 	// confirm seam so risky tool calls route to the paired browser while connected.
 	remote *remoteSession
+
+	// startupWarnings captures non-fatal slash/session diagnostics produced while
+	// assembling the session so the TUI renders them once in the transcript.
+	startupWarnings []string
 }
 
 // newRunSession assembles the run session from the resolved Options, opening the
@@ -141,12 +144,7 @@ func newRunSession(opts Options) (*runSession, []agentcore.Message, error) {
 // collaborators, and returns the session plus the resumed history (nil for a
 // fresh session).
 func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []agentcore.Message, error) {
-	creds := provider.NewCredentialStore(nil)
-	if opts.ActiveCredential != "" {
-		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	} else if opts.APIKey != "" {
-		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	}
+	creds := cli.NewCredentialStore(opts.ProviderName, opts.APIKey, opts.APIKeySource, opts.ActiveCredential)
 
 	// cwd is the launch directory, captured once: it stamps fresh sessions, is
 	// the trust key, and feeds /status's environment section and the hook layer.
@@ -197,26 +195,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		}
 	}
 
-	_, matched := config.LookupModel(opts.Models, opts.Model)
-	entryScoped := opts.EntryScoped || matched
-	live := &cli.LiveConfig{
-		Model:                 opts.Model,
-		ProviderName:          opts.ProviderName,
-		Provider:              opts.Provider,
-		BaseURL:               opts.BaseURL,
-		Protocol:              opts.Protocol,
-		DefaultBaseURL:        opts.DefaultBaseURL,
-		DefaultProtocol:       opts.DefaultProtocol,
-		ConfiguredModels:      opts.Models,
-		ActiveCredential:      opts.ActiveCredential,
-		EntryScoped:           entryScoped,
-		ThinkingLevel:         opts.ThinkingLevel,
-		ContextWindow:         resolveInitialContextWindow(opts),
-		ContextWindowOverride: opts.ContextWindowOverride,
-		DefaultContextWindow:  opts.DefaultContextWindow,
-		MaxContext:            opts.MaxContext,
-		OnModelSwitch:         opts.OnModelSwitch,
-	}
+	live := cli.NewLiveConfig(opts.liveConfigParams())
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}
@@ -235,24 +214,26 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		mgr = nil
 	}
 
+	slash, slashWarnings := newSlashRegistryWithWarnings(opts, live, creds)
 	s := &runSession{
-		store:      store,
-		header:     header,
-		agentCtx:   agentCtx,
-		live:       live,
-		reg:        run.ToolRegistry(opts.Tools),
-		reminders:  run.TodoReminders(opts.Tools),
-		schedule:   agenttool.ScheduleFromTools(opts.Tools),
-		creds:      creds,
-		cwd:        cwd,
-		trust:      mgr,
-		slash:      newSlashRegistry(opts, live, creds),
-		telemetry:  cli.NewTelemetryHolder(),
-		curLeaf:    curLeaf,
-		persisted:  len(history),
-		saved:      saved,
-		memoryRoot: run.MemoryRootFromTools(opts.Tools),
-		memstore:   run.MemoryStoreFromTools(opts.Tools),
+		store:           store,
+		header:          header,
+		agentCtx:        agentCtx,
+		live:            live,
+		reg:             run.ToolRegistry(opts.Tools),
+		reminders:       run.TodoReminders(opts.Tools),
+		schedule:        agenttool.ScheduleFromTools(opts.Tools),
+		creds:           creds,
+		cwd:             cwd,
+		trust:           mgr,
+		slash:           slash,
+		telemetry:       cli.NewTelemetryHolder(),
+		curLeaf:         curLeaf,
+		persisted:       len(history),
+		saved:           saved,
+		memoryRoot:      run.MemoryRootFromTools(opts.Tools),
+		memstore:        run.MemoryStoreFromTools(opts.Tools),
+		startupWarnings: slashWarnings,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
@@ -296,20 +277,6 @@ func sessionStartSource(opts Options) string {
 		return "resume"
 	}
 	return "startup"
-}
-
-// resolveInitialContextWindow returns opts.ContextWindow when explicitly set,
-// otherwise resolves from CLI override, matching [[models]] entry, preset, top-level
-// config default, or cli.DefaultContextWindow.
-func resolveInitialContextWindow(opts Options) int {
-	if opts.ContextWindow > 0 {
-		return opts.ContextWindow
-	}
-	entryWindow := 0
-	if entry, ok := config.LookupModel(opts.Models, opts.Model); ok {
-		entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
-	}
-	return cli.ResolveContextWindow(opts.ContextWindowOverride, entryWindow, opts.ProviderName, opts.Model, opts.DefaultContextWindow)
 }
 
 // chainTUIEvent composes the plugin notifier with the hook notifier into one

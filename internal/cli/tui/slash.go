@@ -40,31 +40,29 @@ const maxMenuRows = 8
 // built-ins, so the TUI stays usable and the failure is surfaced on stderr.
 // When creds is nil, a fresh CredentialStore seeded from opts is created.
 func newSlashRegistry(opts Options, live *cli.LiveConfig, creds *provider.CredentialStore) *runtime.SlashRegistry {
+	reg, warns := newSlashRegistryWithWarnings(opts, live, creds)
+	for _, w := range warns {
+		fmt.Fprintf(os.Stderr, "sparrow: %s\n", w)
+	}
+	return reg
+}
+
+func newSlashRegistryWithWarnings(opts Options, live *cli.LiveConfig, creds *provider.CredentialStore) (*runtime.SlashRegistry, []string) {
 	// A credentials store resolved from the same flags the run uses, so
 	// "/models fetch" (issue #566) and /model credential switching can
 	// authenticate against the live endpoint.
 	if creds == nil {
-		creds = newCredentialStoreFromOptions(opts)
+		creds = cli.NewCredentialStore(opts.ProviderName, opts.APIKey, opts.APIKeySource, opts.ActiveCredential)
 	}
-	reg, err := prompts.BuildSlashRegistry(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
+	reg, warns, err := prompts.BuildSlashRegistryWithWarnings(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
 		Settings: opts.ConfigPrompts,
 		CLI:      opts.CliPrompts,
 		Disable:  opts.NoPromptTemplates,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sparrow: slash-commands: %v\n", err)
+		warns = append(warns, fmt.Sprintf("slash-commands: %v", err))
 	}
-	return reg
-}
-
-func newCredentialStoreFromOptions(opts Options) *provider.CredentialStore {
-	creds := provider.NewCredentialStore(nil)
-	if opts.ActiveCredential != "" {
-		creds.SetActiveOverride(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	} else if opts.APIKey != "" {
-		creds.SetOverrideWithSource(opts.ProviderName, opts.APIKey, opts.APIKeySource)
-	}
-	return creds
+	return reg, warns
 }
 
 // slashMenu is the autocomplete popup state. It holds the candidates matching

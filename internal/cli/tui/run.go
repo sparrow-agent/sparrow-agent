@@ -40,7 +40,7 @@ func Run(opts Options) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	p := tea.NewProgram(NewModel(opts).withSession(s, history))
+	p := tea.NewProgram(newModelWithSession(opts, s, history))
 	_, err = p.Run()
 	if err != nil {
 		return RunResult{}, err

@@ -34,6 +34,9 @@ type LiveConfig struct {
 	DefaultProtocol string
 	// ConfiguredModels holds the normalized [[models]] entries from config.toml.
 	ConfiguredModels []config.ModelConfig
+	// DefaultModel is the configured startup default model id marked "default"
+	// in model listings and pickers.
+	DefaultModel string
 	// ActiveCredential is the named credential reference of the active [[models]]
 	// entry (if any), used for status reporting.
 	ActiveCredential string
@@ -70,6 +73,74 @@ type LiveConfig struct {
 	// OnModelSwitch is invoked after SwitchModel succeeds so drivers can keep
 	// dependent runtime components (e.g. task sub-agents) synced with live.
 	OnModelSwitch func(live *LiveConfig, creds *provider.CredentialStore)
+}
+
+// NewCredentialStore builds a CredentialStore seeded with the startup/active
+// API key override from CLI or config.toml.
+func NewCredentialStore(providerName, apiKey, apiKeySource, activeCredential string) *provider.CredentialStore {
+	creds := provider.NewCredentialStore(nil)
+	if activeCredential != "" {
+		creds.SetActiveOverride(providerName, apiKey, apiKeySource)
+	} else if apiKey != "" {
+		creds.SetOverrideWithSource(providerName, apiKey, apiKeySource)
+	}
+	return creds
+}
+
+// LiveConfigParams carries the startup fields needed to assemble a LiveConfig
+// across the TUI and REPL front-ends.
+type LiveConfigParams struct {
+	Model                 string
+	ProviderName          string
+	Provider              provider.Provider
+	BaseURL               string
+	Protocol              string
+	DefaultBaseURL        string
+	DefaultProtocol       string
+	Models                []config.ModelConfig
+	DefaultModel          string
+	ActiveCredential      string
+	EntryScoped           bool
+	ThinkingLevel         agentcore.ThinkingLevel
+	ContextWindow         int
+	ContextWindowOverride int
+	DefaultContextWindow  int
+	MaxContext            config.MaxContext
+	OnModelSwitch         func(*LiveConfig, *provider.CredentialStore)
+}
+
+// NewLiveConfig builds a LiveConfig from p, resolving EntryScoped and the
+// initial ContextWindow using the shared model-lookup and window precedence.
+func NewLiveConfig(p LiveConfigParams) *LiveConfig {
+	entry, matched := config.LookupModel(p.Models, p.Model)
+	entryScoped := p.EntryScoped || matched
+	ctxWindow := p.ContextWindow
+	if ctxWindow <= 0 {
+		entryWindow := 0
+		if matched {
+			entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
+		}
+		ctxWindow = ResolveContextWindow(p.ContextWindowOverride, entryWindow, p.ProviderName, p.Model, p.DefaultContextWindow)
+	}
+	return &LiveConfig{
+		Model:                 p.Model,
+		ProviderName:          p.ProviderName,
+		Provider:              p.Provider,
+		BaseURL:               p.BaseURL,
+		Protocol:              p.Protocol,
+		DefaultBaseURL:        p.DefaultBaseURL,
+		DefaultProtocol:       p.DefaultProtocol,
+		ConfiguredModels:      p.Models,
+		DefaultModel:          p.DefaultModel,
+		ActiveCredential:      p.ActiveCredential,
+		EntryScoped:           entryScoped,
+		ThinkingLevel:         p.ThinkingLevel,
+		ContextWindow:         ctxWindow,
+		ContextWindowOverride: p.ContextWindowOverride,
+		DefaultContextWindow:  p.DefaultContextWindow,
+		MaxContext:            p.MaxContext,
+		OnModelSwitch:         p.OnModelSwitch,
+	}
 }
 
 // DefaultContextWindow is the fallback context-token budget used when a model's
