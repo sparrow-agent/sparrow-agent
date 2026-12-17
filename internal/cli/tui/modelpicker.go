@@ -15,22 +15,24 @@ const maxPickerRows = 10
 // modelPicker is the interactive TUI overlay opened by bare `/model` when
 // `[[models]]` is configured in config.toml.
 type modelPicker struct {
-	theme    Theme
-	active   bool
-	items    []prompts.ModelChoice
-	selected int
+	theme        Theme
+	active       bool
+	items        []prompts.ModelChoice
+	selected     int
+	defaultModel string // configured startup default model id, marked "default"
 }
 
 func newModelPicker(theme Theme) modelPicker {
 	return modelPicker{theme: theme}
 }
 
-func (mp *modelPicker) open(items []prompts.ModelChoice) {
+func (mp *modelPicker) open(items []prompts.ModelChoice, defaultModel string) {
 	if len(items) == 0 {
 		mp.close()
 		return
 	}
 	mp.items = items
+	mp.defaultModel = defaultModel
 	mp.active = true
 	mp.selected = 0
 	for i, it := range items {
@@ -116,7 +118,7 @@ func (mp modelPicker) view(width int) string {
 		rowWidth = width
 	}
 	var b strings.Builder
-	header := TruncateToWidth("Select model (↑/↓ move, Enter switch, Esc cancel):", width)
+	header := TruncateToWidth("Select model (↑/↓ move, Enter select, Ctrl+S set as default, Esc cancel):", width)
 	b.WriteString(mp.theme.ToolHeader.Render(header))
 
 	start, end := mp.window()
@@ -135,6 +137,9 @@ func (mp modelPicker) view(width int) string {
 		line := label
 		if meta != "" {
 			line += "  [" + meta + "]"
+		}
+		if c.ID == mp.defaultModel {
+			line += " · default"
 		}
 		line = TruncateToWidth(line, rowWidth)
 		if i == mp.selected {

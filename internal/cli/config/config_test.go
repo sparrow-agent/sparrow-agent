@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -290,5 +291,175 @@ func TestNormalizeModels_PreservesAndTrimsContextWindow(t *testing.T) {
 	}
 	if got[1].ContextWindow.Set || got[1].ContextWindow.Str != "" {
 		t.Errorf("got[1].ContextWindow = %+v, want zeroed", got[1].ContextWindow)
+	}
+}
+
+func TestFileConfigDefaultModelID(t *testing.T) {
+	cfg := FileConfig{Model: " explicit ", Models: []ModelConfig{{ID: "fallback"}}}
+	if got := cfg.DefaultModelID(); got != "explicit" {
+		t.Fatalf("DefaultModelID() = %q, want explicit", got)
+	}
+	cfg = FileConfig{Models: []ModelConfig{{ID: "  first  "}, {ID: "second"}}}
+	if got := cfg.DefaultModelID(); got != "first" {
+		t.Fatalf("DefaultModelID() fallback = %q, want first", got)
+	}
+	if got := (FileConfig{}).DefaultModelID(); got != "" {
+		t.Fatalf("DefaultModelID() empty = %q, want empty", got)
+	}
+}
+
+func TestSetDefaultModel_ReplacesTopLevelPreservingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "# keep comment\n" +
+		"provider = \"openai\"\n" +
+		"model = \"old\"\n" +
+		"\n" +
+		"[[models]]\n" +
+		"id = \"glm-5.4\"\n" +
+		"label = \"GLM 5.4\"\n" +
+		"\n" +
+		"[[models]]\n" +
+		"id = \"deepseek-flash\"\n" +
+		"provider = \"deepseek\"\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultModel(path, "deepseek-flash"); err != nil {
+		t.Fatalf("SetDefaultModel: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	for _, want := range []string{"# keep comment", "provider = \"openai\"", "label = \"GLM 5.4\"", "[[models]]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("updated config lost %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\"old\"") {
+		t.Errorf("updated config still has old model:\n%s", got)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != "deepseek-flash" {
+		t.Errorf("cfg.Model = %q, want deepseek-flash", cfg.Model)
+	}
+	if len(cfg.Models) != 2 {
+		t.Errorf("cfg.Models len = %d, want 2", len(cfg.Models))
+	}
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0o600 {
+		t.Errorf("config mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestSetDefaultModel_InsertsBeforeFirstTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "# top comment\n\n[compaction]\nmax_context = \"50%\"\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultModel(path, "my-model"); err != nil {
+		t.Fatalf("SetDefaultModel: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "# top comment") {
+		t.Errorf("comment lost:\n%s", got)
+	}
+	modelAt := strings.Index(got, "model = \"my-model\"")
+	tableAt := strings.Index(got, "[compaction]")
+	if modelAt < 0 || tableAt < 0 || modelAt > tableAt {
+		t.Fatalf("model key must be inserted in the top-level section before [compaction]:\n%s", got)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != "my-model" {
+		t.Errorf("cfg.Model = %q, want my-model", cfg.Model)
+	}
+	if cfg.Compaction.MaxContext != "50%" {
+		t.Errorf("compaction.max_context = %q, want 50%%", cfg.Compaction.MaxContext)
+	}
+	// A second write replaces the inserted key rather than duplicating it.
+	if err := SetDefaultModel(path, "other-model"); err != nil {
+		t.Fatalf("second SetDefaultModel: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), "model = \""); got != 1 {
+		t.Errorf("model key count = %d, want 1:\n%s", got, data)
+	}
+}
+
+func TestSetDefaultModel_CreatesMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "sparrow", "config.toml")
+	if err := SetDefaultModel(path, "glm-5.4"); err != nil {
+		t.Fatalf("SetDefaultModel: %v", err)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != "glm-5.4" {
+		t.Errorf("cfg.Model = %q, want glm-5.4", cfg.Model)
+	}
+}
+
+func TestSetDefaultModel_RejectsMalformedAndEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "model = \n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultModel(path, "m"); err == nil {
+		t.Fatal("SetDefaultModel on malformed config should error")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != content {
+		t.Errorf("malformed config was modified:\n%s", data)
+	}
+	if err := SetDefaultModel(path, "  "); err == nil {
+		t.Fatal("SetDefaultModel with empty model should error")
+	}
+	if err := SetDefaultModel("", "m"); err == nil {
+		t.Fatal("SetDefaultModel with empty path should error")
+	}
+}
+
+func TestSetDefaultModel_PreservesCRLFAndEscapes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "model = \"old\"\r\n[[models]]\r\nid = \"m\"\r\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	weird := "we\"ird"
+	if err := SetDefaultModel(path, weird); err != nil {
+		t.Fatalf("SetDefaultModel: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "\r\n") || strings.Contains(strings.ReplaceAll(string(data), "\r\n", ""), "\n") {
+		t.Errorf("CRLF line endings not preserved:\n%q", data)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != weird {
+		t.Errorf("cfg.Model = %q, want %q", cfg.Model, weird)
 	}
 }
