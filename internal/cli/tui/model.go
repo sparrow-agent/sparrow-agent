@@ -124,6 +124,9 @@ type Model struct {
 	// picker is the interactive model-selection overlay opened by bare `/model`
 	// when `[[models]]` entries are configured in config.toml.
 	picker modelPicker
+	// defaultModel is the configured startup default model id shown as the
+	// picker's "default" marker. Ctrl+S updates it after persisting config.toml.
+	defaultModel string
 
 	// toolCards indexes the rich tool-call cards (#389, US-006) by tool-call id so
 	// a toolEndMsg can locate the card started earlier and flip its state / attach
@@ -251,21 +254,22 @@ func NewModel(opts Options) Model {
 	}
 	creds := newCredentialStoreFromOptions(opts)
 	return Model{
-		opts:       opts,
-		theme:      theme,
-		transcript: newTranscript(theme),
-		input:      newInput(),
-		cwd:        cwd,
-		statusBar:  newStatusBar(theme, opts, cwd),
-		toolCards:  make(map[string]*toolCard),
-		slash:      newSlashRegistry(opts, live, creds),
-		live:       live,
-		creds:      creds,
-		menu:       newSlashMenu(theme),
-		picker:     newModelPicker(theme),
-		spinner:    newSpinner(theme),
-		pastes:     make(map[int]string),
-		images:     make(map[int]string),
+		opts:         opts,
+		theme:        theme,
+		transcript:   newTranscript(theme),
+		input:        newInput(),
+		cwd:          cwd,
+		statusBar:    newStatusBar(theme, opts, cwd),
+		toolCards:    make(map[string]*toolCard),
+		slash:        newSlashRegistry(opts, live, creds),
+		live:         live,
+		creds:        creds,
+		menu:         newSlashMenu(theme),
+		picker:       newModelPicker(theme),
+		defaultModel: opts.DefaultModel,
+		spinner:      newSpinner(theme),
+		pastes:       make(map[int]string),
+		images:       make(map[int]string),
 	}
 }
 
@@ -668,7 +672,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.disarmQuit()
 	}
 
-	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Esc
+	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Ctrl+S/Esc
 	// drive the picker instead of the transcript or textarea.
 	if !m.running && m.picker.active {
 		switch msg.String() {
@@ -689,19 +693,32 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			c, ok := m.picker.current()
 			m.picker.close()
 			m.relayout()
+			var next tea.Model = m
+			var cmd tea.Cmd
 			if ok {
-				next, cmd := m.execSlash("/model "+c.ID, false)
-				nm := next.(Model)
-				if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
-					next2, qCmd := nm.dispatchQueued()
-					return next2, tea.Batch(cmd, qCmd)
-				}
-				return next, cmd
+				next, cmd, _ = m.applyModelChoice(c.ID)
 			}
-			if !m.quitting && !m.quitArmed && len(m.queued) > 0 {
-				return m.dispatchQueued()
+			nm := next.(Model)
+			if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
+				next2, qCmd := nm.dispatchQueued()
+				return next2, tea.Batch(cmd, qCmd)
 			}
-			return m, nil
+			return next, cmd
+		case "ctrl+s":
+			c, ok := m.picker.current()
+			m.picker.close()
+			m.relayout()
+			var next tea.Model = m
+			var cmd tea.Cmd
+			if ok {
+				next, cmd = m.selectAndSetDefaultModel(c.ID)
+			}
+			nm := next.(Model)
+			if !nm.running && !nm.quitting && !nm.picker.active && !nm.quitArmed && len(nm.queued) > 0 {
+				next2, qCmd := nm.dispatchQueued()
+				return next2, tea.Batch(cmd, qCmd)
+			}
+			return next, cmd
 		case "ctrl+c", "ctrl+d":
 			// Fall through to standard quit/interrupt handling below.
 		default:
@@ -1058,7 +1075,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	// `[[models]]` entries are configured in config.toml.
 	if line == "/model" && m.live != nil && len(m.live.ConfiguredModels) > 0 {
 		clearIfInteractive()
-		m.picker.open(prompts.BuildModelChoices(m.live, m.creds))
+		m.picker.open(prompts.BuildModelChoices(m.live, m.creds), m.defaultModel)
 		m.relayout()
 		return m, nil
 	}
@@ -1083,23 +1100,71 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	}
 	// A live-state command (/model, /think) may have mutated m.live; sync the
 	// status bar so the model/thinking/context segments reflect the switch immediately.
-	if m.live != nil {
-		m.statusBar.SetModel(m.live.Model)
-		m.statusBar.SetThinking(string(m.live.ThinkingLevel))
-		if m.live.ContextWindow != prevWindow {
-			tokens := 0
-			if m.session != nil && m.session.agentCtx != nil && len(m.session.agentCtx.Messages) > 0 {
-				tokens = compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
-			}
-			m.statusBar.RefreshContextWindow(m.live.ContextWindow, tokens)
-		}
-	}
+	m.syncLiveAfterSlash(prevWindow)
 	// An action command is complete once its status is shown; a hybrid with no
 	// prompt (notifications only) likewise starts no run.
 	if outcome.Kind == runtime.SlashAction || outcome.Prompt == "" {
 		return m, nil
 	}
 	return m.startPrompt(outcome.Prompt)
+}
+
+// syncLiveAfterSlash refreshes the status bar segments that mirror mutable
+// live config after a /model or /think style command mutated m.live.
+func (m *Model) syncLiveAfterSlash(prevWindow int) {
+	if m.live == nil {
+		return
+	}
+	m.statusBar.SetModel(m.live.Model)
+	m.statusBar.SetThinking(string(m.live.ThinkingLevel))
+	if m.live.ContextWindow != prevWindow {
+		tokens := 0
+		if m.session != nil && m.session.agentCtx != nil && len(m.session.agentCtx.Messages) > 0 {
+			tokens = compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
+		}
+		m.statusBar.RefreshContextWindow(m.live.ContextWindow, tokens)
+	}
+}
+
+// applyModelChoice switches the live config to id for the current session.
+// It mirrors a typed `/model <id>` invocation (echoing the command and syncing
+// the status bar) and reports whether the switch succeeded.
+func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
+	prevWindow := 0
+	if m.live != nil {
+		prevWindow = m.live.ContextWindow
+	}
+	m.transcript.addUser("/model " + id)
+	m.relayout()
+	msg, ok := prompts.SwitchModel(m.live, m.creds, id)
+	if msg != "" {
+		m.transcript.addSystem(msg)
+	}
+	m.relayout()
+	m.syncLiveAfterSlash(prevWindow)
+	return m, nil, ok
+}
+
+// selectAndSetDefaultModel implements the picker's Ctrl+S action: it selects
+// the highlighted model for the current session and persists it as the startup
+// default in config.toml (mirroring Pi's "Ctrl+S to set as default"). If the
+// switch itself fails (e.g. a missing credential) nothing is persisted.
+func (m Model) selectAndSetDefaultModel(id string) (tea.Model, tea.Cmd) {
+	next, cmd, ok := m.applyModelChoice(id)
+	m = next
+	if !ok {
+		return m, cmd
+	}
+	path := config.FileConfigPath()
+	if err := config.SetDefaultModel(path, id); err != nil {
+		m.transcript.addSystem(fmt.Sprintf("default model: %v", err))
+		m.relayout()
+		return m, cmd
+	}
+	m.defaultModel = id
+	m.transcript.addSystem(fmt.Sprintf("default model set to %s (saved to %s)", id, path))
+	m.relayout()
+	return m, cmd
 }
 
 // recordHistory appends an submitted input to the browse history (skipping a

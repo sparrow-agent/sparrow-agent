@@ -166,6 +166,7 @@ type cliOptions struct {
 	allowedTools          []string
 	disallowedTools       []string
 	models                []config.ModelConfig
+	defaultModel          string
 	defaultBaseURL        string
 	defaultProtocol       string
 	apiKeySource          string
@@ -314,6 +315,7 @@ func main() {
 // default. Zero-valued config fields never override.
 func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(string) bool) {
 	opts.models = config.NormalizeModels(cfg.Models)
+	opts.defaultModel = cfg.DefaultModelID()
 	if cfg.Model != "" && !changed("model") {
 		opts.model = cfg.Model
 	} else if cfg.Model == "" && !changed("model") && len(opts.models) > 0 {
@@ -597,6 +599,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				DefaultProtocol:       opts.defaultProtocol,
 				EntryScoped:           opts.entryScoped,
 				Models:                opts.models,
+				DefaultModel:          opts.defaultModel,
 				ContextWindow:         contextWindow,
 				ContextWindowOverride: opts.contextWindowOverride,
 				DefaultContextWindow:  opts.defaultContextWindow,

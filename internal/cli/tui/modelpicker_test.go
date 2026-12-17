@@ -181,3 +181,156 @@ func TestRunSlashModelSwitchImmediatelyUpdatesStatusBarContext(t *testing.T) {
 		t.Fatalf("statusBar.contextPct = %d, want 6", gm.statusBar.contextPct)
 	}
 }
+
+func TestModelPickerCtrlSSetsDefault(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	configPath := filepath.Join(xdg, "sparrow", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "# keep comment\n\n[[models]]\nid = \"glm-5.4\"\nlabel = \"GLM 5.4\"\n\n[[models]]\nid = \"deepseek-flash\"\nprovider = \"deepseek\"\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := Options{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		DefaultModel: "glm-5.4",
+		Models: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "deepseek-flash", Provider: "deepseek"},
+		},
+	}
+	m := NewModel(opts)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	next, _ = next.(Model).runSlash("/model")
+	gm := next.(Model)
+	if !gm.picker.active {
+		t.Fatal("expected model picker to open on bare /model")
+	}
+	rendered := gm.picker.view(100)
+	if !strings.Contains(rendered, "Ctrl+S set as default") {
+		t.Fatalf("picker hint missing Ctrl+S action:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "· default") {
+		t.Fatalf("picker should mark the configured default model:\n%s", rendered)
+	}
+
+	// Move to deepseek-flash and press Ctrl+S to select and persist it as default.
+	next, _ = gm.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	next, _ = next.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	gm = next.(Model)
+	if gm.picker.active {
+		t.Fatal("Ctrl+S should close the picker")
+	}
+	if gm.live.Model != "deepseek-flash" || gm.live.ProviderName != "deepseek" {
+		t.Fatalf("live after Ctrl+S = (%q, %q), want (deepseek-flash, deepseek)", gm.live.Model, gm.live.ProviderName)
+	}
+	if gm.defaultModel != "deepseek-flash" {
+		t.Fatalf("defaultModel = %q, want deepseek-flash", gm.defaultModel)
+	}
+	if !strings.Contains(gm.statusBar.Render(100), "deepseek-flash") {
+		t.Fatalf("status bar did not update: %q", gm.statusBar.Render(100))
+	}
+
+	cfg, err := config.LoadFileConfig(configPath)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.Model != "deepseek-flash" {
+		t.Fatalf("config model = %q, want deepseek-flash", cfg.Model)
+	}
+	if len(cfg.Models) != 2 {
+		t.Fatalf("config models len = %d, want 2", len(cfg.Models))
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "# keep comment") {
+		t.Fatalf("config comment lost:\n%s", data)
+	}
+	if got := strings.Count(string(data), "model = \""); got != 1 {
+		t.Fatalf("config model key count = %d, want 1:\n%s", got, data)
+	}
+
+	joined := strings.Join(blockTexts(gm.transcript), "\n")
+	if !strings.Contains(joined, "model switched to deepseek-flash") {
+		t.Fatalf("transcript missing switch message:\n%s", joined)
+	}
+	if !strings.Contains(joined, "default model set to deepseek-flash") {
+		t.Fatalf("transcript missing default confirmation:\n%s", joined)
+	}
+
+	// Reopening the picker marks the newly persisted default.
+	next, _ = gm.runSlash("/model")
+	gm = next.(Model)
+	var deepseekLine, glmLine string
+	for _, line := range strings.Split(gm.picker.view(120), "\n") {
+		switch {
+		case strings.Contains(line, "deepseek-flash"):
+			deepseekLine = line
+		case strings.Contains(line, "GLM 5.4"):
+			glmLine = line
+		}
+	}
+	if !strings.Contains(deepseekLine, "· default") {
+		t.Fatalf("new default not marked on reopen; deepseek line = %q", deepseekLine)
+	}
+	if strings.Contains(glmLine, "· default") {
+		t.Fatalf("old default still marked; glm line = %q", glmLine)
+	}
+}
+
+func TestModelPickerCtrlSDoesNotPersistWhenSwitchFails(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	configPath := filepath.Join(xdg, "sparrow", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "[[models]]\nid = \"glm-5.4\"\nlabel = \"GLM 5.4\"\n\n[[models]]\nid = \"broken\"\nbase_url = \"https://gw.example/v1\"\nprotocol = \"openai\"\ncredential = \"missing-ref\"\n"
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := Options{
+		Model:        "glm-5.4",
+		ProviderName: "zai",
+		DefaultModel: "glm-5.4",
+		Models: []config.ModelConfig{
+			{ID: "glm-5.4", Label: "GLM 5.4"},
+			{ID: "broken", BaseURL: "https://gw.example/v1", Protocol: "openai", Credential: "missing-ref"},
+		},
+	}
+	m := NewModel(opts)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	next, _ = next.(Model).runSlash("/model")
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	next, _ = next.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	gm := next.(Model)
+
+	if gm.live.Model != "glm-5.4" {
+		t.Fatalf("failed switch mutated live.Model = %q", gm.live.Model)
+	}
+	if gm.defaultModel != "glm-5.4" {
+		t.Fatalf("failed switch changed defaultModel = %q", gm.defaultModel)
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != content {
+		t.Fatalf("failed switch modified config:\n%s", data)
+	}
+	joined := strings.Join(blockTexts(gm.transcript), "\n")
+	if !strings.Contains(joined, "cannot switch") {
+		t.Fatalf("transcript missing switch failure:\n%s", joined)
+	}
+	if strings.Contains(joined, "default model set to") {
+		t.Fatalf("failed switch should not report default persisted:\n%s", joined)
+	}
+}

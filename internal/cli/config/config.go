@@ -203,3 +203,178 @@ func GenericBaseURLEnvVar(providerName string) string {
 	n = strings.ReplaceAll(n, "-", "_")
 	return strings.ToUpper(n) + "_BASE_URL"
 }
+
+// DefaultModelID returns the startup default model id implied by the config:
+// the explicit top-level `model` value when set, otherwise the first
+// normalized [[models]] entry (matching applyFileConfig's fallback). It returns
+// "" when the config declares neither.
+func (c FileConfig) DefaultModelID() string {
+	if m := strings.TrimSpace(c.Model); m != "" {
+		return m
+	}
+	if models := NormalizeModels(c.Models); len(models) > 0 {
+		return models[0].ID
+	}
+	return ""
+}
+
+// SetDefaultModel persists model as the top-level `model` key in the config
+// file at path, preserving the rest of the file (comments, other keys, and
+// [[models]]/table sections). A missing file and parent directory are created.
+// The edited document is re-parsed before the atomic write so a malformed
+// result is never committed.
+func SetDefaultModel(path, model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("default model: empty model id")
+	}
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("default model: config path unavailable")
+	}
+	data, err := os.ReadFile(path)
+	existed := true
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("read config %s: %w", path, err)
+		}
+		existed = false
+		data = nil
+	}
+	mode := os.FileMode(0o644)
+	if existed {
+		if info, statErr := os.Stat(path); statErr == nil {
+			mode = info.Mode().Perm()
+		}
+		var cfg FileConfig
+		if err := toml.Unmarshal(data, &cfg); err != nil {
+			return fmt.Errorf("parse config %s: %w", path, err)
+		}
+	}
+	updated := setTOMLTopLevelString(string(data), "model", model)
+	var check FileConfig
+	if err := toml.Unmarshal([]byte(updated), &check); err != nil {
+		return fmt.Errorf("update config %s: %w", path, err)
+	}
+	if check.Model != model {
+		return fmt.Errorf("update config %s: model key was not applied", path)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create config dir %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.toml")
+	if err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.WriteString(updated); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	return nil
+}
+
+// setTOMLTopLevelString replaces the top-level key assignment in content, or
+// inserts one ahead of the first table header, without re-encoding the rest of
+// the document. Line endings are preserved.
+func setTOMLTopLevelString(content, key, value string) string {
+	newline := "\n"
+	if strings.Contains(content, "\r\n") {
+		newline = "\r\n"
+	}
+	encoded := key + " = " + tomlBasicString(value)
+
+	var lines []string
+	start := 0
+	for i := 0; i < len(content); i++ {
+		if content[i] == '\n' {
+			lines = append(lines, content[start:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(content) {
+		lines = append(lines, content[start:])
+	}
+
+	insertAt := -1
+	for i, raw := range lines {
+		line := strings.TrimRight(raw, "\r\n")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			insertAt = i
+			break
+		}
+		if lineDefinesTOMLKey(line, key) {
+			ending := raw[len(line):]
+			if ending == "" {
+				ending = newline
+			}
+			lines[i] = encoded + ending
+			return strings.Join(lines, "")
+		}
+	}
+	if insertAt < 0 {
+		insertAt = len(lines)
+		if insertAt > 0 && !strings.HasSuffix(lines[insertAt-1], "\n") {
+			lines[insertAt-1] += newline
+		}
+	}
+	lines = append(lines[:insertAt], append([]string{encoded + newline}, lines[insertAt:]...)...)
+	return strings.Join(lines, "")
+}
+
+func lineDefinesTOMLKey(line, key string) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(trimmed, key) {
+		return false
+	}
+	rest := strings.TrimLeft(trimmed[len(key):], " \t")
+	return strings.HasPrefix(rest, "=")
+}
+
+// tomlBasicString quotes s as a TOML basic string ("...").
+func tomlBasicString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
