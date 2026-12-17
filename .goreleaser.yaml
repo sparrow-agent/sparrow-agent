@@ -95,8 +95,9 @@ snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
 changelog:
-  # Release Note 统一从 CHANGELOG.md 提取并通过 --release-notes 传入，不再自动拼接 commit 列表。
-  disable: true
+  # GoReleaser v2 中设为 true 会跳过整个 changelog 阶段并忽略 --release-notes，导致 Release 正文为空。
+  # 保持 false 时传入 --release-notes 会直接使用外部文件，不再自动拼接 commit 列表。
+  disable: false
 
 release:
   github:
