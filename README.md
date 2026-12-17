@@ -319,7 +319,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` 控制（默认 4） |
-| `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：创建一次性（RFC 3339 `at`）或固定间隔（`every_seconds >= 300`）提醒，空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
+| `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
 | `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。
@@ -415,7 +415,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 - **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。
 - **帮助**：`/help`。
 
-> **TUI 限制**：上述会话/上下文类命令（`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/goal`、`/btw`、`/dream`）目前仅在 `--no-tui` 行式 REPL 中拦截执行；在全屏 TUI 中输入这些命令只回显一行提示，不会真正执行（`/memory`、`/rebuild`、`/remote-control`、`/status`、`/model`、`/think` 等已在 TUI 中实现）。另外 `/dream` 的后台自动整合也仅在 `--no-tui` REPL 启动时触发。
+> **TUI 限制**：上述会话/上下文类命令（`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/goal`、`/btw`、`/dream`）目前仅在 `--no-tui` 行式 REPL 中拦截执行；在全屏 TUI 中输入这些命令会被静默忽略（无输出），如需使用请加 `--no-tui`（`/memory`、`/rebuild`、`/remote-control`、`/status`、`/model`、`/think` 等已在 TUI 中实现）。另外 `/dream` 的后台自动整合也仅在 `--no-tui` REPL 启动时触发。
 
 其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器、在 `--no-tui` 中打印清单；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 
