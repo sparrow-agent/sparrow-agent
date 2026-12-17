@@ -32,6 +32,9 @@ const (
 	// (already colored, already laid out) and emitted verbatim, so reflow neither
 	// wraps it nor overrides its colors with a role style.
 	roleBanner
+	// roleWarning is the startup [Skill warnings] block. It is styled with the
+	// theme's warning color (yellow) so skill diagnostics read as actionable.
+	roleWarning
 )
 
 // transcriptBlock is one rendered turn in the transcript. text is the raw
@@ -132,6 +135,12 @@ func (t *transcript) addSystem(text string) {
 // reflow untouched.
 func (t *transcript) addBanner(text string) {
 	t.blocks = append(t.blocks, transcriptBlock{role: roleBanner, text: text})
+	t.reflow()
+}
+
+// addWarning appends the pre-formatted [Skill warnings] startup block.
+func (t *transcript) addWarning(text string) {
+	t.blocks = append(t.blocks, transcriptBlock{role: roleWarning, text: text})
 	t.reflow()
 }
 
@@ -395,6 +404,8 @@ func (t transcript) renderBlock(blk transcriptBlock, streaming bool) string {
 		return t.theme.User.Render(WrapToWidth(blk.text, t.width))
 	case roleSystem:
 		return t.theme.System.Render(WrapToWidth(blk.text, t.width))
+	case roleWarning:
+		return t.theme.Warn.Render(WrapToWidth(blk.text, t.width))
 	default:
 		if streaming {
 			return t.theme.Assistant.Render(WrapToWidth(blk.text, t.width))

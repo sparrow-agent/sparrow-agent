@@ -78,6 +78,10 @@ func New(opts ...Option) (*Session, error) {
 		return nil, err
 	}
 
+	// Surface skill diagnostics on stderr as before (SetupEnv no longer prints
+	// them directly so the TUI can render its own startup warning block).
+	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
+
 	allTools, err := adaptCustomTools(c.customTools, env.Tools)
 	if err != nil {
 		if env.Plugins != nil {

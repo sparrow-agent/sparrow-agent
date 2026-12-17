@@ -584,7 +584,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// can show an upgrade hint on this or the next launch without blocking
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
-			if err := tui.Run(tui.Options{
+			res, err := tui.Run(tui.Options{
 				Model:                 opts.model,
 				ProviderName:          env.ProviderName,
 				Provider:              env.Provider,
@@ -608,16 +608,22 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ResumeID:              resumeID,
 				Approve:               opts.approve,
 				Skills:                env.Skills,
+				SkillWarnings:         env.SkillWarnings,
 				Plugins:               env.Plugins,
 				ConfigPrompts:         opts.configPrompts,
 				CliPrompts:            opts.promptTemplates,
 				NoPromptTemplates:     opts.noPromptTemplates,
-			}); err != nil {
+			})
+			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)
 				return 1
 			}
+			if hint := res.ResumeHint(); hint != "" {
+				fmt.Fprint(out, hint)
+			}
 			return 0
 		}
+		run.WriteSkillWarnings(errOut, env.SkillWarnings)
 		if err := repl.Run(repl.Options{
 			Model:                 opts.model,
 			ProviderName:          env.ProviderName,
@@ -673,6 +679,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	if env.Memory != nil {
 		defer env.Memory.Close()
 	}
+	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
 		Mode:          mode,
 		Env:           env,
@@ -727,6 +734,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 	if env.Memory != nil {
 		defer env.Memory.Close()
 	}
+	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	store, err := headless.SessionStore()
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
