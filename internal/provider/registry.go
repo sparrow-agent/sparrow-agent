@@ -237,7 +237,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "kimi-coding",
 		EnvVars:        []string{"KIMI_API_KEY"},
-		DefaultBaseURL: "https://api.kimi.com/coding",
+		DefaultBaseURL: "https://api.kimi.com/coding/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},

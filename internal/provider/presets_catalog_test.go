@@ -63,7 +63,7 @@ func TestPresetCatalogCountsPerProvider(t *testing.T) {
 		"mistral":       4,
 		"moonshotai":    3,
 		"moonshotai-cn": 2,
-		"kimi-coding":   1,
+		"kimi-coding":   2,
 		"zai":           4,
 		"zai-coding-cn": 2,
 		"fireworks":     4,
