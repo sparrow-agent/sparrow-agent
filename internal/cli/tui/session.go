@@ -194,18 +194,21 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	_, matched := config.LookupModel(opts.Models, opts.Model)
 	entryScoped := opts.EntryScoped || matched
 	live := &cli.LiveConfig{
-		Model:            opts.Model,
-		ProviderName:     opts.ProviderName,
-		Provider:         opts.Provider,
-		BaseURL:          opts.BaseURL,
-		Protocol:         opts.Protocol,
-		DefaultBaseURL:   opts.DefaultBaseURL,
-		DefaultProtocol:  opts.DefaultProtocol,
-		ConfiguredModels: opts.Models,
-		ActiveCredential: opts.ActiveCredential,
-		EntryScoped:      entryScoped,
-		ThinkingLevel:    opts.ThinkingLevel,
-		ContextWindow:    cli.DefaultContextWindow,
+		Model:                 opts.Model,
+		ProviderName:          opts.ProviderName,
+		Provider:              opts.Provider,
+		BaseURL:               opts.BaseURL,
+		Protocol:              opts.Protocol,
+		DefaultBaseURL:        opts.DefaultBaseURL,
+		DefaultProtocol:       opts.DefaultProtocol,
+		ConfiguredModels:      opts.Models,
+		ActiveCredential:      opts.ActiveCredential,
+		EntryScoped:           entryScoped,
+		ThinkingLevel:         opts.ThinkingLevel,
+		ContextWindow:         resolveInitialContextWindow(opts),
+		ContextWindowOverride: opts.ContextWindowOverride,
+		DefaultContextWindow:  opts.DefaultContextWindow,
+		MaxContext:            opts.MaxContext,
 	}
 
 	// Project trust (US-018, #134): load the persisted trust store for the
@@ -284,6 +287,20 @@ func sessionStartSource(opts Options) string {
 	return "startup"
 }
 
+// resolveInitialContextWindow returns opts.ContextWindow when explicitly set,
+// otherwise resolves from CLI override, matching [[models]] entry, preset, top-level
+// config default, or cli.DefaultContextWindow.
+func resolveInitialContextWindow(opts Options) int {
+	if opts.ContextWindow > 0 {
+		return opts.ContextWindow
+	}
+	entryWindow := 0
+	if entry, ok := config.LookupModel(opts.Models, opts.Model); ok {
+		entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
+	}
+	return cli.ResolveContextWindow(opts.ContextWindowOverride, entryWindow, opts.ProviderName, opts.Model, opts.DefaultContextWindow)
+}
+
 // chainTUIEvent composes the plugin notifier with the hook notifier into one
 // observer; a nil operand is identity.
 func chainTUIEvent(prev, next func(agentcore.AgentEvent)) func(agentcore.AgentEvent) {
@@ -315,7 +332,7 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 			Stream:        provider.StreamFnFromProvider(s.live.Provider),
 			GetAPIKey:     s.creds.GetAPIKey,
 			ContextWindow: s.live.ContextWindow,
-			Compaction:    compaction.DefaultCompactionSettings,
+			Compaction:    s.live.CompactionSettings(),
 		},
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{

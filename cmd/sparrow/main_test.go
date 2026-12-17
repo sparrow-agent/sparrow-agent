@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 )
@@ -507,4 +508,80 @@ func TestApplySelectedModelConfigAndCredentials(t *testing.T) {
 			t.Fatalf("entryScoped=%v baseURL=%q, want true / https://proxy.example/v4", opts.entryScoped, opts.baseURL)
 		}
 	})
+}
+
+func TestParseCLIContextWindowAndResolution(t *testing.T) {
+	opts := cliOptions{contextWindowRaw: "1M"}
+	if err := parseCLIContextWindow(&opts); err != nil {
+		t.Fatalf("parseCLIContextWindow(1M): %v", err)
+	}
+	if opts.contextWindowOverride != 1_000_000 {
+		t.Fatalf("contextWindowOverride = %d, want 1000000", opts.contextWindowOverride)
+	}
+
+	bad := cliOptions{contextWindowRaw: "50%"}
+	if err := parseCLIContextWindow(&bad); err == nil {
+		t.Fatal("parseCLIContextWindow(50%%) should fail")
+	}
+
+	cfg := config.FileConfig{
+		ContextWindow: config.IntOrString{Set: true, Str: "512K"},
+		Models: []config.ModelConfig{
+			{ID: "my-custom", ContextWindow: config.IntOrString{Set: true, IsInt: true, Int: 300_000}},
+			{ID: "deepseek-flash", Provider: "deepseek"},
+		},
+	}
+
+	// CLI override > [[models]] > preset > top-level > 128K.
+	o := cliOptions{model: "my-custom", contextWindowRaw: "200K"}
+	if err := parseCLIContextWindow(&o); err != nil {
+		t.Fatal(err)
+	}
+	applyFileConfig(&o, cfg, changedSet("model"))
+	applySelectedModelConfig(&o, changedSet("model"), os.Getenv)
+	if got := cli.ResolveContextWindow(o.contextWindowOverride, o.entryContextWindow, "openai", o.model, o.defaultContextWindow); got != 200_000 {
+		t.Errorf("CLI override = %d, want 200000", got)
+	}
+
+	// Without CLI override, [[models]] wins.
+	o2 := cliOptions{model: "my-custom"}
+	applyFileConfig(&o2, cfg, changedSet("model"))
+	applySelectedModelConfig(&o2, changedSet("model"), os.Getenv)
+	if got := cli.ResolveContextWindow(o2.contextWindowOverride, o2.entryContextWindow, "openai", o2.model, o2.defaultContextWindow); got != 300_000 {
+		t.Errorf("entry window = %d, want 300000", got)
+	}
+
+	// Built-in preset wins over top-level 512K.
+	o3 := cliOptions{model: "deepseek-flash"}
+	applyFileConfig(&o3, cfg, changedSet("model"))
+	applySelectedModelConfig(&o3, changedSet("model"), os.Getenv)
+	if got := cli.ResolveContextWindow(o3.contextWindowOverride, o3.entryContextWindow, "deepseek", o3.model, o3.defaultContextWindow); got != 128_000 {
+		t.Errorf("preset window = %d, want 128000", got)
+	}
+
+	// Unknown model falls back to top-level 512K.
+	o4 := cliOptions{model: "unlisted-custom"}
+	applyFileConfig(&o4, cfg, changedSet("model"))
+	applySelectedModelConfig(&o4, changedSet("model"), os.Getenv)
+	if got := cli.ResolveContextWindow(o4.contextWindowOverride, o4.entryContextWindow, "openai", o4.model, o4.defaultContextWindow); got != 512_000 {
+		t.Errorf("top-level fallback = %d, want 512000", got)
+	}
+}
+
+func TestWarnInvalidContextConfig(t *testing.T) {
+	cfg := config.FileConfig{
+		ContextWindow: config.IntOrString{Set: true, Str: "50%"},
+		Compaction:    config.CompactionConfig{MaxContext: "bogus"},
+		Models: []config.ModelConfig{
+			{ID: "bad-model", ContextWindow: config.IntOrString{Set: true, IsInt: true, Int: -1}},
+		},
+	}
+	var buf bytes.Buffer
+	warnInvalidContextConfig(cfg, &buf)
+	out := buf.String()
+	for _, want := range []string{"ignoring top-level context_window", "bad-model", "ignoring compaction.max_context"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("warnings missing %q:\n%s", want, out)
+		}
+	}
 }

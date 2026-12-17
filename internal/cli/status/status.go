@@ -118,22 +118,25 @@ func printContextStatus(out io.Writer, color bool, host cli.Host) {
 
 	// Calculate remaining tokens before auto-compaction
 	if contextWindow > 0 {
-		reserve := compaction.DefaultCompactionSettings.ReserveTokens
-		threshold := contextWindow - reserve
+		settings := host.Live().CompactionSettings()
+		reserve := settings.ReserveTokens
+		threshold := compaction.EffectiveThreshold(contextWindow, settings)
 		remaining := threshold - tokens
+		detail := fmt.Sprintf("threshold: %d, reserve: %d", threshold, reserve)
+		if settings.MaxContext > 0 && settings.MaxContext < contextWindow-reserve {
+			detail = fmt.Sprintf("threshold: %d, max_context: %d, reserve: %d", threshold, settings.MaxContext, reserve)
+		}
 		if remaining < 0 {
-			fmt.Fprintf(out, "  %s %s (threshold: %d, reserve: %d)\n",
+			fmt.Fprintf(out, "  %s %s (%s)\n",
 				ui.Colorize(color, ui.Dim, "before compact:"),
 				ui.Colorize(color, ui.Red, fmt.Sprintf("%d over threshold", -remaining)),
-				threshold,
-				reserve,
+				detail,
 			)
 		} else {
-			fmt.Fprintf(out, "  %s %s (threshold: %d, reserve: %d)\n",
+			fmt.Fprintf(out, "  %s %s (%s)\n",
 				ui.Colorize(color, ui.Dim, "before compact:"),
 				ui.Colorize(color, ui.Green, fmt.Sprintf("%d tokens remaining", remaining)),
-				threshold,
-				reserve,
+				detail,
 			)
 		}
 	} else {

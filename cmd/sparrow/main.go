@@ -163,14 +163,18 @@ type cliOptions struct {
 	// the tool-registration layer in run.SetupEnv, strictly before the
 	// BeforeToolCall confirmation gate, so --approve waives confirmation prompts
 	// but can never widen the boundary.
-	allowedTools     []string
-	disallowedTools  []string
-	models           []config.ModelConfig
-	defaultBaseURL   string
-	defaultProtocol  string
-	apiKeySource     string
-	activeCredential string
-	entryScoped      bool
+	allowedTools          []string
+	disallowedTools       []string
+	models                []config.ModelConfig
+	defaultBaseURL        string
+	defaultProtocol       string
+	apiKeySource          string
+	activeCredential      string
+	entryScoped           bool
+	contextWindowRaw      string
+	contextWindowOverride int
+	defaultContextWindow  int
+	entryContextWindow    int
 }
 
 func main() {
@@ -229,6 +233,7 @@ func main() {
 	flag.StringArrayVar(&opts.appendSystemPrompt, "append-system-prompt", nil, "append text or file contents to the system prompt; repeatable (mirrors pi --append-system-prompt)")
 	flag.StringArrayVar(&opts.promptTemplates, "prompt-template", nil, "load a prompt template from a file or directory (non-recursive); repeatable (mirrors pi --prompt-template)")
 	flag.StringVar(&opts.thinkingLevel, "thinking-level", "", "reasoning effort: off|minimal|low|medium|high|xhigh|max (overrides SPARROW_THINKING_LEVEL and config; default medium)")
+	flag.StringVar(&opts.contextWindowRaw, "context-window", "", "override model context window size (e.g. 200000, 200K, 1M; overrides config and built-in presets)")
 	flag.BoolVar(&opts.subagentRPC, "subagent-rpc", false, "internal: run as a process-isolated sub-agent JSON-RPC server over stdio (US-019)")
 	flag.BoolVar(&opts.dream, "dream", false, "internal: run a memory-consolidation pass over the global/project memory scope, emit a Report JSON on stdout, and exit (SPEC §4.1)")
 	flag.BoolVar(&opts.dreamDryRun, "dream-dry-run", false, "internal: with --dream, analyze and report without writing files or updating dream state (SPEC §5.5)")
@@ -246,6 +251,11 @@ func main() {
 		cli.PrintProviderHelp(out)
 	}
 	flag.Parse()
+
+	if err := parseCLIContextWindow(&opts); err != nil {
+		fmt.Fprintf(os.Stderr, "sparrow: --context-window: %v\n", err)
+		os.Exit(2)
+	}
 
 	// --cwd switches the process working directory before anything cwd-derived is
 	// resolved (tool roots, trust, hooks, project config, git info). Doing it here
@@ -266,6 +276,7 @@ func main() {
 	if cfg, err := config.LoadFileConfig(config.FileConfigPath()); err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: %v\n", err)
 	} else {
+		warnInvalidContextConfig(cfg, os.Stderr)
 		applyFileConfig(&opts, cfg, flag.CommandLine.Changed)
 	}
 
@@ -336,6 +347,9 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	if cfg.ThinkingLevel != "" && !changed("thinking-level") {
 		opts.thinkingLevel = cfg.ThinkingLevel
 	}
+	if w, err := cfg.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
+		opts.defaultContextWindow = w
+	}
 	if cfg.OutputFormat != "" && !changed("output-format") {
 		opts.outputFmt = cfg.OutputFormat
 	}
@@ -401,6 +415,37 @@ func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env f
 	}
 	if entry.Credential != "" && !changed("api-key") {
 		opts.activeCredential = entry.Credential
+	}
+	if w, err := entry.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
+		opts.entryContextWindow = w
+	}
+}
+
+func parseCLIContextWindow(opts *cliOptions) error {
+	if strings.TrimSpace(opts.contextWindowRaw) == "" {
+		return nil
+	}
+	w, err := config.ParseContextWindow(opts.contextWindowRaw)
+	if err != nil {
+		return err
+	}
+	opts.contextWindowOverride = w
+	return nil
+}
+
+func warnInvalidContextConfig(cfg config.FileConfig, errOut io.Writer) {
+	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
+		fmt.Fprintf(errOut, "sparrow: config warning: %v (ignoring top-level context_window)\n", err)
+	}
+	for _, m := range cfg.Models {
+		if _, err := m.ContextWindow.ResolveContextWindow(); err != nil {
+			fmt.Fprintf(errOut, "sparrow: config warning: model %q: %v (ignoring context_window)\n", strings.TrimSpace(m.ID), err)
+		}
+	}
+	if strings.TrimSpace(cfg.Compaction.MaxContext) != "" {
+		if _, err := cfg.Compaction.ResolveMaxContext(); err != nil {
+			fmt.Fprintf(errOut, "sparrow: config warning: %v (ignoring compaction.max_context)\n", err)
+		}
 	}
 }
 
@@ -521,6 +566,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			return setupExitCode(err)
 		}
 		opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
+		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
+		env.SetSubagentContext(contextWindow, cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext))
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
 		}
@@ -538,29 +585,33 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
 			if err := tui.Run(tui.Options{
-				Model:             opts.model,
-				ProviderName:      env.ProviderName,
-				Provider:          env.Provider,
-				BaseURL:           opts.baseURL,
-				APIKey:            opts.apiKey,
-				APIKeySource:      opts.apiKeySource,
-				ActiveCredential:  opts.activeCredential,
-				Protocol:          opts.protocol,
-				DefaultBaseURL:    opts.defaultBaseURL,
-				DefaultProtocol:   opts.defaultProtocol,
-				EntryScoped:       opts.entryScoped,
-				Models:            opts.models,
-				Version:           version,
-				ThinkingLevel:     thinking,
-				Tools:             env.Tools,
-				SysPrompt:         env.SysPrompt,
-				ResumeID:          resumeID,
-				Approve:           opts.approve,
-				Skills:            env.Skills,
-				Plugins:           env.Plugins,
-				ConfigPrompts:     opts.configPrompts,
-				CliPrompts:        opts.promptTemplates,
-				NoPromptTemplates: opts.noPromptTemplates,
+				Model:                 opts.model,
+				ProviderName:          env.ProviderName,
+				Provider:              env.Provider,
+				BaseURL:               opts.baseURL,
+				APIKey:                opts.apiKey,
+				APIKeySource:          opts.apiKeySource,
+				ActiveCredential:      opts.activeCredential,
+				Protocol:              opts.protocol,
+				DefaultBaseURL:        opts.defaultBaseURL,
+				DefaultProtocol:       opts.defaultProtocol,
+				EntryScoped:           opts.entryScoped,
+				Models:                opts.models,
+				ContextWindow:         contextWindow,
+				ContextWindowOverride: opts.contextWindowOverride,
+				DefaultContextWindow:  opts.defaultContextWindow,
+				MaxContext:            opts.memory.MaxContext,
+				Version:               version,
+				ThinkingLevel:         thinking,
+				Tools:                 env.Tools,
+				SysPrompt:             env.SysPrompt,
+				ResumeID:              resumeID,
+				Approve:               opts.approve,
+				Skills:                env.Skills,
+				Plugins:               env.Plugins,
+				ConfigPrompts:         opts.configPrompts,
+				CliPrompts:            opts.promptTemplates,
+				NoPromptTemplates:     opts.noPromptTemplates,
 			}); err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)
 				return 1
@@ -568,29 +619,33 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			return 0
 		}
 		if err := repl.Run(repl.Options{
-			Model:             opts.model,
-			ProviderName:      env.ProviderName,
-			Provider:          env.Provider,
-			BaseURL:           opts.baseURL,
-			APIKey:            opts.apiKey,
-			APIKeySource:      opts.apiKeySource,
-			ActiveCredential:  opts.activeCredential,
-			Protocol:          opts.protocol,
-			DefaultBaseURL:    opts.defaultBaseURL,
-			DefaultProtocol:   opts.defaultProtocol,
-			EntryScoped:       opts.entryScoped,
-			Models:            opts.models,
-			ThinkingLevel:     thinking,
-			Tools:             env.Tools,
-			SysPrompt:         env.SysPrompt,
-			ResumeID:          resumeID,
-			Approve:           opts.approve,
-			Skills:            env.Skills,
-			Plugins:           env.Plugins,
-			ConfigPrompts:     opts.configPrompts,
-			CliPrompts:        opts.promptTemplates,
-			NoPromptTemplates: opts.noPromptTemplates,
-			Dream:             opts.dreamCfg,
+			Model:                 opts.model,
+			ProviderName:          env.ProviderName,
+			Provider:              env.Provider,
+			BaseURL:               opts.baseURL,
+			APIKey:                opts.apiKey,
+			APIKeySource:          opts.apiKeySource,
+			ActiveCredential:      opts.activeCredential,
+			Protocol:              opts.protocol,
+			DefaultBaseURL:        opts.defaultBaseURL,
+			DefaultProtocol:       opts.defaultProtocol,
+			EntryScoped:           opts.entryScoped,
+			Models:                opts.models,
+			ContextWindow:         contextWindow,
+			ContextWindowOverride: opts.contextWindowOverride,
+			DefaultContextWindow:  opts.defaultContextWindow,
+			MaxContext:            opts.memory.MaxContext,
+			ThinkingLevel:         thinking,
+			Tools:                 env.Tools,
+			SysPrompt:             env.SysPrompt,
+			ResumeID:              resumeID,
+			Approve:               opts.approve,
+			Skills:                env.Skills,
+			Plugins:               env.Plugins,
+			ConfigPrompts:         opts.configPrompts,
+			CliPrompts:            opts.promptTemplates,
+			NoPromptTemplates:     opts.noPromptTemplates,
+			Dream:                 opts.dreamCfg,
 		}); err != nil {
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 1
@@ -610,6 +665,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return setupExitCode(err)
 	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
+	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
+	env.SetSubagentContext(contextWindow, cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext))
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
@@ -624,6 +681,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		APIKey:        opts.apiKey,
 		ThinkingLevel: opts.thinkingLevel,
 		ResumeID:      resumeID,
+		ContextWindow: contextWindow,
+		MaxContext:    opts.memory.MaxContext,
 	}, out, errOut)
 }
 

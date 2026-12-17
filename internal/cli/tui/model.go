@@ -19,6 +19,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -201,18 +202,21 @@ func NewModel(opts Options) Model {
 	_, matched := config.LookupModel(opts.Models, opts.Model)
 	entryScoped := opts.EntryScoped || matched
 	live := &cli.LiveConfig{
-		Model:            opts.Model,
-		ProviderName:     opts.ProviderName,
-		Provider:         opts.Provider,
-		BaseURL:          opts.BaseURL,
-		Protocol:         opts.Protocol,
-		DefaultBaseURL:   opts.DefaultBaseURL,
-		DefaultProtocol:  opts.DefaultProtocol,
-		ConfiguredModels: opts.Models,
-		ActiveCredential: opts.ActiveCredential,
-		EntryScoped:      entryScoped,
-		ThinkingLevel:    opts.ThinkingLevel,
-		ContextWindow:    cli.DefaultContextWindow,
+		Model:                 opts.Model,
+		ProviderName:          opts.ProviderName,
+		Provider:              opts.Provider,
+		BaseURL:               opts.BaseURL,
+		Protocol:              opts.Protocol,
+		DefaultBaseURL:        opts.DefaultBaseURL,
+		DefaultProtocol:       opts.DefaultProtocol,
+		ConfiguredModels:      opts.Models,
+		ActiveCredential:      opts.ActiveCredential,
+		EntryScoped:           entryScoped,
+		ThinkingLevel:         opts.ThinkingLevel,
+		ContextWindow:         resolveInitialContextWindow(opts),
+		ContextWindowOverride: opts.ContextWindowOverride,
+		DefaultContextWindow:  opts.DefaultContextWindow,
+		MaxContext:            opts.MaxContext,
 	}
 	creds := newCredentialStoreFromOptions(opts)
 	return Model{
@@ -883,13 +887,14 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		var memoryRoot, sessionID string
 		var msgs agentcore.MessageList
 		window := m.live.ContextWindow
+		settings := m.live.CompactionSettings()
 		if m.session != nil {
 			store = m.session.memstore
 			memoryRoot = m.session.memoryRoot
 			sessionID = m.session.header.ID
 			msgs = m.session.agentCtx.Messages
 		}
-		memstatus.RunMemory(&buf, store, memoryRoot, sessionID, msgs, window)
+		memstatus.RunMemoryWithSettings(&buf, store, memoryRoot, sessionID, msgs, window, settings)
 		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
 		m.relayout()
 		return m, nil
@@ -978,6 +983,10 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addSystem("Slash commands unavailable")
 		return m, nil
 	}
+	prevWindow := 0
+	if m.live != nil {
+		prevWindow = m.live.ContextWindow
+	}
 	outcome, err := m.slash.ResolveOutcome(line)
 	if err != nil {
 		m.transcript.addSystem(err.Error())
@@ -987,10 +996,17 @@ func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
 		m.transcript.addSystem(outcome.Message)
 	}
 	// A live-state command (/model, /think) may have mutated m.live; sync the
-	// status bar so the model/thinking segments reflect the switch immediately.
+	// status bar so the model/thinking/context segments reflect the switch immediately.
 	if m.live != nil {
 		m.statusBar.SetModel(m.live.Model)
 		m.statusBar.SetThinking(string(m.live.ThinkingLevel))
+		if m.live.ContextWindow != prevWindow {
+			tokens := 0
+			if m.session != nil && m.session.agentCtx != nil && len(m.session.agentCtx.Messages) > 0 {
+				tokens = compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
+			}
+			m.statusBar.RefreshContextWindow(m.live.ContextWindow, tokens)
+		}
 	}
 	// An action command is complete once its status is shown; a hybrid with no
 	// prompt (notifications only) likewise starts no run.

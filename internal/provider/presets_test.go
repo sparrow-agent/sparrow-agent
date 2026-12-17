@@ -64,3 +64,30 @@ func TestPresetLabelFallsBackToID(t *testing.T) {
 		t.Errorf("Label = %q, want x", got)
 	}
 }
+
+func TestLookupPresetContextWindow(t *testing.T) {
+	cases := []struct {
+		provider string
+		id       string
+		want     int
+	}{
+		{"kimi-coding", "kimi-for-coding", 256_000},
+		{"kimi-coding", "k3.1-pro", 256_000},
+		{"minimax-cn", "MiniMax-M4", 200_000},
+		{"google", "gemini-4-neon", 1_000_000},
+		{"anthropic", "claude-fable-5-2", 200_000},
+		{"deepseek", "deepseek-flash", 128_000},
+		// Trimming and bare-id fallback.
+		{"", "kimi-for-coding", 256_000},
+		{" custom ", " gemini-4-neon ", 1_000_000},
+		// Unknown or intentionally unset entries return 0.
+		{"ollama", "ollama/llama3.3", 0},
+		{"openrouter", "unknown/model", 0},
+		{"", "", 0},
+	}
+	for _, tc := range cases {
+		if got := LookupPresetContextWindow(tc.provider, tc.id); got != tc.want {
+			t.Errorf("LookupPresetContextWindow(%q, %q) = %d, want %d", tc.provider, tc.id, got, tc.want)
+		}
+	}
+}

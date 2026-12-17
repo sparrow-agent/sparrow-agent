@@ -35,15 +35,16 @@ type FileConfig struct {
 	// lives in $SPARROW_HOME/.credentials.yaml (mode 0600) under this name, and
 	// config.toml carries only the name. It resolves to the API-key tier, below
 	// an explicit --api-key flag. Empty means no reference.
-	Credential    string `toml:"credential"`
-	Protocol      string `toml:"protocol"`
-	Provider      string `toml:"provider"`
-	ThinkingLevel string `toml:"thinking_level"`
-	OutputFormat  string `toml:"output_format"`
-	NoTools       bool   `toml:"no_tools"`
-	NoSkills      bool   `toml:"no_skills"`
-	Approve       bool   `toml:"approve"`
-	SystemPrompt  string `toml:"system_prompt"`
+	Credential    string      `toml:"credential"`
+	Protocol      string      `toml:"protocol"`
+	Provider      string      `toml:"provider"`
+	ThinkingLevel string      `toml:"thinking_level"`
+	OutputFormat  string      `toml:"output_format"`
+	ContextWindow IntOrString `toml:"context_window"`
+	NoTools       bool        `toml:"no_tools"`
+	NoSkills      bool        `toml:"no_skills"`
+	Approve       bool        `toml:"approve"`
+	SystemPrompt  string      `toml:"system_prompt"`
 	// AllowedTools and DisallowedTools are the tool-level admission boundary:
 	// the config-file tier of --allowed-tools / --disallowed-tools. Names match
 	// case-insensitively and DisallowedTools wins when a name appears in both.
@@ -76,12 +77,13 @@ type FileConfig struct {
 // optional fields fall back to top-level config values or the resolved
 // provider's built-in defaults.
 type ModelConfig struct {
-	ID         string `toml:"id"`
-	Label      string `toml:"label"`
-	Provider   string `toml:"provider"`
-	BaseURL    string `toml:"base_url"`
-	Protocol   string `toml:"protocol"`
-	Credential string `toml:"credential"`
+	ID            string      `toml:"id"`
+	Label         string      `toml:"label"`
+	Provider      string      `toml:"provider"`
+	BaseURL       string      `toml:"base_url"`
+	Protocol      string      `toml:"protocol"`
+	Credential    string      `toml:"credential"`
+	ContextWindow IntOrString `toml:"context_window"`
 }
 
 // NormalizeModels trims fields on each configured model entry, drops entries
@@ -102,13 +104,21 @@ func NormalizeModels(models []ModelConfig) []ModelConfig {
 			continue
 		}
 		seen[id] = struct{}{}
+		cw := m.ContextWindow
+		if cw.Set && !cw.IsInt {
+			cw.Str = strings.TrimSpace(cw.Str)
+			if cw.Str == "" {
+				cw = IntOrString{}
+			}
+		}
 		out = append(out, ModelConfig{
-			ID:         id,
-			Label:      strings.TrimSpace(m.Label),
-			Provider:   strings.TrimSpace(m.Provider),
-			BaseURL:    strings.TrimSpace(m.BaseURL),
-			Protocol:   strings.TrimSpace(m.Protocol),
-			Credential: strings.TrimSpace(m.Credential),
+			ID:            id,
+			Label:         strings.TrimSpace(m.Label),
+			Provider:      strings.TrimSpace(m.Provider),
+			BaseURL:       strings.TrimSpace(m.BaseURL),
+			Protocol:      strings.TrimSpace(m.Protocol),
+			Credential:    strings.TrimSpace(m.Credential),
+			ContextWindow: cw,
 		})
 	}
 	if len(out) == 0 {

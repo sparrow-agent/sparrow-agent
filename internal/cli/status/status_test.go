@@ -7,6 +7,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -296,5 +297,32 @@ func TestRunStatusResolvedDefaultEndpointAndCredentialSource(t *testing.T) {
 	ollamaOut := buf.String()
 	if !strings.Contains(ollamaOut, "base URL: http://localhost:11434/v1") || !strings.Contains(ollamaOut, "api key: not required (local)") {
 		t.Errorf("unexpected ollama status:\n%s", ollamaOut)
+	}
+}
+
+func TestRunStatusWithMaxContextClamping(t *testing.T) {
+	mc, err := config.ParseMaxContext("100K")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := newFakeHost()
+	host.live.ContextWindow = 200_000
+	host.live.MaxContext = mc
+	host.agentCtx.Messages = agentcore.MessageList{
+		agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			StopReason: agentcore.StopReasonEndTurn,
+			Usage:      &agentcore.Usage{InputTokens: 50_000, OutputTokens: 0},
+		},
+	}
+
+	var buf bytes.Buffer
+	RunStatus(&buf, host)
+	out := buf.String()
+	// Utilization denominator stays model's true ContextWindow (50K / 200K = 25%).
+	for _, want := range []string{"50000 / 200000 tokens", "utilization: 25%", "50000 tokens remaining", "threshold: 100000, max_context: 100000, reserve: 16384"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
 	}
 }

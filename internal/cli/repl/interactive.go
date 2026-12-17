@@ -38,18 +38,22 @@ func sessionStore() (*session.Store, error) {
 // Options carries the resolved run configuration plus optional
 // resume state into Run.
 type Options struct {
-	Model            string
-	ProviderName     string
-	Provider         provider.Provider
-	BaseURL          string
-	APIKey           string
-	APIKeySource     string
-	ActiveCredential string
-	Protocol         string
-	DefaultBaseURL   string
-	DefaultProtocol  string
-	EntryScoped      bool
-	Models           []config.ModelConfig
+	Model                 string
+	ProviderName          string
+	Provider              provider.Provider
+	BaseURL               string
+	APIKey                string
+	APIKeySource          string
+	ActiveCredential      string
+	Protocol              string
+	DefaultBaseURL        string
+	DefaultProtocol       string
+	EntryScoped           bool
+	Models                []config.ModelConfig
+	ContextWindow         int
+	ContextWindowOverride int
+	DefaultContextWindow  int
+	MaxContext            config.MaxContext
 	// ThinkingLevel is the resolved reasoning-effort level (US-023): it seeds the
 	// live run config so every REPL turn requests it, until a control command
 	// changes it.
@@ -162,21 +166,32 @@ func Run(opts Options) error {
 	// mutate mid-session. streamRun reads it on each prompt so a model switch
 	// takes effect on the next turn; header is updated so the switch is persisted
 	// with the session.
-	_, matched := config.LookupModel(opts.Models, opts.Model)
+	entry, matched := config.LookupModel(opts.Models, opts.Model)
 	entryScoped := opts.EntryScoped || matched
+	initWindow := opts.ContextWindow
+	if initWindow <= 0 {
+		entryWindow := 0
+		if matched {
+			entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
+		}
+		initWindow = cli.ResolveContextWindow(opts.ContextWindowOverride, entryWindow, opts.ProviderName, opts.Model, opts.DefaultContextWindow)
+	}
 	live := &cli.LiveConfig{
-		Model:            opts.Model,
-		ProviderName:     opts.ProviderName,
-		Provider:         opts.Provider,
-		BaseURL:          opts.BaseURL,
-		Protocol:         opts.Protocol,
-		DefaultBaseURL:   opts.DefaultBaseURL,
-		DefaultProtocol:  opts.DefaultProtocol,
-		ConfiguredModels: opts.Models,
-		ActiveCredential: opts.ActiveCredential,
-		EntryScoped:      entryScoped,
-		ThinkingLevel:    opts.ThinkingLevel,
-		ContextWindow:    cli.DefaultContextWindow,
+		Model:                 opts.Model,
+		ProviderName:          opts.ProviderName,
+		Provider:              opts.Provider,
+		BaseURL:               opts.BaseURL,
+		Protocol:              opts.Protocol,
+		DefaultBaseURL:        opts.DefaultBaseURL,
+		DefaultProtocol:       opts.DefaultProtocol,
+		ConfiguredModels:      opts.Models,
+		ActiveCredential:      opts.ActiveCredential,
+		EntryScoped:           entryScoped,
+		ThinkingLevel:         opts.ThinkingLevel,
+		ContextWindow:         initWindow,
+		ContextWindowOverride: opts.ContextWindowOverride,
+		DefaultContextWindow:  opts.DefaultContextWindow,
+		MaxContext:            opts.MaxContext,
 	}
 
 	// Project trust (US-018, #134): load the persisted trust store for the

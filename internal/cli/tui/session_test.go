@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
@@ -206,5 +207,28 @@ func TestPersistAfterCompaction(t *testing.T) {
 	}
 	if len(msgs) != 2 {
 		t.Fatalf("persisted messages = %d, want 2 (flattened compacted context)", len(msgs))
+	}
+}
+
+func TestBuildConfigResolvesContextWindowAndMaxContext(t *testing.T) {
+	store := newTestStore(t)
+	mc, err := config.ParseMaxContext("50%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := newRunSessionWithStore(store, Options{
+		Model:        "gemini-4-neon",
+		ProviderName: "google",
+		MaxContext:   mc,
+	})
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+	cfg := s.buildConfig()
+	if cfg.ContextWindow != 1_000_000 {
+		t.Errorf("cfg.ContextWindow = %d, want 1000000", cfg.ContextWindow)
+	}
+	if cfg.Compaction.MaxContext != 500_000 {
+		t.Errorf("cfg.Compaction.MaxContext = %d, want 500000", cfg.Compaction.MaxContext)
 	}
 }

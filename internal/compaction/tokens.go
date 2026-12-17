@@ -26,6 +26,10 @@ type CompactionSettings struct {
 	// KeepRecentTokens is the approximate recent-context token budget to retain
 	// after compaction (consumed by FindCutPoint in US-002).
 	KeepRecentTokens int
+	// MaxContext is the resolved absolute token cap from [compaction].max_context
+	// (<= 0 means unset). When set, EffectiveThreshold caps the compaction
+	// trigger at min(MaxContext, contextWindow - ReserveTokens).
+	MaxContext int
 }
 
 // DefaultCompactionSettings matches pi's DEFAULT_COMPACTION_SETTINGS.
@@ -175,15 +179,30 @@ func EstimateContextTokens(msgs []agentcore.Message) ContextUsageEstimate {
 	}
 }
 
-// ShouldCompact reports whether context usage has exceeded the usable window,
-// matching pi: contextTokens > contextWindow - reserveTokens. Disabled settings
+// EffectiveThreshold returns the auto-compaction trigger threshold in tokens
+// for the given contextWindow and settings: min(MaxContext, contextWindow - ReserveTokens)
+// when MaxContext > 0, or contextWindow - ReserveTokens otherwise (clamped >= 0).
+// Returns 0 when contextWindow <= 0.
+func EffectiveThreshold(contextWindow int, settings CompactionSettings) int {
+	if contextWindow <= 0 {
+		return 0
+	}
+	threshold := contextWindow - settings.ReserveTokens
+	if threshold < 0 {
+		threshold = 0
+	}
+	if settings.MaxContext > 0 && settings.MaxContext < threshold {
+		return settings.MaxContext
+	}
+	return threshold
+}
+
+// ShouldCompact reports whether context usage has exceeded the usable window:
+// contextTokens > EffectiveThreshold(contextWindow, settings). Disabled settings
 // or a non-positive contextWindow (unknown) never trigger compaction.
 func ShouldCompact(contextTokens, contextWindow int, settings CompactionSettings) bool {
-	if !settings.Enabled {
+	if !settings.Enabled || contextWindow <= 0 {
 		return false
 	}
-	if contextWindow <= 0 {
-		return false
-	}
-	return contextTokens > contextWindow-settings.ReserveTokens
+	return contextTokens > EffectiveThreshold(contextWindow, settings)
 }

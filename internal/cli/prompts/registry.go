@@ -259,14 +259,15 @@ func formatNotifications(notes []plugin.CommandNotification) string {
 // ModelChoice describes one configured `[[models]]` item for both the TUI
 // model picker and the REPL `/model` listing.
 type ModelChoice struct {
-	ID         string
-	Label      string
-	Provider   string
-	BaseURL    string
-	Protocol   string
-	Credential string
-	CredStatus string // "set" | "not set" | "local"
-	Active     bool
+	ID            string
+	Label         string
+	Provider      string
+	BaseURL       string
+	Protocol      string
+	Credential    string
+	CredStatus    string // "set" | "not set" | "local"
+	ContextWindow int
+	Active        bool
 }
 
 // DisplayLabel returns the user-facing name for the choice, falling back to ID.
@@ -312,15 +313,22 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 		} else if credInfo.Set {
 			credStatus = "set"
 		}
+		resolvedID := entry.ID
+		if err == nil && res.ModelID != "" {
+			resolvedID = res.ModelID
+		}
+		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
+		ctxWindow := cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, provName, resolvedID, live.DefaultContextWindow)
 		choices = append(choices, ModelChoice{
-			ID:         entry.ID,
-			Label:      entry.Label,
-			Provider:   provName,
-			BaseURL:    baseURL,
-			Protocol:   protocol,
-			Credential: entry.Credential,
-			CredStatus: credStatus,
-			Active:     isActiveModelChoice(entry, res, err, live),
+			ID:            entry.ID,
+			Label:         entry.Label,
+			Provider:      provName,
+			BaseURL:       baseURL,
+			Protocol:      protocol,
+			Credential:    entry.Credential,
+			CredStatus:    credStatus,
+			ContextWindow: ctxWindow,
+			Active:        isActiveModelChoice(entry, res, err, live),
 		})
 	}
 	return choices
@@ -393,6 +401,9 @@ func FormatModelList(live *cli.LiveConfig, creds *provider.CredentialStore) stri
 		if c.CredStatus != "" {
 			metaParts = append(metaParts, "key: "+c.CredStatus)
 		}
+		if c.ContextWindow > 0 {
+			metaParts = append(metaParts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
+		}
 		if len(metaParts) > 0 {
 			fmt.Fprintf(&b, "\n  %s %s  [%s]", marker, name, strings.Join(metaParts, ", "))
 		} else {
@@ -446,6 +457,8 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 					live.Provider = res.Provider
 					live.BaseURL = res.BaseURL
 					live.Protocol = res.Protocol
+					entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
+					live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
 					if cliKeyWins {
 						live.ActiveCredential = ""
 					} else {
@@ -470,6 +483,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 				live.Model = id
 				live.ProviderName = name
 				live.Provider = prov
+				live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
 				return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name)
 			}
 			// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
@@ -492,6 +506,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			live.Provider = prov
 			live.BaseURL = baseURL
 			live.Protocol = protocol
+			live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
 			live.ActiveCredential = ""
 			live.EntryScoped = false
 			return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName)

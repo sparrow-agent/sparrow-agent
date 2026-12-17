@@ -30,16 +30,20 @@ var scopeOrder = []memory.Scope{
 }
 
 // RunMemory prints a colored multi-section report about persistent memory and
-// infinite context to out. store may be nil (persistent memory disabled), in
-// which case the memory-store section reports that state and the checkpoint /
-// context sections still render from msgs and the checkpoint file.
+// infinite context to out using DefaultCompactionSettings.
 func RunMemory(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int) {
+	RunMemoryWithSettings(out, store, memoryRoot, sessionID, msgs, contextWindow, compaction.DefaultCompactionSettings)
+}
+
+// RunMemoryWithSettings prints the persistent memory and infinite-context
+// report using explicit CompactionSettings (including any active MaxContext cap).
+func RunMemoryWithSettings(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int, settings compaction.CompactionSettings) {
 	color := ui.Enabled()
 
 	fmt.Fprintln(out)
 	printStoreSection(out, color, store, memoryRoot)
 	fmt.Fprintln(out)
-	printContextSection(out, color, msgs, contextWindow)
+	printContextSection(out, color, msgs, contextWindow, settings)
 	fmt.Fprintln(out)
 	printCheckpointSection(out, color, memoryRoot, sessionID)
 }
@@ -109,9 +113,9 @@ func orderedScopes(counts map[memory.Scope]int) []memory.Scope {
 }
 
 // printContextSection prints the current context usage and the auto-compaction
-// trigger point (window minus reserve), mirroring /status's context block so
-// /memory is self-contained for infinite-context inspection.
-func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, contextWindow int) {
+// trigger point (clamped by MaxContext when set), mirroring /status's context
+// block so /memory is self-contained for infinite-context inspection.
+func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, contextWindow int, settings compaction.CompactionSettings) {
 	tokens := compaction.EstimateContextTokens(msgs).Tokens
 
 	fmt.Fprintf(out, "%s\n", ui.Colorize(color, ui.Bold, "context:"))
@@ -129,19 +133,23 @@ func printContextSection(out io.Writer, color bool, msgs agentcore.MessageList, 
 			ui.Colorize(color, ui.Dim, "utilization:"),
 			ui.Colorize(color, utilColor, fmt.Sprintf("%d%%", util)))
 
-		reserve := compaction.DefaultCompactionSettings.ReserveTokens
-		threshold := contextWindow - reserve
+		reserve := settings.ReserveTokens
+		threshold := compaction.EffectiveThreshold(contextWindow, settings)
 		remaining := threshold - tokens
+		detail := fmt.Sprintf("window: %d, reserve: %d", contextWindow, reserve)
+		if settings.MaxContext > 0 && settings.MaxContext < contextWindow-reserve {
+			detail = fmt.Sprintf("window: %d, max_context: %d, reserve: %d", contextWindow, settings.MaxContext, reserve)
+		}
 		if remaining < 0 {
-			fmt.Fprintf(out, "  %s %s (window: %d, reserve: %d)\n",
+			fmt.Fprintf(out, "  %s %s (%s)\n",
 				ui.Colorize(color, ui.Dim, "compaction trigger:"),
 				ui.Colorize(color, ui.Red, fmt.Sprintf("%d tokens over trigger (%d)", -remaining, threshold)),
-				contextWindow, reserve)
+				detail)
 		} else {
-			fmt.Fprintf(out, "  %s %s (window: %d, reserve: %d)\n",
+			fmt.Fprintf(out, "  %s %s (%s)\n",
 				ui.Colorize(color, ui.Dim, "compaction trigger:"),
 				ui.Colorize(color, ui.Green, fmt.Sprintf("%d tokens until trigger (%d)", remaining, threshold)),
-				contextWindow, reserve)
+				detail)
 		}
 	} else {
 		fmt.Fprintf(out, "  %s %d tokens\n", ui.Colorize(color, ui.Dim, "current:"), tokens)

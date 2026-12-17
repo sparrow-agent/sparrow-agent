@@ -187,3 +187,37 @@ func TestDefaultCompactionSettings(t *testing.T) {
 		t.Fatal("default settings should be enabled")
 	}
 }
+
+func TestEffectiveThresholdAndShouldCompactWithMaxContext(t *testing.T) {
+	// MaxContext unset -> window - reserve.
+	s := CompactionSettings{Enabled: true, ReserveTokens: 16384}
+	if got := EffectiveThreshold(200_000, s); got != 200_000-16384 {
+		t.Fatalf("EffectiveThreshold(unset) = %d, want %d", got, 200_000-16384)
+	}
+
+	// MaxContext lower than window - reserve -> clamped to MaxContext.
+	sLow := CompactionSettings{Enabled: true, ReserveTokens: 16384, MaxContext: 100_000}
+	if got := EffectiveThreshold(200_000, sLow); got != 100_000 {
+		t.Fatalf("EffectiveThreshold(100K) = %d, want 100000", got)
+	}
+	if ShouldCompact(100_000, 200_000, sLow) {
+		t.Fatal("ShouldCompact at exact MaxContext should be false")
+	}
+	if !ShouldCompact(100_001, 200_000, sLow) {
+		t.Fatal("ShouldCompact above MaxContext should be true")
+	}
+
+	// MaxContext >= window - reserve -> clamped to window - reserve.
+	sHigh := CompactionSettings{Enabled: true, ReserveTokens: 16384, MaxContext: 300_000}
+	if got := EffectiveThreshold(128_000, sHigh); got != 128_000-16384 {
+		t.Fatalf("EffectiveThreshold(300K on 128K) = %d, want %d", got, 128_000-16384)
+	}
+
+	// Small window <= ReserveTokens -> clamped to 0.
+	if got := EffectiveThreshold(10_000, s); got != 0 {
+		t.Fatalf("EffectiveThreshold(small) = %d, want 0", got)
+	}
+	if got := EffectiveThreshold(0, sLow); got != 0 {
+		t.Fatalf("EffectiveThreshold(0) = %d, want 0", got)
+	}
+}

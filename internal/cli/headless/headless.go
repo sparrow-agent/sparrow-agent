@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
@@ -33,6 +35,8 @@ type RunParams struct {
 	APIKey        string
 	ThinkingLevel string
 	ResumeID      string
+	ContextWindow int
+	MaxContext    config.MaxContext
 }
 
 // Run executes one headless run over p.Prompt, writing agent output to out and
@@ -84,6 +88,12 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	creds := provider.NewCredentialStore(nil)
 	creds.SetOverride(env.ProviderName, p.APIKey)
 	runCfg := run.NewConfig(p.Model, env.ProviderName, thinking, env.Provider, creds, run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule)
+	window := p.ContextWindow
+	if window <= 0 {
+		window = cli.ResolveContextWindow(0, 0, env.ProviderName, p.Model, 0)
+	}
+	runCfg.ContextWindow = window
+	runCfg.Compaction = cli.EffectiveCompactionSettings(window, p.MaxContext)
 	runCfg.SessionID = hs.header.ID
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
