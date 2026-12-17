@@ -1,8 +1,29 @@
 package tui
 
 import (
+	"fmt"
+
 	tea "charm.land/bubbletea/v2"
 )
+
+// RunResult reports the session left behind by a clean TUI exit so the CLI can
+// print a resume hint. SessionID is the id the TUI ran (fresh or resumed);
+// Resumable is false for a fresh session that exited before any turn persisted a
+// file to the store, where `sparrow --resume <id>` would fail.
+type RunResult struct {
+	SessionID string
+	Resumable bool
+}
+
+// ResumeHint returns the command block shown after leaving the TUI, or "" when
+// the session is not resumable. The leading blank line separates the hint from
+// the restored terminal scrollback.
+func (r RunResult) ResumeHint() string {
+	if !r.Resumable || r.SessionID == "" {
+		return ""
+	}
+	return fmt.Sprintf("\nTo resume this session:\nsparrow --resume %s\n", r.SessionID)
+}
 
 // Run starts the full-screen TUI and blocks until the user quits (double
 // Ctrl+C, Ctrl+D on empty idle input, or /exit) or the program errors. It is
@@ -11,15 +32,18 @@ import (
 // maps its error to the process exit code. The alt-screen is entered/left via
 // the View returned by the root Model, so a clean return here restores the
 // terminal to the user's prior scrollback.
-func Run(opts Options) error {
+func Run(opts Options) (RunResult, error) {
 	// Assemble the session (store, resume-or-fresh context, live config) before
 	// entering the alt-screen, mirroring repl.Run: a store/resume failure is a
 	// clean pre-launch error rather than a broken interactive session.
 	s, history, err := newRunSession(opts)
 	if err != nil {
-		return err
+		return RunResult{}, err
 	}
 	p := tea.NewProgram(NewModel(opts).withSession(s, history))
 	_, err = p.Run()
-	return err
+	if err != nil {
+		return RunResult{}, err
+	}
+	return RunResult{SessionID: s.header.ID, Resumable: s.resumable()}, nil
 }

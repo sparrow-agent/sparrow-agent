@@ -7,6 +7,7 @@
 package run
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -47,6 +48,13 @@ type Env struct {
 	// /skill-name command, and the model-invocable subset is already injected into
 	// SysPrompt.
 	Skills []*runtime.Skill
+
+	// SkillWarnings holds non-fatal skill load diagnostics (spec violations,
+	// skipped malformed files). SetupEnv no longer writes them to stderr because
+	// the TUI would hide that output behind its alt-screen and surface it on
+	// exit; each driver decides where to show them (the TUI renders a startup
+	// block, while REPL/headless/SDK print them to stderr).
+	SkillWarnings []runtime.SkillWarning
 
 	// Plugins holds any loaded external plugins so the caller can Close them when
 	// the run ends. It is nil when no plugins were discovered.
@@ -214,11 +222,9 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	}
 	// Load skills once (shared between prompt injection and /skill-name
 	// registration). A partial parse error still yields the skills that DID load,
-	// so one malformed file is a non-fatal warning rather than a hard failure.
-	skills, err := LoadSkills(noSkills)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sparrow: skills: %v\n", err)
-	}
+	// and diagnostics are carried on Env for the driver to render rather than
+	// printed here (see Env.SkillWarnings).
+	skills, skillWarnings := LoadSkillsWithWarnings(noSkills)
 	// The model can only load a skill's body when the read tool is present, so
 	// advertise skills in the prompt only then (mirrors pi's selectedTools check).
 	sysPrompt, err := runtime.BuildSystemPrompt(runtime.PromptConfig{
@@ -233,16 +239,17 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 		return Env{}, err
 	}
 	return Env{
-		Cwd:          cwd,
-		Tools:        tools,
-		Provider:     prov,
-		ProviderName: resolvedName,
-		SysPrompt:    sysPrompt,
-		Skills:       skills,
-		Plugins:      mgr,
-		Memory:       memStore,
-		Schedule:     sched,
-		subagentCtx:  subCtx,
+		Cwd:           cwd,
+		Tools:         tools,
+		Provider:      prov,
+		ProviderName:  resolvedName,
+		SysPrompt:     sysPrompt,
+		Skills:        skills,
+		SkillWarnings: skillWarnings,
+		Plugins:       mgr,
+		Memory:        memStore,
+		Schedule:      sched,
+		subagentCtx:   subCtx,
 	}, nil
 }
 
@@ -495,10 +502,11 @@ func SkillsDir() string {
 	return filepath.Join(home, ".agents", "skills")
 }
 
-// LoadSkills discovers skills from SkillsDir() once, for both prompt injection
-// and /skill-name registration. Under --no-skills it is a no-op. Built-in skills
-// are bootstrapped into the skills dir first, then the directory is loaded.
-func LoadSkills(noSkills bool) ([]*runtime.Skill, error) {
+// LoadSkillsWithWarnings discovers skills from SkillsDir() once, for both prompt
+// injection and /skill-name registration, and returns structured non-fatal
+// diagnostics. Under --no-skills it is a no-op. Built-in skills are bootstrapped
+// into the skills dir first, then the directory is loaded.
+func LoadSkillsWithWarnings(noSkills bool) ([]*runtime.Skill, []runtime.SkillWarning) {
 	if noSkills {
 		return nil, nil
 	}
@@ -511,7 +519,33 @@ func LoadSkills(noSkills bool) ([]*runtime.Skill, error) {
 	if dir == "" {
 		return nil, nil
 	}
-	return runtime.LoadSkillsDir(dir)
+	return runtime.LoadSkillsDirWithWarnings(dir)
+}
+
+// LoadSkills is the error-shaped wrapper around LoadSkillsWithWarnings kept for
+// callers that only need the loaded set; each warning is joined as
+// "skill <path>: <reason>".
+func LoadSkills(noSkills bool) ([]*runtime.Skill, error) {
+	skills, warnings := LoadSkillsWithWarnings(noSkills)
+	if len(warnings) == 0 {
+		return skills, nil
+	}
+	errs := make([]error, 0, len(warnings))
+	for _, w := range warnings {
+		errs = append(errs, fmt.Errorf("skill %s: %s", w.Path, w.Reason))
+	}
+	return skills, errors.Join(errs...)
+}
+
+// WriteSkillWarnings writes the grouped [Skill warnings] block to w for drivers
+// that surface diagnostics on stderr (REPL, headless, SDK). It is a no-op when
+// w is nil or there are no warnings. The TUI renders the same block inside its
+// startup transcript instead.
+func WriteSkillWarnings(w io.Writer, warnings []runtime.SkillWarning) {
+	if w == nil || len(warnings) == 0 {
+		return
+	}
+	fmt.Fprintln(w, runtime.FormatSkillWarnings(warnings))
 }
 
 // PluginsDir returns the directory external plugins are discovered from:

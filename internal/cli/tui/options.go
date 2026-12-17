@@ -54,6 +54,12 @@ type Options struct {
 	// --no-skills, so nothing is registered.
 	Skills []*runtime.Skill
 
+	// SkillWarnings carries non-fatal skill load diagnostics from run.SetupEnv.
+	// They are rendered as a [Skill warnings] block right after the banner at
+	// startup so they stay visible in the transcript instead of leaking to
+	// stderr before the alt-screen (where they would only appear on exit).
+	SkillWarnings []runtime.SkillWarning
+
 	// Plugins holds the loaded plugin manager so the TUI can deliver lifecycle
 	// events to subscribed plugins (US-017, #133). It may be nil (no plugins).
 	Plugins *plugin.Manager
