@@ -164,3 +164,20 @@ func TestModelPickerShowsCredentialReadinessWithoutLeakingSecrets(t *testing.T) 
 		t.Fatal("raw secret leaked in picker view")
 	}
 }
+
+func TestRunSlashModelSwitchImmediatelyUpdatesStatusBarContext(t *testing.T) {
+	m := NewModel(Options{
+		Model:        "deepseek-flash",
+		ProviderName: "deepseek",
+	})
+	m.statusBar.SetTelemetry(telemetryEventView{util: 0.50, window: 128_000, tokens: 64_000})
+
+	next, _ := m.runSlash("/model gemini-4-neon")
+	gm := next.(Model)
+	if gm.live.ContextWindow != 1_000_000 {
+		t.Fatalf("live.ContextWindow = %d, want 1000000", gm.live.ContextWindow)
+	}
+	if gm.statusBar.contextPct != 6 {
+		t.Fatalf("statusBar.contextPct = %d, want 6", gm.statusBar.contextPct)
+	}
+}

@@ -271,3 +271,69 @@ func TestModelCommandBareEmptyConfiguredFallsBack(t *testing.T) {
 		t.Fatalf("unexpected fallback message: %q", out.Message)
 	}
 }
+
+func TestModelCommandUpdatesContextWindowAcrossAllBranches(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	live := &cli.LiveConfig{
+		Model:                "custom-1m",
+		ProviderName:         "openai",
+		DefaultContextWindow: 1_000_000,
+		ConfiguredModels: []config.ModelConfig{
+			{ID: "custom-entry", BaseURL: "https://gw.example/v1", Protocol: "openai", ContextWindow: config.IntOrString{Set: true, Str: "300K"}},
+			{ID: "gemini-4-neon"},
+		},
+		FetchedModels: []string{"kimi-for-coding", "unlisted-fetched"},
+		ContextWindow: 1_000_000,
+	}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, provider.NewCredentialStore(nil))
+
+	// Branch 1: [[models]] entry with explicit context_window (300K).
+	if _, err := reg.ResolveOutcome("/model custom-entry"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 300_000 {
+		t.Errorf("branch 1 entry window = %d, want 300000", live.ContextWindow)
+	}
+
+	// Branch 1: [[models]] entry without explicit context_window uses preset (1M).
+	if _, err := reg.ResolveOutcome("/model gemini-4-neon"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 1_000_000 {
+		t.Errorf("branch 1 preset window = %d, want 1000000", live.ContextWindow)
+	}
+
+	// Branch 2: fetched catalog unlisted model falls back to DefaultContextWindow (1M).
+	if _, err := reg.ResolveOutcome("/model unlisted-fetched"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 1_000_000 {
+		t.Errorf("branch 2 top-level fallback = %d, want 1000000", live.ContextWindow)
+	}
+
+	// Branch 3: switching to built-in 128K preset must NOT inherit top-level 1M!
+	if _, err := reg.ResolveOutcome("/model deepseek-flash"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 128_000 {
+		t.Errorf("branch 3 deepseek-flash = %d, want 128000 (must not inherit top-level 1M)", live.ContextWindow)
+	}
+
+	// Branch 3: switching to kimi-coding preset picks 256K.
+	if _, err := reg.ResolveOutcome("/model k3.1-pro"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 256_000 {
+		t.Errorf("branch 3 k3.1-pro = %d, want 256000", live.ContextWindow)
+	}
+
+	// CLI override wins across all branches.
+	live.ContextWindowOverride = 500_000
+	if _, err := reg.ResolveOutcome("/model custom-entry"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ContextWindow != 500_000 {
+		t.Errorf("CLI override = %d, want 500000", live.ContextWindow)
+	}
+}

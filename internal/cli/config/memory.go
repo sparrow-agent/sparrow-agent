@@ -8,6 +8,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -101,9 +102,65 @@ func (v *IntOrString) UnmarshalTOML(data any) error {
 	case string:
 		v.Str = t
 	default:
-		return fmt.Errorf("reserved: unsupported type %T (want int or string)", data)
+		return fmt.Errorf("unsupported type %T (want int or string)", data)
 	}
 	return nil
+}
+
+// ResolveContextWindow decodes an IntOrString `context_window` setting into a
+// positive token count, or 0 when the key was absent (Set == false) or empty.
+func (v IntOrString) ResolveContextWindow() (int, error) {
+	if !v.Set {
+		return 0, nil
+	}
+	if v.IsInt {
+		if v.Int <= 0 {
+			return 0, fmt.Errorf("context_window: must be positive (%d)", v.Int)
+		}
+		return v.Int, nil
+	}
+	return ParseContextWindow(v.Str)
+}
+
+// ParseContextWindow parses an integer ("200000") or K/M-suffixed ("200K",
+// "1M", case-insensitive, fractions like "1.5M" allowed) context-window size.
+// An empty string returns (0, nil). Percentages ("50%") are rejected because a
+// context window defines the model's total capacity rather than a fraction.
+func ParseContextWindow(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "%") {
+		return 0, fmt.Errorf("context_window: percentage %q is not supported; use an integer or K/M suffix", s)
+	}
+	mult := 1.0
+	body := s
+	switch s[len(s)-1] {
+	case 'k', 'K':
+		mult, body = 1_000, s[:len(s)-1]
+	case 'm', 'M':
+		mult, body = 1_000_000, s[:len(s)-1]
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(body), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, fmt.Errorf("context_window: invalid token count %q", s)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("context_window: must be positive %q", s)
+	}
+	if mult == 1.0 && math.Trunc(n) != n {
+		return 0, fmt.Errorf("context_window: fractional token count without K/M suffix %q", s)
+	}
+	scaled := n * mult
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt32) {
+		return 0, fmt.Errorf("context_window: value out of range %q", s)
+	}
+	tokens := int(scaled + 0.5)
+	if tokens <= 0 {
+		return 0, fmt.Errorf("context_window: must be positive %q", s)
+	}
+	return tokens, nil
 }
 
 // CheckpointConfig is the [checkpoint] TOML table. push_caps is a nested table

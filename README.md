@@ -184,6 +184,7 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--provider` | | `""` | 直接选中内置 Provider（如 `deepseek`、`zai`），使用其默认 base URL、协议与 API Key 环境变量；完整清单见 `--help` |
 | `--protocol` | `-P` | `""` | 强制线路协议：`openai`（别名 `openai/chat`）\| `openai/resp_api` \| `anthropic`（默认由 model id 推断；`openai` / `openai/resp_api` 需配合 `--base-url`） |
 | `--thinking-level` | | `""` | 推理强度：`off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`（覆盖 `SPARROW_THINKING_LEVEL` 与配置文件，默认 `medium`） |
+| `--context-window` | | `""` | 覆盖模型上下文窗口大小（如 `200000`、`200K`、`1M`；优先级高于 `config.toml` 与内置预置） |
 | `--cwd` | `-C` | `""` | 在指定目录下运行（类似 `git -C`）：工具文件根、项目信任、Hooks 与项目配置均相对该目录解析 |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
@@ -249,7 +250,7 @@ deepseek-main: sk-xxx
 
 解析优先级：`--api-key` > config `api_key` > config `credential` 引用 > 环境变量。子进程（进程隔离子 Agent）默认继承**已清洗**的环境：凭证形态的变量（`*_API_KEY`/`*_TOKEN`/`*_SECRET` 等）与 `SPARROW_*` 内部变量不会传给子进程。
 
-**默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`provider`、`base_url`、`protocol`、`credential` 字段；未配置顶层 `model` 时取第一条作为默认模型）。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器，在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
+**默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`provider`、`base_url`、`protocol`、`credential`、`context_window` 字段；未配置顶层 `model` 时取第一条作为默认模型）。顶层与 `[[models]]` 均支持配置 `context_window`（整数或 `"200K"` / `"1M"`），解析优先级为 `--context-window` > `[[models]].context_window` > 内置预置窗口 > 顶层 `context_window` > 默认 `128000`；另可通过 `[compaction].max_context`（如 `"300K"`、`"50%"`）收紧自动压缩触发上限。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器，在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
 
 **按模型名推断的前缀对照**（仅推断能唯一确定 Provider 的前缀；`llama-*`、`qwq-*`、`gemma-*`、`mixtral-*` 等被多家网关服务的家族，以及未命中内置 Provider 前缀的 OpenRouter 形态 `vendor/model` id，不推断，回落到 OpenRouter 默认）：
 

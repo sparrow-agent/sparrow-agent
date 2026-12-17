@@ -232,3 +232,51 @@ func TestResolveMemorySettings_InvalidMaxContextIgnored(t *testing.T) {
 		t.Errorf("invalid max_context should resolve to unset, got set")
 	}
 }
+
+func TestParseContextWindow(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"", 0},
+		{"  ", 0},
+		{"200000", 200000},
+		{"200K", 200000},
+		{"256k", 256000},
+		{"1M", 1000000},
+		{"1.5m", 1500000},
+	}
+	for _, c := range cases {
+		got, err := ParseContextWindow(c.in)
+		if err != nil {
+			t.Errorf("ParseContextWindow(%q) unexpected error: %v", c.in, err)
+			continue
+		}
+		if got != c.want {
+			t.Errorf("ParseContextWindow(%q) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}
+
+func TestParseContextWindow_Invalid(t *testing.T) {
+	for _, in := range []string{"50%", "0", "-100", "128.5", "abc", "NaN", "Inf", "-Inf", "999999999999M"} {
+		if _, err := ParseContextWindow(in); err == nil {
+			t.Errorf("ParseContextWindow(%q) should error", in)
+		}
+	}
+}
+
+func TestIntOrStringResolveContextWindow(t *testing.T) {
+	if got, err := (IntOrString{}).ResolveContextWindow(); err != nil || got != 0 {
+		t.Errorf("unset ResolveContextWindow = (%d, %v), want (0, nil)", got, err)
+	}
+	if got, err := (IntOrString{Set: true, IsInt: true, Int: 256000}).ResolveContextWindow(); err != nil || got != 256000 {
+		t.Errorf("int ResolveContextWindow = (%d, %v), want (256000, nil)", got, err)
+	}
+	if _, err := (IntOrString{Set: true, IsInt: true, Int: 0}).ResolveContextWindow(); err == nil {
+		t.Error("zero int ResolveContextWindow should error")
+	}
+	if got, err := (IntOrString{Set: true, Str: "1M"}).ResolveContextWindow(); err != nil || got != 1000000 {
+		t.Errorf("string ResolveContextWindow = (%d, %v), want (1000000, nil)", got, err)
+	}
+}

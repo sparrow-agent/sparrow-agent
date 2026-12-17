@@ -149,6 +149,27 @@ func TestAbbreviateHome(t *testing.T) {
 	}
 }
 
+func TestStatusBarRefreshContextWindow(t *testing.T) {
+	// Empty session keeps context segment hidden.
+	empty := newTestStatusBar()
+	empty.RefreshContextWindow(1_000_000, 0)
+	if empty.contextPct != -1 {
+		t.Errorf("empty RefreshContextWindow contextPct = %d, want -1", empty.contextPct)
+	}
+
+	// Non-empty session recomputes percentage immediately using new window.
+	s := newTestStatusBar()
+	s.SetTelemetry(telemetryEventView{util: 0.50, window: 128_000, tokens: 64_000})
+	s.RefreshContextWindow(1_000_000, 0)
+	if s.contextPct != 6 {
+		t.Errorf("RefreshContextWindow(1M) contextPct = %d, want 6", s.contextPct)
+	}
+	out := s.Render(200)
+	if !strings.Contains(out, "64,000 (6%)") {
+		t.Errorf("rendered bar = %q, want 64,000 (6%%)", out)
+	}
+}
+
 // TestStatusBarGitTextFormatting checks the "*N +N" markers appear only when
 // non-zero.
 func TestStatusBarGitTextFormatting(t *testing.T) {

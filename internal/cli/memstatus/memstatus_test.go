@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 )
 
@@ -48,6 +49,25 @@ func TestRunMemoryEnabledCounts(t *testing.T) {
 	for _, want := range []string{"enabled", "entries:", "global:", "context:", "checkpoint:", "none yet"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRunMemoryWithSettingsMaxContext(t *testing.T) {
+	var buf bytes.Buffer
+	msgs := agentcore.MessageList{
+		agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			StopReason: agentcore.StopReasonEndTurn,
+			Usage:      &agentcore.Usage{InputTokens: 50_000, OutputTokens: 0},
+		},
+	}
+	settings := compaction.CompactionSettings{Enabled: true, ReserveTokens: 16384, MaxContext: 100_000}
+	RunMemoryWithSettings(&buf, nil, "", "", msgs, 200_000, settings)
+	out := buf.String()
+	for _, want := range []string{"50000 / 200000 tokens", "utilization: 25%", "50000 tokens until trigger (100000)", "window: 200000, max_context: 100000, reserve: 16384"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
 		}
 	}
 }

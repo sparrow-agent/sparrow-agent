@@ -242,3 +242,53 @@ func TestNormalizeAndLookupModels(t *testing.T) {
 		t.Fatal("NormalizeModels with only empty IDs should return nil")
 	}
 }
+
+func TestLoadFileConfig_ContextWindowTopLevelAndModels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `
+context_window = "256K"
+
+[[models]]
+id = "custom-int"
+context_window = 200000
+
+[[models]]
+id = "custom-str"
+context_window = "1M"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	topW, err := cfg.ContextWindow.ResolveContextWindow()
+	if err != nil || topW != 256000 {
+		t.Fatalf("top-level ContextWindow = (%d, %v), want (256000, nil)", topW, err)
+	}
+	norm := NormalizeModels(cfg.Models)
+	if len(norm) != 2 {
+		t.Fatalf("NormalizeModels len = %d, want 2", len(norm))
+	}
+	if w, err := norm[0].ContextWindow.ResolveContextWindow(); err != nil || w != 200000 {
+		t.Errorf("models[0] ContextWindow = (%d, %v), want (200000, nil)", w, err)
+	}
+	if w, err := norm[1].ContextWindow.ResolveContextWindow(); err != nil || w != 1000000 {
+		t.Errorf("models[1] ContextWindow = (%d, %v), want (1000000, nil)", w, err)
+	}
+}
+
+func TestNormalizeModels_PreservesAndTrimsContextWindow(t *testing.T) {
+	in := []ModelConfig{
+		{ID: "a", ContextWindow: IntOrString{Set: true, Str: " 200K "}},
+		{ID: "b", ContextWindow: IntOrString{Set: true, Str: "   "}},
+	}
+	got := NormalizeModels(in)
+	if got[0].ContextWindow.Str != "200K" || !got[0].ContextWindow.Set {
+		t.Errorf("got[0].ContextWindow = %+v, want trimmed 200K", got[0].ContextWindow)
+	}
+	if got[1].ContextWindow.Set || got[1].ContextWindow.Str != "" {
+		t.Errorf("got[1].ContextWindow = %+v, want zeroed", got[1].ContextWindow)
+	}
+}

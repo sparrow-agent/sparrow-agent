@@ -15,18 +15,22 @@ import (
 // the TUI without reshaping the entry seam. This skeleton node does not yet
 // consume most fields — they are here to lock the contract.
 type Options struct {
-	Model            string
-	ProviderName     string
-	Provider         provider.Provider
-	BaseURL          string
-	APIKey           string
-	APIKeySource     string
-	ActiveCredential string
-	Protocol         string
-	DefaultBaseURL   string
-	DefaultProtocol  string
-	EntryScoped      bool
-	Models           []config.ModelConfig
+	Model                 string
+	ProviderName          string
+	Provider              provider.Provider
+	BaseURL               string
+	APIKey                string
+	APIKeySource          string
+	ActiveCredential      string
+	Protocol              string
+	DefaultBaseURL        string
+	DefaultProtocol       string
+	EntryScoped           bool
+	Models                []config.ModelConfig
+	ContextWindow         int
+	ContextWindowOverride int
+	DefaultContextWindow  int
+	MaxContext            config.MaxContext
 	// Version is the running build version (main.version), shown in the startup
 	// banner. Empty or "dev"/"unknown" renders as-is with no update hint.
 	Version string

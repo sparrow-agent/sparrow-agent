@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 )
 
@@ -146,7 +147,7 @@ func (mp modelPicker) view(width int) string {
 }
 
 func formatChoiceMeta(c prompts.ModelChoice) string {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	if c.Provider != "" {
 		parts = append(parts, c.Provider)
 	}
@@ -155,6 +156,9 @@ func formatChoiceMeta(c prompts.ModelChoice) string {
 	}
 	if c.CredStatus != "" {
 		parts = append(parts, "key: "+c.CredStatus)
+	}
+	if c.ContextWindow > 0 {
+		parts = append(parts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
 	}
 	return strings.Join(parts, ", ")
 }

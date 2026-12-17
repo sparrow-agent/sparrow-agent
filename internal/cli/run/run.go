@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/builtinskills"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
@@ -23,6 +25,12 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
+
+type subagentContextConfig struct {
+	mu            sync.RWMutex
+	contextWindow int
+	compaction    compaction.CompactionSettings
+}
 
 // Env is the environment every run shares: the working directory, the tool set
 // rooted at it, the resolved provider, and the system prompt. It is assembled
@@ -59,6 +67,20 @@ type Env struct {
 	// GetFollowUpMessages seam (see NewConfig) and front-ends can reach it via
 	// agenttool.ScheduleFromTools.
 	Schedule *agenttool.Schedule
+
+	subagentCtx *subagentContextConfig
+}
+
+// SetSubagentContext updates the ContextWindow and Compaction settings used by
+// child sub-agents spawned via the `task` tool. Safe for concurrent reads.
+func (e *Env) SetSubagentContext(contextWindow int, settings compaction.CompactionSettings) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.contextWindow = contextWindow
+	e.subagentCtx.compaction = settings
+	e.subagentCtx.mu.Unlock()
 }
 
 // SetupEnv resolves the provider for model/baseURL, builds the tool set rooted
@@ -111,6 +133,14 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	// stream/model. Each spawn gets a fresh child RunConfig whose registry is the
 	// builtins with "task" removed (the nesting guard, so a child cannot fan out
 	// again), and all task calls in a run share one semaphore capping concurrency.
+	initWindow := provider.LookupPresetContextWindow(resolvedName, model)
+	if initWindow <= 0 {
+		initWindow = 128000
+	}
+	subCtx := &subagentContextConfig{
+		contextWindow: initWindow,
+		compaction:    compaction.DefaultCompactionSettings,
+	}
 	if !noTools {
 		sem := runtime.NewSubagentSemaphore()
 		// The child resolves credentials the same way the parent does: env/OAuth via
@@ -121,12 +151,18 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 		childCreds.SetOverride(resolvedName, apiKey)
 		factory := func() runtime.RunConfig {
 			childTools := ChildToolSet(cwd, policy)
+			subCtx.mu.RLock()
+			cw := subCtx.contextWindow
+			cs := subCtx.compaction
+			subCtx.mu.RUnlock()
 			return runtime.RunConfig{
 				LoopConfig: runtime.LoopConfig{
-					Model:     model,
-					Provider:  resolvedName,
-					Stream:    provider.StreamFnFromProvider(prov),
-					GetAPIKey: childCreds.GetAPIKey,
+					Model:         model,
+					Provider:      resolvedName,
+					Stream:        provider.StreamFnFromProvider(prov),
+					GetAPIKey:     childCreds.GetAPIKey,
+					ContextWindow: cw,
+					Compaction:    cs,
 				},
 				Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
 			}
@@ -206,6 +242,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 		Plugins:      mgr,
 		Memory:       memStore,
 		Schedule:     sched,
+		subagentCtx:  subCtx,
 	}, nil
 }
 

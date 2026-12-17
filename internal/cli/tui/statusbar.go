@@ -92,6 +92,28 @@ func (s *statusBar) SetTelemetry(ev telemetryEventView) {
 	}
 }
 
+// RefreshContextWindow recomputes the displayed utilization percentage after
+// switching to a model with a different ContextWindow. It leaves an unpopulated
+// segment hidden until tokens are known.
+func (s *statusBar) RefreshContextWindow(window, tokens int) {
+	if window <= 0 {
+		s.contextPct = -1
+		s.tokens = 0
+		return
+	}
+	if tokens <= 0 {
+		tokens = s.tokens
+	}
+	if tokens <= 0 && s.contextPct < 0 {
+		return
+	}
+	s.SetTelemetry(telemetryEventView{
+		util:   float64(tokens) / float64(window),
+		window: window,
+		tokens: tokens,
+	})
+}
+
 // SetTask records the current activity text shown at the far right / high
 // priority slot of the bar.
 func (s *statusBar) SetTask(task string) { s.task = task }
