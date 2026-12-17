@@ -418,25 +418,33 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 
 > **TUI 限制**：上述会话/上下文类命令（`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/goal`、`/btw`、`/dream`）目前仅在 `--no-tui` 行式 REPL 中拦截执行；在全屏 TUI 中输入这些命令会被静默忽略（无输出），如需使用请加 `--no-tui`（`/memory`、`/rebuild`、`/remote-control`、`/status`、`/model`、`/think` 等已在 TUI 中实现）。另外 `/dream` 的后台自动整合也仅在 `--no-tui` REPL 启动时触发。
 
-其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器（`Enter` 切换当前会话、`Ctrl+S` 设为启动默认并写回 config.toml、`Esc` 取消）、在 `--no-tui` 中打印清单；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
+其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器（`Enter` 切换当前会话、`Ctrl+S` 设为启动默认并写回 config.toml、`Esc` 取消）、在 `--no-tui` 中打印同一份清单（均会标记当前激活 `*` 与默认模型 `· default`）；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式，并同步更新 `task` 子 Agent 使用的模型与上下文窗口）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 
 在交互终端输入时，sparrow 会用灰色文字提示最近匹配的输入或斜杠命令；
 输入 `/model ` 时还会从最近使用的模型和内置模型目录中匹配。按 `Tab`
 或右方向键接受当前提示；当有多个匹配时，按上/下方向键可在候选提示之间
 循环选择上一个或下一个，继续输入则会实时缩小匹配范围。
 
-在全屏 TUI 中：`Esc` 仅用于关闭弹窗、取消选区或中断当前运行中的任务，不会退出程序；`Ctrl+C` 在存在鼠标选区时复制文本，空闲且输入非空时先清空草稿，空闲且输入为空时首次按下显示 `Press Ctrl+C again to exit` 提示、2 秒内再按一次确认退出（运行中首次按下中断当前任务并进入同一 2 秒退出确认窗口）；`Ctrl+D` 仅在空闲且输入框为空时退出；`/exit` 与 `/quit` 仍立即退出。
+在全屏 TUI 中：
+
+- **退出与中断**：`Esc` 仅用于关闭弹窗、取消选区或中断当前运行中的任务（若有排队输入则恢复回输入框），不会退出程序；`Ctrl+C` 在存在鼠标选区时复制文本，关闭打开的 `/model` 选择器（并恢复队列），空闲且输入非空时清空草稿，空闲且输入为空时首次按下显示 `Press Ctrl+C again to exit` 提示、2 秒内再按一次确认退出（运行中首次按下中断当前任务并进入同一 2 秒退出确认窗口）；`Ctrl+D` 仅在空闲、无弹窗且输入框与队列均为空时退出；`/exit` 与 `/quit` 仍立即退出。退出已持久化过对话的会话后，TUI 会在恢复的终端中打印 `sparrow --resume <session-id>` 续跑提示（未持久化任何消息的空会话不打印）。
+- **选区与剪贴板复制**：鼠标左键拖选文本松手后自动通过系统原生剪贴板与 OSC 52 双通道复制，并在状态栏短暂提示 `Copied`（选区高亮保持到下次点击/滚动/输入）；也可按 `Cmd+C`（macOS）或 `Ctrl+Shift+C`（Linux/Windows）复制当前选区或输入框内容。
+- **运行中输入排队与中断重定向**：Agent 运行或 `/rebuild` 期间输入框保持可用（可继续输入、粘贴、使用命令补全）：按 `Enter` 将当前内容加入待发队列（输入框上方展示 `↳ Queued` 预览，当前 run 结束后按 FIFO 自动发送）；按 `Tab` 或 `Ctrl+Enter`（非 `/rebuild` 期间）立即中断当前运行并优先切换到新输入/排队内容；输入框为空时按 `↑` 可召回最后一条排队输入继续编辑。
+- **启动告警展示**：启动期非致命配置/命令与技能诊断（如非法 `context_window`、被遮蔽的斜杠命令、格式不规范的 skill）会在横幅下方以 `[Startup warnings]` / `[Skill warnings]` 区块直接展示在对话记录顶部，不泄漏到退出后的终端。
 
 常用 TUI 快捷键：
 
 | 按键 | 作用 |
 |------|------|
 | `Shift+Enter` / `Ctrl+J` / `Alt+Enter` | 在输入框中插入换行 |
+| `Tab` / `Ctrl+Enter` | 自动补全命令（斜杠菜单打开时）；运行中中断当前轮次并立即发送新输入/排队消息 |
+| `Cmd+C` / `Ctrl+Shift+C` | 复制鼠标选区（若存在）或整个输入框内容 |
 | `Ctrl+V` / `Cmd+V` | 粘贴剪贴板图片（插入 `[Image #N]` 占位）；无图片时回退为文本粘贴 |
 | `Ctrl+O` | 展开 / 收起最近一张工具卡片预览 |
 | `Ctrl+Y` | 复制整个输入框内容 |
+| `Ctrl+S` | 在 `/model` 选择器中将高亮模型设为启动默认并写回 `config.toml` |
 | `PgUp` / `PgDn` | 滚动对话记录 |
-| `↑` / `↓` | 光标位于输入首/末行时回溯已提交输入历史；有子 Agent 运行时选择子 Agent 行，`Enter` 展开输出 |
+| `↑` / `↓` | 输入为空且有排队消息时按 `↑` 召回队列末尾项；否则光标位于首/末行时回溯已提交历史；有子 Agent 运行时选择子 Agent 行，`Enter` 展开输出 |
 
 ---
 
@@ -464,7 +472,7 @@ fmt.Println(reply)
 
 - **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用内置工具）加以约束；`WithCustomTools` 可注册调用方自有工具（配合 `WithoutTools` 得到「仅自定义工具」会话）。
 - **技能与记忆默认关闭，外部插件仍会加载**：`WithSkills` / `WithMemory` 默认关闭，不读写本机共享技能与记忆；但只要未使用 `WithoutTools`，`agent.New` 仍会按 `$SPARROW_HOME/plugins` 发现并启动外部插件进程。如需完全隔离，请将 `SPARROW_HOME` 指向空目录。
-- **常用 Option**：`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
+- **常用 Option**：`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithContextWindow`（覆盖上下文窗口大小；未设时按内置模型预置窗口或默认 128K，`0` 禁用自动压缩）、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
 - **运行与事件**：`Prompt`（一次性文本）、`Stream`（文本增量回调）、`StreamEvents`（结构化事件流：`MessageDeltaEvent` / `MessageEndEvent` / `ThinkingDeltaEvent` / `ToolExecution*Event` / `UsageEvent`）。
 - **多轮对话与自省**：同一个 `Session` 会跨调用保留历史；`Reset` 清空历史；`ToolNames` / `Model` / `Provider` / `WorkingDir` 查询当前配置。`Session` 非并发安全。
 
