@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -189,6 +190,24 @@ func WriteMarkdown(w io.Writer, header Header, entries []Entry, opts ExportOptio
 			}
 			role = "thinking level change"
 			text = e.ThinkingLevelChange.Level
+		case EntryTypeUsage:
+			if e.Usage == nil {
+				continue
+			}
+			role = "usage"
+			text = formatUsageText(e.Usage, opts.Redact, redact)
+		case EntryTypeContextEdit:
+			if e.ContextEdit == nil {
+				continue
+			}
+			role = "context edit"
+			text = formatContextEditText(e.ContextEdit, opts.Redact, redact)
+		case EntryTypeCustom:
+			if e.Custom == nil {
+				continue
+			}
+			role = "custom"
+			text = formatCustomText(e.Custom, opts.Redact, redact)
 		default:
 			continue
 		}
@@ -333,7 +352,7 @@ func WriteHTML(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 	var b strings.Builder
 	b.WriteString(htmlHead(header, opts.IncludeSystemPrompt, redact))
 	for _, e := range entries {
-		b.WriteString(renderEntryHTML(e, redact))
+		b.WriteString(renderEntryHTML(e, opts.Redact, redact))
 	}
 	b.WriteString(htmlFoot())
 	_, err := io.WriteString(w, b.String())
@@ -407,7 +426,7 @@ func htmlFoot() string {
 `
 }
 
-func renderEntryHTML(e Entry, redact func(string) string) string {
+func renderEntryHTML(e Entry, doRedact bool, redact func(string) string) string {
 	switch e.Type {
 	case EntryTypeMessage:
 		if e.Message == nil {
@@ -451,15 +470,100 @@ func renderEntryHTML(e Entry, redact func(string) string) string {
 		if e.ModelChange.Provider != "" {
 			model = e.ModelChange.Provider + "/" + model
 		}
-		return msgBlock("meta-block", "Model Change", html.EscapeString(model), "")
+		return msgBlock("meta-block", "Model Change", html.EscapeString(redact(model)), "")
 	case EntryTypeThinkingLevelChange:
 		if e.ThinkingLevelChange == nil {
 			return ""
 		}
-		return msgBlock("meta-block", "Thinking Level Change", html.EscapeString(e.ThinkingLevelChange.Level), "")
+		return msgBlock("meta-block", "Thinking Level Change", html.EscapeString(redact(e.ThinkingLevelChange.Level)), "")
+	case EntryTypeUsage:
+		if e.Usage == nil {
+			return ""
+		}
+		return msgBlock("meta-block", "Usage", html.EscapeString(formatUsageText(e.Usage, doRedact, redact)), "")
+	case EntryTypeContextEdit:
+		if e.ContextEdit == nil {
+			return ""
+		}
+		return msgBlock("meta-block", "Context Edit", html.EscapeString(formatContextEditText(e.ContextEdit, doRedact, redact)), "")
+	case EntryTypeCustom:
+		if e.Custom == nil {
+			return ""
+		}
+		return msgBlock("meta-block", "Custom", html.EscapeString(formatCustomText(e.Custom, doRedact, redact)), "")
 	default:
 		return ""
 	}
+}
+
+func formatRawPayload(raw json.RawMessage, doRedact bool, redact func(string) string) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if doRedact {
+		return string(redactRawJSON(trimmed))
+	}
+	return redact(string(trimmed))
+}
+
+func formatUsageText(u *UsageEntryData, doRedact bool, redact func(string) string) string {
+	var lines []string
+	if u.Source != "" {
+		lines = append(lines, "source: "+redact(u.Source))
+	}
+	if u.Provider != "" || u.Model != "" {
+		model := u.Model
+		if u.Provider != "" && model != "" {
+			model = u.Provider + "/" + model
+		} else if u.Provider != "" {
+			model = u.Provider
+		}
+		lines = append(lines, "model: "+redact(model))
+	}
+	tokParts := []string{
+		fmt.Sprintf("%d in", u.InputTokens),
+		fmt.Sprintf("%d out", u.OutputTokens),
+	}
+	if u.CacheReadTokens > 0 {
+		tokParts = append(tokParts, fmt.Sprintf("%d cache_read", u.CacheReadTokens))
+	}
+	if u.CacheWriteTokens > 0 {
+		tokParts = append(tokParts, fmt.Sprintf("%d cache_write", u.CacheWriteTokens))
+	}
+	if u.EstimatedCostUSD > 0 {
+		tokParts = append(tokParts, "$"+strconv.FormatFloat(u.EstimatedCostUSD, 'f', -1, 64))
+	}
+	lines = append(lines, "tokens: "+strings.Join(tokParts, ", "))
+	if meta := formatRawPayload(u.Metadata, doRedact, redact); meta != "" {
+		lines = append(lines, "metadata: "+meta)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatContextEditText(ce *ContextEditData, doRedact bool, redact func(string) string) string {
+	var lines []string
+	if ce.Op != "" {
+		lines = append(lines, "op: "+redact(ce.Op))
+	}
+	if ce.TargetEntryID != "" {
+		lines = append(lines, "target: "+redact(ce.TargetEntryID))
+	}
+	if payload := formatRawPayload(ce.Payload, doRedact, redact); payload != "" {
+		lines = append(lines, "payload: "+payload)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func formatCustomText(c *CustomData, doRedact bool, redact func(string) string) string {
+	var lines []string
+	if c.CustomType != "" {
+		lines = append(lines, "type: "+redact(c.CustomType))
+	}
+	if data := formatRawPayload(c.Data, doRedact, redact); data != "" {
+		lines = append(lines, "data: "+data)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func msgBlock(class, label, escapedText, extra string) string {

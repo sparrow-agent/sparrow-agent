@@ -678,3 +678,102 @@ func TestFileStoreCacheInvalidatedOnNonLinearBranchAppend(t *testing.T) {
 		t.Errorf("warm cache after Reset append = %+v, want header config model-A/anthropic/low leaf=r2", warmRoot[0])
 	}
 }
+
+func TestFileStoreListCachedNormalizedCwdAndSymlink(t *testing.T) {
+	fs, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(t.TempDir(), "real-proj")
+	otherDir := filepath.Join(t.TempDir(), "other-proj")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	aliasDir := filepath.Join(t.TempDir(), "alias-proj")
+	filterAlias := filepath.Join(realDir, ".", "")
+	if err := os.Symlink(realDir, aliasDir); err == nil {
+		filterAlias = aliasDir
+	}
+
+	if _, err := fs.Create(session.Header{ID: "cwd-sess", Cwd: realDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cold cache List with alias / symlink Cwd.
+	coldMatch, err := fs.List(session.ListFilter{Cwd: filterAlias})
+	if err != nil || len(coldMatch) != 1 || coldMatch[0].ID != "cwd-sess" {
+		t.Fatalf("cold List(Cwd=%q) = %+v, err=%v", filterAlias, coldMatch, err)
+	}
+	// Warm cache List with alias / symlink Cwd.
+	warmMatch, err := fs.List(session.ListFilter{Cwd: filterAlias})
+	if err != nil || len(warmMatch) != 1 || warmMatch[0].ID != "cwd-sess" {
+		t.Fatalf("warm List(Cwd=%q) = %+v, err=%v", filterAlias, warmMatch, err)
+	}
+
+	// UpdateHeader changes Cwd; cached normalizedCwd must refresh accordingly.
+	if err := fs.UpdateHeader("cwd-sess", func(h *session.Header) error {
+		h.Cwd = otherDir
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateHeader: %v", err)
+	}
+	afterOldFilter, err := fs.List(session.ListFilter{Cwd: filterAlias})
+	if err != nil || len(afterOldFilter) != 0 {
+		t.Fatalf("List with old Cwd after UpdateHeader = %+v, err=%v", afterOldFilter, err)
+	}
+	afterNewFilter, err := fs.List(session.ListFilter{Cwd: otherDir})
+	if err != nil || len(afterNewFilter) != 1 || afterNewFilter[0].ID != "cwd-sess" {
+		t.Fatalf("List with new Cwd after UpdateHeader = %+v, err=%v", afterNewFilter, err)
+	}
+}
+
+func TestFileStoreCreateDeleteCycleConcurrentStripedLocks(t *testing.T) {
+	fs, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 16
+	const perWorker = 15 // 240 sessions total
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				id := fmt.Sprintf("cycle-%d-%d", w, i)
+				if _, err := fs.Create(session.Header{ID: id, Cwd: "/proj"}); err != nil {
+					t.Errorf("Create(%s): %v", id, err)
+					return
+				}
+				if _, err := fs.Append(id, session.Entry{
+					Type: session.EntryTypeMessage,
+					Message: &session.Message{
+						Role:    session.RoleUser,
+						Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "ping"}},
+					},
+				}); err != nil {
+					t.Errorf("Append(%s): %v", id, err)
+					return
+				}
+				if err := fs.Delete(id); err != nil {
+					t.Errorf("Delete(%s): %v", id, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	remaining, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Errorf("remaining sessions = %d, want 0", len(remaining))
+	}
+}

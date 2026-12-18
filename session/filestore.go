@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const sessionLockStripes = 64
+
 // FileStore persists sessions as <id>.jsonl files under a root directory.
 // It is safe for concurrent use within a single process.
 type FileStore struct {
@@ -22,19 +24,19 @@ type FileStore struct {
 	allocMu       sync.Mutex
 	lastAutoMicro int64
 
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locks [sessionLockStripes]sync.Mutex
 
 	cacheMu sync.RWMutex
 	cache   map[string]cachedSummary
 }
 
 type cachedSummary struct {
-	modTime   time.Time
-	size      int64
-	header    Header
-	summary   Summary
-	hasHeader bool
+	modTime       time.Time
+	size          int64
+	normalizedCwd string
+	header        Header
+	summary       Summary
+	hasHeader     bool
 }
 
 // NewFileStore constructs a FileStore rooted at dir, creating dir if needed.
@@ -47,7 +49,6 @@ func NewFileStore(dir string) (*FileStore, error) {
 	}
 	return &FileStore{
 		dir:   dir,
-		locks: make(map[string]*sync.Mutex),
 		cache: make(map[string]cachedSummary),
 	}, nil
 }
@@ -60,14 +61,16 @@ func (s *FileStore) path(id string) string {
 }
 
 func (s *FileStore) sessionLock(id string) *sync.Mutex {
-	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
-	mu, ok := s.locks[id]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.locks[id] = mu
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(id); i++ {
+		h ^= uint32(id[i])
+		h *= prime32
 	}
-	return mu
+	return &s.locks[h%sessionLockStripes]
 }
 
 // Create initializes a new session file with the given Header. If header.ID is
@@ -335,11 +338,11 @@ func (s *FileStore) List(filter ListFilter) ([]Summary, error) {
 		}
 		seen[id] = struct{}{}
 
-		sum, ok := s.loadCachedSummary(id, info.ModTime(), info.Size())
+		sum, normCwd, ok := s.loadCachedSummary(id, info.ModTime(), info.Size())
 		if !ok {
 			continue
 		}
-		if filterCwd != "" && normalizeCwd(sum.Cwd) != filterCwd {
+		if filterCwd != "" && normCwd != filterCwd {
 			continue
 		}
 		out = append(out, sum)
@@ -360,12 +363,12 @@ func (s *FileStore) List(filter ListFilter) ([]Summary, error) {
 	return out, nil
 }
 
-func (s *FileStore) loadCachedSummary(id string, modTime time.Time, size int64) (Summary, bool) {
+func (s *FileStore) loadCachedSummary(id string, modTime time.Time, size int64) (Summary, string, bool) {
 	s.cacheMu.RLock()
 	cached, ok := s.cache[id]
 	s.cacheMu.RUnlock()
 	if ok && cached.modTime.Equal(modTime) && cached.size == size {
-		return cached.summary, true
+		return cached.summary, cached.normalizedCwd, true
 	}
 
 	mu := s.sessionLock(id)
@@ -374,30 +377,32 @@ func (s *FileStore) loadCachedSummary(id string, modTime time.Time, size int64) 
 
 	f, err := os.Open(s.path(id))
 	if err != nil {
-		return Summary{}, false
+		return Summary{}, "", false
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return Summary{}, false
+		return Summary{}, "", false
 	}
 	header, entries, err := ReadJSONL(f)
 	if err != nil {
-		return Summary{}, false
+		return Summary{}, "", false
 	}
 	sum := deriveSummary(header, entries, info.ModTime())
+	normCwd := normalizeCwd(sum.Cwd)
 
 	s.cacheMu.Lock()
 	s.cache[id] = cachedSummary{
-		modTime:   info.ModTime(),
-		size:      info.Size(),
-		header:    header,
-		summary:   sum,
-		hasHeader: true,
+		modTime:       info.ModTime(),
+		size:          info.Size(),
+		normalizedCwd: normCwd,
+		header:        header,
+		summary:       sum,
+		hasHeader:     true,
 	}
 	s.cacheMu.Unlock()
-	return sum, true
+	return sum, normCwd, true
 }
 
 func (s *FileStore) pruneCache(seen map[string]struct{}) {
@@ -419,11 +424,12 @@ func (s *FileStore) refreshCacheFromStat(id string, header Header, entries []Ent
 	sum := deriveSummary(header, entries, info.ModTime())
 	s.cacheMu.Lock()
 	s.cache[id] = cachedSummary{
-		modTime:   info.ModTime(),
-		size:      info.Size(),
-		header:    cloneHeader(header),
-		summary:   sum,
-		hasHeader: true,
+		modTime:       info.ModTime(),
+		size:          info.Size(),
+		normalizedCwd: normalizeCwd(sum.Cwd),
+		header:        cloneHeader(header),
+		summary:       sum,
+		hasHeader:     true,
 	}
 	s.cacheMu.Unlock()
 }
