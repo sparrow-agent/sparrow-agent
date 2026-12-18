@@ -1153,3 +1153,59 @@ func TestStoreConcurrentForkAndImportSameTimestamp(t *testing.T) {
 		t.Fatalf("got %d unique IDs, want %d", len(seen), workers*2)
 	}
 }
+
+func TestLoadActiveBranchWithIDsReflectsActiveModelAndThinking(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	if _, err := s.Public().Create(pubsession.Header{
+		Version:       SchemaVersion,
+		ID:            "active-cfg-1",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Model:         "claude-opus-4-8",
+		Provider:      "anthropic",
+		ThinkingLevel: "low",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().Append("active-cfg-1",
+		pubsession.Entry{ID: "u1", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "early"}}}},
+		pubsession.Entry{ID: "mc", ParentID: "u1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeModelChange, ModelChange: &pubsession.ModelChangeData{Provider: "openai", Model: "gpt-5.4"}},
+		pubsession.Entry{ID: "tc", ParentID: "mc", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeThinkingLevelChange, ThinkingLevelChange: &pubsession.ThinkingLevelChangeData{Level: "high"}},
+		pubsession.Entry{ID: "u2", ParentID: "tc", Timestamp: now.Add(3 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "late"}}}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := s.List()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("List = %+v, err=%v", listed, err)
+	}
+	hLoad, msgs, err := s.Load("active-cfg-1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("msgs = %d, want 2", len(msgs))
+	}
+	if hLoad.Model != listed[0].Model || hLoad.Provider != listed[0].Provider || hLoad.ThinkingLevel != listed[0].ThinkingLevel {
+		t.Errorf("Load header = %+v, want List match %+v", hLoad, listed[0])
+	}
+	if hLoad.Model != "gpt-5.4" || hLoad.Provider != "openai" || hLoad.ThinkingLevel != "high" {
+		t.Errorf("Load header active config = %q/%q/%q, want gpt-5.4/openai/high", hLoad.Model, hLoad.Provider, hLoad.ThinkingLevel)
+	}
+
+	hEarly, earlyMsgs, _, _, err := s.LoadActiveBranchWithIDs("active-cfg-1", "u1")
+	if err != nil {
+		t.Fatalf("LoadActiveBranchWithIDs(u1): %v", err)
+	}
+	if len(earlyMsgs) != 1 {
+		t.Fatalf("earlyMsgs = %d, want 1", len(earlyMsgs))
+	}
+	if hEarly.Model != "claude-opus-4-8" || hEarly.Provider != "anthropic" || hEarly.ThinkingLevel != "low" {
+		t.Errorf("early branch header = %+v, want claude-opus-4-8/anthropic/low", hEarly)
+	}
+}

@@ -6,6 +6,9 @@ package headless
 // without spawning a provider.
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,4 +220,76 @@ func TestHeadlessHandleCompactedNonDestructive(t *testing.T) {
 	if tr.Entries[3].Compaction.FirstKeptEntryID != tr.Entries[2].ID {
 		t.Errorf("FirstKeptEntryID = %q, want %q", tr.Entries[3].Compaction.FirstKeptEntryID, tr.Entries[2].ID)
 	}
+}
+
+func TestHeadlessHandleCompactedFailureSurfacesAndRecovers(t *testing.T) {
+	t.Run("transient failure recovers via linear save and surfaces error", func(t *testing.T) {
+		t.Setenv("SPARROW_HOME", t.TempDir())
+		_, hs, err := openHeadlessSession("", "m", "p", "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := &agentcore.AgentContext{Messages: agentcore.MessageList{textUser("q1"), textAssistant("a1")}}
+		if err := hs.persist(ctx); err != nil {
+			t.Fatal(err)
+		}
+		origID := hs.header.ID
+
+		ctx.Messages = append(ctx.Messages, textUser("q2"))
+		res := &compaction.CompactionResult{Summary: "hl-compacted-recover", FirstKeptIndex: 2, TokensBefore: 5000}
+		now := time.Now().UTC().UnixMilli()
+
+		// Force handleCompacted to fail (invalid ID rejects store append).
+		hs.header.ID = "bad/id"
+		hs.handleCompacted(ctx.Messages, res, now)
+		ctx.Messages = append(res.RebuildContext(ctx.Messages, now), textUser("q3"), textAssistant("a3"))
+
+		// Restore valid ID so persist's linear fallback Save succeeds.
+		hs.header.ID = origID
+		perr := hs.persist(ctx)
+		if perr == nil || !strings.Contains(perr.Error(), "compaction persist failed") {
+			t.Fatalf("persist err = %v, want surfaced compaction persist error", perr)
+		}
+
+		// Compacted summary and post-compaction messages must not be lost.
+		_, loaded, err := hs.store.Load(origID)
+		if err != nil {
+			t.Fatalf("Load recovered: %v", err)
+		}
+		if len(loaded) != len(ctx.Messages) {
+			t.Fatalf("recovered message count = %d, want %d", len(loaded), len(ctx.Messages))
+		}
+	})
+
+	t.Run("permanent store failure does not silently succeed", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("SPARROW_HOME", home)
+		_, hs, err := openHeadlessSession("", "m", "p", "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := &agentcore.AgentContext{Messages: agentcore.MessageList{textUser("q1"), textAssistant("a1")}}
+		if err := hs.persist(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replace the session file with a non-empty directory so both Append and Save fail.
+		sessPath := filepath.Join(home, "sessions", pubsession.FileName(hs.header.ID))
+		if err := os.Remove(sessPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(sessPath, "blocker"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx.Messages = append(ctx.Messages, textUser("q2"))
+		res := &compaction.CompactionResult{Summary: "hl-compacted-fail", FirstKeptIndex: 2, TokensBefore: 5000}
+		now := time.Now().UTC().UnixMilli()
+		hs.handleCompacted(ctx.Messages, res, now)
+		ctx.Messages = res.RebuildContext(ctx.Messages, now)
+
+		if err := hs.persist(ctx); err == nil {
+			t.Fatal("persist returned nil after permanent compaction persistence failure, want error")
+		}
+	})
 }

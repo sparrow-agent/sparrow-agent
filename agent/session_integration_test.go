@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -1019,5 +1020,86 @@ func TestConcurrentSessionsAcrossGoroutines(t *testing.T) {
 	}
 	if len(all) != workers+workers/2 {
 		t.Errorf("total sessions = %d, want %d", len(all), workers+workers/2)
+	}
+}
+
+func TestResetAlignsRuntimeModelWithDiskAfterBranchModelChange(t *testing.T) {
+	hermetic(t)
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projDir := t.TempDir()
+	srv := newMockLLMServer(t, func(req recordedRequest) mockLLMResponse {
+		return mockLLMResponse{Text: "ack"}
+	})
+
+	sess, err := agent.New(newOpenAIMockOptions(srv,
+		agent.WithSessionStore(store),
+		agent.WithWorkingDir(projDir),
+		agent.WithModel("gpt-4o-mini"),
+	)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sess.Prompt(context.Background(), "turn 1"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	appended, err := store.Append(sess.ID(),
+		session.Entry{
+			ID:          "mc-branch",
+			ParentID:    sess.LeafID(),
+			Timestamp:   now,
+			Type:        session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{Model: "o3"},
+		},
+		session.Entry{
+			ID:                  "tc-branch",
+			ParentID:            "mc-branch",
+			Timestamp:           now.Add(time.Second),
+			Type:                session.EntryTypeThinkingLevelChange,
+			ThinkingLevelChange: &session.ThinkingLevelChangeData{Level: "high"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SwitchLeaf(context.Background(), appended[1].ID); err != nil {
+		t.Fatalf("SwitchLeaf: %v", err)
+	}
+	if sess.Model() != "o3" {
+		t.Fatalf("Model after SwitchLeaf = %q, want o3", sess.Model())
+	}
+
+	// Reset returns to root and must restore header's gpt-4o-mini so subsequent Prompt and Resume agree.
+	sess.Reset()
+	if sess.Model() != "gpt-4o-mini" {
+		t.Fatalf("Model after Reset = %q, want gpt-4o-mini", sess.Model())
+	}
+	if _, err := sess.Prompt(context.Background(), "fresh root after reset"); err != nil {
+		t.Fatal(err)
+	}
+	sessID := sess.ID()
+	_ = sess.Close()
+
+	reqs := srv.Requests()
+	if gotModel := reqs[len(reqs)-1].Model; gotModel != "gpt-4o-mini" {
+		t.Errorf("Prompt after Reset sent model = %q, want gpt-4o-mini", gotModel)
+	}
+
+	resumed, err := agent.Resume(context.Background(), store, sessID,
+		agent.WithBaseURL(srv.srv.URL),
+		agent.WithProtocol("openai"),
+		agent.WithAPIKey("test-key"),
+		agent.WithoutTools(),
+	)
+	if err != nil {
+		t.Fatalf("Resume after Reset: %v", err)
+	}
+	defer resumed.Close()
+	if resumed.Model() != "gpt-4o-mini" {
+		t.Errorf("Resumed Model = %q, want gpt-4o-mini", resumed.Model())
 	}
 }

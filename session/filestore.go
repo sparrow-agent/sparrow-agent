@@ -441,6 +441,14 @@ func (s *FileStore) updateCacheAfterAppend(id string, appended []Entry) {
 	if !ok || !cached.hasHeader {
 		return
 	}
+	expectedParent := cached.summary.LeafID
+	for _, e := range appended {
+		if e.ParentID != expectedParent {
+			delete(s.cache, id)
+			return
+		}
+		expectedParent = e.ID
+	}
 	sum := cached.summary
 	sum.EntryCount += len(appended)
 	for _, e := range appended {

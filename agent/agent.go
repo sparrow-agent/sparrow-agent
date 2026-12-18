@@ -33,6 +33,8 @@ type Session struct {
 	agentCtx *agentcore.AgentContext
 	model    string
 
+	baseProv         provider.Provider
+	baseProvName     string
 	creds            *provider.CredentialStore
 	baseURL          string
 	protocol         string
@@ -147,6 +149,8 @@ func New(opts ...Option) (*Session, error) {
 			Tools:        env.Tools,
 		},
 		model:            model,
+		baseProv:         env.Provider,
+		baseProvName:     env.ProviderName,
 		creds:            creds,
 		baseURL:          c.baseURL,
 		protocol:         c.protocol,
@@ -385,6 +389,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			Tools:        env.Tools,
 		},
 		model:            model,
+		baseProv:         env.Provider,
+		baseProvName:     env.ProviderName,
 		creds:            creds,
 		baseURL:          c.baseURL,
 		protocol:         c.protocol,
@@ -562,6 +568,107 @@ func (s *Session) ID() string { return s.id }
 // memory or before any entry has been persisted.
 func (s *Session) LeafID() string { return s.leafID }
 
+type branchConfigPlan struct {
+	nextProv         provider.Provider
+	nextProvName     string
+	nextModel        string
+	nextWindow       int
+	resolvedThinking agentcore.ThinkingLevel
+	configChanged    bool
+}
+
+func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking string) (branchConfigPlan, error) {
+	resolvedThinking, err := run.ResolveThinkingLevel(targetThinking)
+	if err != nil {
+		return branchConfigPlan{}, err
+	}
+	configChanged := resolvedThinking != s.runCfg.ThinkingLevel
+
+	nextProv := s.env.Provider
+	nextProvName := s.env.ProviderName
+	effectiveModel := s.model
+	if targetModel != "" {
+		effectiveModel = targetModel
+	}
+
+	resolveModelWithProvider := false
+	if targetProvider != "" && targetProvider != s.env.ProviderName {
+		if s.baseProv != nil && targetProvider == s.baseProvName {
+			nextProv = s.baseProv
+			nextProvName = s.baseProvName
+		} else {
+			var (
+				p     provider.Provider
+				pName string
+				pErr  error
+			)
+			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
+				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
+			} else {
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
+			}
+			if pErr != nil {
+				return branchConfigPlan{}, pErr
+			}
+			nextProv = p
+			nextProvName = pName
+			resolveModelWithProvider = true
+		}
+		configChanged = true
+	}
+
+	nextModel := effectiveModel
+	if resolveModelWithProvider {
+		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
+	}
+	if nextModel != s.model || nextProvName != s.env.ProviderName {
+		configChanged = true
+	}
+
+	nextWindow := s.contextWindow
+	if !s.contextWindowSet {
+		nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, nextModel, 0)
+	}
+	if nextWindow != s.runCfg.ContextWindow {
+		configChanged = true
+	}
+
+	return branchConfigPlan{
+		nextProv:         nextProv,
+		nextProvName:     nextProvName,
+		nextModel:        nextModel,
+		nextWindow:       nextWindow,
+		resolvedThinking: resolvedThinking,
+		configChanged:    configChanged,
+	}, nil
+}
+
+func (s *Session) applyBranchConfig(plan branchConfigPlan) {
+	if !plan.configChanged {
+		return
+	}
+	if plan.nextProv != nil && plan.nextProvName != s.env.ProviderName {
+		if s.apiKey != "" && s.creds != nil {
+			s.creds.SetOverride(plan.nextProvName, s.apiKey)
+		}
+		s.env.Provider = plan.nextProv
+		s.env.ProviderName = plan.nextProvName
+		s.runCfg.Provider = plan.nextProvName
+		s.runCfg.Stream = provider.StreamFnFromProvider(plan.nextProv)
+	}
+	if plan.nextModel != "" && plan.nextModel != s.model {
+		s.model = plan.nextModel
+		s.runCfg.Model = plan.nextModel
+	}
+	if plan.nextWindow != s.runCfg.ContextWindow {
+		s.runCfg.ContextWindow = plan.nextWindow
+	}
+	if plan.resolvedThinking != s.runCfg.ThinkingLevel {
+		s.runCfg.ThinkingLevel = plan.resolvedThinking
+	}
+	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+}
+
 // SwitchLeaf moves the active conversation branch to entryID (empty string
 // switches to an empty root context). By default the switch is purely in-memory
 // without writing to the store; pass [WithBranchSummary] or
@@ -583,17 +690,9 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	}
 
 	var (
-		targetMsgs       agentcore.MessageList
-		targetIDs        []string
-		targetModel      string
-		targetProvider   string
-		targetThinking   string
-		resolvedThinking agentcore.ThinkingLevel
-		nextProv         provider.Provider
-		nextProvName     string
-		nextModel        string
-		nextWindow       int
-		configChanged    bool
+		targetMsgs agentcore.MessageList
+		targetIDs  []string
+		plan       branchConfigPlan
 	)
 	if entryID != "" {
 		res, err := s.store.ResolveBranch(s.id, entryID)
@@ -601,56 +700,18 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 			return err
 		}
 		targetMsgs, targetIDs = intsession.PubEntriesToMessages(res.ContextEntries)
-		targetModel = res.ActiveModel
-		targetProvider = res.ActiveProvider
-		targetThinking = res.ActiveThinkingLevel
-
-		resolvedThinking = s.runCfg.ThinkingLevel
-		if targetThinking != "" && agentcore.ThinkingLevel(targetThinking) != resolvedThinking {
-			tLvl, tErr := run.ResolveThinkingLevel(targetThinking)
-			if tErr != nil {
-				return tErr
-			}
-			resolvedThinking = tLvl
-			configChanged = true
+		plan, err = s.planBranchConfig(res.ActiveModel, res.ActiveProvider, res.ActiveThinkingLevel)
+		if err != nil {
+			return err
 		}
-
-		nextProv = s.env.Provider
-		nextProvName = s.env.ProviderName
-		effectiveModel := s.model
-		if targetModel != "" {
-			effectiveModel = targetModel
+	} else {
+		tr, err := s.store.Get(s.id)
+		if err != nil {
+			return err
 		}
-		providerChanged := false
-		if targetProvider != "" && targetProvider != s.env.ProviderName {
-			var p provider.Provider
-			var pName string
-			var pErr error
-			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
-				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
-			} else {
-				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
-			}
-			if pErr != nil {
-				return pErr
-			}
-			nextProv = p
-			nextProvName = pName
-			providerChanged = true
-			configChanged = true
-		}
-
-		if providerChanged {
-			nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
-		} else {
-			nextModel = effectiveModel
-		}
-		if nextModel != s.model || nextProvName != s.env.ProviderName {
-			configChanged = true
-		}
-		nextWindow = s.contextWindow
-		if !s.contextWindowSet {
-			nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, nextModel, 0)
+		plan, err = s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -741,28 +802,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		}
 	}
 
-	if configChanged {
-		if nextProv != nil && nextProvName != s.env.ProviderName {
-			if s.apiKey != "" && s.creds != nil {
-				s.creds.SetOverride(nextProvName, s.apiKey)
-			}
-			s.env.Provider = nextProv
-			s.env.ProviderName = nextProvName
-			s.runCfg.Provider = nextProvName
-			s.runCfg.Stream = provider.StreamFnFromProvider(nextProv)
-		}
-		if nextModel != "" && nextModel != s.model {
-			s.model = nextModel
-			s.runCfg.Model = nextModel
-		}
-		if nextWindow != s.runCfg.ContextWindow {
-			s.runCfg.ContextWindow = nextWindow
-		}
-		if resolvedThinking != s.runCfg.ThinkingLevel {
-			s.runCfg.ThinkingLevel = resolvedThinking
-		}
-		s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
-	}
+	s.applyBranchConfig(plan)
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
@@ -968,6 +1008,13 @@ func (s *Session) Reset() {
 	s.agentCtx.Messages = nil
 	s.msgEntryIDs = nil
 	s.leafID = ""
+	if s.store != nil && s.id != "" {
+		if tr, err := s.store.Get(s.id); err == nil {
+			if plan, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
+				s.applyBranchConfig(plan)
+			}
+		}
+	}
 }
 
 // ToolNames returns the names of the tools available to this session, in the

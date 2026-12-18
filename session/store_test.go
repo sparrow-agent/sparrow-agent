@@ -529,3 +529,152 @@ func TestFileStoreHighConcurrencyAutoIDAndFork(t *testing.T) {
 		t.Fatalf("unique ids = %d, want %d", len(seen), workers*2)
 	}
 }
+
+func TestFileStoreCacheInvalidatedOnNonLinearBranchAppend(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := session.NewMemoryStore()
+
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	hdr := session.Header{
+		ID:            "cache-branch-1",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Cwd:           "/proj",
+		Model:         "model-A",
+		Provider:      "anthropic",
+		ThinkingLevel: "low",
+	}
+	seedEntries := []session.Entry{
+		{
+			ID:        "u1",
+			Timestamp: now.Add(time.Second),
+			Type:      session.EntryTypeMessage,
+			Message: &session.Message{
+				Role:    session.RoleUser,
+				Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "root user"}},
+			},
+		},
+		{
+			ID:          "mc1",
+			ParentID:    "u1",
+			Timestamp:   now.Add(2 * time.Second),
+			Type:        session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{Provider: "openai", Model: "model-B"},
+		},
+		{
+			ID:                  "tc1",
+			ParentID:            "mc1",
+			Timestamp:           now.Add(3 * time.Second),
+			Type:                session.EntryTypeThinkingLevelChange,
+			ThinkingLevelChange: &session.ThinkingLevelChangeData{Level: "high"},
+		},
+		{
+			ID:        "a1",
+			ParentID:  "tc1",
+			Timestamp: now.Add(4 * time.Second),
+			Type:      session.EntryTypeMessage,
+			Message: &session.Message{
+				Role:    session.RoleAssistant,
+				Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "branch A reply"}},
+			},
+		},
+	}
+
+	for _, st := range []session.Store{fs, ms} {
+		if _, err := st.Create(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Append(hdr.ID, seedEntries...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Warm the FileStore cache; active branch at a1 has model-B / openai / high.
+	warmA, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(warmA) != 1 {
+		t.Fatalf("warmA List = %+v, err=%v", warmA, err)
+	}
+	if warmA[0].Model != "model-B" || warmA[0].Provider != "openai" || warmA[0].ThinkingLevel != "high" || warmA[0].LeafID != "a1" {
+		t.Fatalf("unexpected warmA summary: %+v", warmA[0])
+	}
+
+	// Branch off historical node u1 (before mc1/tc1); cached.summary.LeafID is a1 != u1.
+	branchEntry := session.Entry{
+		ID:        "b1",
+		ParentID:  "u1",
+		Timestamp: now.Add(5 * time.Second),
+		Type:      session.EntryTypeMessage,
+		Message: &session.Message{
+			Role:    session.RoleUser,
+			Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "switch back to u1 branch"}},
+		},
+	}
+	for _, st := range []session.Store{fs, ms} {
+		if _, err := st.Append(hdr.ID, branchEntry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	warmB, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(warmB) != 1 {
+		t.Fatalf("warmB List = %+v, err=%v", warmB, err)
+	}
+	cold, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldB, err := cold.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(coldB) != 1 {
+		t.Fatalf("coldB List = %+v, err=%v", coldB, err)
+	}
+	memB, err := ms.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(memB) != 1 {
+		t.Fatalf("memB List = %+v, err=%v", memB, err)
+	}
+	if warmB[0].Model != "model-A" || warmB[0].Provider != "anthropic" || warmB[0].ThinkingLevel != "low" {
+		t.Errorf("warm cache retained stale model/provider/thinking after branch switch: %+v", warmB[0])
+	}
+	if warmB[0].Model != coldB[0].Model || warmB[0].Provider != coldB[0].Provider || warmB[0].ThinkingLevel != coldB[0].ThinkingLevel ||
+		warmB[0].Model != memB[0].Model || warmB[0].LeafID != memB[0].LeafID {
+		t.Errorf("warm/cold/mem mismatch: warm=%+v cold=%+v mem=%+v", warmB[0], coldB[0], memB[0])
+	}
+
+	// Switch back onto branch A (mc1 -> tc1 -> a1) with a model_change, warm cache, then append a Reset (ParentID: "") root branch.
+	if _, err := fs.Append(hdr.ID, session.Entry{
+		ID:          "mc2",
+		ParentID:    "b1",
+		Timestamp:   now.Add(6 * time.Second),
+		Type:        session.EntryTypeModelChange,
+		ModelChange: &session.ModelChangeData{Provider: "openai", Model: "model-C"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	warmC, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || warmC[0].Model != "model-C" {
+		t.Fatalf("warmC = %+v, err=%v", warmC, err)
+	}
+
+	if _, err := fs.Append(hdr.ID, session.Entry{
+		ID:        "r2",
+		ParentID:  "",
+		Timestamp: now.Add(7 * time.Second),
+		Type:      session.EntryTypeMessage,
+		Message: &session.Message{
+			Role:    session.RoleUser,
+			Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "fresh reset root"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	warmRoot, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(warmRoot) != 1 {
+		t.Fatal(err)
+	}
+	if warmRoot[0].Model != "model-A" || warmRoot[0].Provider != "anthropic" || warmRoot[0].ThinkingLevel != "low" || warmRoot[0].LeafID != "r2" {
+		t.Errorf("warm cache after Reset append = %+v, want header config model-A/anthropic/low leaf=r2", warmRoot[0])
+	}
+}
