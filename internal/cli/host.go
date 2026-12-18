@@ -75,6 +75,8 @@ type Host interface {
 	SetCurLeaf(id string)
 	Persisted() int
 	SetPersisted(n int)
+	MsgEntryIDs() []string
+	SetMsgEntryIDs(ids []string)
 
 	// Last /btw side thread from this process and its background base index.
 	LastBtw() *agentcore.AgentContext

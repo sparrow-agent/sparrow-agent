@@ -1,18 +1,24 @@
 package agent
 
+import "github.com/sparrow-agent/sparrow-agent/session"
+
 // config is the resolved, unexported construction state for a Session. It is
 // populated only through Option values, so callers never name or mutate it
 // directly — the exported surface stays limited to With* constructors and the
 // Session methods.
 type config struct {
 	model              string
+	modelSet           bool
 	baseURL            string
 	protocol           string
 	provider           string
+	providerSet        bool
 	apiKey             string
 	systemPrompt       string
+	systemPromptSet    bool
 	appendSystemPrompt []string
 	thinking           string
+	thinkingSet        bool
 	noTools            bool
 	allowedTools       []string
 	disallowedTools    []string
@@ -20,8 +26,13 @@ type config struct {
 	skills             bool
 	memory             bool
 	workingDir         string
+	workingDirSet      bool
 	contextWindow      int
 	contextWindowSet   bool
+	sessionStore       session.Store
+	sessionID          string
+	leafID             string
+	missingCwdPolicy   session.MissingCwdPolicy
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -35,7 +46,10 @@ type Option func(*config)
 // CLI does (e.g. "claude-opus-4-8" → Anthropic, "openrouter/free" → OpenRouter).
 // The default is "openrouter/free".
 func WithModel(model string) Option {
-	return func(c *config) { c.model = model }
+	return func(c *config) {
+		c.model = model
+		c.modelSet = true
+	}
 }
 
 // WithBaseURL points the session at a custom endpoint. Pair it with
@@ -54,7 +68,10 @@ func WithProtocol(protocol string) Option {
 // WithProvider selects a named provider from your sparrow configuration instead of
 // inferring one from the model id.
 func WithProvider(name string) Option {
-	return func(c *config) { c.provider = name }
+	return func(c *config) {
+		c.provider = name
+		c.providerSet = true
+	}
 }
 
 // WithAPIKey sets the API key for the resolved provider, overriding the
@@ -69,7 +86,10 @@ func WithAPIKey(key string) Option {
 // [WithAppendSystemPrompt] instead to keep the built-in instruction and add to
 // it.
 func WithSystemPrompt(prompt string) Option {
-	return func(c *config) { c.systemPrompt = prompt }
+	return func(c *config) {
+		c.systemPrompt = prompt
+		c.systemPromptSet = true
+	}
 }
 
 // WithAppendSystemPrompt appends one or more blocks to the system prompt,
@@ -84,7 +104,10 @@ func WithAppendSystemPrompt(blocks ...string) Option {
 // "minimal", "low", "medium", "high", "xhigh", and "max". The default is
 // "medium". An invalid value makes New return an error.
 func WithThinkingLevel(level string) Option {
-	return func(c *config) { c.thinking = level }
+	return func(c *config) {
+		c.thinking = level
+		c.thinkingSet = true
+	}
 }
 
 // WithTools restricts the session to the named built-in tools (an allowlist,
@@ -154,7 +177,10 @@ func WithMemory() Option {
 // can. Task sub-agents inherit the root for tool access, but not the
 // session's Environment block or AGENTS.md context.
 func WithWorkingDir(dir string) Option {
-	return func(c *config) { c.workingDir = dir }
+	return func(c *config) {
+		c.workingDir = dir
+		c.workingDirSet = true
+	}
 }
 
 // WithContextWindow overrides the model's context window budget (in tokens)
@@ -166,4 +192,30 @@ func WithContextWindow(tokens int) Option {
 		c.contextWindow = tokens
 		c.contextWindowSet = true
 	}
+}
+
+// WithSessionStore binds a persistence Store to the Session. Without it, a
+// Session stays purely in memory and performs no session file I/O.
+func WithSessionStore(store session.Store) Option {
+	return func(c *config) { c.sessionStore = store }
+}
+
+// WithSessionID sets the session ID used when creating a new persisted Session
+// via [New] with [WithSessionStore]. If a session with that ID already exists in
+// the store, New returns [session.ErrSessionExists].
+func WithSessionID(id string) Option {
+	return func(c *config) { c.sessionID = id }
+}
+
+// WithLeafID selects the target branch leaf entry ID when resuming a session via
+// [Resume]. Empty resumes the session's default latest leaf.
+func WithLeafID(entryID string) Option {
+	return func(c *config) { c.leafID = entryID }
+}
+
+// WithMissingCwdPolicy controls how [Resume] behaves when the session header's
+// recorded working directory no longer exists or is not a directory. Defaults to
+// [session.MissingCwdFail].
+func WithMissingCwdPolicy(policy session.MissingCwdPolicy) Option {
+	return func(c *config) { c.missingCwdPolicy = policy }
 }

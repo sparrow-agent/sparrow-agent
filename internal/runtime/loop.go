@@ -112,6 +112,13 @@ type RunConfig struct {
 	// when persistent memory is disabled (memory.enabled=false), which fully
 	// disables checkpoint writing. A checkpoint write failure is non-fatal.
 	MemoryRoot string
+
+	// OnCompacted is called synchronously after maybeAutoCompact produces a
+	// compaction result and before agentCtx.Messages is replaced with rebuilt.
+	// preMsgs is the complete pre-compaction message list that res.FirstKeptIndex
+	// indexes into, allowing callers to persist unsaved tail messages and a
+	// non-destructive compaction entry without rewriting the session file.
+	OnCompacted func(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64)
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries
@@ -368,6 +375,9 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	// a write failure is logged and the run continues on the compacted context.
 	writeCompactionCheckpoint(ctx, agentCtx.Messages, res, cfg)
 	now := nowMillis()
+	if cfg.OnCompacted != nil {
+		cfg.OnCompacted(agentCtx.Messages, res, now)
+	}
 	rebuilt := res.RebuildContext(agentCtx.Messages, now)
 	summarized := len(agentCtx.Messages) - (len(rebuilt) - 1)
 	agentCtx.Messages = rebuilt

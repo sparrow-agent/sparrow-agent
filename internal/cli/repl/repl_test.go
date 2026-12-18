@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -24,6 +25,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // replProvider is a minimal Provider that streams one scripted text turn per
@@ -652,5 +654,73 @@ func TestREPLCopyDegradesToPrint(t *testing.T) {
 	}
 	if !strings.Contains(s, "the important answer") {
 		t.Errorf("/copy should print the reply when degrading, out=%q", s)
+	}
+}
+
+func TestREPLNonDestructiveCompactAndSDKInterop(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	bigReply := strings.Repeat("compaction-chunk-", 2000) // ~34k chars (~8.5k tokens)
+	p := &replProvider{reply: bigReply}
+	deps, store := newTestDeps(t, p)
+	deps.live.ContextWindow = 25000
+	var out bytes.Buffer
+
+	// Build a side branch off root, switch back to root via /tree 1, build enough
+	// active-branch turns (>20k tokens) for /compact, then /compact without losing
+	// the sibling branch.
+	bigPrompt := strings.Repeat("prompt-chunk-", 2500)
+	in := strings.NewReader("root prompt " + bigPrompt + "\nside branch reply\n/tree 1\nactive turn 2 " + bigPrompt + "\nactive turn 3 " + bigPrompt + "\n/compact\n/exit\n")
+	if err := runREPL(in, &out, deps); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+
+	// Verify /compact did NOT overwrite the sibling branch on disk and appended EntryTypeCompaction.
+	tr, err := store.Public().Get(deps.header.ID)
+	if err != nil {
+		t.Fatalf("Public().Get: %v", err)
+	}
+	var compCount int
+	var rootChildren int
+	var rootID string
+	for _, e := range tr.Entries {
+		if e.ParentID == "" {
+			rootID = e.ID
+		}
+		if e.Type == pubsession.EntryTypeCompaction {
+			compCount++
+		}
+	}
+	for _, e := range tr.Entries {
+		if e.ParentID == rootID {
+			rootChildren++
+		}
+	}
+	if compCount < 1 {
+		t.Errorf("compaction entries = %d, want >= 1", compCount)
+	}
+	if rootChildren != 2 {
+		t.Errorf("root children after /compact = %d, want 2 (sibling branch preserved)", rootChildren)
+	}
+
+	// CLI -> SDK interop: resume the CLI-created session with agent.Resume, Fork, and Export.
+	sdkSess, err := agent.Resume(context.Background(), store.Public(), deps.header.ID, agent.WithoutTools())
+	if err != nil {
+		t.Fatalf("agent.Resume on CLI session: %v", err)
+	}
+	defer sdkSess.Close()
+	if sdkSess.LeafID() == "" {
+		t.Error("resumed SDK LeafID should not be empty")
+	}
+	if _, err := store.Public().Fork(deps.header.ID, rootID, pubsession.ForkOptions{}); err != nil {
+		t.Fatalf("SDK Fork: %v", err)
+	}
+	var exp bytes.Buffer
+	if err := store.Public().Export(deps.header.ID, &exp, pubsession.ExportOptions{Format: pubsession.FormatJSONL}); err != nil {
+		t.Fatalf("SDK Export: %v", err)
+	}
+	if !strings.Contains(exp.String(), `"type":"compaction"`) {
+		t.Errorf("JSONL export missing compaction entry: %s", exp.String())
 	}
 }

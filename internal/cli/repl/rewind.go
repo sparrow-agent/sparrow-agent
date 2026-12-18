@@ -11,6 +11,7 @@
 package repl
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -18,10 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
-	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // rewindLabel derives a short one-line description of a turn from its prompt, for
@@ -100,26 +100,23 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 func rewindConversation(out io.Writer, deps *replDeps, leafID string) bool {
 	if leafID == "" {
 		deps.agentCtx.Messages = nil
+		deps.msgEntryIDs = nil
 		deps.curLeaf = ""
 		deps.persisted = 0
 		return true
 	}
-	_, entries, err := deps.store.LoadEntries(deps.header.ID)
+	_, msgs, entryIDs, resolvedLeaf, err := deps.store.LoadActiveBranchWithIDs(deps.header.ID, leafID)
 	if err != nil {
+		if errors.Is(err, pubsession.ErrEntryNotFound) {
+			fmt.Fprintf(out, "sparrow: restore point's conversation node is no longer in the tree; files were restored but the conversation was left unchanged\n")
+			return false
+		}
 		fmt.Fprintf(out, "sparrow: cannot read session tree: %v\n", err)
 		return false
 	}
-	path := session.PathToLeaf(entries, leafID)
-	if len(path) == 0 {
-		fmt.Fprintf(out, "sparrow: restore point's conversation node is no longer in the tree; files were restored but the conversation was left unchanged\n")
-		return false
-	}
-	msgs := make(agentcore.MessageList, len(path))
-	for i, e := range path {
-		msgs[i] = e.Message
-	}
 	deps.agentCtx.Messages = msgs
-	deps.curLeaf = leafID
+	deps.msgEntryIDs = entryIDs
+	deps.curLeaf = resolvedLeaf
 	deps.persisted = len(msgs)
 	return true
 }

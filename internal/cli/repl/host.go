@@ -42,10 +42,12 @@ func (d *replDeps) Cwd() string                                { return d.cwd }
 func (d *replDeps) Input() *bufio.Reader                       { return d.in }
 func (d *replDeps) ConfirmMu() *sync.Mutex                     { return d.confirmMu }
 
-func (d *replDeps) CurLeaf() string      { return d.curLeaf }
-func (d *replDeps) SetCurLeaf(id string) { d.curLeaf = id }
-func (d *replDeps) Persisted() int       { return d.persisted }
-func (d *replDeps) SetPersisted(n int)   { d.persisted = n }
+func (d *replDeps) CurLeaf() string             { return d.curLeaf }
+func (d *replDeps) SetCurLeaf(id string)        { d.curLeaf = id }
+func (d *replDeps) Persisted() int              { return d.persisted }
+func (d *replDeps) SetPersisted(n int)          { d.persisted = n }
+func (d *replDeps) MsgEntryIDs() []string       { return d.msgEntryIDs }
+func (d *replDeps) SetMsgEntryIDs(ids []string) { d.msgEntryIDs = ids }
 
 func (d *replDeps) LastBtw() *agentcore.AgentContext       { return d.lastBtw }
 func (d *replDeps) SetLastBtw(ctx *agentcore.AgentContext) { d.lastBtw = ctx }

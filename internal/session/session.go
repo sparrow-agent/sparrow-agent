@@ -213,6 +213,9 @@ func sortEntries(es []Entry) {
 }
 
 func entrySummary(e Entry) string {
+	if e.Type == pubsession.EntryTypeBranchSummary && e.pub != nil && e.pub.BranchSummary != nil {
+		return "branch summary: " + treeOneLine(e.pub.BranchSummary.Summary)
+	}
 	switch m := e.Message.(type) {
 	case agentcore.UserMessage:
 		return "user: " + treeOneLine(agentcore.ContentToText(m.Content))
@@ -354,19 +357,10 @@ func (s *Store) SaveEntries(header SessionHeader, entries []Entry) error {
 	return s.pub.WriteTranscript(toPubHeader(header), pubEntries)
 }
 
-// Load reads a session file and returns its header and linear messages.
+// Load reads a session file and returns its header and active-branch messages.
 func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
-	tr, err := s.pub.Get(id)
-	if err != nil {
-		return SessionHeader{}, nil, wrapNotFound(err)
-	}
-	msgs := make(agentcore.MessageList, 0, len(tr.Entries))
-	for _, pe := range tr.Entries {
-		if m, ok := pubEntryToMessage(pe); ok {
-			msgs = append(msgs, m)
-		}
-	}
-	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), msgs, nil
+	h, msgs, _, err := s.LoadActiveBranch(id, "")
+	return h, msgs, err
 }
 
 // LoadEntries reads a session file and returns its header plus message-bearing
@@ -429,21 +423,24 @@ func filterAndReparentMessageEntries(pubEntries []pubsession.Entry) []Entry {
 // LoadActiveBranch loads a session's header and resolves the active branch
 // context ending at leafID (or the latest leaf when leafID == "").
 func (s *Store) LoadActiveBranch(id, leafID string) (SessionHeader, agentcore.MessageList, string, error) {
+	h, msgs, _, resolvedLeaf, err := s.LoadActiveBranchWithIDs(id, leafID)
+	return h, msgs, resolvedLeaf, err
+}
+
+// LoadActiveBranchWithIDs loads a session's header and resolves the active branch
+// context ending at leafID, returning aligned messages and their corresponding
+// persisted entry IDs plus the resolved leaf ID.
+func (s *Store) LoadActiveBranchWithIDs(id, leafID string) (SessionHeader, agentcore.MessageList, []string, string, error) {
 	tr, err := s.pub.Get(id)
 	if err != nil {
-		return SessionHeader{}, nil, "", wrapNotFound(err)
+		return SessionHeader{}, nil, nil, "", wrapNotFound(err)
 	}
 	res, err := pubsession.ResolveBranchEntries(tr.Header, tr.Entries, leafID)
 	if err != nil {
-		return SessionHeader{}, nil, "", err
+		return SessionHeader{}, nil, nil, "", err
 	}
-	msgs := make(agentcore.MessageList, 0, len(res.ContextEntries))
-	for _, pe := range res.ContextEntries {
-		if m, ok := pubEntryToMessage(pe); ok {
-			msgs = append(msgs, m)
-		}
-	}
-	return fromPubHeader(tr.Header), msgs, res.LeafID, nil
+	msgs, ids := PubEntriesToMessages(res.ContextEntries)
+	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), msgs, ids, res.LeafID, nil
 }
 
 func wrapNotFound(err error) error {
@@ -508,8 +505,16 @@ func (s *Store) Append(id string, updatedAt time.Time, messages agentcore.Messag
 // AppendBranch appends messages as a chain descending from parentLeafID,
 // preserving every existing entry in the session file.
 func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages agentcore.MessageList) (string, error) {
+	_, leaf, err := s.AppendBranchWithIDs(header, parentLeafID, messages)
+	return leaf, err
+}
+
+// AppendBranchWithIDs appends messages as a chain descending from parentLeafID,
+// preserving every existing entry in the session file, and returns the appended
+// entry IDs in order alongside the new leaf ID.
+func (s *Store) AppendBranchWithIDs(header SessionHeader, parentLeafID string, messages agentcore.MessageList) ([]string, string, error) {
 	if header.ID == "" {
-		return "", fmt.Errorf("session: header ID must not be empty")
+		return nil, "", fmt.Errorf("session: header ID must not be empty")
 	}
 	now := header.UpdatedAt
 	if now.IsZero() {
@@ -523,15 +528,16 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 	isNew := false
 	if err != nil {
 		if !errors.Is(err, pubsession.ErrSessionNotFound) {
-			return "", err
+			return nil, "", err
 		}
 		if _, cerr := s.pub.Create(toPubHeader(header)); cerr != nil {
-			return "", cerr
+			return nil, "", cerr
 		}
 		isNew = true
 	}
 
 	leaf := parentLeafID
+	var ids []string
 	if len(messages) > 0 {
 		parent := parentLeafID
 		pubEntries := make([]pubsession.Entry, 0, len(messages))
@@ -542,7 +548,11 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 		}
 		appended, err := s.pub.Append(header.ID, pubEntries...)
 		if err != nil {
-			return "", err
+			return nil, "", err
+		}
+		ids = make([]string, len(appended))
+		for i, ae := range appended {
+			ids[i] = ae.ID
 		}
 		leaf = appended[len(appended)-1].ID
 	}
@@ -563,12 +573,77 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 				}
 				return nil
 			}); err != nil {
+				return nil, "", err
+			}
+		}
+	}
+
+	return ids, leaf, nil
+}
+
+// AppendCompaction appends a non-destructive EntryTypeCompaction node descending
+// from parentLeafID with firstKeptEntryID, returning the new compaction entry ID.
+func (s *Store) AppendCompaction(header SessionHeader, parentLeafID, firstKeptEntryID, summary string, tokensBefore int, details json.RawMessage, now time.Time) (string, error) {
+	if header.ID == "" {
+		return "", fmt.Errorf("session: header ID must not be empty")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existingTr, err := s.pub.Get(header.ID)
+	isNew := false
+	if err != nil {
+		if !errors.Is(err, pubsession.ErrSessionNotFound) {
+			return "", err
+		}
+		if _, cerr := s.pub.Create(toPubHeader(header)); cerr != nil {
+			return "", cerr
+		}
+		isNew = true
+	}
+
+	pe := pubsession.Entry{
+		ID:        pubsession.NewEntryID(),
+		ParentID:  parentLeafID,
+		Timestamp: now,
+		Type:      pubsession.EntryTypeCompaction,
+		Compaction: &pubsession.CompactionData{
+			Summary:          summary,
+			FirstKeptEntryID: firstKeptEntryID,
+			TokensBefore:     tokensBefore,
+			Details:          details,
+		},
+	}
+	appended, err := s.pub.Append(header.ID, pe)
+	if err != nil {
+		return "", err
+	}
+
+	if !isNew {
+		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
+			(header.Provider != "" && header.Provider != existingTr.Header.Provider)
+		if modelChanged {
+			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
+				if header.Model != "" {
+					h.Model = header.Model
+				}
+				if header.Provider != "" {
+					h.Provider = header.Provider
+				}
+				return nil
+			}); err != nil {
 				return "", err
 			}
 		}
 	}
 
-	return leaf, nil
+	return appended[0].ID, nil
 }
 
 // Fork creates a new independent session containing the root -> leafID path
@@ -641,7 +716,7 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 }
 
 func toPubEntry(e Entry) pubsession.Entry {
-	if e.Message == nil && e.pub != nil {
+	if e.pub != nil && (e.Message == nil || e.pub.Type == pubsession.EntryTypeBranchSummary) {
 		pe := *e.pub
 		pe.ID = e.ID
 		pe.ParentID = e.ParentID
@@ -653,6 +728,43 @@ func toPubEntry(e Entry) pubsession.Entry {
 		pe.Compaction.FirstKeptEntryID = e.pub.Compaction.FirstKeptEntryID
 	}
 	return pe
+}
+
+// MessageToPubEntry converts an internal agentcore.Message into a public session.Entry.
+func MessageToPubEntry(m agentcore.Message, id, parentID string, ts time.Time) pubsession.Entry {
+	return messageToPubEntry(m, id, parentID, ts)
+}
+
+// PubEntryToMessage converts a public session.Entry into an agentcore.Message when
+// the entry carries context-bearing message data (message, compaction, branch_summary).
+func PubEntryToMessage(pe pubsession.Entry) (agentcore.Message, bool) {
+	return pubEntryToMessage(pe)
+}
+
+// PubEntriesToMessages converts public context entries into aligned
+// agentcore.MessageList and entry IDs.
+func PubEntriesToMessages(entries []pubsession.Entry) (agentcore.MessageList, []string) {
+	msgs := make(agentcore.MessageList, 0, len(entries))
+	ids := make([]string, 0, len(entries))
+	for _, pe := range entries {
+		if m, ok := pubEntryToMessage(pe); ok {
+			msgs = append(msgs, m)
+			ids = append(ids, pe.ID)
+		}
+	}
+	return msgs, ids
+}
+
+// BranchSummaryMessage wraps a branch summary in the prompt-ready UserMessage
+// format used when switching or resuming branches.
+func BranchSummaryMessage(summary string, ts int64) agentcore.UserMessage {
+	return agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content: agentcore.ContentList{
+			agentcore.NewTextContent("[Branch summary from previous exploration]\n\n<summary>\n" + summary + "\n</summary>"),
+		},
+		Timestamp: ts,
+	}
 }
 
 func messageToPubEntry(m agentcore.Message, id, parentID string, ts time.Time) pubsession.Entry {
@@ -711,6 +823,11 @@ func pubEntryToMessage(pe pubsession.Entry) (agentcore.Message, bool) {
 			return nil, false
 		}
 		return fromPubMessage(pe.Message), true
+	case pubsession.EntryTypeBranchSummary:
+		if pe.BranchSummary == nil {
+			return nil, false
+		}
+		return BranchSummaryMessage(pe.BranchSummary.Summary, pe.Timestamp.UnixMilli()), true
 	default:
 		return nil, false
 	}

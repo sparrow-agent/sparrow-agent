@@ -57,30 +57,46 @@ func (s *Store) Export(id, outPath string) (int, error) {
 }
 
 // Import reads a JSONL export at inPath and materializes it as a fresh session
-// in the store, preserving entry IDs/ParentIDs and inheriting Cwd.
+// in the store, preserving all entry types/IDs/ParentIDs losslessly and inheriting Cwd.
 func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, error) {
 	f, err := os.Open(inPath)
 	if err != nil {
 		return SessionHeader{}, nil, fmt.Errorf("session: open import %s: %w", inPath, err)
 	}
 	defer f.Close()
-	srcHeader, entries, err := ReadJSONL(f)
+	srcHeader, pubEntries, err := pubsession.ReadJSONL(f)
 	if err != nil {
 		return SessionHeader{}, nil, err
 	}
-	newHeader := SessionHeader{
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	for i := range pubEntries {
+		if pubEntries[i].ID == "" {
+			pubEntries[i].ID = pubsession.NewEntryID()
+		}
+		if pubEntries[i].Timestamp.IsZero() {
+			pubEntries[i].Timestamp = now
+		}
+	}
+	newPubHeader := pubsession.Header{
 		Version:       SchemaVersion,
 		ID:            NewID(now),
 		CreatedAt:     now,
 		UpdatedAt:     now,
+		Title:         srcHeader.Title,
+		Cwd:           srcHeader.Cwd,
 		Model:         srcHeader.Model,
 		Provider:      srcHeader.Provider,
+		ThinkingLevel: srcHeader.ThinkingLevel,
 		SystemPrompt:  srcHeader.SystemPrompt,
 		ParentSession: srcHeader.ID,
-		Cwd:           srcHeader.Cwd,
 	}
-	if err := s.SaveEntries(newHeader, entries); err != nil {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.pub.WriteTranscript(newPubHeader, pubEntries); err != nil {
 		return SessionHeader{}, nil, err
 	}
-	return newHeader, entries, nil
+	return fromPubHeader(newPubHeader), filterAndReparentMessageEntries(pubEntries), nil
 }

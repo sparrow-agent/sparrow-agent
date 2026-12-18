@@ -13,6 +13,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 func seedSession(t *testing.T) (string, string) {
@@ -92,5 +93,38 @@ func TestRunExportUsageErrors(t *testing.T) {
 	}
 	if code := Run("frobnicate", nil, &stdout, &stderr); code != 2 {
 		t.Errorf("unknown subcommand exit = %d, want 2", code)
+	}
+}
+
+func TestRunExportStdoutJSONLLosslessV4(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	store, err := session.NewStore(filepath.Join(home, "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	if _, err := store.Public().Create(pubsession.Header{
+		Version: pubsession.SchemaVersion, ID: "v4-cli-export", CreatedAt: now, UpdatedAt: now, Model: "m", Provider: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Public().Append("v4-cli-export",
+		pubsession.Entry{ID: "mc1", Timestamp: now, Type: pubsession.EntryTypeModelChange, ModelChange: &pubsession.ModelChangeData{Provider: "openai", Model: "gpt-5.4"}},
+		pubsession.Entry{ID: "u1", ParentID: "mc1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeUsage, Usage: &pubsession.UsageEntryData{Source: "branch_summary", InputTokens: 42, OutputTokens: 8}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := Run("export", []string{"v4-cli-export", "--format", "json", "--no-redact"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+	}
+	_, entries, err := pubsession.ReadJSONL(strings.NewReader(stdout.String()))
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Type != pubsession.EntryTypeModelChange || entries[1].Type != pubsession.EntryTypeUsage {
+		t.Fatalf("stdout JSONL did not preserve v4 metadata entries losslessly: %+v", entries)
 	}
 }
