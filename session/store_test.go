@@ -386,3 +386,74 @@ func TestFileStoreWriteTranscriptAtomic(t *testing.T) {
 		t.Fatalf("List after WriteTranscript = %+v, err=%v", sums, err)
 	}
 }
+
+func TestFileStoreAppendMigratesLegacyV1V2AndDeterministicIDs(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := `{"version":2,"id":"legacy-v2","createdAt":"2026-07-10T00:00:00Z","updatedAt":"2026-07-10T00:00:00Z"}` + "\n" +
+		`{"role":"user","content":[{"type":"text","text":"first"}]}` + "\n" +
+		`{"role":"assistant","content":[{"type":"text","text":"second"}],"stopReason":"end_turn"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, session.FileName("legacy-v2")), []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeated Get calls on an un-migrated v2 file must produce identical entry IDs.
+	tr1, err := fs.Get("legacy-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr2, err := fs.Get("legacy-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tr1.Entries) != 2 || tr1.LeafID != tr2.LeafID || tr1.Entries[0].ID != tr2.Entries[0].ID {
+		t.Fatalf("legacy IDs not deterministic: %+v vs %+v", tr1.Entries, tr2.Entries)
+	}
+
+	// Appending onto v2 atomically migrates the file to Schema v4 and keeps parent chain intact.
+	appended, err := fs.Append("legacy-v2", session.Entry{
+		ParentID: tr1.LeafID,
+		Type:     session.EntryTypeMessage,
+		Message: &session.Message{
+			Role:    session.RoleUser,
+			Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "third"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Append onto v2: %v", err)
+	}
+
+	// Subsequent append uses fast v4 O_APPEND path cleanly.
+	if _, err := fs.Append("legacy-v2", session.Entry{
+		ParentID: appended[0].ID,
+		Type:     session.EntryTypeMessage,
+		Message: &session.Message{
+			Role:    session.RoleAssistant,
+			Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "fourth"}},
+		},
+	}); err != nil {
+		t.Fatalf("second Append after migration: %v", err)
+	}
+
+	trAfter, err := fs.Get("legacy-v2")
+	if err != nil {
+		t.Fatalf("Get after migration: %v", err)
+	}
+	if trAfter.Header.Version != session.SchemaVersion {
+		t.Errorf("migrated Version = %d, want %d", trAfter.Header.Version, session.SchemaVersion)
+	}
+	if len(trAfter.Entries) != 4 {
+		t.Fatalf("entries = %d, want 4", len(trAfter.Entries))
+	}
+	res, err := fs.ResolveBranch("legacy-v2", "")
+	if err != nil {
+		t.Fatalf("ResolveBranch after migration: %v", err)
+	}
+	if len(res.ContextEntries) != 4 {
+		t.Errorf("ContextEntries = %d, want 4 (broken parent chain?)", len(res.ContextEntries))
+	}
+}

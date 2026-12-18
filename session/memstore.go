@@ -91,6 +91,9 @@ func (s *MemoryStore) Append(id string, entries ...Entry) ([]Entry, error) {
 	if !exists {
 		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
+	if ms.header.Version < SchemaVersion {
+		ms.header.Version = SchemaVersion
+	}
 	ms.entries = append(ms.entries, cloneEntries(prepared)...)
 	return cloneEntries(prepared), nil
 }

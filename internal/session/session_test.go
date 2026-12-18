@@ -957,3 +957,39 @@ func TestAppendBranchUpdatesChangedModelInList(t *testing.T) {
 		t.Errorf("List header not updated: %+v", list[0])
 	}
 }
+
+func TestLegacyV2AppendBranchResumesAndPersistsCleanly(t *testing.T) {
+	s := newStore(t)
+	v2 := `{"version":2,"id":"cli-v2","createdAt":"2026-07-10T00:00:00Z","updatedAt":"2026-07-10T00:00:00Z"}` + "\n" +
+		`{"role":"user","content":[{"type":"text","text":"hi"}]}` + "\n" +
+		`{"role":"assistant","content":[{"type":"text","text":"hello"}],"stopReason":"end_turn"}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("cli-v2")), v2); err != nil {
+		t.Fatal(err)
+	}
+
+	h, entries, err := s.LoadEntries("cli-v2")
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	curLeaf := entries[len(entries)-1].ID
+	h.UpdatedAt = time.Date(2026, 7, 10, 1, 0, 0, 0, time.UTC)
+
+	newLeaf, err := s.AppendBranch(h, curLeaf, sampleMessages()[:1])
+	if err != nil {
+		t.Fatalf("AppendBranch onto v2: %v", err)
+	}
+
+	reloadedH, reloadedEntries, err := s.LoadEntries("cli-v2")
+	if err != nil {
+		t.Fatalf("LoadEntries after AppendBranch: %v", err)
+	}
+	if len(reloadedEntries) != 3 {
+		t.Fatalf("entries len = %d, want 3", len(reloadedEntries))
+	}
+	if path := PathToLeaf(reloadedEntries, newLeaf); len(path) != 3 {
+		t.Errorf("PathToLeaf = %d, want 3", len(path))
+	}
+	if !reloadedH.UpdatedAt.Equal(h.UpdatedAt) {
+		t.Errorf("LoadEntries UpdatedAt = %v, want %v", reloadedH.UpdatedAt, h.UpdatedAt)
+	}
+}

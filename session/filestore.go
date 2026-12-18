@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -131,9 +132,14 @@ func (s *FileStore) allocateUniqueID(now time.Time) string {
 }
 
 // Append appends entries to an existing session using O_APPEND without rewriting
-// the file. Missing entry IDs and timestamps are generated automatically, and
-// consecutive entries in the same batch with empty ParentID chain onto the
-// previous entry in the batch.
+// the file. Missing entry IDs and timestamps are generated automatically.
+// Callers must set entries[0].ParentID when continuing an existing branch; an
+// empty entries[0].ParentID intentionally starts a root branch (used by Reset),
+// while consecutive entries in the same batch with empty ParentID chain onto
+// the previous entry in the batch.
+//
+// If the existing file uses an older schema version (< SchemaVersion), Append
+// atomically migrates the file to SchemaVersion before including the new entries.
 func (s *FileStore) Append(id string, entries ...Entry) ([]Entry, error) {
 	if err := validateSessionID(id); err != nil {
 		return nil, err
@@ -162,6 +168,32 @@ func (s *FileStore) Append(id string, entries ...Entry) ([]Entry, error) {
 	defer mu.Unlock()
 
 	target := s.path(id)
+	if ver, ok := s.cachedHeaderVersion(id); !ok || ver != SchemaVersion {
+		ver, err := readFileHeaderVersion(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
+			}
+			return nil, err
+		}
+		if ver <= 0 || ver > SchemaVersion {
+			return nil, fmt.Errorf("%w: %d (supported 1..%d)", ErrUnsupportedVersion, ver, SchemaVersion)
+		}
+		if ver < SchemaVersion {
+			tr, err := s.getLocked(id)
+			if err != nil {
+				return nil, err
+			}
+			tr.Header.Version = SchemaVersion
+			combined := append(tr.Entries, prepared...)
+			if err := s.writeAtomicEntries(id, tr.Header, combined); err != nil {
+				return nil, err
+			}
+			s.refreshCacheFromStat(id, tr.Header, combined)
+			return cloneEntries(prepared), nil
+		}
+	}
+
 	f, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -183,6 +215,40 @@ func (s *FileStore) Append(id string, entries ...Entry) ([]Entry, error) {
 
 	s.updateCacheAfterAppend(id, prepared)
 	return cloneEntries(prepared), nil
+}
+
+func (s *FileStore) cachedHeaderVersion(id string) (int, bool) {
+	s.cacheMu.RLock()
+	cached, ok := s.cache[id]
+	s.cacheMu.RUnlock()
+	if !ok || !cached.hasHeader {
+		return 0, false
+	}
+	return cached.header.Version, true
+}
+
+func readFileHeaderVersion(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("session: open %s: %w", filepath.Base(path), err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, scanBufInit), scanBufMax)
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return 0, fmt.Errorf("session: read header: %w", err)
+		}
+		return 0, fmt.Errorf("session: empty file (no header)")
+	}
+	var probe struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(sc.Bytes(), &probe); err != nil {
+		return 0, fmt.Errorf("session: parse header: %w", err)
+	}
+	return probe.Version, nil
 }
 
 func prepareAppendBatch(entries []Entry) ([]Entry, bytes.Buffer, error) {

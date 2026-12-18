@@ -3,11 +3,13 @@ package session
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -102,7 +104,7 @@ func ReadJSONL(r io.Reader) (Header, []Entry, error) {
 		var err error
 		switch {
 		case header.Version < 3:
-			e, err = decodeLegacyBareLine(raw, prevID, header.UpdatedAt)
+			e, err = decodeLegacyBareLine(raw, deterministicLegacyEntryID(header.ID, line), prevID, header.UpdatedAt)
 		case header.Version == 3:
 			e, err = decodeV3Line(raw)
 		default:
@@ -161,13 +163,18 @@ func decodeLegacyMessagePayload(raw json.RawMessage) (EntryType, *Message, *Comp
 	return EntryTypeMessage, &m, nil, nil
 }
 
-func decodeLegacyBareLine(raw []byte, parentID string, fallbackTS time.Time) (Entry, error) {
+func deterministicLegacyEntryID(sessionID string, lineNum int) string {
+	sum := sha256.Sum256([]byte(sessionID + ":" + strconv.Itoa(lineNum)))
+	return hex.EncodeToString(sum[:4])
+}
+
+func decodeLegacyBareLine(raw []byte, id, parentID string, fallbackTS time.Time) (Entry, error) {
 	et, msg, comp, err := decodeLegacyMessagePayload(raw)
 	if err != nil {
 		return Entry{}, err
 	}
 	return Entry{
-		ID:         NewEntryID(),
+		ID:         id,
 		ParentID:   parentID,
 		Timestamp:  fallbackTS,
 		Type:       et,

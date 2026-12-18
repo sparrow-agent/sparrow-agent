@@ -366,7 +366,7 @@ func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
 			msgs = append(msgs, m)
 		}
 	}
-	return fromPubHeader(tr.Header), msgs, nil
+	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), msgs, nil
 }
 
 // LoadEntries reads a session file and returns its header plus message-bearing
@@ -377,7 +377,17 @@ func (s *Store) LoadEntries(id string) (SessionHeader, []Entry, error) {
 	if err != nil {
 		return SessionHeader{}, nil, wrapNotFound(err)
 	}
-	return fromPubHeader(tr.Header), filterAndReparentMessageEntries(tr.Entries), nil
+	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), filterAndReparentMessageEntries(tr.Entries), nil
+}
+
+func headerWithEffectiveUpdatedAt(ph pubsession.Header, entries []pubsession.Entry) SessionHeader {
+	h := fromPubHeader(ph)
+	for _, e := range entries {
+		if e.Timestamp.After(h.UpdatedAt) {
+			h.UpdatedAt = e.Timestamp
+		}
+	}
+	return h
 }
 
 func filterAndReparentMessageEntries(pubEntries []pubsession.Entry) []Entry {
