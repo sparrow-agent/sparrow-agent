@@ -243,8 +243,8 @@ func TestSaveWritesV3TreeEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEntries: %v", err)
 	}
-	if h.Version != 3 {
-		t.Fatalf("version = %d, want 3", h.Version)
+	if h.Version != SchemaVersion {
+		t.Fatalf("version = %d, want %d", h.Version, SchemaVersion)
 	}
 	if len(entries) != 4 {
 		t.Fatalf("entry count = %d, want 4", len(entries))
@@ -839,5 +839,48 @@ func TestLoadedSessionsWithoutInheritanceReadZero(t *testing.T) {
 		if got.HasContextInheritance() {
 			t.Errorf("%s: HasContextInheritance = true, want false", id)
 		}
+	}
+}
+
+func TestLoadV3FileStillReadable(t *testing.T) {
+	s := newStore(t)
+	v3 := `{"version":3,"id":"legacy-v3","createdAt":"2026-07-17T00:00:00Z","updatedAt":"2026-07-17T00:00:00Z","cwd":"/repo"}` + "\n" +
+		`{"id":"e1","timestamp":"2026-07-17T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}` + "\n" +
+		`{"id":"e2","parentId":"e1","timestamp":"2026-07-17T00:00:02Z","message":{"role":"compaction","summary":"sum","tokensBefore":1000}}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("legacy-v3")), v3); err != nil {
+		t.Fatalf("write v3 fixture: %v", err)
+	}
+	h, entries, err := s.LoadEntries("legacy-v3")
+	if err != nil {
+		t.Fatalf("LoadEntries v3: %v", err)
+	}
+	if h.Version != 3 || h.Cwd != "/repo" {
+		t.Fatalf("header = %+v", h)
+	}
+	if len(entries) != 2 || entries[0].ID != "e1" || entries[1].ParentID != "e1" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if entries[1].Message.Role() != agentcore.RoleCompaction {
+		t.Fatalf("entries[1] role = %q, want compaction", entries[1].Message.Role())
+	}
+}
+
+func TestForkInheritsCwd(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	src := SessionHeader{ID: NewID(now), CreatedAt: now, UpdatedAt: now, Cwd: "/workspace/proj"}
+	if err := s.Save(src, sampleMessages()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	_, entries, err := s.LoadEntries(src.ID)
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	forkHeader, _, err := s.Fork(src.ID, entries[len(entries)-1].ID, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if forkHeader.Cwd != "/workspace/proj" {
+		t.Errorf("Fork Cwd = %q, want /workspace/proj", forkHeader.Cwd)
 	}
 }

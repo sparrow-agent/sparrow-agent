@@ -1,0 +1,339 @@
+package session_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/session"
+)
+
+func runStoreConformance(t *testing.T, newStore func(t *testing.T) session.Store) {
+	t.Helper()
+
+	t.Run("Create_Get_Delete_UpdateHeader", func(t *testing.T) {
+		s := newStore(t)
+		now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+
+		hdr, err := s.Create(session.Header{
+			ID:        "sess-1",
+			CreatedAt: now,
+			UpdatedAt: now,
+			Cwd:       "/proj/one",
+			Model:     "claude-opus-4-8",
+			Provider:  "anthropic",
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if hdr.Version != session.SchemaVersion {
+			t.Errorf("Version = %d, want %d", hdr.Version, session.SchemaVersion)
+		}
+		if _, err := s.Create(session.Header{ID: "sess-1"}); !errors.Is(err, session.ErrSessionExists) {
+			t.Errorf("duplicate Create err = %v, want ErrSessionExists", err)
+		}
+
+		if err := session.UpdateTitle(s, "sess-1", "Renamed Title"); err != nil {
+			t.Fatalf("UpdateTitle: %v", err)
+		}
+		tr, err := s.Get("sess-1")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if tr.Header.Title != "Renamed Title" {
+			t.Errorf("Title = %q, want Renamed Title", tr.Header.Title)
+		}
+
+		if err := s.Delete("sess-1"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if _, err := s.Get("sess-1"); !errors.Is(err, session.ErrSessionNotFound) {
+			t.Errorf("Get after Delete err = %v, want ErrSessionNotFound", err)
+		}
+		if err := s.Delete("sess-1"); !errors.Is(err, session.ErrSessionNotFound) {
+			t.Errorf("second Delete err = %v, want ErrSessionNotFound", err)
+		}
+	})
+
+	t.Run("Append_ListFilter_Fork_ResolveBranch", func(t *testing.T) {
+		s := newStore(t)
+		projA := filepath.Join(t.TempDir(), "proj-a")
+		projB := filepath.Join(t.TempDir(), "proj-b")
+		if err := os.MkdirAll(projA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(projB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		base := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+		hA, err := s.Create(session.Header{
+			ID:            "sess-a",
+			CreatedAt:     base,
+			UpdatedAt:     base,
+			Cwd:           projA,
+			Model:         "m1",
+			Provider:      "p1",
+			ThinkingLevel: "medium",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Create(session.Header{
+			ID:        "sess-b",
+			CreatedAt: base.Add(time.Minute),
+			UpdatedAt: base.Add(time.Minute),
+			Cwd:       projB,
+			Model:     "m2",
+			Provider:  "p2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		appended, err := s.Append(hA.ID,
+			session.Entry{
+				Timestamp: base.Add(2 * time.Minute),
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "Hello   world\nfrom   projA"}}},
+			},
+			session.Entry{
+				Timestamp:   base.Add(3 * time.Minute),
+				Type:        session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{Provider: "openai", Model: "gpt-5.4"},
+			},
+			session.Entry{
+				Timestamp: base.Add(4 * time.Minute),
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleAssistant, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "Hi!"}}},
+			},
+		)
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		if len(appended) != 3 || appended[1].ParentID != appended[0].ID || appended[2].ParentID != appended[1].ID {
+			t.Fatalf("appended chaining = %+v", appended)
+		}
+
+		// List filtered by projA
+		listA, err := s.List(session.ListFilter{Cwd: projA})
+		if err != nil {
+			t.Fatalf("List(projA): %v", err)
+		}
+		if len(listA) != 1 || listA[0].ID != "sess-a" {
+			t.Fatalf("listA = %+v", listA)
+		}
+		if listA[0].Title != "Hello world from projA" {
+			t.Errorf("derived Title = %q", listA[0].Title)
+		}
+		if listA[0].Model != "gpt-5.4" || listA[0].MessageCount != 2 || listA[0].EntryCount != 3 {
+			t.Errorf("summary = %+v", listA[0])
+		}
+
+		// Fork at entry[1] (model_change) inheriting Cwd and active model
+		forkSum, err := s.Fork("sess-a", appended[1].ID, session.ForkOptions{})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		if forkSum.ParentSession != "sess-a" || forkSum.Cwd != projA || forkSum.Model != "gpt-5.4" {
+			t.Errorf("forkSum = %+v", forkSum)
+		}
+		forkTr, err := s.Get(forkSum.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(forkTr.Entries) != 2 || forkTr.Entries[0].ID != appended[0].ID {
+			t.Errorf("fork entries = %+v", forkTr.Entries)
+		}
+
+		// Empty-fromEntryID fork with explicit Cwd & Title override
+		emptyFork, err := s.Fork("sess-a", "", session.ForkOptions{Cwd: projB, Title: "Clean Fork"})
+		if err != nil {
+			t.Fatalf("empty Fork: %v", err)
+		}
+		if emptyFork.Cwd != projB || emptyFork.Title != "Clean Fork" || emptyFork.EntryCount != 0 {
+			t.Errorf("emptyFork = %+v", emptyFork)
+		}
+
+		// Append to missing session -> ErrSessionNotFound
+		if _, err := s.Append("missing", session.Entry{Type: session.EntryTypeMessage, Message: &session.Message{Role: session.RoleUser}}); !errors.Is(err, session.ErrSessionNotFound) {
+			t.Errorf("Append missing err = %v, want ErrSessionNotFound", err)
+		}
+
+		// ResolveBranch
+		res, err := s.ResolveBranch("sess-a", "")
+		if err != nil {
+			t.Fatalf("ResolveBranch: %v", err)
+		}
+		if res.LeafID != appended[2].ID || len(res.ContextEntries) != 2 {
+			t.Errorf("res = %+v", res)
+		}
+
+		// Export via Store
+		var mdBuf bytes.Buffer
+		if err := s.Export("sess-a", &mdBuf, session.ExportOptions{Format: session.FormatMarkdown}); err != nil {
+			t.Fatalf("Export: %v", err)
+		}
+		if mdBuf.Len() == 0 {
+			t.Error("Export produced empty markdown")
+		}
+	})
+}
+
+func TestStoreConformance(t *testing.T) {
+	t.Run("FileStore", func(t *testing.T) {
+		runStoreConformance(t, func(t *testing.T) session.Store {
+			fs, err := session.NewFileStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fs
+		})
+	})
+	t.Run("MemoryStore", func(t *testing.T) {
+		runStoreConformance(t, func(t *testing.T) session.Store {
+			return session.NewMemoryStore()
+		})
+	})
+}
+
+func TestFileStoreMtimeCacheAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	fs, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	if _, err := fs.Create(session.Header{ID: "cached", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	// First List populates cache
+	sums, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(sums) != 1 || sums[0].Title != "cached" {
+		t.Fatalf("first List = %+v, err=%v", sums, err)
+	}
+
+	// Simulate an external writer appending a user message to the file (size + mtime change)
+	path := filepath.Join(dir, session.FileName("cached"))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := `{"id":"e1","timestamp":"2026-12-18T09:05:00Z","type":"message","message":{"role":"user","content":[{"type":"text","text":"external append"}],"timestamp":1797584700000}}` + "\n"
+	if _, err := f.WriteString(line); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	sums2, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(sums2) != 1 {
+		t.Fatalf("second List = %+v, err=%v", sums2, err)
+	}
+	if sums2[0].Title != "external append" || sums2[0].MessageCount != 1 {
+		t.Errorf("cache did not invalidate on external write: %+v", sums2[0])
+	}
+
+	// External file deletion prunes cache
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	sums3, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(sums3) != 0 {
+		t.Fatalf("third List after external delete = %+v, err=%v", sums3, err)
+	}
+}
+
+func TestFileStoreConcurrentRace(t *testing.T) {
+	fs, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers = 6
+	const ops = 10
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			id := fmt.Sprintf("worker-%d", w)
+			if _, err := fs.Create(session.Header{ID: id, Cwd: "/proj"}); err != nil {
+				t.Errorf("Create(%s): %v", id, err)
+				return
+			}
+			var prev string
+			for i := 0; i < ops; i++ {
+				res, err := fs.Append(id, session.Entry{
+					ParentID: prev,
+					Type:     session.EntryTypeMessage,
+					Message: &session.Message{
+						Role:    session.RoleUser,
+						Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: fmt.Sprintf("msg-%d-%d", w, i)}},
+					},
+				})
+				if err != nil {
+					t.Errorf("Append(%s): %v", id, err)
+					return
+				}
+				prev = res[0].ID
+				if i%3 == 0 {
+					if _, err := fs.List(session.ListFilter{Cwd: "/proj"}); err != nil {
+						t.Errorf("List: %v", err)
+					}
+					if _, err := fs.Get(id); err != nil {
+						t.Errorf("Get(%s): %v", id, err)
+					}
+				}
+			}
+			if _, err := fs.Fork(id, prev, session.ForkOptions{}); err != nil {
+				t.Errorf("Fork(%s): %v", id, err)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	all, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != workers*2 {
+		t.Errorf("total sessions = %d, want %d", len(all), workers*2)
+	}
+}
+
+func TestMissingCwdErrorContract(t *testing.T) {
+	cause := os.ErrNotExist
+	err := &session.MissingCwdError{
+		SessionID:   "s1",
+		OriginalCwd: "/gone/dir",
+		Cause:       cause,
+	}
+	if !errors.Is(err, session.ErrMissingCwd) {
+		t.Error("errors.Is(err, ErrMissingCwd) = false, want true")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Error("errors.Is(err, os.ErrNotExist) = false, want true")
+	}
+	var target *session.MissingCwdError
+	if !errors.As(err, &target) || target.OriginalCwd != "/gone/dir" {
+		t.Errorf("errors.As failed: %+v", target)
+	}
+}
+
+func TestDefaultDirRespectsSparrowHome(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom-sparrow")
+	t.Setenv("SPARROW_HOME", custom)
+	dir, err := session.DefaultDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(custom, "sessions")
+	if dir != want {
+		t.Errorf("DefaultDir() = %q, want %q", dir, want)
+	}
+}
