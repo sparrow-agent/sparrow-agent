@@ -240,6 +240,7 @@ func (hs *headlessSession) flushPendingCompactionsLocked() error {
 		}
 	}
 	hs.pendingCompactions = nil
+	hs.compactionErr = nil
 	return nil
 }
 
