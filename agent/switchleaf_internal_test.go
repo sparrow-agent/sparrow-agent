@@ -26,6 +26,7 @@ func TestSwitchLeafRebuildsProviderStreamAndContextWindow(t *testing.T) {
 		WithModel("openrouter/free"),
 		WithBaseURL(srv.URL),
 		WithProtocol("openai"),
+		WithThinkingLevel("low"),
 		WithoutTools(),
 		WithWorkingDir(t.TempDir()),
 	)
@@ -33,6 +34,10 @@ func TestSwitchLeafRebuildsProviderStreamAndContextWindow(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer sess.Close()
+	origProvName := sess.Provider()
+	origModel := sess.Model()
+	origThinking := sess.runCfg.ThinkingLevel
+	origWindow := sess.runCfg.ContextWindow
 
 	now := time.Now().UTC()
 	appended, err := store.Append(sess.ID(),
@@ -130,5 +135,64 @@ func TestSwitchLeafRebuildsProviderStreamAndContextWindow(t *testing.T) {
 	}
 	if sess.Model() != "o3" || sess.runCfg.Model != "o3" {
 		t.Fatalf("same-provider SwitchLeaf ignored model_change: Model=%q runCfg.Model=%q", sess.Model(), sess.runCfg.Model)
+	}
+
+	// Switch back to e-tc (anthropic / claude-opus-4-8 / high), then SwitchLeaf to "" (empty root)
+	// must restore Header's original provider, model, thinking level, context window, and base provider instance.
+	if err := sess.SwitchLeaf(context.Background(), "e-tc"); err != nil {
+		t.Fatalf("SwitchLeaf(e-tc): %v", err)
+	}
+	if err := sess.SwitchLeaf(context.Background(), ""); err != nil {
+		t.Fatalf("SwitchLeaf empty root: %v", err)
+	}
+	if sess.LeafID() != "" || len(sess.agentCtx.Messages) != 0 {
+		t.Errorf("empty root state: leaf=%q msgs=%d", sess.LeafID(), len(sess.agentCtx.Messages))
+	}
+	if sess.Provider() != origProvName || sess.runCfg.Provider != origProvName {
+		t.Errorf("provider after SwitchLeaf(\"\") = %q/%q, want %q", sess.Provider(), sess.runCfg.Provider, origProvName)
+	}
+	if sess.Model() != origModel || sess.runCfg.Model != origModel {
+		t.Errorf("model after SwitchLeaf(\"\") = %q/%q, want %q", sess.Model(), sess.runCfg.Model, origModel)
+	}
+	if sess.runCfg.ThinkingLevel != origThinking {
+		t.Errorf("ThinkingLevel after SwitchLeaf(\"\") = %q, want %q", sess.runCfg.ThinkingLevel, origThinking)
+	}
+	if sess.runCfg.ContextWindow != origWindow {
+		t.Errorf("ContextWindow after SwitchLeaf(\"\") = %d, want %d", sess.runCfg.ContextWindow, origWindow)
+	}
+	if sess.env.Provider != origProvider {
+		t.Errorf("SwitchLeaf(\"\") did not restore original custom base provider instance")
+	}
+
+	// Switch to e-tc again, then Reset() must likewise reset runtime model/provider/thinking/contextWindow.
+	if err := sess.SwitchLeaf(context.Background(), "e-tc"); err != nil {
+		t.Fatalf("SwitchLeaf(e-tc) before Reset: %v", err)
+	}
+	if sess.Model() != "claude-opus-4-8" || sess.runCfg.ThinkingLevel != "high" {
+		t.Fatalf("pre-Reset setup failed: model=%q thinking=%q", sess.Model(), sess.runCfg.ThinkingLevel)
+	}
+	sess.Reset()
+	if sess.LeafID() != "" || len(sess.agentCtx.Messages) != 0 {
+		t.Errorf("Reset state: leaf=%q msgs=%d", sess.LeafID(), len(sess.agentCtx.Messages))
+	}
+	if sess.Provider() != origProvName || sess.Model() != origModel || sess.runCfg.ThinkingLevel != origThinking || sess.runCfg.ContextWindow != origWindow {
+		t.Errorf("Reset did not restore header config: provider=%q model=%q thinking=%q window=%d",
+			sess.Provider(), sess.Model(), sess.runCfg.ThinkingLevel, sess.runCfg.ContextWindow)
+	}
+	if sess.runCfg.Model != origModel || sess.runCfg.Provider != origProvName || sess.env.Provider != origProvider {
+		t.Errorf("Reset did not restore runCfg/env provider: runCfg=%q/%q", sess.runCfg.Provider, sess.runCfg.Model)
+	}
+
+	// Even if store.Get fails during Reset (e.g. session removed on disk), Reset falls back to base config.
+	if err := sess.SwitchLeaf(context.Background(), "e-tc"); err != nil {
+		t.Fatalf("SwitchLeaf(e-tc) before store-failure Reset: %v", err)
+	}
+	if err := store.Delete(sess.ID()); err != nil {
+		t.Fatal(err)
+	}
+	sess.Reset()
+	if sess.Provider() != origProvName || sess.Model() != origModel || sess.runCfg.ThinkingLevel != origThinking || sess.runCfg.ContextWindow != origWindow {
+		t.Errorf("Reset fallback on store error failed: provider=%q model=%q thinking=%q window=%d",
+			sess.Provider(), sess.Model(), sess.runCfg.ThinkingLevel, sess.runCfg.ContextWindow)
 	}
 }

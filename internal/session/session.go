@@ -442,7 +442,17 @@ func (s *Store) LoadActiveBranchWithIDs(id, leafID string) (SessionHeader, agent
 		return SessionHeader{}, nil, nil, "", err
 	}
 	msgs, ids := PubEntriesToMessages(res.ContextEntries)
-	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), msgs, ids, res.LeafID, nil
+	h := headerWithEffectiveUpdatedAt(tr.Header, tr.Entries)
+	if res.ActiveModel != "" {
+		h.Model = res.ActiveModel
+	}
+	if res.ActiveProvider != "" {
+		h.Provider = res.ActiveProvider
+	}
+	if res.ActiveThinkingLevel != "" {
+		h.ThinkingLevel = res.ActiveThinkingLevel
+	}
+	return h, msgs, ids, res.LeafID, nil
 }
 
 func wrapNotFound(err error) error {
