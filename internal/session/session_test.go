@@ -243,8 +243,8 @@ func TestSaveWritesV3TreeEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEntries: %v", err)
 	}
-	if h.Version != 3 {
-		t.Fatalf("version = %d, want 3", h.Version)
+	if h.Version != SchemaVersion {
+		t.Fatalf("version = %d, want %d", h.Version, SchemaVersion)
 	}
 	if len(entries) != 4 {
 		t.Fatalf("entry count = %d, want 4", len(entries))
@@ -839,5 +839,157 @@ func TestLoadedSessionsWithoutInheritanceReadZero(t *testing.T) {
 		if got.HasContextInheritance() {
 			t.Errorf("%s: HasContextInheritance = true, want false", id)
 		}
+	}
+}
+
+func TestLoadV3FileStillReadable(t *testing.T) {
+	s := newStore(t)
+	v3 := `{"version":3,"id":"legacy-v3","createdAt":"2026-07-17T00:00:00Z","updatedAt":"2026-07-17T00:00:00Z","cwd":"/repo"}` + "\n" +
+		`{"id":"e1","timestamp":"2026-07-17T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}` + "\n" +
+		`{"id":"e2","parentId":"e1","timestamp":"2026-07-17T00:00:02Z","message":{"role":"compaction","summary":"sum","tokensBefore":1000}}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("legacy-v3")), v3); err != nil {
+		t.Fatalf("write v3 fixture: %v", err)
+	}
+	h, entries, err := s.LoadEntries("legacy-v3")
+	if err != nil {
+		t.Fatalf("LoadEntries v3: %v", err)
+	}
+	if h.Version != 3 || h.Cwd != "/repo" {
+		t.Fatalf("header = %+v", h)
+	}
+	if len(entries) != 2 || entries[0].ID != "e1" || entries[1].ParentID != "e1" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if entries[1].Message.Role() != agentcore.RoleCompaction {
+		t.Fatalf("entries[1] role = %q, want compaction", entries[1].Message.Role())
+	}
+}
+
+func TestForkInheritsCwd(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 7, 17, 0, 0, 0, 0, time.UTC)
+	src := SessionHeader{ID: NewID(now), CreatedAt: now, UpdatedAt: now, Cwd: "/workspace/proj"}
+	if err := s.Save(src, sampleMessages()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	_, entries, err := s.LoadEntries(src.ID)
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	forkHeader, _, err := s.Fork(src.ID, entries[len(entries)-1].ID, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if forkHeader.Cwd != "/workspace/proj" {
+		t.Errorf("Fork Cwd = %q, want /workspace/proj", forkHeader.Cwd)
+	}
+}
+
+func TestLoadEntriesFiltersNonMessageV4AndReparents(t *testing.T) {
+	s := newStore(t)
+	v4 := `{"version":4,"id":"v4-mixed","createdAt":"2026-12-18T00:00:00Z","updatedAt":"2026-12-18T00:00:00Z","cwd":"/repo"}` + "\n" +
+		`{"id":"m1","timestamp":"2026-12-18T00:00:01Z","type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}` + "\n" +
+		`{"id":"mc","parentId":"m1","timestamp":"2026-12-18T00:00:02Z","type":"model_change","modelChange":{"provider":"openai","model":"gpt-5.4"}}` + "\n" +
+		`{"id":"u1","parentId":"mc","timestamp":"2026-12-18T00:00:03Z","type":"usage","usage":{"source":"subagent","inputTokens":10}}` + "\n" +
+		`{"id":"c1","parentId":"u1","timestamp":"2026-12-18T00:00:04Z","type":"compaction","compaction":{"summary":"sum","firstKeptEntryId":"m1","tokensBefore":500}}` + "\n" +
+		`{"id":"m2","parentId":"c1","timestamp":"2026-12-18T00:00:05Z","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("v4-mixed")), v4); err != nil {
+		t.Fatal(err)
+	}
+
+	h, entries, err := s.LoadEntries("v4-mixed")
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("entries len = %d, want 3 (non-message entries filtered)", len(entries))
+	}
+	for i, e := range entries {
+		if e.Message == nil {
+			t.Fatalf("entries[%d].Message is nil", i)
+		}
+		// Ensure Role() does not panic.
+		_ = e.Message.Role()
+	}
+	if entries[1].ID != "c1" || entries[1].ParentID != "m1" {
+		t.Errorf("compaction entry reparenting = (%s -> %s), want (c1 -> m1)", entries[1].ID, entries[1].ParentID)
+	}
+	path := PathToLeaf(entries, "m2")
+	if len(path) != 3 {
+		t.Errorf("PathToLeaf(m2) = %d, want 3", len(path))
+	}
+
+	// Re-saving entries must preserve Compaction.FirstKeptEntryID.
+	h.ID = "v4-resaved"
+	if err := s.SaveEntries(h, entries); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	tr, err := s.Public().Get("v4-resaved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Entries[1].Compaction == nil || tr.Entries[1].Compaction.FirstKeptEntryID != "m1" {
+		t.Errorf("FirstKeptEntryID lost after SaveEntries: %+v", tr.Entries[1].Compaction)
+	}
+}
+
+func TestAppendBranchUpdatesChangedModelInList(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	h := SessionHeader{ID: NewID(now), CreatedAt: now, UpdatedAt: now, Model: "claude-opus-4-8", Provider: "anthropic"}
+	leaf, err := s.AppendBranch(h, "", sampleMessages()[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.Model = "gpt-5.4"
+	h.Provider = "openai"
+	h.UpdatedAt = now.Add(time.Minute)
+	if _, err := s.AppendBranch(h, leaf, sampleMessages()[1:2]); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List = %+v, err=%v", list, err)
+	}
+	if list[0].Model != "gpt-5.4" || list[0].Provider != "openai" {
+		t.Errorf("List header not updated: %+v", list[0])
+	}
+}
+
+func TestLegacyV2AppendBranchResumesAndPersistsCleanly(t *testing.T) {
+	s := newStore(t)
+	v2 := `{"version":2,"id":"cli-v2","createdAt":"2026-07-10T00:00:00Z","updatedAt":"2026-07-10T00:00:00Z"}` + "\n" +
+		`{"role":"user","content":[{"type":"text","text":"hi"}]}` + "\n" +
+		`{"role":"assistant","content":[{"type":"text","text":"hello"}],"stopReason":"end_turn"}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("cli-v2")), v2); err != nil {
+		t.Fatal(err)
+	}
+
+	h, entries, err := s.LoadEntries("cli-v2")
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	curLeaf := entries[len(entries)-1].ID
+	h.UpdatedAt = time.Date(2026, 7, 10, 1, 0, 0, 0, time.UTC)
+
+	newLeaf, err := s.AppendBranch(h, curLeaf, sampleMessages()[:1])
+	if err != nil {
+		t.Fatalf("AppendBranch onto v2: %v", err)
+	}
+
+	reloadedH, reloadedEntries, err := s.LoadEntries("cli-v2")
+	if err != nil {
+		t.Fatalf("LoadEntries after AppendBranch: %v", err)
+	}
+	if len(reloadedEntries) != 3 {
+		t.Fatalf("entries len = %d, want 3", len(reloadedEntries))
+	}
+	if path := PathToLeaf(reloadedEntries, newLeaf); len(path) != 3 {
+		t.Errorf("PathToLeaf = %d, want 3", len(path))
+	}
+	if !reloadedH.UpdatedAt.Equal(h.UpdatedAt) {
+		t.Errorf("LoadEntries UpdatedAt = %v, want %v", reloadedH.UpdatedAt, h.UpdatedAt)
 	}
 }

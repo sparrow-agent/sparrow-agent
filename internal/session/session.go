@@ -1,118 +1,56 @@
 // Package session implements local JSONL session persistence and resume
-// (US-024, #43). A session is stored as a single append-only JSONL file: the
-// first line is a SessionHeader (schema version + metadata), and every
-// subsequent line is one persisted message (user / assistant / toolResult),
-// using the same "role"-discriminated encoding as agentcore.MessageList.
-//
-// The format is internally self-consistent and deliberately NOT wire-compatible
-// with pi's session files (spec #16, session-format decision #5): sparrow owns the schema
-// and versions it via SessionHeader.Version so future migrations have a hook.
-//
-// A persisted session round-trips into an agentcore.AgentContext via Load, so a
-// run can be resumed by feeding the reconstructed context to a fresh run and the
-// transcript replays correctly in the REPL.
+// (US-024, #43) as a thin internal adapter over the public session SDK package.
 package session
 
 import (
-	"bufio"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
-// SchemaVersion is the current session file schema version. It is written into
-// every SessionHeader and checked on read; an unknown (higher) version is a
-// hard error so a newer file is never silently misread by an older binary.
-//
-// v2 adds the inline "compaction" message role (US-003): a compaction
-// checkpoint persisted as one message line.
-//
-// v3 gives every persisted entry an id/parentId, forming a tree (US-005, #121)
-// — the prerequisite for fork/clone/tree navigation. Each message line is
-// wrapped as {"id","parentId","timestamp","message":{…}}. v1/v2 files (bare
-// message lines) remain fully readable: readSession migrates them on load by
-// synthesizing ids and chaining parentId to the previous entry, so old sessions
-// still load and resume.
-const SchemaVersion = 3
-
-// sessionScanBufInit / sessionScanBufMax bound the line scanner used to read a
-// session file. A single line holds one message, which can be large (a long
-// tool result), so the max is raised well past bufio.Scanner's 64KiB default.
-const (
-	sessionScanBufInit = 64 * 1024
-	sessionScanBufMax  = 16 * 1024 * 1024
-)
+// SchemaVersion is the current session file schema version (Schema v4).
+// Legacy v1, v2, and v3 files remain readable and are transparently migrated.
+const SchemaVersion = pubsession.SchemaVersion
 
 // SessionHeader is the first line of a session file: schema version plus the
 // metadata needed to list and resume a session without reading its messages.
 type SessionHeader struct {
-	// Version is the schema version (SchemaVersion at write time).
-	Version int `json:"version"`
-	// ID is the session identifier, also the file stem (see FileName).
-	ID string `json:"id"`
-	// CreatedAt is when the session file was created (RFC 3339, UTC).
-	CreatedAt time.Time `json:"createdAt"`
-	// UpdatedAt is when the session was last appended to.
-	UpdatedAt time.Time `json:"updatedAt"`
-	// Model / Provider record what the session ran against, for display and to
-	// re-establish the run configuration on resume. Optional.
-	Model    string `json:"model,omitempty"`
-	Provider string `json:"provider,omitempty"`
-	// SystemPrompt is the system prompt the session ran under. Persisted so the
-	// resumed context is faithful. Optional.
-	SystemPrompt string `json:"systemPrompt,omitempty"`
-	// ParentSession is the id of the session this one was forked/cloned from
-	// (US-006, #122). Empty for a session created from scratch. It records
-	// lineage only; a fork is otherwise a fully independent session file.
-	ParentSession string `json:"parentSession,omitempty"`
-	// Cwd is the absolute working directory the session ran in, recorded so a
-	// session can be attributed to a project (its stable project id derives from
-	// this path). Used by /dream distillation to select the current project's
-	// recent sessions (SPEC §5.3 / §11.3). Optional and additive: older schemas
-	// omit it and still load; a session with an empty Cwd is treated as
-	// unattributed and never matches a project-scoped distill.
-	Cwd string `json:"cwd,omitempty"`
-	// ContextFrom is the id of the session this one inherited its collapsed
-	// context from (#480, "infinite context"). Empty when the session started
-	// with no inherited checkpoint. Optional and additive: older schemas (v1/v2/v3)
-	// omit it and still load.
-	ContextFrom string `json:"contextFrom,omitempty"`
-	// ContextWatermark is the message index up to which context was collapsed
-	// into an inherited checkpoint (#480). Messages before this index live in the
-	// checkpoint summary rather than the replayed transcript. Optional/additive.
-	ContextWatermark int `json:"contextWatermark,omitempty"`
+	Version          int       `json:"version"`
+	ID               string    `json:"id"`
+	CreatedAt        time.Time `json:"createdAt"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+	Model            string    `json:"model,omitempty"`
+	Provider         string    `json:"provider,omitempty"`
+	SystemPrompt     string    `json:"systemPrompt,omitempty"`
+	ParentSession    string    `json:"parentSession,omitempty"`
+	Cwd              string    `json:"cwd,omitempty"`
+	ContextFrom      string    `json:"contextFrom,omitempty"`
+	ContextWatermark int       `json:"contextWatermark,omitempty"`
 }
 
-// Entry wraps one persisted message with the tree metadata introduced in schema
-// v3 (US-005, #121): a stable ID plus the ParentID it descends from. A linear
-// session is the degenerate tree where every entry's ParentID is the previous
-// entry's ID; the first entry has an empty ParentID (a root). The wrapper is
-// what lets a session fork/clone later — PathToLeaf walks the ParentID chain to
-// reconstruct the linear conversation feeding any leaf.
+// Entry wraps one persisted entry with tree metadata (ID, ParentID, Timestamp).
+// For message and compaction entries, Message holds the converted
+// agentcore.Message. Non-message v4 entries (model_change, branch_summary,
+// usage, etc.) preserve their original public entry in pub so round-trips do
+// not lose tree nodes.
 type Entry struct {
-	// ID is this entry's stable identifier (see newEntryID). Unique within a file.
-	ID string
-	// ParentID is the ID this entry descends from; empty for a root entry.
-	ParentID string
-	// Timestamp is when the entry was persisted (RFC 3339, UTC).
+	ID        string
+	ParentID  string
 	Timestamp time.Time
-	// Message is the wrapped agent message (user / assistant / toolResult / …).
-	Message agentcore.Message
+	Type      pubsession.EntryType
+	Message   agentcore.Message
+
+	pub *pubsession.Entry
 }
 
-// entryWire is the on-disk JSON shape of an Entry: the message is carried as a
-// raw object so it round-trips through MessageList's role-discriminated decoder
-// (agentcore.Message is a sealed interface with no default unmarshaler).
 type entryWire struct {
 	ID        string          `json:"id"`
 	ParentID  string          `json:"parentId,omitempty"`
@@ -120,8 +58,11 @@ type entryWire struct {
 	Message   json.RawMessage `json:"message"`
 }
 
-// MarshalJSON emits the entry as {"id","parentId","timestamp","message":{…}}.
+// MarshalJSON encodes Entry in JSONL form.
 func (e Entry) MarshalJSON() ([]byte, error) {
+	if e.Message == nil && e.pub != nil {
+		return json.Marshal(*e.pub)
+	}
 	mb, err := json.Marshal(e.Message)
 	if err != nil {
 		return nil, fmt.Errorf("session: encode entry message: %w", err)
@@ -129,10 +70,20 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 	return json.Marshal(entryWire{ID: e.ID, ParentID: e.ParentID, Timestamp: e.Timestamp, Message: mb})
 }
 
-// UnmarshalJSON decodes an entry line, decoding the inner message with the same
-// discriminated logic as agentcore.MessageList (by wrapping it in a one-element
-// array).
+// UnmarshalJSON decodes an entry line into Entry.
 func (e *Entry) UnmarshalJSON(data []byte) error {
+	var probe struct {
+		Type pubsession.EntryType `json:"type,omitempty"`
+	}
+	if err := json.Unmarshal(data, &probe); err == nil && probe.Type != "" {
+		var pe pubsession.Entry
+		if err := json.Unmarshal(data, &pe); err != nil {
+			return err
+		}
+		*e = fromPubEntry(pe)
+		return nil
+	}
+
 	var w entryWire
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
@@ -151,30 +102,16 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("session: entry decoded to %d messages, want 1", len(one))
 	}
 	e.Message = one[0]
+	if one[0].Role() == agentcore.RoleCompaction {
+		e.Type = pubsession.EntryTypeCompaction
+	} else {
+		e.Type = pubsession.EntryTypeMessage
+	}
 	return nil
 }
 
-// newEntryID returns a fresh 8-hex-character entry id (4 random bytes). This
-// mirrors pi's generateEntryId (uuidv7().slice(-8)) in width; sparrow does not need
-// the time-ordering of uuidv7 because entry order is already given by the
-// ParentID chain, so a simple random id suffices and collisions within a single
-// file are astronomically unlikely.
-func newEntryID() string {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand.Read never fails in practice; fall back to a timestamp-derived
-		// id so a session write never aborts on this path.
-		return fmt.Sprintf("%08x", time.Now().UnixNano()&0xffffffff)
-	}
-	return hex.EncodeToString(b[:])
-}
-
-// PathToLeaf walks the ParentID chain from the entry identified by leafID back
-// to its root and returns the entries in root→leaf order — the linear
-// conversation that feeds the given leaf (US-005 acceptance criterion c). An
-// empty leafID (or an unknown one) yields nil. If the chain references a missing
-// parent the walk stops at the last resolvable ancestor rather than failing, so
-// a partially corrupt file still yields the recoverable prefix.
+// PathToLeaf walks the ParentID chain from leafID back to its root and returns
+// the entries in root -> leaf order.
 func PathToLeaf(entries []Entry, leafID string) []Entry {
 	if leafID == "" {
 		return nil
@@ -188,13 +125,12 @@ func PathToLeaf(entries []Entry, leafID string) []Entry {
 	for id := leafID; id != ""; {
 		e, ok := byID[id]
 		if !ok || seen[id] {
-			break // missing parent or a cycle: stop at the last good ancestor
+			break
 		}
 		seen[id] = true
 		rev = append(rev, e)
 		id = e.ParentID
 	}
-	// rev is leaf→root; reverse to root→leaf.
 	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
@@ -202,23 +138,16 @@ func PathToLeaf(entries []Entry, leafID string) []Entry {
 }
 
 // FileName returns the on-disk file name for a session id (id + ".jsonl").
-func FileName(id string) string { return id + ".jsonl" }
+func FileName(id string) string { return pubsession.FileName(id) }
 
-// TreeLine pairs one entry with its rendered display line, so a caller can print
-// the tree AND map a 1-based selection index back to the entry it refers to (the
-// slice order is the render order — a stable pre-order DFS). See RenderTreeLines.
+// TreeLine pairs one entry with its rendered display line for /tree.
 type TreeLine struct {
 	Entry Entry
 	Text  string
 }
 
 // RenderTreeLines renders the entry forest as human-readable lines for a pure
-// line REPL — no TUI, no cursor control (US-007, #123). Each entry becomes one
-// line with ├─/└─ connectors showing structure; the entry whose id == leafID is
-// tagged "← current" so the active branch is obvious. Roots (entries with an
-// empty or dangling ParentID) anchor the forest; children are ordered by
-// timestamp then id for stable output. The returned slice is in render order, so
-// element i corresponds to the i-th printed line (and 1-based selector n → [n-1]).
+// line REPL.
 func RenderTreeLines(entries []Entry, leafID string) []TreeLine {
 	present := make(map[string]bool, len(entries))
 	for _, e := range entries {
@@ -274,8 +203,6 @@ func RenderTreeLines(entries []Entry, leafID string) []TreeLine {
 	return lines
 }
 
-// sortEntries orders entries by timestamp, breaking ties by id so the render is
-// deterministic even when entries share a timestamp (common within one turn).
 func sortEntries(es []Entry) {
 	sort.SliceStable(es, func(i, j int) bool {
 		if !es[i].Timestamp.Equal(es[j].Timestamp) {
@@ -285,8 +212,6 @@ func sortEntries(es []Entry) {
 	})
 }
 
-// entrySummary renders a one-line, role-tagged preview of an entry's message for
-// the tree display (a full message would wrap and ruin the ASCII structure).
 func entrySummary(e Entry) string {
 	switch m := e.Message.(type) {
 	case agentcore.UserMessage:
@@ -310,13 +235,37 @@ func entrySummary(e Entry) string {
 		return "tool result: " + treeOneLine(agentcore.ContentToText(m.Content))
 	case agentcore.CompactionMessage:
 		return "compaction: " + treeOneLine(m.Summary)
-	default:
-		return e.Message.Role()
 	}
+	if e.pub != nil {
+		switch e.pub.Type {
+		case pubsession.EntryTypeBranchSummary:
+			if e.pub.BranchSummary != nil {
+				return "branch summary: " + treeOneLine(e.pub.BranchSummary.Summary)
+			}
+		case pubsession.EntryTypeModelChange:
+			if e.pub.ModelChange != nil {
+				return "model: " + e.pub.ModelChange.Model
+			}
+		case pubsession.EntryTypeThinkingLevelChange:
+			if e.pub.ThinkingLevelChange != nil {
+				return "thinking: " + e.pub.ThinkingLevelChange.Level
+			}
+		case pubsession.EntryTypeUsage:
+			return "usage"
+		case pubsession.EntryTypeContextEdit:
+			return "context edit"
+		case pubsession.EntryTypeCustom:
+			if e.pub.Custom != nil {
+				return "custom: " + e.pub.Custom.CustomType
+			}
+		}
+	}
+	if e.Type != "" {
+		return string(e.Type)
+	}
+	return "entry"
 }
 
-// treeOneLine collapses a possibly multi-line message into a single trimmed,
-// truncated line so tree rows stay on one physical line.
 func treeOneLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -329,372 +278,628 @@ func treeOneLine(s string) string {
 	return s
 }
 
-// NewID returns a time-ordered session id: a UTC timestamp stem that sorts
-// lexicographically by creation time (e.g. "20260710-142530-uniq"). The suffix
-// disambiguates sessions created within the same second.
+// NewID returns a time-ordered session id.
 func NewID(now time.Time) string {
-	return fmt.Sprintf("%s-%06d", now.UTC().Format("20060102-150405"), now.UTC().Nanosecond()/1000%1_000_000)
+	return pubsession.NewID(now)
 }
 
-// Store persists sessions as JSONL files under a directory (typically
-// ~/.sparrow/sessions). The zero value is unusable; construct with NewStore.
+// Store persists sessions as JSONL files by adapting the public session.FileStore.
 type Store struct {
-	dir string
+	pub *pubsession.FileStore
+	mu  sync.Mutex
 }
 
 // NewStore returns a Store rooted at dir, creating the directory if needed.
 func NewStore(dir string) (*Store, error) {
-	if dir == "" {
-		return nil, fmt.Errorf("session: store dir must not be empty")
+	fs, err := pubsession.NewFileStore(dir)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("session: create store dir: %w", err)
-	}
-	return &Store{dir: dir}, nil
+	return &Store{pub: fs}, nil
 }
 
 // Dir returns the store's root directory.
-func (s *Store) Dir() string { return s.dir }
+func (s *Store) Dir() string { return s.pub.Dir() }
 
-// path returns the on-disk path for a session id.
-func (s *Store) path(id string) string { return filepath.Join(s.dir, FileName(id)) }
+// Public returns the underlying public *session.FileStore.
+func (s *Store) Public() *pubsession.FileStore { return s.pub }
 
 // Save writes header and messages to a fresh session file, overwriting any
-// existing file for the same id. The header's Version is forced to
-// SchemaVersion; CreatedAt/UpdatedAt are left as the caller set them. Save is
-// the whole-session write; Append adds messages to an existing file.
+// existing file for the same id.
 func (s *Store) Save(header SessionHeader, messages agentcore.MessageList) error {
-	header.Version = SchemaVersion
 	if header.ID == "" {
 		return fmt.Errorf("session: header ID must not be empty")
 	}
-	return s.atomicWrite(header.ID, func(w io.Writer) error {
-		return writeSession(w, header, messages)
-	})
+	ts := header.UpdatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	pubEntries := make([]pubsession.Entry, 0, len(messages))
+	parentID := ""
+	for _, m := range messages {
+		pe := messageToPubEntry(m, pubsession.NewEntryID(), parentID, ts)
+		pubEntries = append(pubEntries, pe)
+		parentID = pe.ID
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pub.WriteTranscript(toPubHeader(header), pubEntries)
 }
 
-// SaveEntries writes header plus the given entries verbatim — preserving each
-// entry's id/parentId — to a fresh session file, overwriting any existing file
-// for header.ID. Unlike Save (which generates fresh ids and a linear chain from
-// a MessageList), SaveEntries persists an already-known tree, which is what Fork
-// needs: it copies a path of existing entries into a new session file without
-// disturbing their identifiers. The header's Version is forced to SchemaVersion.
+// SaveEntries writes header plus the given entries verbatim, preserving their
+// IDs and ParentIDs, atomically overwriting any existing file for header.ID.
 func (s *Store) SaveEntries(header SessionHeader, entries []Entry) error {
-	header.Version = SchemaVersion
 	if header.ID == "" {
 		return fmt.Errorf("session: header ID must not be empty")
 	}
-	return s.atomicWrite(header.ID, func(w io.Writer) error {
-		return writeSessionEntries(w, header, entries)
-	})
-}
-
-// atomicWrite writes a session file for id by streaming through write into a
-// temp file and atomically renaming it into place, so a concurrent reader never
-// sees a half-written file. It is the shared write plumbing behind Save and
-// SaveEntries.
-func (s *Store) atomicWrite(id string, write func(w io.Writer) error) error {
-	tmp := s.path(id) + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return fmt.Errorf("session: create %s: %w", tmp, err)
+	now := header.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
-	w := bufio.NewWriter(f)
-	if err := write(w); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := w.Flush(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("session: flush %s: %w", tmp, err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("session: close %s: %w", tmp, err)
-	}
-	// Atomic replace so a reader never sees a half-written file.
-	if err := os.Rename(tmp, s.path(id)); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("session: commit %s: %w", id, err)
-	}
-	return nil
-}
-
-// writeSession emits the header line followed by one entry line per message.
-// Each message is wrapped in an Entry: ids are generated fresh and ParentID is
-// chained to the previous entry so a linear session is persisted as a linear
-// tree (schema v3). The chain is what PathToLeaf later walks.
-func writeSession(w io.Writer, header SessionHeader, messages agentcore.MessageList) error {
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(header); err != nil {
-		return fmt.Errorf("session: encode header: %w", err)
-	}
-	now := time.Now().UTC()
-	parentID := ""
-	for i, m := range messages {
-		e := Entry{ID: newEntryID(), ParentID: parentID, Timestamp: now, Message: m}
-		if err := enc.Encode(e); err != nil {
-			return fmt.Errorf("session: encode message[%d]: %w", i, err)
-		}
-		parentID = e.ID
-	}
-	return nil
-}
-
-// writeSessionEntries emits the header line followed by the given entries
-// verbatim, preserving their ids and parentIds. It is the whole-tree counterpart
-// to writeSession (which synthesizes a fresh linear chain from a MessageList).
-func writeSessionEntries(w io.Writer, header SessionHeader, entries []Entry) error {
-	enc := json.NewEncoder(w)
-	if err := enc.Encode(header); err != nil {
-		return fmt.Errorf("session: encode header: %w", err)
-	}
-	for i, e := range entries {
-		if err := enc.Encode(e); err != nil {
-			return fmt.Errorf("session: encode entry[%d]: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// Load reads a session file and returns its header and messages. It validates
-// the schema version (an unknown version is rejected) and decodes each entry
-// line, returning the messages in file order (root→leaf for a linear session).
-// Old v1/v2 files (bare message lines) are migrated transparently. Load is the
-// linear view; LoadEntries exposes the id/parentId tree metadata.
-func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
-	header, entries, err := s.LoadEntries(id)
-	if err != nil {
-		return SessionHeader{}, nil, err
-	}
-	msgs := make(agentcore.MessageList, len(entries))
-	for i, e := range entries {
-		msgs[i] = e.Message
-	}
-	return header, msgs, nil
-}
-
-// LoadEntries reads a session file and returns its header plus the tree entries
-// (id/parentId + message) in file order. v1/v2 files are migrated on load:
-// every bare message line is wrapped in an Entry with a synthesized id and its
-// ParentID chained to the previous entry, so old sessions load and resume
-// exactly as they did before (US-005 acceptance criterion b/d).
-func (s *Store) LoadEntries(id string) (SessionHeader, []Entry, error) {
-	f, err := os.Open(s.path(id))
-	if err != nil {
-		return SessionHeader{}, nil, fmt.Errorf("session: open %s: %w", id, err)
-	}
-	defer f.Close()
-	return readSession(f)
-}
-
-// readSession decodes a session stream: header line first, then entries. For
-// schema v3 each line is an Entry ({id,parentId,timestamp,message}). For older
-// v1/v2 files each line is a bare message; readSession migrates them by
-// synthesizing ids and chaining parentId to the previous entry.
-func readSession(r io.Reader) (SessionHeader, []Entry, error) {
-	sc := bufio.NewScanner(r)
-	// Session lines can be large (long tool results); grow the buffer well past
-	// the default 64KB token cap.
-	sc.Buffer(make([]byte, 0, sessionScanBufInit), sessionScanBufMax)
-
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return SessionHeader{}, nil, fmt.Errorf("session: read header: %w", err)
-		}
-		return SessionHeader{}, nil, fmt.Errorf("session: empty file (no header)")
-	}
-	var header SessionHeader
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
-		return SessionHeader{}, nil, fmt.Errorf("session: parse header: %w", err)
-	}
-	if header.Version == 0 {
-		return SessionHeader{}, nil, fmt.Errorf("session: header missing version")
-	}
-	if header.Version > SchemaVersion {
-		return SessionHeader{}, nil, fmt.Errorf("session: file schema version %d newer than supported %d", header.Version, SchemaVersion)
-	}
-	// v3+ lines are wrapped entries; v1/v2 lines are bare messages that we migrate.
-	wrapped := header.Version >= 3
-
-	var entries []Entry
-	parentID := ""
-	for line := 2; sc.Scan(); line++ {
-		raw := sc.Bytes()
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			continue // tolerate blank lines
-		}
-		var e Entry
-		if wrapped {
-			if err := json.Unmarshal(raw, &e); err != nil {
-				return SessionHeader{}, nil, fmt.Errorf("session: parse entry line %d: %w", line, err)
-			}
-		} else {
-			// Migrate a bare v1/v2 message line: reuse MessageList's discriminated
-			// decoding, then synthesize the tree metadata (id + parentId chain).
-			var one agentcore.MessageList
-			if err := json.Unmarshal([]byte("["+string(raw)+"]"), &one); err != nil {
-				return SessionHeader{}, nil, fmt.Errorf("session: parse message line %d: %w", line, err)
-			}
-			if len(one) != 1 {
-				return SessionHeader{}, nil, fmt.Errorf("session: message line %d decoded to %d messages, want 1", line, len(one))
-			}
-			e = Entry{ID: newEntryID(), ParentID: parentID, Timestamp: header.UpdatedAt, Message: one[0]}
-		}
-		entries = append(entries, e)
-		parentID = e.ID
-	}
-	if err := sc.Err(); err != nil {
-		return SessionHeader{}, nil, fmt.Errorf("session: scan: %w", err)
-	}
-	return header, entries, nil
-}
-
-// List returns the headers of all sessions in the store, sorted by UpdatedAt
-// descending (most recently used first). Files that fail to parse are skipped
-// rather than failing the whole listing, so one corrupt session does not hide
-// the rest.
-func (s *Store) List() ([]SessionHeader, error) {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return nil, fmt.Errorf("session: read store dir: %w", err)
-	}
-	var headers []SessionHeader
+	pubEntries := make([]pubsession.Entry, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+		pe := toPubEntry(e)
+		if pe.ID == "" {
+			pe.ID = pubsession.NewEntryID()
+		}
+		if pe.Timestamp.IsZero() {
+			pe.Timestamp = now
+		}
+		pubEntries = append(pubEntries, pe)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pub.WriteTranscript(toPubHeader(header), pubEntries)
+}
+
+// Load reads a session file and returns its header and linear messages.
+func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
+	tr, err := s.pub.Get(id)
+	if err != nil {
+		return SessionHeader{}, nil, wrapNotFound(err)
+	}
+	msgs := make(agentcore.MessageList, 0, len(tr.Entries))
+	for _, pe := range tr.Entries {
+		if m, ok := pubEntryToMessage(pe); ok {
+			msgs = append(msgs, m)
+		}
+	}
+	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), msgs, nil
+}
+
+// LoadEntries reads a session file and returns its header plus message-bearing
+// tree entries (guaranteeing non-nil Message on every returned Entry and
+// reparenting past skipped v4 metadata entries).
+func (s *Store) LoadEntries(id string) (SessionHeader, []Entry, error) {
+	tr, err := s.pub.Get(id)
+	if err != nil {
+		return SessionHeader{}, nil, wrapNotFound(err)
+	}
+	return headerWithEffectiveUpdatedAt(tr.Header, tr.Entries), filterAndReparentMessageEntries(tr.Entries), nil
+}
+
+func headerWithEffectiveUpdatedAt(ph pubsession.Header, entries []pubsession.Entry) SessionHeader {
+	h := fromPubHeader(ph)
+	for _, e := range entries {
+		if e.Timestamp.After(h.UpdatedAt) {
+			h.UpdatedAt = e.Timestamp
+		}
+	}
+	return h
+}
+
+func filterAndReparentMessageEntries(pubEntries []pubsession.Entry) []Entry {
+	parentOf := make(map[string]string, len(pubEntries))
+	isMsg := make(map[string]bool, len(pubEntries))
+	for _, pe := range pubEntries {
+		parentOf[pe.ID] = pe.ParentID
+		if _, ok := pubEntryToMessage(pe); ok {
+			isMsg[pe.ID] = true
+		}
+	}
+
+	out := make([]Entry, 0, len(pubEntries))
+	for _, pe := range pubEntries {
+		if !isMsg[pe.ID] {
 			continue
 		}
-		id := strings.TrimSuffix(e.Name(), ".jsonl")
-		h, err := s.loadHeader(id)
-		if err != nil {
-			continue // skip unreadable/corrupt session
+		e := fromPubEntry(pe)
+		p := pe.ParentID
+		seen := map[string]bool{pe.ID: true}
+		for p != "" && !isMsg[p] {
+			if seen[p] {
+				p = ""
+				break
+			}
+			seen[p] = true
+			next, ok := parentOf[p]
+			if !ok {
+				break
+			}
+			p = next
 		}
-		headers = append(headers, h)
+		e.ParentID = p
+		out = append(out, e)
 	}
-	sort.Slice(headers, func(i, j int) bool {
-		return headers[i].UpdatedAt.After(headers[j].UpdatedAt)
-	})
+	return out
+}
+
+// LoadActiveBranch loads a session's header and resolves the active branch
+// context ending at leafID (or the latest leaf when leafID == "").
+func (s *Store) LoadActiveBranch(id, leafID string) (SessionHeader, agentcore.MessageList, string, error) {
+	tr, err := s.pub.Get(id)
+	if err != nil {
+		return SessionHeader{}, nil, "", wrapNotFound(err)
+	}
+	res, err := pubsession.ResolveBranchEntries(tr.Header, tr.Entries, leafID)
+	if err != nil {
+		return SessionHeader{}, nil, "", err
+	}
+	msgs := make(agentcore.MessageList, 0, len(res.ContextEntries))
+	for _, pe := range res.ContextEntries {
+		if m, ok := pubEntryToMessage(pe); ok {
+			msgs = append(msgs, m)
+		}
+	}
+	return fromPubHeader(tr.Header), msgs, res.LeafID, nil
+}
+
+func wrapNotFound(err error) error {
+	if errors.Is(err, pubsession.ErrSessionNotFound) {
+		return fmt.Errorf("%w: %w", err, os.ErrNotExist)
+	}
+	return err
+}
+
+// List returns the headers of all sessions in the store, sorted by UpdatedAt descending.
+func (s *Store) List() ([]SessionHeader, error) {
+	sums, err := s.pub.List(pubsession.ListFilter{IncludeAll: true})
+	if err != nil {
+		return nil, err
+	}
+	headers := make([]SessionHeader, len(sums))
+	for i, sum := range sums {
+		headers[i] = SessionHeader{
+			Version:       SchemaVersion,
+			ID:            sum.ID,
+			CreatedAt:     sum.CreatedAt,
+			UpdatedAt:     sum.UpdatedAt,
+			Model:         sum.Model,
+			Provider:      sum.Provider,
+			ParentSession: sum.ParentSession,
+			Cwd:           sum.Cwd,
+		}
+	}
 	return headers, nil
 }
 
-// loadHeader reads only the header line of a session file (cheap for listing).
-func (s *Store) loadHeader(id string) (SessionHeader, error) {
-	f, err := os.Open(s.path(id))
-	if err != nil {
-		return SessionHeader{}, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, sessionScanBufInit), sessionScanBufMax)
-	if !sc.Scan() {
-		return SessionHeader{}, fmt.Errorf("session: empty file")
-	}
-	var header SessionHeader
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
-		return SessionHeader{}, err
-	}
-	if header.Version == 0 {
-		return SessionHeader{}, fmt.Errorf("session: missing version")
-	}
-	return header, nil
-}
-
-// Append adds messages to an existing session file and bumps its UpdatedAt to
-// updatedAt. It is the incremental-persistence primitive: a driver that wants to
-// grow a session turn-by-turn appends only the newly produced messages rather
-// than rewriting the whole file itself. If the session does not exist it is an
-// error — use Save to create one first.
-//
-// Because the header lives on the first line and JSONL is otherwise
-// append-only, updating UpdatedAt requires rewriting the file; Append does a
-// load-modify-save under the hood, which is simple and correct for the session
-// sizes sparrow produces.
+// Append adds messages to an existing session file and updates timestamps.
 func (s *Store) Append(id string, updatedAt time.Time, messages agentcore.MessageList) error {
-	header, existing, err := s.Load(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tr, err := s.pub.Get(id)
 	if err != nil {
-		return err
+		return wrapNotFound(err)
 	}
-	header.UpdatedAt = updatedAt
-	existing = append(existing, messages...)
-	return s.Save(header, existing)
+	parentID := tr.LeafID
+	pubEntries := make([]pubsession.Entry, 0, len(messages))
+	for _, m := range messages {
+		pe := messageToPubEntry(m, pubsession.NewEntryID(), parentID, updatedAt)
+		pubEntries = append(pubEntries, pe)
+		parentID = pe.ID
+	}
+	if len(pubEntries) > 0 {
+		if _, err := s.pub.Append(id, pubEntries...); err != nil {
+			return err
+		}
+	}
+	if !updatedAt.IsZero() && updatedAt.After(tr.Header.UpdatedAt) {
+		_ = s.pub.UpdateHeader(id, func(h *pubsession.Header) error {
+			h.UpdatedAt = updatedAt
+			return nil
+		})
+	}
+	return nil
 }
 
 // AppendBranch appends messages as a chain descending from parentLeafID,
-// preserving every existing entry — and therefore any other branches — in the
-// session file (US-007, #123). It is the tree-aware counterpart to Append (which
-// rewrites the file as a single linear chain): where Append flattens, AppendBranch
-// grows the on-disk tree, so switching the active leaf to a historical entry and
-// continuing produces a real sibling branch rather than truncating history.
-//
-// Each message becomes a fresh entry (new id, ParentID chained to the previous
-// one, first chained to parentLeafID). An empty parentLeafID roots the new chain.
-// header (Version forced to SchemaVersion, UpdatedAt as the caller set it) is
-// rewritten as line 1. It returns the id of the new leaf — the last appended
-// entry — so the caller can track the active branch. If the session file does not
-// yet exist it is created (the fresh-session first-turn case).
+// preserving every existing entry in the session file.
 func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages agentcore.MessageList) (string, error) {
 	if header.ID == "" {
 		return "", fmt.Errorf("session: header ID must not be empty")
 	}
-	var entries []Entry
-	if _, existing, err := s.LoadEntries(header.ID); err == nil {
-		entries = existing
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+	now := header.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
-	now := time.Now().UTC()
-	parent := parentLeafID
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existingTr, err := s.pub.Get(header.ID)
+	isNew := false
+	if err != nil {
+		if !errors.Is(err, pubsession.ErrSessionNotFound) {
+			return "", err
+		}
+		if _, cerr := s.pub.Create(toPubHeader(header)); cerr != nil {
+			return "", cerr
+		}
+		isNew = true
+	}
+
 	leaf := parentLeafID
-	for _, m := range messages {
-		e := Entry{ID: newEntryID(), ParentID: parent, Timestamp: now, Message: m}
-		entries = append(entries, e)
-		parent = e.ID
-		leaf = e.ID
+	if len(messages) > 0 {
+		parent := parentLeafID
+		pubEntries := make([]pubsession.Entry, 0, len(messages))
+		for _, m := range messages {
+			pe := messageToPubEntry(m, pubsession.NewEntryID(), parent, now)
+			pubEntries = append(pubEntries, pe)
+			parent = pe.ID
+		}
+		appended, err := s.pub.Append(header.ID, pubEntries...)
+		if err != nil {
+			return "", err
+		}
+		leaf = appended[len(appended)-1].ID
 	}
-	if err := s.SaveEntries(header, entries); err != nil {
-		return "", err
+
+	if !isNew {
+		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
+			(header.Provider != "" && header.Provider != existingTr.Header.Provider)
+		if modelChanged || (len(messages) == 0 && now.After(existingTr.Header.UpdatedAt)) {
+			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
+				if header.Model != "" {
+					h.Model = header.Model
+				}
+				if header.Provider != "" {
+					h.Provider = header.Provider
+				}
+				if now.After(h.UpdatedAt) {
+					h.UpdatedAt = now
+				}
+				return nil
+			}); err != nil {
+				return "", err
+			}
+		}
 	}
+
 	return leaf, nil
 }
 
-// Fork creates a new session whose contents are the linear path from the root
-// down to leafID in the source session, copied verbatim (each entry keeps its
-// id/parentId). The new session gets a fresh id (derived from now) and its
-// header carries ParentSession = sourceID so the lineage is recorded. It returns
-// the new session's header and its entries.
-//
-// This is the primitive behind /fork and /clone (US-006, #122):
-//
-//   - /clone passes the current leaf id → the entire current conversation is
-//     duplicated into an independent session (position "at").
-//   - /fork passes a historical user message's PARENT id → the new session holds
-//     everything up to but excluding that message, so the user re-prompts from
-//     that point on a fresh branch (position "before").
-//
-// Because the copy lands in a brand-new file, appending to either the source or
-// the fork never touches the other — the two branches are fully isolated. An
-// empty leafID copies nothing but the header (an empty new session rooted at the
-// source), which is the correct behavior for forking before the very first
-// message.
+// Fork creates a new independent session containing the root -> leafID path
+// from sourceID, preserving entry IDs/ParentIDs and inheriting Cwd.
 func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []Entry, error) {
-	srcHeader, entries, err := s.LoadEntries(sourceID)
+	src, err := s.pub.Get(sourceID)
 	if err != nil {
-		return SessionHeader{}, nil, err
+		return SessionHeader{}, nil, wrapNotFound(err)
 	}
-	path := PathToLeaf(entries, leafID)
+	var copiedPub []pubsession.Entry
+	if leafID != "" {
+		res, err := pubsession.ResolveBranchEntries(src.Header, src.Entries, leafID)
+		if err != nil {
+			return SessionHeader{}, nil, err
+		}
+		copiedPub = res.Path
+	}
+
 	newHeader := SessionHeader{
+		Version:       SchemaVersion,
 		ID:            NewID(now),
 		CreatedAt:     now,
 		UpdatedAt:     now,
-		Model:         srcHeader.Model,
-		Provider:      srcHeader.Provider,
-		SystemPrompt:  srcHeader.SystemPrompt,
+		Model:         src.Header.Model,
+		Provider:      src.Header.Provider,
+		SystemPrompt:  src.Header.SystemPrompt,
 		ParentSession: sourceID,
+		Cwd:           src.Header.Cwd,
 	}
-	if err := s.SaveEntries(newHeader, path); err != nil {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.pub.WriteTranscript(toPubHeader(newHeader), copiedPub); err != nil {
 		return SessionHeader{}, nil, err
 	}
-	return newHeader, path, nil
+
+	return newHeader, filterAndReparentMessageEntries(copiedPub), nil
+}
+
+func toPubHeader(h SessionHeader) pubsession.Header {
+	return pubsession.Header{
+		Version:          h.Version,
+		ID:               h.ID,
+		CreatedAt:        h.CreatedAt,
+		UpdatedAt:        h.UpdatedAt,
+		Cwd:              h.Cwd,
+		Model:            h.Model,
+		Provider:         h.Provider,
+		SystemPrompt:     h.SystemPrompt,
+		ParentSession:    h.ParentSession,
+		ContextFrom:      h.ContextFrom,
+		ContextWatermark: h.ContextWatermark,
+	}
+}
+
+func fromPubHeader(h pubsession.Header) SessionHeader {
+	return SessionHeader{
+		Version:          h.Version,
+		ID:               h.ID,
+		CreatedAt:        h.CreatedAt,
+		UpdatedAt:        h.UpdatedAt,
+		Model:            h.Model,
+		Provider:         h.Provider,
+		SystemPrompt:     h.SystemPrompt,
+		ParentSession:    h.ParentSession,
+		Cwd:              h.Cwd,
+		ContextFrom:      h.ContextFrom,
+		ContextWatermark: h.ContextWatermark,
+	}
+}
+
+func toPubEntry(e Entry) pubsession.Entry {
+	if e.Message == nil && e.pub != nil {
+		pe := *e.pub
+		pe.ID = e.ID
+		pe.ParentID = e.ParentID
+		pe.Timestamp = e.Timestamp
+		return pe
+	}
+	pe := messageToPubEntry(e.Message, e.ID, e.ParentID, e.Timestamp)
+	if pe.Type == pubsession.EntryTypeCompaction && pe.Compaction != nil && e.pub != nil && e.pub.Compaction != nil {
+		pe.Compaction.FirstKeptEntryID = e.pub.Compaction.FirstKeptEntryID
+	}
+	return pe
+}
+
+func messageToPubEntry(m agentcore.Message, id, parentID string, ts time.Time) pubsession.Entry {
+	if cm, ok := m.(agentcore.CompactionMessage); ok {
+		return pubsession.Entry{
+			ID:        id,
+			ParentID:  parentID,
+			Timestamp: ts,
+			Type:      pubsession.EntryTypeCompaction,
+			Compaction: &pubsession.CompactionData{
+				Summary:      cm.Summary,
+				TokensBefore: cm.TokensBefore,
+				Details:      cm.Details,
+			},
+		}
+	}
+	return pubsession.Entry{
+		ID:        id,
+		ParentID:  parentID,
+		Timestamp: ts,
+		Type:      pubsession.EntryTypeMessage,
+		Message:   toPubMessage(m),
+	}
+}
+
+func fromPubEntry(pe pubsession.Entry) Entry {
+	cp := pe
+	e := Entry{
+		ID:        pe.ID,
+		ParentID:  pe.ParentID,
+		Timestamp: pe.Timestamp,
+		Type:      pe.Type,
+		pub:       &cp,
+	}
+	if m, ok := pubEntryToMessage(pe); ok {
+		e.Message = m
+	}
+	return e
+}
+
+func pubEntryToMessage(pe pubsession.Entry) (agentcore.Message, bool) {
+	switch pe.Type {
+	case pubsession.EntryTypeCompaction:
+		if pe.Compaction == nil {
+			return nil, false
+		}
+		return agentcore.CompactionMessage{
+			RoleField:    agentcore.RoleCompaction,
+			Summary:      pe.Compaction.Summary,
+			TokensBefore: pe.Compaction.TokensBefore,
+			Details:      pe.Compaction.Details,
+			Timestamp:    pe.Timestamp.UnixMilli(),
+		}, true
+	case pubsession.EntryTypeMessage:
+		if pe.Message == nil {
+			return nil, false
+		}
+		return fromPubMessage(pe.Message), true
+	default:
+		return nil, false
+	}
+}
+
+func toPubMessage(m agentcore.Message) *pubsession.Message {
+	if m == nil {
+		return nil
+	}
+	switch msg := m.(type) {
+	case agentcore.UserMessage:
+		return &pubsession.Message{
+			Role:      pubsession.RoleUser,
+			Content:   toPubContent(msg.Content),
+			Timestamp: msg.Timestamp,
+		}
+	case agentcore.AssistantMessage:
+		var usage *pubsession.MessageUsage
+		if msg.Usage != nil {
+			usage = &pubsession.MessageUsage{
+				InputTokens:  msg.Usage.InputTokens,
+				OutputTokens: msg.Usage.OutputTokens,
+			}
+		}
+		return &pubsession.Message{
+			Role:          pubsession.RoleAssistant,
+			Content:       toPubContent(msg.Content),
+			API:           msg.API,
+			Provider:      msg.Provider,
+			Model:         msg.Model,
+			Usage:         usage,
+			StopReason:    msg.StopReason,
+			ErrorMessage:  msg.ErrorMessage,
+			ResponseModel: msg.ResponseModel,
+			ResponseID:    msg.ResponseID,
+			Timestamp:     msg.Timestamp,
+		}
+	case agentcore.ToolResultMessage:
+		var details json.RawMessage
+		if msg.Details != nil {
+			if raw, ok := msg.Details.(json.RawMessage); ok {
+				details = raw
+			} else if b, err := json.Marshal(msg.Details); err == nil {
+				details = b
+			}
+		}
+		return &pubsession.Message{
+			Role:       pubsession.RoleToolResult,
+			Content:    toPubContent(msg.Content),
+			ToolCallID: msg.ToolCallID,
+			ToolName:   msg.ToolName,
+			Details:    details,
+			IsError:    msg.IsError,
+			Timestamp:  msg.Timestamp,
+		}
+	default:
+		return nil
+	}
+}
+
+func fromPubMessage(pm *pubsession.Message) agentcore.Message {
+	if pm == nil {
+		return nil
+	}
+	content := fromPubContent(pm.Content)
+	switch pm.Role {
+	case pubsession.RoleUser:
+		return agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content:   content,
+			Timestamp: pm.Timestamp,
+		}
+	case pubsession.RoleAssistant:
+		var usage *agentcore.Usage
+		if pm.Usage != nil {
+			usage = &agentcore.Usage{
+				InputTokens:  pm.Usage.InputTokens,
+				OutputTokens: pm.Usage.OutputTokens,
+			}
+		}
+		return agentcore.AssistantMessage{
+			RoleField:     agentcore.RoleAssistant,
+			Content:       content,
+			API:           pm.API,
+			Provider:      pm.Provider,
+			Model:         pm.Model,
+			Usage:         usage,
+			StopReason:    pm.StopReason,
+			ErrorMessage:  pm.ErrorMessage,
+			ResponseModel: pm.ResponseModel,
+			ResponseID:    pm.ResponseID,
+			Timestamp:     pm.Timestamp,
+		}
+	case pubsession.RoleToolResult:
+		var details any
+		if len(pm.Details) > 0 {
+			var decoded any
+			if err := json.Unmarshal(pm.Details, &decoded); err == nil {
+				details = decoded
+			}
+		}
+		return agentcore.ToolResultMessage{
+			RoleField:  agentcore.RoleToolResult,
+			ToolCallID: pm.ToolCallID,
+			ToolName:   pm.ToolName,
+			Content:    content,
+			Details:    details,
+			IsError:    pm.IsError,
+			Timestamp:  pm.Timestamp,
+		}
+	default:
+		return nil
+	}
+}
+
+func toPubContent(cl agentcore.ContentList) []pubsession.ContentBlock {
+	if cl == nil {
+		return nil
+	}
+	out := make([]pubsession.ContentBlock, 0, len(cl))
+	for _, c := range cl {
+		switch b := c.(type) {
+		case agentcore.TextContent:
+			out = append(out, pubsession.ContentBlock{
+				Type:          pubsession.ContentTypeText,
+				Text:          b.Text,
+				TextSignature: b.TextSignature,
+			})
+		case agentcore.ThinkingContent:
+			out = append(out, pubsession.ContentBlock{
+				Type:              pubsession.ContentTypeThinking,
+				Thinking:          b.Thinking,
+				ThinkingSignature: b.ThinkingSignature,
+				Redacted:          b.Redacted,
+			})
+		case agentcore.ToolCallContent:
+			out = append(out, pubsession.ContentBlock{
+				Type:             pubsession.ContentTypeToolCall,
+				ID:               b.ID,
+				Name:             b.Name,
+				Arguments:        b.Arguments,
+				ThoughtSignature: b.ThoughtSignature,
+			})
+		case agentcore.ImageContent:
+			out = append(out, pubsession.ContentBlock{
+				Type:     pubsession.ContentTypeImage,
+				Data:     b.Data,
+				MimeType: b.MimeType,
+			})
+		}
+	}
+	return out
+}
+
+func fromPubContent(blocks []pubsession.ContentBlock) agentcore.ContentList {
+	if blocks == nil {
+		return nil
+	}
+	out := make(agentcore.ContentList, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case pubsession.ContentTypeText:
+			out = append(out, agentcore.TextContent{
+				Type:          agentcore.ContentTypeText,
+				Text:          b.Text,
+				TextSignature: b.TextSignature,
+			})
+		case pubsession.ContentTypeThinking:
+			out = append(out, agentcore.ThinkingContent{
+				Type:              agentcore.ContentTypeThinking,
+				Thinking:          b.Thinking,
+				ThinkingSignature: b.ThinkingSignature,
+				Redacted:          b.Redacted,
+			})
+		case pubsession.ContentTypeToolCall:
+			out = append(out, agentcore.ToolCallContent{
+				Type:             agentcore.ContentTypeToolCall,
+				ID:               b.ID,
+				Name:             b.Name,
+				Arguments:        b.Arguments,
+				ThoughtSignature: b.ThoughtSignature,
+			})
+		case pubsession.ContentTypeImage:
+			out = append(out, agentcore.ImageContent{
+				Type:     agentcore.ContentTypeImage,
+				Data:     b.Data,
+				MimeType: b.MimeType,
+			})
+		}
+	}
+	return out
 }
