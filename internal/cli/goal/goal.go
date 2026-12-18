@@ -18,6 +18,7 @@
 package goal
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -255,8 +256,9 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	if d := host.Dispatcher(); d != nil {
 		run.InstallSeams(&cfg, d, host.HookDeps())
 	}
+	var compactErrBuf bytes.Buffer
 	if host.Store() != nil {
-		cfg.OnCompacted = cli.CompactionHook(out, host)
+		cfg.OnCompacted = cli.CompactionHook(&compactErrBuf, host)
 	}
 
 	// The first turn is driven by the goal reminder alone (the objective is
@@ -264,6 +266,9 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	// objective is not duplicated in the durable history.
 	stream := runtime.StartRun(runCtx, host.AgentCtx(), cfg)
 	drainGoalStream(runCtx, out, host, stream)
+	if compactErrBuf.Len() > 0 {
+		fmt.Fprint(out, compactErrBuf.String())
+	}
 
 	printGoalOutcome(out, host.Goal().Snapshot())
 	cli.PersistTurn(out, host)

@@ -19,6 +19,9 @@ import (
 type FileStore struct {
 	dir string
 
+	allocMu       sync.Mutex
+	lastAutoMicro int64
+
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
 
@@ -86,9 +89,17 @@ func (s *FileStore) Create(header Header) (Header, error) {
 	}
 	header.Version = SchemaVersion
 
-	for attempt := 0; attempt < 16; attempt++ {
+	baseID := ""
+	for attempt := 0; attempt < 32; attempt++ {
 		if autoID {
-			header.ID = s.allocateUniqueID(now.Add(time.Duration(attempt) * time.Microsecond))
+			if attempt == 0 {
+				baseID = s.allocateUniqueID(now)
+				header.ID = baseID
+			} else if attempt < 8 {
+				header.ID = s.allocateUniqueID(now.Add(time.Duration(attempt) * time.Microsecond))
+			} else {
+				header.ID = baseID + "-" + NewEntryID()
+			}
 		}
 		created, err := s.createOnce(header)
 		if err == nil {
@@ -108,13 +119,20 @@ func (s *FileStore) createOnce(header Header) (Header, error) {
 	defer mu.Unlock()
 
 	target := s.path(header.ID)
-	if _, err := os.Stat(target); err == nil {
-		return Header{}, fmt.Errorf("%w: %s", ErrSessionExists, header.ID)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return Header{}, fmt.Errorf("session: stat %s: %w", header.ID, err)
+	claim, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return Header{}, fmt.Errorf("%w: %s", ErrSessionExists, header.ID)
+		}
+		return Header{}, fmt.Errorf("session: claim %s: %w", header.ID, err)
+	}
+	if err := claim.Close(); err != nil {
+		_ = os.Remove(target)
+		return Header{}, fmt.Errorf("session: close claim %s: %w", header.ID, err)
 	}
 
 	if err := s.writeAtomicEntries(header.ID, header, nil); err != nil {
+		_ = os.Remove(target)
 		return Header{}, err
 	}
 	s.refreshCacheFromStat(header.ID, header, nil)
@@ -122,13 +140,23 @@ func (s *FileStore) createOnce(header Header) (Header, error) {
 }
 
 func (s *FileStore) allocateUniqueID(now time.Time) string {
+	s.allocMu.Lock()
+	defer s.allocMu.Unlock()
+
+	micro := now.UnixMicro()
+	if micro <= s.lastAutoMicro {
+		micro = s.lastAutoMicro + 1
+	}
 	for i := 0; i < 1000; i++ {
-		cand := NewID(now.Add(time.Duration(i) * time.Microsecond))
+		cand := NewID(time.UnixMicro(micro).UTC())
 		if _, err := os.Stat(s.path(cand)); errors.Is(err, os.ErrNotExist) {
+			s.lastAutoMicro = micro
 			return cand
 		}
+		micro++
 	}
-	return NewID(now) + "-" + NewEntryID()
+	s.lastAutoMicro = micro
+	return NewID(time.UnixMicro(micro).UTC()) + "-" + NewEntryID()
 }
 
 // Append appends entries to an existing session using O_APPEND without rewriting
@@ -617,8 +645,17 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 	if title == "" {
 		title = src.Header.Title
 	}
-	for attempt := 0; attempt < 16; attempt++ {
-		newID := s.allocateUniqueID(now.Add(time.Duration(attempt) * time.Microsecond))
+	baseID := ""
+	for attempt := 0; attempt < 32; attempt++ {
+		var newID string
+		if attempt == 0 {
+			baseID = s.allocateUniqueID(now)
+			newID = baseID
+		} else if attempt < 8 {
+			newID = s.allocateUniqueID(now.Add(time.Duration(attempt) * time.Microsecond))
+		} else {
+			newID = baseID + "-" + NewEntryID()
+		}
 		newHeader := Header{
 			Version:       SchemaVersion,
 			ID:            newID,
@@ -635,25 +672,32 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 
 		mu := s.sessionLock(newID)
 		mu.Lock()
-		_, statErr := os.Stat(s.path(newID))
-		if statErr == nil {
+		target := s.path(newID)
+		claim, claimErr := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if claimErr != nil {
 			mu.Unlock()
-			continue
+			if errors.Is(claimErr, os.ErrExist) {
+				continue
+			}
+			return nil, fmt.Errorf("session: claim %s: %w", newID, claimErr)
 		}
-		if !errors.Is(statErr, os.ErrNotExist) {
+		if err := claim.Close(); err != nil {
+			_ = os.Remove(target)
 			mu.Unlock()
-			return nil, fmt.Errorf("session: stat %s: %w", newID, statErr)
+			return nil, fmt.Errorf("session: close claim %s: %w", newID, err)
 		}
 		writeErr := s.writeAtomicEntries(newID, newHeader, copied)
 		if writeErr == nil {
 			s.refreshCacheFromStat(newID, newHeader, copied)
+		} else {
+			_ = os.Remove(target)
 		}
 		mu.Unlock()
 		if writeErr != nil {
 			return nil, writeErr
 		}
 
-		info, _ := os.Stat(s.path(newID))
+		info, _ := os.Stat(target)
 		var modTime time.Time
 		if info != nil {
 			modTime = info.ModTime()

@@ -678,9 +678,8 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		}
 	}
 
-	newHeader := SessionHeader{
+	newPubHeader := pubsession.Header{
 		Version:       SchemaVersion,
-		ID:            NewID(now),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Title:         src.Header.Title,
@@ -694,11 +693,18 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.pub.WriteTranscript(toPubHeader(newHeader), copiedPub); err != nil {
+	created, err := s.pub.Create(newPubHeader)
+	if err != nil {
 		return SessionHeader{}, nil, err
 	}
+	if len(copiedPub) > 0 {
+		if err := s.pub.WriteTranscript(created, copiedPub); err != nil {
+			_ = s.pub.Delete(created.ID)
+			return SessionHeader{}, nil, err
+		}
+	}
 
-	return newHeader, filterAndReparentMessageEntries(copiedPub), nil
+	return fromPubHeader(created), filterAndReparentMessageEntries(copiedPub), nil
 }
 
 func toPubHeader(h SessionHeader) pubsession.Header {

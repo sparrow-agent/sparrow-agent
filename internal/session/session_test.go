@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1092,5 +1093,63 @@ func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T
 	}
 	if hLate.Title != "Important Refactor" || hLate.Model != "gpt-5.4" || hLate.Provider != "openai" || hLate.ThinkingLevel != "high" {
 		t.Errorf("late fork header = %+v", hLate)
+	}
+}
+
+func TestStoreConcurrentForkAndImportSameTimestamp(t *testing.T) {
+	s, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	srcHeader := SessionHeader{ID: "conc-src", CreatedAt: now, UpdatedAt: now, Model: "m", Provider: "p"}
+	if err := s.Save(srcHeader, sampleMessages()); err != nil {
+		t.Fatal(err)
+	}
+	_, entries, err := s.LoadEntries(srcHeader.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := entries[len(entries)-1].ID
+
+	exportPath := filepath.Join(t.TempDir(), "export.jsonl")
+	if _, err := s.Export(srcHeader.ID, exportPath); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	var wg sync.WaitGroup
+	ids := make(chan string, workers*2)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fh, _, err := s.Fork(srcHeader.ID, leaf, now)
+			if err != nil {
+				t.Errorf("concurrent Fork: %v", err)
+				return
+			}
+			ids <- fh.ID
+
+			ih, _, err := s.Import(exportPath, now)
+			if err != nil {
+				t.Errorf("concurrent Import: %v", err)
+				return
+			}
+			ids <- ih.ID
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]bool, workers*2)
+	for id := range ids {
+		if seen[id] {
+			t.Errorf("duplicate ID generated under concurrent Fork/Import: %s", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != workers*2 {
+		t.Fatalf("got %d unique IDs, want %d", len(seen), workers*2)
 	}
 }

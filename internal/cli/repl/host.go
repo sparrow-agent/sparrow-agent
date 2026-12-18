@@ -42,12 +42,53 @@ func (d *replDeps) Cwd() string                                { return d.cwd }
 func (d *replDeps) Input() *bufio.Reader                       { return d.in }
 func (d *replDeps) ConfirmMu() *sync.Mutex                     { return d.confirmMu }
 
-func (d *replDeps) CurLeaf() string             { return d.curLeaf }
-func (d *replDeps) SetCurLeaf(id string)        { d.curLeaf = id }
-func (d *replDeps) Persisted() int              { return d.persisted }
-func (d *replDeps) SetPersisted(n int)          { d.persisted = n }
-func (d *replDeps) MsgEntryIDs() []string       { return d.msgEntryIDs }
-func (d *replDeps) SetMsgEntryIDs(ids []string) { d.msgEntryIDs = ids }
+func (d *replDeps) CurLeaf() string {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	return d.curLeaf
+}
+
+func (d *replDeps) SetCurLeaf(id string) {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	d.curLeaf = id
+}
+
+func (d *replDeps) Persisted() int {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	return d.persisted
+}
+
+func (d *replDeps) SetPersisted(n int) {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	d.persisted = n
+}
+
+func (d *replDeps) MsgEntryIDs() []string {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	return append([]string(nil), d.msgEntryIDs...)
+}
+
+func (d *replDeps) SetMsgEntryIDs(ids []string) {
+	if d.persistMu != nil {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+	}
+	d.msgEntryIDs = append([]string(nil), ids...)
+}
 
 func (d *replDeps) LastBtw() *agentcore.AgentContext       { return d.lastBtw }
 func (d *replDeps) SetLastBtw(ctx *agentcore.AgentContext) { d.lastBtw = ctx }
