@@ -137,9 +137,11 @@ func resolveStdoutExportFormat(format string, redact bool) (pubsession.ExportFor
 			return "", fmt.Errorf("redaction does not apply to the lossless JSONL export; use --no-redact or the md format")
 		}
 		return pubsession.FormatJSONL, nil
+	case "html", "htm":
+		return pubsession.FormatHTML, nil
 	case "", "md", "markdown":
 		return pubsession.FormatMarkdown, nil
 	default:
-		return pubsession.FormatMarkdown, nil
+		return "", fmt.Errorf("unknown export format %q (want md, json, or html)", format)
 	}
 }

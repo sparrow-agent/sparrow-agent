@@ -128,3 +128,27 @@ func TestRunExportStdoutJSONLLosslessV4(t *testing.T) {
 		t.Fatalf("stdout JSONL did not preserve v4 metadata entries losslessly: %+v", entries)
 	}
 }
+
+func TestRunExportStdoutHTMLAndInvalidFormat(t *testing.T) {
+	_, id := seedSession(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run("export", []string{id, "--format", "html"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("stdout html exit = %d, stderr = %q", code, stderr.String())
+	}
+	doc := stdout.String()
+	if !strings.Contains(doc, "<!DOCTYPE html>") || !strings.Contains(doc, "[REDACTED]") || strings.Contains(doc, "sk-"+"lllll") {
+		t.Fatalf("unexpected stdout HTML export:\n%s", doc)
+	}
+
+	for _, bad := range []string{"invalid", "yaml"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run("export", []string{id, "--format", bad}, &stdout, &stderr); code != 2 {
+			t.Errorf("--format %s exit = %d, want 2 (stderr=%q)", bad, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "unknown export format") {
+			t.Errorf("--format %s stderr = %q, want unknown export format message", bad, stderr.String())
+		}
+	}
+}

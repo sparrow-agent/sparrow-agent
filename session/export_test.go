@@ -214,3 +214,135 @@ func TestExportJSONRedactsRawJSONFields(t *testing.T) {
 		t.Fatalf("redacted JSON is not valid JSON: %v\n%s", err, raw)
 	}
 }
+
+func TestExportAll8EntryTypesMarkdownAndHTML(t *testing.T) {
+	store := session.NewMemoryStore()
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	sec1 := "sk-" + strings.Repeat("z", 24)
+	sec2 := "ghp_" + strings.Repeat("q", 36)
+	sec3 := "AKIA" + strings.Repeat("7", 16)
+	sec4 := "OPENAI_API_KEY=" + sec1
+
+	if _, err := store.Create(session.Header{
+		ID:        "all-8-types",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Model:     "gpt-5.4",
+		Provider:  "openai",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Append("all-8-types",
+		session.Entry{
+			ID:        "m1",
+			Timestamp: now,
+			Type:      session.EntryTypeMessage,
+			Message: &session.Message{
+				Role:    session.RoleUser,
+				Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "hello"}},
+			},
+		},
+		session.Entry{
+			ID:          "mc1",
+			ParentID:    "m1",
+			Timestamp:   now.Add(time.Second),
+			Type:        session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{Provider: "anthropic", Model: "claude-opus-4-8"},
+		},
+		session.Entry{
+			ID:                  "tc1",
+			ParentID:            "mc1",
+			Timestamp:           now.Add(2 * time.Second),
+			Type:                session.EntryTypeThinkingLevelChange,
+			ThinkingLevelChange: &session.ThinkingLevelChangeData{Level: "high"},
+		},
+		session.Entry{
+			ID:         "c1",
+			ParentID:   "tc1",
+			Timestamp:  now.Add(3 * time.Second),
+			Type:       session.EntryTypeCompaction,
+			Compaction: &session.CompactionData{Summary: "compacted", FirstKeptEntryID: "m1", TokensBefore: 1000},
+		},
+		session.Entry{
+			ID:            "bs1",
+			ParentID:      "c1",
+			Timestamp:     now.Add(4 * time.Second),
+			Type:          session.EntryTypeBranchSummary,
+			BranchSummary: &session.BranchSummaryData{FromID: "m1", Summary: "branched"},
+		},
+		session.Entry{
+			ID:        "u1",
+			ParentID:  "bs1",
+			Timestamp: now.Add(5 * time.Second),
+			Type:      session.EntryTypeUsage,
+			Usage: &session.UsageEntryData{
+				Source:           "compaction",
+				Provider:         "openai",
+				Model:            "gpt-5.4",
+				InputTokens:      120,
+				OutputTokens:     45,
+				CacheReadTokens:  10,
+				EstimatedCostUSD: 0.0125,
+				Metadata:         json.RawMessage(`{"tag":"<b>` + sec4 + `</b>"}`),
+			},
+		},
+		session.Entry{
+			ID:        "ce1",
+			ParentID:  "u1",
+			Timestamp: now.Add(6 * time.Second),
+			Type:      session.EntryTypeContextEdit,
+			ContextEdit: &session.ContextEditData{
+				Op:            "redact_block",
+				TargetEntryID: "m1",
+				Payload:       json.RawMessage(`{"token":"` + sec2 + `"}`),
+			},
+		},
+		session.Entry{
+			ID:        "cu1",
+			ParentID:  "ce1",
+			Timestamp: now.Add(7 * time.Second),
+			Type:      session.EntryTypeCustom,
+			Custom: &session.CustomData{
+				CustomType: "<script>xss</script>-plugin-" + sec3,
+				Data:       json.RawMessage(`{"apiKey":"` + sec1 + `"}`),
+			},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var md bytes.Buffer
+	if err := store.Export("all-8-types", &md, session.ExportOptions{Format: session.FormatMarkdown, Redact: true}); err != nil {
+		t.Fatalf("Export md: %v", err)
+	}
+	mdStr := md.String()
+	for _, want := range []string{"## user", "## model change", "## thinking level change", "## compaction", "## branch summary", "## usage", "## context edit", "## custom", "120 in, 45 out", "redact_block"} {
+		if !strings.Contains(mdStr, want) {
+			t.Errorf("markdown missing %q:\n%s", want, mdStr)
+		}
+	}
+	for _, secret := range []string{sec1, sec2, sec3} {
+		if strings.Contains(mdStr, secret) {
+			t.Errorf("markdown leaked secret %q:\n%s", secret, mdStr)
+		}
+	}
+
+	var htm bytes.Buffer
+	if err := store.Export("all-8-types", &htm, session.ExportOptions{Format: session.FormatHTML, Redact: true}); err != nil {
+		t.Fatalf("Export html: %v", err)
+	}
+	doc := htm.String()
+	for _, want := range []string{"User", "Model Change", "Thinking Level Change", "Compaction", "Branch Summary", `<div class="role">Usage</div>`, `<div class="role">Context Edit</div>`, `<div class="role">Custom</div>`, "&lt;script&gt;xss&lt;/script&gt;"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("HTML missing %q:\n%s", want, doc)
+		}
+	}
+	if strings.Contains(doc, "<script") || strings.Contains(doc, "<link") || strings.Contains(doc, "http://") || strings.Contains(doc, "https://") {
+		t.Errorf("HTML export violated offline/no-script guarantees")
+	}
+	for _, secret := range []string{sec1, sec2, sec3} {
+		if strings.Contains(doc, secret) {
+			t.Errorf("HTML leaked secret %q", secret)
+		}
+	}
+}
