@@ -5,9 +5,13 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 )
 
 // PersistTurn appends the messages produced since the last persist as a new
@@ -18,11 +22,8 @@ import (
 // rewriting the file would regenerate entry ids and flatten the tree.
 func PersistTurn(out io.Writer, h Host) {
 	agentCtx := h.AgentCtx()
-	// Automatic compaction during a turn rewrites Messages into a summary + recent
-	// tail, shrinking the slice below the persisted cursor. The append-a-tail
-	// branch model no longer holds (the prefix changed and Messages[persisted:]
-	// would be out of range), so re-save the flattened context linearly and reset
-	// the branch cursor to the new leaf, mirroring the /compact handler.
+	// Fallback when a manual rebuild or caller replaced Messages without
+	// invoking OnCompacted: re-save linearly and reset tree cursors.
 	if h.Persisted() > len(agentCtx.Messages) {
 		header := h.Header()
 		header.UpdatedAt = time.Now().UTC()
@@ -32,8 +33,10 @@ func PersistTurn(out io.Writer, h Host) {
 		}
 		h.SetPersisted(len(agentCtx.Messages))
 		h.SetCurLeaf("")
-		if _, entries, err := h.Store().LoadEntries(header.ID); err == nil && len(entries) > 0 {
-			h.SetCurLeaf(entries[len(entries)-1].ID)
+		h.SetMsgEntryIDs(nil)
+		if _, _, ids, leaf, err := h.Store().LoadActiveBranchWithIDs(header.ID, ""); err == nil {
+			h.SetCurLeaf(leaf)
+			h.SetMsgEntryIDs(ids)
 		}
 		return
 	}
@@ -43,11 +46,81 @@ func PersistTurn(out io.Writer, h Host) {
 	}
 	header := h.Header()
 	header.UpdatedAt = time.Now().UTC()
-	leaf, err := h.Store().AppendBranch(header, h.CurLeaf(), tail)
+	ids, leaf, err := h.Store().AppendBranchWithIDs(header, h.CurLeaf(), tail)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: session save failed: %v\n", err)
 		return
 	}
 	h.SetCurLeaf(leaf)
+	existing := h.MsgEntryIDs()
+	nextIDs := make([]string, 0, len(existing)+len(ids))
+	nextIDs = append(nextIDs, existing...)
+	nextIDs = append(nextIDs, ids...)
+	h.SetMsgEntryIDs(nextIDs)
 	h.SetPersisted(len(agentCtx.Messages))
+}
+
+// CompactionHook returns a loop OnCompacted callback that persists unsaved
+// pre-compaction messages plus a non-destructive compaction entry descending
+// from the host's current leaf, keeping existing branches intact.
+func CompactionHook(out io.Writer, h Host) func(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+	return func(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+		if h == nil || h.Store() == nil || res == nil {
+			return
+		}
+		persisted := h.Persisted()
+		if persisted > len(preMsgs) {
+			persisted = len(preMsgs)
+		}
+		ids := append([]string(nil), h.MsgEntryIDs()...)
+		if len(ids) < persisted && h.CurLeaf() != "" {
+			if _, _, loadedIDs, _, err := h.Store().LoadActiveBranchWithIDs(h.Header().ID, h.CurLeaf()); err == nil {
+				ids = loadedIDs
+			}
+		}
+
+		header := h.Header()
+		header.UpdatedAt = time.UnixMilli(now).UTC()
+		if live := h.Live(); live != nil {
+			header.Model = live.Model
+			header.Provider = live.ProviderName
+		}
+
+		curLeaf := h.CurLeaf()
+		if persisted < len(preMsgs) {
+			tail := preMsgs[persisted:]
+			appendedIDs, leaf, err := h.Store().AppendBranchWithIDs(header, curLeaf, tail)
+			if err != nil {
+				fmt.Fprintf(out, "sparrow: compaction persist failed: %v\n", err)
+				return
+			}
+			ids = append(ids, appendedIDs...)
+			curLeaf = leaf
+		}
+
+		firstKeptID := ""
+		if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(ids) {
+			firstKeptID = ids[res.FirstKeptIndex]
+		}
+		var details json.RawMessage
+		if b, err := json.Marshal(res.Details); err == nil {
+			details = b
+		}
+		compID, err := h.Store().AppendCompaction(
+			header, curLeaf, firstKeptID, res.Summary, res.TokensBefore, details, time.UnixMilli(now).UTC(),
+		)
+		if err != nil {
+			fmt.Fprintf(out, "sparrow: compaction persist failed: %v\n", err)
+			return
+		}
+
+		nextIDs := make([]string, 0, 1+len(ids))
+		nextIDs = append(nextIDs, compID)
+		if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(ids) {
+			nextIDs = append(nextIDs, ids[res.FirstKeptIndex:]...)
+		}
+		h.SetMsgEntryIDs(nextIDs)
+		h.SetCurLeaf(compID)
+		h.SetPersisted(len(nextIDs))
+	}
 }

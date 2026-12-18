@@ -21,6 +21,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // Run executes a session subcommand (cmd) with arguments (args), writing
@@ -101,16 +102,16 @@ func runExport(args []string, out, errOut io.Writer) int {
 		if format == "" {
 			format = "md"
 		}
-		if (strings.ToLower(strings.TrimPrefix(format, ".")) == "json" || strings.ToLower(strings.TrimPrefix(format, ".")) == "jsonl") && opts.Redact {
-			fmt.Fprintln(errOut, "sparrow session export: redaction does not apply to the lossless JSONL export; use --no-redact or the md format")
-			return 2
-		}
-		header, entries, err := store.LoadEntries(id)
+		pubFmt, err := resolveStdoutExportFormat(format, opts.Redact)
 		if err != nil {
 			fmt.Fprintf(errOut, "sparrow session export: %v\n", err)
-			return 1
+			return 2
 		}
-		if err := writeShareFormat(out, header, entries, format, opts); err != nil {
+		if err := store.Public().Export(id, out, pubsession.ExportOptions{
+			Format:              pubFmt,
+			Redact:              opts.Redact,
+			IncludeSystemPrompt: opts.IncludeSystemPrompt,
+		}); err != nil {
 			fmt.Fprintf(errOut, "sparrow session export: %v\n", err)
 			return 1
 		}
@@ -129,14 +130,16 @@ func runExport(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-// writeShareFormat dispatches one in-memory rendering for the stdout path.
-// The html format is file-oriented (self-contained transcript) and is not
-// offered on the stdout path; use --output.
-func writeShareFormat(w io.Writer, header session.SessionHeader, entries []session.Entry, format string, opts session.ShareOptions) error {
+func resolveStdoutExportFormat(format string, redact bool) (pubsession.ExportFormat, error) {
 	switch strings.ToLower(strings.TrimPrefix(format, ".")) {
 	case "json", "jsonl":
-		return session.WriteJSONL(w, header, entries)
+		if redact {
+			return "", fmt.Errorf("redaction does not apply to the lossless JSONL export; use --no-redact or the md format")
+		}
+		return pubsession.FormatJSONL, nil
+	case "", "md", "markdown":
+		return pubsession.FormatMarkdown, nil
 	default:
-		return session.WriteMarkdown(w, header, entries, opts)
+		return pubsession.FormatMarkdown, nil
 	}
 }

@@ -98,6 +98,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
 	runCfg.MemoryRoot = run.MemoryRootFromTools(env.Tools)
+	runCfg.OnCompacted = hs.handleCompacted
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated
 	// hook set, install the tool-execution + Stop seams, dispatch SessionStart, and

@@ -42,6 +42,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
@@ -98,7 +99,8 @@ type replDeps struct {
 	// per-turn persist appends only Messages[persisted:] as a branch descending
 	// from curLeaf, so switching leaves and continuing grows a real tree instead
 	// of rewriting the file as a single linear chain.
-	persisted int
+	persisted   int
+	msgEntryIDs []string
 
 	// goal holds the session's autonomous-goal state (mirrors pi-goal), driven by
 	// the /goal command. It is always non-nil (Run seeds an idle
@@ -373,20 +375,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		if line == "/compact" {
 			// /compact is intercepted here (like /exit) because compaction must run
 			// an agent stream and mutate the shared context — neither of which a
-			// slash Action closure (string in, string out) can do. Compaction
-			// replaces the whole message list with a summary + tail, so the session
-			// is rewritten linearly (Save) and the branch-tracking state is reset to
-			// the new flattened leaf.
-			runManualCompact(out, deps)
-			deps.header.UpdatedAt = time.Now().UTC()
-			if err := deps.store.Save(deps.header, deps.agentCtx.Messages); err != nil {
-				fmt.Fprintf(out, "sparrow: session save failed: %v\n", err)
-			}
-			deps.persisted = len(deps.agentCtx.Messages)
-			deps.curLeaf = ""
-			if _, entries, err := deps.store.LoadEntries(deps.header.ID); err == nil && len(entries) > 0 {
-				deps.curLeaf = entries[len(entries)-1].ID
-			}
+			// slash Action closure (string in, string out) can do. runManualCompact
+			// appends a non-destructive EntryTypeCompaction node via CompactionHook
+			// without overwriting other branches in the session file.
+			runManualCompact(out, &deps)
 			continue
 		}
 		if line == "/rebuild" {
@@ -394,8 +386,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// reconstructs the whole message list (checkpoint summary + retained
 			// tail) and mutates the shared context, which a slash Action closure
 			// cannot do. It reloads a persisted checkpoint when present, else falls
-			// back to lossy compaction. Like /compact, the session is rewritten
-			// linearly (Save) and the branch cursor reset to the new flattened leaf.
+			// back to lossy compaction.
 			runManualRebuild(out, deps)
 			deps.header.UpdatedAt = time.Now().UTC()
 			if err := deps.store.Save(deps.header, deps.agentCtx.Messages); err != nil {
@@ -403,8 +394,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			deps.persisted = len(deps.agentCtx.Messages)
 			deps.curLeaf = ""
-			if _, entries, err := deps.store.LoadEntries(deps.header.ID); err == nil && len(entries) > 0 {
-				deps.curLeaf = entries[len(entries)-1].ID
+			deps.msgEntryIDs = nil
+			if _, _, ids, leaf, err := deps.store.LoadActiveBranchWithIDs(deps.header.ID, ""); err == nil {
+				deps.curLeaf = leaf
+				deps.msgEntryIDs = ids
 			}
 			continue
 		}
@@ -557,7 +550,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
-		streamRun(runCtx, out, deps, prompt)
+		streamRun(runCtx, out, &deps, prompt)
 		cancel()
 		setCancel(nil)
 
@@ -576,7 +569,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // prints the streamed assistant text and tool activity to out. It blocks until
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
-func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string) {
+func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
 	content, err := ui.BuildUserContent(prompt)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: %v\n", err)
@@ -610,12 +603,13 @@ func streamRun(ctx context.Context, out io.Writer, deps replDeps, prompt string)
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry:       deps.reg,
-				BeforeToolCall: beforeToolCall(deps, out),
+				BeforeToolCall: beforeToolCall(*deps, out),
 			},
 		},
-		Reminders:  deps.reminders,
-		SessionID:  deps.header.ID,
-		MemoryRoot: deps.memoryRoot,
+		Reminders:   deps.reminders,
+		SessionID:   deps.header.ID,
+		MemoryRoot:  deps.memoryRoot,
+		OnCompacted: cli.CompactionHook(out, deps),
 	}
 	// Per-turn wiring of the tool-execution + Stop seams (PreToolUse/PostToolUse/
 	// Stop) onto this turn's freshly-built cfg; a nil dispatcher is a no-op so the
@@ -784,6 +778,9 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 		}
 		var users []userMsg
 		for i, e := range entries {
+			if e.Type == pubsession.EntryTypeBranchSummary {
+				continue
+			}
 			if u, ok := e.Message.(agentcore.UserMessage); ok {
 				users = append(users, userMsg{idx: i, text: agentcore.ContentToText(u.Content)})
 			}
@@ -816,22 +813,37 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 		return
 	}
 
-	// Swap the live session to the new branch: rebuild the flat message list from
-	// the copied path and point the REPL at the new header. Subsequent prompts
+	// Swap the live session to the new branch: rebuild the active branch
+	// context and point the REPL at the new header. Subsequent prompts
 	// grow the branch, never the original.
-	msgs := make(agentcore.MessageList, len(path))
-	for i, e := range path {
-		msgs[i] = e.Message
+	var (
+		msgs     agentcore.MessageList
+		entryIDs []string
+		curLeaf  string
+	)
+	if len(path) > 0 {
+		curLeaf = path[len(path)-1].ID
+		_, loadedMsgs, loadedIDs, resolvedLeaf, bErr := deps.store.LoadActiveBranchWithIDs(newHeader.ID, curLeaf)
+		if bErr == nil {
+			msgs = loadedMsgs
+			entryIDs = loadedIDs
+			curLeaf = resolvedLeaf
+		} else {
+			msgs = make(agentcore.MessageList, len(path))
+			entryIDs = make([]string, len(path))
+			for i, e := range path {
+				msgs[i] = e.Message
+				entryIDs[i] = e.ID
+			}
+		}
 	}
 	deps.header = newHeader
 	deps.agentCtx.Messages = msgs
+	deps.msgEntryIDs = entryIDs
 	// The new file already holds the copied path verbatim, so mark it all
 	// persisted and set the active leaf to the copied tip.
-	deps.persisted = len(path)
-	deps.curLeaf = ""
-	if len(path) > 0 {
-		deps.curLeaf = path[len(path)-1].ID
-	}
+	deps.persisted = len(msgs)
+	deps.curLeaf = curLeaf
 	// A side thread branched from the old conversation is meaningless against the
 	// new branch, so drop it (#281).
 	deps.lastBtw = nil
@@ -873,7 +885,20 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 		return
 	}
 
-	lines := session.RenderTreeLines(entries, deps.curLeaf)
+	displayLeaf := deps.curLeaf
+	if displayLeaf != "" {
+		foundLeaf := false
+		for _, e := range entries {
+			if e.ID == displayLeaf {
+				foundLeaf = true
+				break
+			}
+		}
+		if !foundLeaf && len(deps.msgEntryIDs) > 0 {
+			displayLeaf = deps.msgEntryIDs[len(deps.msgEntryIDs)-1]
+		}
+	}
+	lines := session.RenderTreeLines(entries, displayLeaf)
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
 		// Print the numbered tree for selection.
@@ -890,17 +915,18 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 		return
 	}
 
-	// Switch the active leaf to the chosen node and rebuild the context from its
-	// root→leaf path. The chosen entry is already persisted, so persisted stays at
-	// the rebuilt length; the next turn branches from curLeaf.
+	// Switch the active leaf to the chosen node and rebuild the active-branch
+	// context from its root→leaf path. The chosen entry is already persisted, so
+	// persisted stays at the rebuilt length; the next turn branches from curLeaf.
 	target := lines[n-1].Entry
-	path := session.PathToLeaf(entries, target.ID)
-	msgs := make(agentcore.MessageList, len(path))
-	for i, e := range path {
-		msgs[i] = e.Message
+	_, msgs, entryIDs, resolvedLeaf, bErr := deps.store.LoadActiveBranchWithIDs(deps.header.ID, target.ID)
+	if bErr != nil {
+		fmt.Fprintf(out, "sparrow: cannot switch branch: %v\n", bErr)
+		return
 	}
 	deps.agentCtx.Messages = msgs
-	deps.curLeaf = target.ID
+	deps.msgEntryIDs = entryIDs
+	deps.curLeaf = resolvedLeaf
 	deps.persisted = len(msgs)
 	fmt.Fprintf(out, "switched to branch at node %d (%d messages) — next prompt continues from here\n", n, len(msgs))
 }
@@ -956,20 +982,25 @@ func runImport(out io.Writer, deps *replDeps, line string) {
 		fmt.Fprintf(out, "sparrow: import failed: %v\n", err)
 		return
 	}
-	// Swap the live session to the imported one: rebuild the flat message list and
-	// point the REPL at the new header. The imported file already holds the entries
-	// verbatim, so mark them all persisted and set the active leaf to the tip.
-	msgs := make(agentcore.MessageList, len(entries))
-	for i, e := range entries {
-		msgs[i] = e.Message
+	// Swap the live session to the imported one: resolve the active branch so
+	// multi-branch/compacted imports resume without mixing branches.
+	_, msgs, entryIDs, curLeaf, bErr := deps.store.LoadActiveBranchWithIDs(newHeader.ID, "")
+	if bErr != nil {
+		msgs = make(agentcore.MessageList, len(entries))
+		entryIDs = make([]string, len(entries))
+		for i, e := range entries {
+			msgs[i] = e.Message
+			entryIDs[i] = e.ID
+		}
+		if len(entries) > 0 {
+			curLeaf = entries[len(entries)-1].ID
+		}
 	}
 	deps.header = newHeader
 	deps.agentCtx.Messages = msgs
-	deps.persisted = len(entries)
-	deps.curLeaf = ""
-	if len(entries) > 0 {
-		deps.curLeaf = entries[len(entries)-1].ID
-	}
+	deps.msgEntryIDs = entryIDs
+	deps.persisted = len(msgs)
+	deps.curLeaf = curLeaf
 	// A side thread branched from the previous conversation no longer applies to
 	// the imported one, so drop it (#281).
 	deps.lastBtw = nil
@@ -1051,7 +1082,9 @@ func runSession(out io.Writer, deps *replDeps) {
 // retained tail, and prints the before/after token counts and retained message
 // count. A failure is reported but non-fatal — the original context is kept
 // unchanged (US-004). It uses the same provider/model as the live run.
-func runManualCompact(out io.Writer, deps replDeps) {
+func runManualCompact(out io.Writer, deps *replDeps) {
+	cli.PersistTurn(out, deps)
+
 	msgs := deps.agentCtx.Messages
 	settings := deps.live.CompactionSettings()
 	before := compaction.EstimateContextTokens(msgs).Tokens
@@ -1067,7 +1100,8 @@ func runManualCompact(out io.Writer, deps replDeps) {
 		scfg.APIKey = deps.creds.GetAPIKey(context.Background(), deps.live.ProviderName)
 	}
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
-	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, -1, nil, "", scfg)
+	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
+	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, prevIdx, prevDetails, prevSummary, scfg)
 	if err != nil {
 		fmt.Fprintf(out, "compaction failed: %v (context left unchanged)\n", err)
 		return
@@ -1077,6 +1111,7 @@ func runManualCompact(out io.Writer, deps replDeps) {
 		return
 	}
 	now := time.Now().UnixMilli()
+	cli.CompactionHook(out, deps)(msgs, res, now)
 	rebuilt := res.RebuildContext(msgs, now)
 	deps.agentCtx.Messages = rebuilt
 	after := compaction.EstimateContextTokens(rebuilt).Tokens

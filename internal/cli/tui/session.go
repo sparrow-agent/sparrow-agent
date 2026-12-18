@@ -14,8 +14,10 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -89,8 +91,10 @@ type runSession struct {
 	// curLeaf is the id of the on-disk entry the next turn descends from; persisted
 	// is the number of agentCtx.Messages already written. persist() appends only
 	// Messages[persisted:] as a branch from curLeaf (see cli.PersistTurn).
-	curLeaf   string
-	persisted int
+	curLeaf     string
+	persisted   int
+	msgEntryIDs []string
+	persistMu   sync.Mutex
 	// saved is true once the session exists in the store (loaded on resume or
 	// written by persist). resumable() uses it instead of persisted > 0 so a
 	// header-only session file is still advertised as resumable.
@@ -152,24 +156,20 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 
 	now := time.Now().UTC()
 	var (
-		agentCtx *agentcore.AgentContext
-		header   session.SessionHeader
-		history  []agentcore.Message
-		curLeaf  string
-		saved    bool
+		agentCtx    *agentcore.AgentContext
+		header      session.SessionHeader
+		history     []agentcore.Message
+		curLeaf     string
+		msgEntryIDs []string
+		saved       bool
 	)
 	if opts.ResumeID != "" {
-		h, entries, err := store.LoadEntries(opts.ResumeID)
+		h, msgs, ids, leaf, err := store.LoadActiveBranchWithIDs(opts.ResumeID, "")
 		if err != nil {
 			return nil, nil, err
 		}
-		msgs := make(agentcore.MessageList, len(entries))
-		for i, e := range entries {
-			msgs[i] = e.Message
-		}
-		if len(entries) > 0 {
-			curLeaf = entries[len(entries)-1].ID
-		}
+		curLeaf = leaf
+		msgEntryIDs = ids
 		header = h
 		saved = true
 		sysPrompt := h.SystemPrompt
@@ -230,6 +230,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		telemetry:       cli.NewTelemetryHolder(),
 		curLeaf:         curLeaf,
 		persisted:       len(history),
+		msgEntryIDs:     msgEntryIDs,
 		saved:           saved,
 		memoryRoot:      run.MemoryRootFromTools(opts.Tools),
 		memstore:        run.MemoryStoreFromTools(opts.Tools),
@@ -317,9 +318,10 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 				Registry: s.reg,
 			},
 		},
-		Reminders:  s.reminders,
-		SessionID:  s.header.ID,
-		MemoryRoot: s.memoryRoot,
+		Reminders:   s.reminders,
+		SessionID:   s.header.ID,
+		MemoryRoot:  s.memoryRoot,
+		OnCompacted: s.handleCompacted,
 	}
 	// Per-turn wiring of the tool-execution + Stop seams; nil dispatcher is a
 	// no-op so the hot path pays nothing when no hooks are configured (FR-18).
@@ -516,11 +518,11 @@ func (s *runSession) resumable() bool {
 // than a linear rewrite) keeps history intact. A no-op when nothing new was
 // produced, so an idle turn-end never regenerates entry ids.
 func (s *runSession) persist() error {
-	// A compaction during the run rewrote Messages into a summary + recent tail,
-	// so the append-a-tail branch model no longer holds: the prefix changed and
-	// the slice may be shorter than persisted. Re-save the flattened context
-	// linearly and reset the branch cursor to the new leaf, mirroring the REPL's
-	// /compact handling.
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	// Fallback when a manual /rebuild or synthetic caller replaces Messages
+	// without going through handleCompacted: re-save linearly and reset cursors.
 	if s.compacted || s.persisted > len(s.agentCtx.Messages) {
 		s.header.UpdatedAt = time.Now().UTC()
 		s.header.Model = s.live.Model
@@ -531,8 +533,10 @@ func (s *runSession) persist() error {
 		s.saved = true
 		s.persisted = len(s.agentCtx.Messages)
 		s.curLeaf = ""
-		if _, entries, err := s.store.LoadEntries(s.header.ID); err == nil && len(entries) > 0 {
-			s.curLeaf = entries[len(entries)-1].ID
+		s.msgEntryIDs = nil
+		if _, _, ids, leaf, err := s.store.LoadActiveBranchWithIDs(s.header.ID, ""); err == nil {
+			s.curLeaf = leaf
+			s.msgEntryIDs = ids
 		}
 		s.compacted = false
 		return nil
@@ -544,14 +548,76 @@ func (s *runSession) persist() error {
 	s.header.UpdatedAt = time.Now().UTC()
 	s.header.Model = s.live.Model
 	s.header.Provider = s.live.ProviderName
-	leaf, err := s.store.AppendBranch(s.header, s.curLeaf, tail)
+	ids, leaf, err := s.store.AppendBranchWithIDs(s.header, s.curLeaf, tail)
 	if err != nil {
 		return err
 	}
 	s.saved = true
 	s.curLeaf = leaf
+	s.msgEntryIDs = append(s.msgEntryIDs, ids...)
 	s.persisted = len(s.agentCtx.Messages)
 	return nil
+}
+
+func (s *runSession) handleCompacted(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+	if s == nil || s.store == nil || res == nil {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	if s.persisted > len(preMsgs) {
+		s.persisted = len(preMsgs)
+	}
+	if len(s.msgEntryIDs) < s.persisted && s.curLeaf != "" {
+		if _, _, loadedIDs, _, err := s.store.LoadActiveBranchWithIDs(s.header.ID, s.curLeaf); err == nil {
+			s.msgEntryIDs = loadedIDs
+		}
+	}
+	s.header.UpdatedAt = time.UnixMilli(now).UTC()
+	if s.live != nil {
+		s.header.Model = s.live.Model
+		s.header.Provider = s.live.ProviderName
+	}
+
+	if s.persisted < len(preMsgs) {
+		tail := preMsgs[s.persisted:]
+		ids, leaf, err := s.store.AppendBranchWithIDs(s.header, s.curLeaf, tail)
+		if err != nil {
+			s.compacted = true
+			return
+		}
+		s.saved = true
+		s.curLeaf = leaf
+		s.msgEntryIDs = append(s.msgEntryIDs, ids...)
+		s.persisted = len(preMsgs)
+	}
+
+	firstKeptID := ""
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
+		firstKeptID = s.msgEntryIDs[res.FirstKeptIndex]
+	}
+	var details json.RawMessage
+	if b, err := json.Marshal(res.Details); err == nil {
+		details = b
+	}
+	compID, err := s.store.AppendCompaction(
+		s.header, s.curLeaf, firstKeptID, res.Summary, res.TokensBefore, details, time.UnixMilli(now).UTC(),
+	)
+	if err != nil {
+		s.compacted = true
+		return
+	}
+	s.saved = true
+	nextIDs := make([]string, 0, 1+len(s.msgEntryIDs))
+	nextIDs = append(nextIDs, compID)
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
+		nextIDs = append(nextIDs, s.msgEntryIDs[res.FirstKeptIndex:]...)
+	}
+	s.msgEntryIDs = nextIDs
+	s.curLeaf = compID
+	s.persisted = len(nextIDs)
+	s.compacted = false
 }
 
 // seedTranscript replays a resumed session's prior messages into the transcript

@@ -254,6 +254,10 @@ func serializeConversation(msgs []agentcore.Message) string {
 			if s := textOf(m.Content); s != "" {
 				parts = append(parts, "[Tool result]: "+truncateForSummary(s, toolResultMaxChars))
 			}
+		case agentcore.CompactionMessage:
+			if s := strings.TrimSpace(m.Summary); s != "" {
+				parts = append(parts, "[Prior compaction summary]: "+s)
+			}
 		}
 	}
 	return strings.Join(parts, "\n\n")
@@ -298,6 +302,21 @@ func GenerateSummary(
 	previousSummary string,
 	cfg provider.StreamConfig,
 ) (string, error) {
+	summary, _, err := GenerateSummaryWithUsage(ctx, stream, model, msgs, reserveTokens, previousSummary, cfg)
+	return summary, err
+}
+
+// GenerateSummaryWithUsage behaves like GenerateSummary and also returns the
+// provider-reported token usage from the summarization response when available.
+func GenerateSummaryWithUsage(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	reserveTokens int,
+	previousSummary string,
+	cfg provider.StreamConfig,
+) (string, *agentcore.Usage, error) {
 	base := summarizationPrompt
 	if previousSummary != "" {
 		base = updateSummarizationPrompt
@@ -340,7 +359,7 @@ func GenerateSummary(
 	}
 	s, err := stream(ctx, model.ID, llm, cfg)
 	if err != nil {
-		return "", fmt.Errorf("compaction: build summary stream: %w", err)
+		return "", nil, fmt.Errorf("compaction: build summary stream: %w", err)
 	}
 
 	// Drain events so the stream's result is populated, then read the final
@@ -350,18 +369,18 @@ func GenerateSummary(
 	}
 	final, resErr := s.Result(ctx)
 	if resErr != nil {
-		return "", fmt.Errorf("compaction: summary stream: %w", resErr)
+		return "", nil, fmt.Errorf("compaction: summary stream: %w", resErr)
 	}
 	switch final.StopReason {
 	case agentcore.StopReasonAborted:
-		return "", fmt.Errorf("compaction: summarization aborted: %s", final.ErrorMessage)
+		return "", nil, fmt.Errorf("compaction: summarization aborted: %s", final.ErrorMessage)
 	case agentcore.StopReasonError:
-		return "", fmt.Errorf("compaction: summarization failed: %s", final.ErrorMessage)
+		return "", nil, fmt.Errorf("compaction: summarization failed: %s", final.ErrorMessage)
 	}
 
 	summary := textOf(final.Content)
 	if strings.TrimSpace(summary) == "" {
-		return "", fmt.Errorf("compaction: summarization produced empty output")
+		return "", nil, fmt.Errorf("compaction: summarization produced empty output")
 	}
-	return summary, nil
+	return summary, final.Usage, nil
 }

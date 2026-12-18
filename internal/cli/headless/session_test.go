@@ -7,8 +7,11 @@ package headless
 
 import (
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 func textUser(s string) agentcore.UserMessage {
@@ -152,5 +155,66 @@ func TestHeadlessPersistCompactionShrink(t *testing.T) {
 	}
 	if hs.persisted != 2 {
 		t.Errorf("cursor after clamp = %d, want 2", hs.persisted)
+	}
+}
+
+func TestOpenHeadlessSessionResumeActiveBranchOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	store, err := SessionStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := store.Public().Create(pubsession.Header{
+		Version: pubsession.SchemaVersion, ID: "branched-hl", CreatedAt: now, UpdatedAt: now, Model: "m", Provider: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Public().Append("branched-hl",
+		pubsession.Entry{ID: "r", ParentID: "", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "root"}}}},
+		pubsession.Entry{ID: "dead", ParentID: "r", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleAssistant, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "abandoned"}}}},
+		pubsession.Entry{ID: "live", ParentID: "r", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "active"}}}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, hs, err := openHeadlessSession("branched-hl", "m", "p", "sys")
+	if err != nil {
+		t.Fatalf("openHeadlessSession: %v", err)
+	}
+	if len(msgs) != 2 || hs.curLeaf != "live" || len(hs.msgEntryIDs) != 2 {
+		t.Fatalf("headless resume = len(%d) leaf=%q ids=%v, want len=2 leaf=live", len(msgs), hs.curLeaf, hs.msgEntryIDs)
+	}
+}
+
+func TestHeadlessHandleCompactedNonDestructive(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	_, hs, err := openHeadlessSession("", "m", "p", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &agentcore.AgentContext{Messages: agentcore.MessageList{textUser("q1"), textAssistant("a1")}}
+	if err := hs.persist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ctx.Messages = append(ctx.Messages, textUser("q2"))
+	res := &compaction.CompactionResult{Summary: "hl-compacted", FirstKeptIndex: 2, TokensBefore: 5000}
+	now := time.Now().UTC().UnixMilli()
+	hs.handleCompacted(ctx.Messages, res, now)
+	ctx.Messages = res.RebuildContext(ctx.Messages, now)
+
+	if err := hs.persist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := hs.store.Public().Get(hs.header.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Entries) != 4 || tr.Entries[3].Type != pubsession.EntryTypeCompaction {
+		t.Fatalf("entries = %d (%v), want 4 ending with compaction", len(tr.Entries), tr.Entries)
+	}
+	if tr.Entries[3].Compaction.FirstKeptEntryID != tr.Entries[2].ID {
+		t.Errorf("FirstKeptEntryID = %q, want %q", tr.Entries[3].Compaction.FirstKeptEntryID, tr.Entries[2].ID)
 	}
 }

@@ -2,9 +2,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -12,6 +16,8 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	intsession "github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // Session is a single, stateful sparrow agent conversation. Create one with New,
@@ -26,6 +32,19 @@ type Session struct {
 	runCfg   runtime.RunConfig
 	agentCtx *agentcore.AgentContext
 	model    string
+
+	creds            *provider.CredentialStore
+	baseURL          string
+	protocol         string
+	apiKey           string
+	contextWindow    int
+	contextWindowSet bool
+
+	store       session.Store
+	id          string
+	leafID      string
+	msgEntryIDs []string
+	persistErr  error
 }
 
 // New builds a Session from the given options. It resolves the provider and
@@ -120,15 +139,638 @@ func New(opts ...Option) (*Session, error) {
 	runCfg.ContextWindow = contextWindow
 	runCfg.Compaction = compaction.DefaultCompactionSettings
 
-	return &Session{
+	s := &Session{
 		env:    env,
 		runCfg: runCfg,
 		agentCtx: &agentcore.AgentContext{
 			SystemPrompt: env.SysPrompt,
 			Tools:        env.Tools,
 		},
-		model: model,
-	}, nil
+		model:            model,
+		creds:            creds,
+		baseURL:          c.baseURL,
+		protocol:         c.protocol,
+		apiKey:           c.apiKey,
+		contextWindow:    c.contextWindow,
+		contextWindowSet: c.contextWindowSet,
+		store:            c.sessionStore,
+	}
+	if s.store != nil {
+		now := time.Now().UTC()
+		id := c.sessionID
+		if id == "" {
+			id = session.NewID(now)
+		}
+		created, err := s.store.Create(session.Header{
+			Version:       session.SchemaVersion,
+			ID:            id,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+			Cwd:           env.Cwd,
+			Model:         model,
+			Provider:      env.ProviderName,
+			ThinkingLevel: string(thinking),
+			SystemPrompt:  env.SysPrompt,
+		})
+		if err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+		s.id = created.ID
+		s.runCfg.SessionID = created.ID
+		s.runCfg.OnCompacted = s.handleCompacted
+	}
+	return s, nil
+}
+
+// Resume loads an existing persisted session from store and reconstructs its
+// active conversation branch. Options may override the working directory
+// (subject to [WithMissingCwdPolicy]), model, provider, thinking level, target
+// leaf ID ([WithLeafID]), system prompt, tools, or context window.
+func Resume(ctx context.Context, store session.Store, id string, opts ...Option) (*Session, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if store == nil {
+		return nil, fmt.Errorf("agent: Resume requires a non-nil session store")
+	}
+	if id == "" {
+		return nil, fmt.Errorf("%w: empty session id", session.ErrInvalidSessionID)
+	}
+
+	var c config
+	for _, o := range opts {
+		o(&c)
+	}
+	if c.contextWindowSet && c.contextWindow < 0 {
+		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
+	}
+
+	transcript, err := store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	res, err := store.ResolveBranch(id, c.leafID)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveID := id
+	effectiveLeafID := res.LeafID
+	targetDir, needsFork, err := planResumeCwd(id, c, transcript.Header.Cwd)
+	if err != nil {
+		return nil, err
+	}
+
+	modelArg := res.ActiveModel
+	if c.modelSet && c.model != "" {
+		modelArg = c.model
+	}
+	if modelArg == "" {
+		modelArg = "openrouter/free"
+	}
+
+	providerArg := ""
+	switch {
+	case c.providerSet && c.provider != "":
+		providerArg = c.provider
+	case c.protocol != "":
+		providerArg = ""
+	case c.modelSet && c.model != "" && c.model != res.ActiveModel:
+		providerArg = ""
+	case res.ActiveProvider != "":
+		if _, ok := provider.LookupProviderSpec(res.ActiveProvider); ok {
+			providerArg = res.ActiveProvider
+		}
+	}
+
+	thinkingArg := res.ActiveThinkingLevel
+	if c.thinkingSet {
+		thinkingArg = c.thinking
+	}
+	thinking, err := run.ResolveThinkingLevel(thinkingArg)
+	if err != nil {
+		return nil, err
+	}
+
+	policy := run.NewToolPolicy(c.allowedTools, c.disallowedTools)
+
+	effectiveCwd := targetDir
+	if effectiveCwd == "" {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			if resolvedWd, rErr := resolveWorkingDir(wd); rErr == nil {
+				effectiveCwd = resolvedWd
+			} else {
+				effectiveCwd = wd
+			}
+		}
+	}
+	promptCwd := extractEnvironmentWorkingDir(transcript.Header.SystemPrompt)
+	cwdChanged := needsFork || c.workingDirSet ||
+		(transcript.Header.Cwd != "" && !sameWorkingDir(transcript.Header.Cwd, effectiveCwd)) ||
+		(promptCwd != "" && !sameWorkingDir(promptCwd, effectiveCwd))
+
+	sysPromptArg := ""
+	preserveSavedPrompt := false
+	switch {
+	case c.systemPromptSet:
+		sysPromptArg = c.systemPrompt
+	case transcript.Header.SystemPrompt != "" && !cwdChanged && len(c.appendSystemPrompt) == 0:
+		preserveSavedPrompt = true
+	case transcript.Header.SystemPrompt != "":
+		sysPromptArg = stripEnvironmentSection(transcript.Header.SystemPrompt)
+	}
+
+	env, err := run.SetupEnv(
+		modelArg, c.baseURL, c.protocol, providerArg, c.apiKey,
+		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
+		targetDir,
+	)
+	if err != nil {
+		return nil, err
+	}
+	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
+
+	allTools, err := adaptCustomTools(c.customTools, env.Tools)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
+	env.Tools = allTools
+
+	// Defer MissingCwdFork until all option/environment/tool checks succeed so
+	// validation errors leave no orphan fork session in store.
+	if needsFork {
+		forked, err := store.Fork(id, effectiveLeafID, session.ForkOptions{Cwd: targetDir})
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		effectiveID = forked.ID
+		transcript, err = store.Get(effectiveID)
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		res, err = store.ResolveBranch(effectiveID, forked.LeafID)
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		effectiveLeafID = res.LeafID
+		if err := store.UpdateHeader(effectiveID, func(h *session.Header) error {
+			h.SystemPrompt = env.SysPrompt
+			return nil
+		}); err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+	}
+
+	creds := provider.NewCredentialStore(nil)
+	if c.apiKey != "" {
+		creds.SetOverride(env.ProviderName, c.apiKey)
+	}
+
+	model := provider.ResolvedModelID(env.Provider, env.ProviderName, modelArg)
+	contextWindow := c.contextWindow
+	if !c.contextWindowSet {
+		contextWindow = cli.ResolveContextWindow(0, 0, env.ProviderName, model, 0)
+	}
+	env.SetSubagentContext(contextWindow, compaction.DefaultCompactionSettings)
+
+	runCfg := run.NewConfig(
+		model, env.ProviderName, thinking, env.Provider, creds,
+		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
+	)
+	runCfg.ContextWindow = contextWindow
+	runCfg.Compaction = compaction.DefaultCompactionSettings
+	runCfg.SessionID = effectiveID
+
+	agentSysPrompt := env.SysPrompt
+	if preserveSavedPrompt {
+		agentSysPrompt = transcript.Header.SystemPrompt
+	}
+
+	msgs, entryIDs := intsession.PubEntriesToMessages(res.ContextEntries)
+	s := &Session{
+		env:    env,
+		runCfg: runCfg,
+		agentCtx: &agentcore.AgentContext{
+			SystemPrompt: agentSysPrompt,
+			Messages:     msgs,
+			Tools:        env.Tools,
+		},
+		model:            model,
+		creds:            creds,
+		baseURL:          c.baseURL,
+		protocol:         c.protocol,
+		apiKey:           c.apiKey,
+		contextWindow:    c.contextWindow,
+		contextWindowSet: c.contextWindowSet,
+		store:            store,
+		id:               effectiveID,
+		leafID:           effectiveLeafID,
+		msgEntryIDs:      entryIDs,
+	}
+	s.runCfg.OnCompacted = s.handleCompacted
+
+	modelOverridden := (c.modelSet && c.model != "" && model != res.ActiveModel) ||
+		(c.providerSet && c.provider != "" && env.ProviderName != res.ActiveProvider)
+	thinkingOverridden := c.thinkingSet && string(thinking) != res.ActiveThinkingLevel
+	if modelOverridden || thinkingOverridden {
+		now := time.Now().UTC()
+		parent := s.leafID
+		var overrideEntries []session.Entry
+		if modelOverridden {
+			mcID := session.NewEntryID()
+			overrideEntries = append(overrideEntries, session.Entry{
+				ID:        mcID,
+				ParentID:  parent,
+				Timestamp: now,
+				Type:      session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{
+					Provider: env.ProviderName,
+					Model:    model,
+				},
+			})
+			parent = mcID
+		}
+		if thinkingOverridden {
+			tcID := session.NewEntryID()
+			overrideEntries = append(overrideEntries, session.Entry{
+				ID:        tcID,
+				ParentID:  parent,
+				Timestamp: now,
+				Type:      session.EntryTypeThinkingLevelChange,
+				ThinkingLevelChange: &session.ThinkingLevelChangeData{
+					Level: string(thinking),
+				},
+			})
+		}
+		appended, err := s.store.Append(s.id, overrideEntries...)
+		if err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+		s.leafID = appended[len(appended)-1].ID
+	}
+
+	return s, nil
+}
+
+func planResumeCwd(id string, c config, recordedCwd string) (string, bool, error) {
+	if recordedCwd == "" {
+		targetDir, err := resolveWorkingDir(c.workingDir)
+		return targetDir, false, err
+	}
+
+	info, statErr := os.Stat(recordedCwd)
+	if statErr == nil && info.IsDir() {
+		if c.workingDir != "" {
+			targetDir, err := resolveWorkingDir(c.workingDir)
+			return targetDir, false, err
+		}
+		targetDir, err := resolveWorkingDir(recordedCwd)
+		return targetDir, false, err
+	}
+
+	cause := statErr
+	if cause == nil {
+		cause = fmt.Errorf("%q is not a directory", recordedCwd)
+	}
+
+	switch c.missingCwdPolicy {
+	case session.MissingCwdFail:
+		return "", false, &session.MissingCwdError{
+			SessionID:   id,
+			OriginalCwd: recordedCwd,
+			Cause:       cause,
+		}
+	case session.MissingCwdContinue:
+		targetDir, err := resolveWorkingDir(c.workingDir)
+		return targetDir, false, err
+	case session.MissingCwdFork:
+		forkDir := c.workingDir
+		if forkDir == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", false, fmt.Errorf("resolve working directory: %w", err)
+			}
+			forkDir = wd
+		}
+		resolvedForkDir, err := resolveWorkingDir(forkDir)
+		if err != nil {
+			return "", false, err
+		}
+		return resolvedForkDir, true, nil
+	default:
+		return "", false, fmt.Errorf("agent: unknown MissingCwdPolicy (%d)", c.missingCwdPolicy)
+	}
+}
+
+func sameWorkingDir(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	ra, errA := resolveWorkingDir(a)
+	if errA != nil {
+		ra = filepath.Clean(a)
+	}
+	rb, errB := resolveWorkingDir(b)
+	if errB != nil {
+		rb = filepath.Clean(b)
+	}
+	return ra == rb
+}
+
+func extractEnvironmentWorkingDir(prompt string) string {
+	const marker = "\n\nEnvironment:\n- Working directory: "
+	idx := strings.Index(prompt, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := prompt[idx+len(marker):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	return strings.TrimSpace(rest)
+}
+
+func stripEnvironmentSection(prompt string) string {
+	if idx := strings.Index(prompt, "\n\nEnvironment:\n"); idx >= 0 {
+		return prompt[:idx]
+	}
+	return prompt
+}
+
+type switchLeafConfig struct {
+	withSummary bool
+	summarizer  session.BranchSummarizer
+}
+
+// SwitchLeafOption configures [Session.SwitchLeaf].
+type SwitchLeafOption func(*switchLeafConfig)
+
+// WithBranchSummary enables branch summarization during [Session.SwitchLeaf]:
+// abandoned messages between the current leaf and the target branch are
+// summarized using the session's active model and appended as an
+// [session.EntryTypeBranchSummary] entry under the target leaf.
+func WithBranchSummary() SwitchLeafOption {
+	return func(c *switchLeafConfig) { c.withSummary = true }
+}
+
+// WithBranchSummarizer enables branch summarization during [Session.SwitchLeaf]
+// and invokes fn instead of the built-in LLM summarizer.
+func WithBranchSummarizer(fn session.BranchSummarizer) SwitchLeafOption {
+	return func(c *switchLeafConfig) {
+		if fn != nil {
+			c.withSummary = true
+			c.summarizer = fn
+		}
+	}
+}
+
+// ID returns the persisted session ID, or "" for an in-memory Session created
+// without [WithSessionStore].
+func (s *Session) ID() string { return s.id }
+
+// LeafID returns the active tree leaf entry ID, or "" when running purely in
+// memory or before any entry has been persisted.
+func (s *Session) LeafID() string { return s.leafID }
+
+// SwitchLeaf moves the active conversation branch to entryID (empty string
+// switches to an empty root context). By default the switch is purely in-memory
+// without writing to the store; pass [WithBranchSummary] or
+// [WithBranchSummarizer] to persist a summary of abandoned branch entries onto
+// the target branch.
+func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...SwitchLeafOption) error {
+	if s.store == nil {
+		return errors.New("agent: SwitchLeaf requires a session store")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	var cfg switchLeafConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	var (
+		targetMsgs       agentcore.MessageList
+		targetIDs        []string
+		targetModel      string
+		targetProvider   string
+		targetThinking   string
+		resolvedThinking agentcore.ThinkingLevel
+		nextProv         provider.Provider
+		nextProvName     string
+		nextModel        string
+		nextWindow       int
+		configChanged    bool
+	)
+	if entryID != "" {
+		res, err := s.store.ResolveBranch(s.id, entryID)
+		if err != nil {
+			return err
+		}
+		targetMsgs, targetIDs = intsession.PubEntriesToMessages(res.ContextEntries)
+		targetModel = res.ActiveModel
+		targetProvider = res.ActiveProvider
+		targetThinking = res.ActiveThinkingLevel
+
+		resolvedThinking = s.runCfg.ThinkingLevel
+		if targetThinking != "" && agentcore.ThinkingLevel(targetThinking) != resolvedThinking {
+			tLvl, tErr := run.ResolveThinkingLevel(targetThinking)
+			if tErr != nil {
+				return tErr
+			}
+			resolvedThinking = tLvl
+			configChanged = true
+		}
+
+		nextProv = s.env.Provider
+		nextProvName = s.env.ProviderName
+		effectiveModel := s.model
+		if targetModel != "" {
+			effectiveModel = targetModel
+		}
+		providerChanged := false
+		if targetProvider != "" && targetProvider != s.env.ProviderName {
+			var p provider.Provider
+			var pName string
+			var pErr error
+			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
+				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
+			} else {
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
+			}
+			if pErr != nil {
+				return pErr
+			}
+			nextProv = p
+			nextProvName = pName
+			providerChanged = true
+			configChanged = true
+		}
+
+		if providerChanged {
+			nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
+		} else {
+			nextModel = effectiveModel
+		}
+		if nextModel != s.model || nextProvName != s.env.ProviderName {
+			configChanged = true
+		}
+		nextWindow = s.contextWindow
+		if !s.contextWindowSet {
+			nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, nextModel, 0)
+		}
+	}
+
+	newLeafID := entryID
+	if cfg.withSummary {
+		tr, err := s.store.Get(s.id)
+		if err != nil {
+			return err
+		}
+		abandoned := session.CollectAbandonedBranch(tr.Entries, s.leafID, entryID)
+		if len(abandoned) > 0 {
+			var (
+				summary string
+				usage   *agentcore.Usage
+			)
+			if cfg.summarizer != nil {
+				summary, err = cfg.summarizer(ctx, abandoned)
+				if err != nil {
+					return err
+				}
+			} else {
+				abandonedMsgs, _ := intsession.PubEntriesToMessages(abandoned)
+				if len(abandonedMsgs) > 0 {
+					sumModel := provider.Model{
+						Provider:      s.env.ProviderName,
+						ID:            s.model,
+						ContextWindow: s.runCfg.ContextWindow,
+					}
+					key := s.runCfg.APIKey
+					if s.runCfg.GetAPIKey != nil {
+						if dyn := s.runCfg.GetAPIKey(ctx, s.env.ProviderName); dyn != "" {
+							key = dyn
+						}
+					}
+					reserveTokens := s.runCfg.Compaction.ReserveTokens
+					if reserveTokens <= 0 {
+						reserveTokens = compaction.DefaultCompactionSettings.ReserveTokens
+					}
+					scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: s.runCfg.ThinkingLevel}
+					summary, usage, err = compaction.GenerateSummaryWithUsage(
+						ctx, s.runCfg.Stream, sumModel, abandonedMsgs, reserveTokens, "", scfg,
+					)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if summary != "" {
+				ts := time.Now().UTC()
+				parent := newLeafID
+				var toAppend []session.Entry
+				if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
+					usageID := session.NewEntryID()
+					toAppend = append(toAppend, session.Entry{
+						ID:        usageID,
+						ParentID:  parent,
+						Timestamp: ts,
+						Type:      session.EntryTypeUsage,
+						Usage: &session.UsageEntryData{
+							Source:       "branch_summary",
+							Provider:     s.env.ProviderName,
+							Model:        s.model,
+							InputTokens:  usage.InputTokens,
+							OutputTokens: usage.OutputTokens,
+						},
+					})
+					parent = usageID
+				}
+				bsID := session.NewEntryID()
+				toAppend = append(toAppend, session.Entry{
+					ID:        bsID,
+					ParentID:  parent,
+					Timestamp: ts,
+					Type:      session.EntryTypeBranchSummary,
+					BranchSummary: &session.BranchSummaryData{
+						FromID:  s.leafID,
+						Summary: summary,
+					},
+				})
+				appended, err := s.store.Append(s.id, toAppend...)
+				if err != nil {
+					return err
+				}
+				newLeafID = appended[len(appended)-1].ID
+				targetMsgs = append(targetMsgs, intsession.BranchSummaryMessage(summary, ts.UnixMilli()))
+				targetIDs = append(targetIDs, newLeafID)
+			}
+		}
+	}
+
+	if configChanged {
+		if nextProv != nil && nextProvName != s.env.ProviderName {
+			if s.apiKey != "" && s.creds != nil {
+				s.creds.SetOverride(nextProvName, s.apiKey)
+			}
+			s.env.Provider = nextProv
+			s.env.ProviderName = nextProvName
+			s.runCfg.Provider = nextProvName
+			s.runCfg.Stream = provider.StreamFnFromProvider(nextProv)
+		}
+		if nextModel != "" && nextModel != s.model {
+			s.model = nextModel
+			s.runCfg.Model = nextModel
+		}
+		if nextWindow != s.runCfg.ContextWindow {
+			s.runCfg.ContextWindow = nextWindow
+		}
+		if resolvedThinking != s.runCfg.ThinkingLevel {
+			s.runCfg.ThinkingLevel = resolvedThinking
+		}
+		s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	}
+	s.agentCtx.Messages = targetMsgs
+	s.msgEntryIDs = targetIDs
+	s.leafID = newLeafID
+	return nil
 }
 
 // resolveWorkingDir validates an explicit WithWorkingDir value: the path must
@@ -191,18 +833,43 @@ func (s *Session) StreamEvents(ctx context.Context, prompt string, onEvent func(
 }
 
 func (s *Session) run(ctx context.Context, prompt string, handler runtime.StreamHandler) (string, error) {
+	s.persistErr = nil
+
 	// The loop expects the initiating user message already appended; it then
 	// mutates agentCtx.Messages in place (assistant + tool results), which is
 	// what carries the conversation forward across calls.
 	s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
 		Content:   agentcore.ContentList{agentcore.NewTextContent(prompt)},
+		Timestamp: time.Now().UnixMilli(),
 	})
+	if s.store != nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
+		if err := s.persistMessages(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+			s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
+			return "", err
+		}
+	}
 
 	stream := runtime.StartRun(ctx, s.agentCtx, s.runCfg)
-	final, err := runtime.DrainStream(ctx, stream, handler)
-	if err != nil {
-		return "", err
+	final, runErr := runtime.DrainStream(ctx, stream, handler)
+
+	if s.store != nil && s.persistErr == nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
+		if err := s.persistMessages(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+			s.persistErr = err
+		}
+	}
+	if s.store != nil && s.persistErr != nil {
+		s.resyncFromLeaf()
+	}
+
+	if runErr != nil && s.persistErr != nil {
+		return "", errors.Join(runErr, s.persistErr)
+	}
+	if runErr != nil {
+		return "", runErr
+	}
+	if s.persistErr != nil {
+		return "", s.persistErr
 	}
 	if final == nil {
 		return "", nil
@@ -210,10 +877,101 @@ func (s *Session) run(ctx context.Context, prompt string, handler runtime.Stream
 	return agentcore.ContentToText(final.Content), nil
 }
 
+func (s *Session) resyncFromLeaf() {
+	if s.store == nil {
+		return
+	}
+	if s.leafID == "" {
+		s.agentCtx.Messages = nil
+		s.msgEntryIDs = nil
+		return
+	}
+	res, err := s.store.ResolveBranch(s.id, s.leafID)
+	if err != nil {
+		return
+	}
+	msgs, ids := intsession.PubEntriesToMessages(res.ContextEntries)
+	s.agentCtx.Messages = msgs
+	s.msgEntryIDs = ids
+}
+
+func (s *Session) persistMessages(msgs agentcore.MessageList) error {
+	if s.store == nil || len(msgs) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	entries := make([]session.Entry, 0, len(msgs))
+	parent := s.leafID
+	for _, m := range msgs {
+		id := session.NewEntryID()
+		entries = append(entries, intsession.MessageToPubEntry(m, id, parent, now))
+		parent = id
+	}
+	appended, err := s.store.Append(s.id, entries...)
+	if err != nil {
+		return err
+	}
+	for _, ae := range appended {
+		s.msgEntryIDs = append(s.msgEntryIDs, ae.ID)
+	}
+	if len(appended) > 0 {
+		s.leafID = appended[len(appended)-1].ID
+	}
+	return nil
+}
+
+func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+	if s.store == nil || res == nil || s.persistErr != nil {
+		return
+	}
+	if len(preMsgs) > len(s.msgEntryIDs) {
+		if err := s.persistMessages(preMsgs[len(s.msgEntryIDs):]); err != nil {
+			s.persistErr = err
+			return
+		}
+	}
+	firstKeptID := ""
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
+		firstKeptID = s.msgEntryIDs[res.FirstKeptIndex]
+	}
+	var details json.RawMessage
+	if b, err := json.Marshal(res.Details); err == nil {
+		details = b
+	}
+	compEntry := session.Entry{
+		ParentID:  s.leafID,
+		Timestamp: time.UnixMilli(now).UTC(),
+		Type:      session.EntryTypeCompaction,
+		Compaction: &session.CompactionData{
+			Summary:          res.Summary,
+			FirstKeptEntryID: firstKeptID,
+			TokensBefore:     res.TokensBefore,
+			Details:          details,
+		},
+	}
+	appended, err := s.store.Append(s.id, compEntry)
+	if err != nil {
+		s.persistErr = err
+		return
+	}
+	compID := appended[0].ID
+	newIDs := make([]string, 0, 1+len(s.msgEntryIDs))
+	newIDs = append(newIDs, compID)
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
+		newIDs = append(newIDs, s.msgEntryIDs[res.FirstKeptIndex:]...)
+	}
+	s.msgEntryIDs = newIDs
+	s.leafID = compID
+}
+
 // Reset clears the conversation history, so the next Prompt starts a fresh
-// exchange. The provider, tool set, and system prompt are unchanged.
+// exchange. For a persisted Session, existing on-disk entries remain untouched
+// and the next Prompt starts a new root branch inside the same session. The
+// provider, tool set, and system prompt are unchanged.
 func (s *Session) Reset() {
 	s.agentCtx.Messages = nil
+	s.msgEntryIDs = nil
+	s.leafID = ""
 }
 
 // ToolNames returns the names of the tools available to this session, in the

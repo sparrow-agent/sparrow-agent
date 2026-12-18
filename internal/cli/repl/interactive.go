@@ -120,26 +120,21 @@ func Run(opts Options) error {
 	// Establish the session: resume an existing one or create a fresh header.
 	now := time.Now().UTC()
 	var (
-		agentCtx *agentcore.AgentContext
-		header   session.SessionHeader
-		history  []agentcore.AgentMessage
-		curLeaf  string // active leaf id on resume; "" for a fresh session
+		agentCtx    *agentcore.AgentContext
+		header      session.SessionHeader
+		history     []agentcore.AgentMessage
+		curLeaf     string // active leaf id on resume; "" for a fresh session
+		msgEntryIDs []string
 	)
 	if opts.ResumeID != "" {
-		// Interactive resume always appends a fresh user message before running,
-		// so a session that ended normally (trailing assistant reply) is resumable
-		// here. Load the raw session and rebuild the context directly.
-		h, entries, err := store.LoadEntries(opts.ResumeID)
+		// Interactive resume loads the active branch ending at the latest leaf,
+		// so branched or compacted sessions do not mix abandoned branches.
+		h, msgs, ids, leaf, err := store.LoadActiveBranchWithIDs(opts.ResumeID, "")
 		if err != nil {
 			return err
 		}
-		msgs := make(agentcore.MessageList, len(entries))
-		for i, e := range entries {
-			msgs[i] = e.Message
-		}
-		if len(entries) > 0 {
-			curLeaf = entries[len(entries)-1].ID
-		}
+		curLeaf = leaf
+		msgEntryIDs = ids
 		header = h
 		agentCtx = &agentcore.AgentContext{SystemPrompt: h.SystemPrompt, Messages: msgs, Tools: opts.Tools}
 		history = msgs
@@ -245,28 +240,29 @@ func Run(opts Options) error {
 	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream)
 
 	return runREPL(os.Stdin, os.Stdout, replDeps{
-		store:      store,
-		header:     header,
-		agentCtx:   agentCtx,
-		live:       live,
-		reg:        reg,
-		reminders:  run.TodoReminders(opts.Tools),
-		schedule:   agenttool.ScheduleFromTools(opts.Tools),
-		slash:      slash,
-		creds:      creds,
-		trust:      mgr,
-		cwd:        cwd,
-		in:         reader,
-		confirmMu:  &sync.Mutex{},
-		curLeaf:    curLeaf,
-		persisted:  len(history),
-		memoryRoot: run.MemoryRootFromTools(opts.Tools),
-		memstore:   run.MemoryStoreFromTools(opts.Tools),
-		snap:       run.SnapshotRecorderFromTools(opts.Tools),
-		jobs:       run.BashJobStoreFromTools(opts.Tools),
-		notifier:   plugin.NewEventNotifier(opts.Plugins, os.Stderr),
-		goal:       agenttool.NewGoalState(),
-		telemetry:  cli.NewTelemetryHolder(),
+		store:       store,
+		header:      header,
+		agentCtx:    agentCtx,
+		live:        live,
+		reg:         reg,
+		reminders:   run.TodoReminders(opts.Tools),
+		schedule:    agenttool.ScheduleFromTools(opts.Tools),
+		slash:       slash,
+		creds:       creds,
+		trust:       mgr,
+		cwd:         cwd,
+		in:          reader,
+		confirmMu:   &sync.Mutex{},
+		curLeaf:     curLeaf,
+		persisted:   len(history),
+		msgEntryIDs: msgEntryIDs,
+		memoryRoot:  run.MemoryRootFromTools(opts.Tools),
+		memstore:    run.MemoryStoreFromTools(opts.Tools),
+		snap:        run.SnapshotRecorderFromTools(opts.Tools),
+		jobs:        run.BashJobStoreFromTools(opts.Tools),
+		notifier:    plugin.NewEventNotifier(opts.Plugins, os.Stderr),
+		goal:        agenttool.NewGoalState(),
+		telemetry:   cli.NewTelemetryHolder(),
 	})
 }
 

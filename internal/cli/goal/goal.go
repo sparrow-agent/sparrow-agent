@@ -255,6 +255,9 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	if d := host.Dispatcher(); d != nil {
 		run.InstallSeams(&cfg, d, host.HookDeps())
 	}
+	if host.Store() != nil {
+		cfg.OnCompacted = cli.CompactionHook(out, host)
+	}
 
 	// The first turn is driven by the goal reminder alone (the objective is
 	// injected as background context); no explicit user prompt is appended so the

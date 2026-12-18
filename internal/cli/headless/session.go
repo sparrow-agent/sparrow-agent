@@ -17,13 +17,16 @@
 package headless
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
@@ -89,7 +92,9 @@ type headlessSession struct {
 	curLeaf string // active leaf id to descend from; "" for a fresh session
 	// persisted is the number of agentCtx.Messages already on disk before the
 	// run; persist appends only Messages[persisted:] as a new branch.
-	persisted int
+	persisted   int
+	msgEntryIDs []string
+	persistMu   sync.Mutex
 	// model/provider are the model and provider the run actually used, refreshed
 	// onto the header before persisting so a resumed run does not write back the
 	// original session's stale values (matching the REPL, repl.go persistTurn).
@@ -110,24 +115,24 @@ func openHeadlessSession(resumeID, model, providerName, sysPrompt string) (agent
 	now := time.Now().UTC()
 
 	if resumeID != "" {
-		h, entries, err := store.LoadEntries(resumeID)
+		h, msgs, ids, curLeaf, err := store.LoadActiveBranchWithIDs(resumeID, "")
 		if err != nil {
 			return nil, headlessSession{}, err
-		}
-		msgs := make(agentcore.MessageList, len(entries))
-		for i, e := range entries {
-			msgs[i] = e.Message
-		}
-		curLeaf := ""
-		if len(entries) > 0 {
-			curLeaf = entries[len(entries)-1].ID
 		}
 		// A resumed header keeps its own SystemPrompt when present so the run is
 		// faithful to the original session.
 		if h.SystemPrompt == "" {
 			h.SystemPrompt = sysPrompt
 		}
-		return msgs, headlessSession{store: store, header: h, curLeaf: curLeaf, persisted: len(msgs), model: model, provider: providerName}, nil
+		return msgs, headlessSession{
+			store:       store,
+			header:      h,
+			curLeaf:     curLeaf,
+			persisted:   len(msgs),
+			msgEntryIDs: ids,
+			model:       model,
+			provider:    providerName,
+		}, nil
 	}
 
 	header := session.SessionHeader{
@@ -161,10 +166,9 @@ func headlessCwd() string {
 // It is a no-op when the run produced nothing new. Errors are returned for the
 // caller to surface; the run's output has already been emitted regardless.
 func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
-	// Compaction can rebuild agentCtx.Messages to fewer entries than were on disk
-	// before the run (loop.go maybeAutoCompact replaces the slice). Clamp the
-	// cursor so the tail slice stays in bounds; when the context shrank there is
-	// nothing new to append past what compaction kept.
+	hs.persistMu.Lock()
+	defer hs.persistMu.Unlock()
+
 	if hs.persisted > len(agentCtx.Messages) {
 		hs.persisted = len(agentCtx.Messages)
 	}
@@ -177,9 +181,66 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 	hs.header.Model = hs.model
 	hs.header.Provider = hs.provider
 	hs.header.UpdatedAt = time.Now().UTC()
-	if _, err := hs.store.AppendBranch(hs.header, hs.curLeaf, tail); err != nil {
+	ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
+	if err != nil {
 		return err
 	}
+	hs.curLeaf = leaf
+	hs.msgEntryIDs = append(hs.msgEntryIDs, ids...)
 	hs.persisted = len(agentCtx.Messages)
 	return nil
+}
+
+func (hs *headlessSession) handleCompacted(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+	if hs == nil || hs.store == nil || res == nil {
+		return
+	}
+	hs.persistMu.Lock()
+	defer hs.persistMu.Unlock()
+
+	if hs.persisted > len(preMsgs) {
+		hs.persisted = len(preMsgs)
+	}
+	if len(hs.msgEntryIDs) < hs.persisted && hs.curLeaf != "" {
+		if _, _, loadedIDs, _, err := hs.store.LoadActiveBranchWithIDs(hs.header.ID, hs.curLeaf); err == nil {
+			hs.msgEntryIDs = loadedIDs
+		}
+	}
+	hs.header.Model = hs.model
+	hs.header.Provider = hs.provider
+	hs.header.UpdatedAt = time.UnixMilli(now).UTC()
+
+	if hs.persisted < len(preMsgs) {
+		tail := preMsgs[hs.persisted:]
+		ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
+		if err != nil {
+			return
+		}
+		hs.curLeaf = leaf
+		hs.msgEntryIDs = append(hs.msgEntryIDs, ids...)
+		hs.persisted = len(preMsgs)
+	}
+
+	firstKeptID := ""
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(hs.msgEntryIDs) {
+		firstKeptID = hs.msgEntryIDs[res.FirstKeptIndex]
+	}
+	var details json.RawMessage
+	if b, err := json.Marshal(res.Details); err == nil {
+		details = b
+	}
+	compID, err := hs.store.AppendCompaction(
+		hs.header, hs.curLeaf, firstKeptID, res.Summary, res.TokensBefore, details, time.UnixMilli(now).UTC(),
+	)
+	if err != nil {
+		return
+	}
+	nextIDs := make([]string, 0, 1+len(hs.msgEntryIDs))
+	nextIDs = append(nextIDs, compID)
+	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(hs.msgEntryIDs) {
+		nextIDs = append(nextIDs, hs.msgEntryIDs[res.FirstKeptIndex:]...)
+	}
+	hs.msgEntryIDs = nextIDs
+	hs.curLeaf = compID
+	hs.persisted = len(nextIDs)
 }

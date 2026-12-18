@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // writeFile writes content to path (test helper for hand-crafted fixtures).
@@ -991,5 +992,105 @@ func TestLegacyV2AppendBranchResumesAndPersistsCleanly(t *testing.T) {
 	}
 	if !reloadedH.UpdatedAt.Equal(h.UpdatedAt) {
 		t.Errorf("LoadEntries UpdatedAt = %v, want %v", reloadedH.UpdatedAt, h.UpdatedAt)
+	}
+}
+
+func TestStoreLoadActiveBranchAndLosslessImportAndCompaction(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	h := SessionHeader{ID: NewID(now), CreatedAt: now, UpdatedAt: now, Model: "m", Provider: "p", Cwd: "/tmp/proj"}
+
+	// Build branched + v4 metadata session directly via Public store.
+	if _, err := s.Public().Create(pubsession.Header{
+		Version: SchemaVersion, ID: h.ID, CreatedAt: now, UpdatedAt: now,
+		Model: h.Model, Provider: h.Provider, Cwd: h.Cwd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appended, err := s.Public().Append(h.ID,
+		pubsession.Entry{ID: "e1", ParentID: "", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "root"}}}},
+		pubsession.Entry{ID: "e2", ParentID: "e1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleAssistant, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "abandoned branch"}}}},
+		pubsession.Entry{ID: "mc1", ParentID: "e1", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeModelChange, ModelChange: &pubsession.ModelChangeData{Provider: "openai", Model: "gpt-5.4"}},
+		pubsession.Entry{ID: "bs1", ParentID: "mc1", Timestamp: now.Add(3 * time.Second), Type: pubsession.EntryTypeBranchSummary, BranchSummary: &pubsession.BranchSummaryData{FromID: "e2", Summary: "abandoned summary"}},
+		pubsession.Entry{ID: "e3", ParentID: "bs1", Timestamp: now.Add(4 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "active leaf"}}}},
+	)
+	if err != nil || len(appended) != 5 {
+		t.Fatalf("Append: %v (len=%d)", err, len(appended))
+	}
+
+	// Store.Load should return only the active branch (excludes abandoned e2, includes root, branch_summary, active leaf).
+	_, activeMsgs, err := s.Load(h.ID)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(activeMsgs) != 3 {
+		t.Fatalf("Load active branch len = %d, want 3 (root, branch_summary, active leaf)", len(activeMsgs))
+	}
+
+	// AppendCompaction appends non-destructively.
+	compID, err := s.AppendCompaction(h, "e3", "bs1", "compacted", 9000, nil, now.Add(5*time.Second))
+	if err != nil || compID == "" {
+		t.Fatalf("AppendCompaction: id=%q err=%v", compID, err)
+	}
+
+	// Export and Import losslessly preserves model_change, branch_summary, and compaction entries.
+	exportPath := filepath.Join(t.TempDir(), "v4.jsonl")
+	if _, err := s.Export(h.ID, exportPath); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	importedH, _, err := s.Import(exportPath, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	importedTr, err := s.Public().Get(importedH.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(importedTr.Entries) != 6 {
+		t.Fatalf("imported entries = %d, want 6 (lossless v4)", len(importedTr.Entries))
+	}
+}
+
+func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
+	if _, err := s.Public().Create(pubsession.Header{
+		Version:       SchemaVersion,
+		ID:            "fork-meta-src",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Title:         "Important Refactor",
+		Model:         "claude-opus-4-8",
+		Provider:      "anthropic",
+		ThinkingLevel: "medium",
+		Cwd:           "/tmp/work",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().Append("fork-meta-src",
+		pubsession.Entry{ID: "e1", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "step 1"}}}},
+		pubsession.Entry{ID: "mc", ParentID: "e1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeModelChange, ModelChange: &pubsession.ModelChangeData{Provider: "openai", Model: "gpt-5.4"}},
+		pubsession.Entry{ID: "tc", ParentID: "mc", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeThinkingLevelChange, ThinkingLevelChange: &pubsession.ThinkingLevelChangeData{Level: "high"}},
+		pubsession.Entry{ID: "e2", ParentID: "tc", Timestamp: now.Add(3 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "step 2"}}}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Forking at e1 (before model_change/thinking_level_change) must keep initial model/provider/thinking/title.
+	hEarly, _, err := s.Fork("fork-meta-src", "e1", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Fork early: %v", err)
+	}
+	if hEarly.Title != "Important Refactor" || hEarly.Model != "claude-opus-4-8" || hEarly.Provider != "anthropic" || hEarly.ThinkingLevel != "medium" {
+		t.Errorf("early fork header = %+v", hEarly)
+	}
+
+	// Forking at e2 (after model_change/thinking_level_change) must reflect active model/provider/thinking and title.
+	hLate, _, err := s.Fork("fork-meta-src", "e2", now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("Fork late: %v", err)
+	}
+	if hLate.Title != "Important Refactor" || hLate.Model != "gpt-5.4" || hLate.Provider != "openai" || hLate.ThinkingLevel != "high" {
+		t.Errorf("late fork header = %+v", hLate)
 	}
 }

@@ -1,12 +1,17 @@
 package tui
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/agent"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // newTestStore opens a session store rooted at a temp dir so persistence/resume
@@ -309,5 +314,103 @@ func TestSanitizeInterruptedMessages(t *testing.T) {
 	got4 := sanitizeInterruptedMessages(complete)
 	if len(got4) != 3 || len(got4[1].(agentcore.AssistantMessage).ToolCalls()) != 1 {
 		t.Fatalf("complete turn should remain untouched, got %+v", got4)
+	}
+}
+
+func TestTUIResumeSDKBranchedSessionUsesActiveBranchOnly(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Now().UTC()
+	if _, err := store.Public().Create(pubsession.Header{
+		Version: pubsession.SchemaVersion, ID: "sdk-branched", CreatedAt: now, UpdatedAt: now, Model: "m", Provider: "p",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Public().Append("sdk-branched",
+		pubsession.Entry{ID: "u1", ParentID: "", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "root msg"}}}},
+		pubsession.Entry{ID: "a_old", ParentID: "u1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleAssistant, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "abandoned branch reply"}}}},
+		pubsession.Entry{ID: "u_new", ParentID: "u1", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "active follow-up"}}}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	s, history, err := newRunSessionWithStore(store, Options{ResumeID: "sdk-branched"})
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("TUI resumed history len = %d, want 2 (active branch only)", len(history))
+	}
+	if s.curLeaf != "u_new" {
+		t.Errorf("curLeaf = %q, want u_new", s.curLeaf)
+	}
+	//Verify SDK Resume can read it consistently too.
+	t.Setenv("OPENROUTER_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	sdkSess, err := agent.Resume(context.Background(), store.Public(), "sdk-branched", agent.WithoutTools())
+	if err != nil {
+		t.Fatalf("agent.Resume: %v", err)
+	}
+	defer sdkSess.Close()
+	if sdkSess.LeafID() != "u_new" {
+		t.Errorf("SDK LeafID = %q, want u_new", sdkSess.LeafID())
+	}
+}
+
+func TestTUIAutoCompactionNonDestructivePreservesBranches(t *testing.T) {
+	store := newTestStore(t)
+	s, _, err := newRunSessionWithStore(store, Options{Model: "m", ProviderName: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.agentCtx.Messages = agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("root")}},
+		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("side-branch")}},
+	}
+	if err := s.persist(); err != nil {
+		t.Fatal(err)
+	}
+	sideLeaf := s.curLeaf
+
+	// Reset cursor to first entry and continue on main branch.
+	rootID := s.msgEntryIDs[0]
+	s.curLeaf = rootID
+	s.msgEntryIDs = s.msgEntryIDs[:1]
+	s.persisted = 1
+	s.agentCtx.Messages = agentcore.MessageList{
+		s.agentCtx.Messages[0],
+		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("main-1")}},
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("main-2-unsaved")}},
+	}
+
+	res := &compaction.CompactionResult{
+		Summary:        "tui-compacted-summary",
+		FirstKeptIndex: 2,
+		TokensBefore:   10000,
+	}
+	now := time.Now().UTC().UnixMilli()
+	s.handleCompacted(s.agentCtx.Messages, res, now)
+	s.agentCtx.Messages = res.RebuildContext(s.agentCtx.Messages, now)
+
+	// Run persist() after compaction; it must be a no-op and NOT overwrite the file.
+	if err := s.persist(); err != nil {
+		t.Fatalf("persist after handleCompacted: %v", err)
+	}
+
+	tr, err := store.Public().Get(s.header.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSide, sawComp bool
+	for _, e := range tr.Entries {
+		if e.ID == sideLeaf {
+			sawSide = true
+		}
+		if e.Type == pubsession.EntryTypeCompaction && e.Compaction != nil && strings.Contains(e.Compaction.Summary, "tui-compacted-summary") {
+			sawComp = true
+		}
+	}
+	if !sawSide || !sawComp {
+		t.Errorf("expected non-destructive compaction (%v) and preserved side branch (%v)", sawComp, sawSide)
 	}
 }

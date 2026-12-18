@@ -272,3 +272,88 @@ func TestCompactionMessageRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip fields: %+v", got)
 	}
 }
+
+func TestFindPreviousCompactionAndSerializeConversation(t *testing.T) {
+	details, _ := json.Marshal(CompactionDetails{
+		ReadFiles:     []string{"read.go"},
+		ModifiedFiles: []string{"mod.go"},
+	})
+	cm := agentcore.CompactionMessage{
+		RoleField:    agentcore.RoleCompaction,
+		Summary:      "PRIOR_COMPACT_SUMMARY",
+		TokensBefore: 1200,
+		Details:      details,
+	}
+	msgs := []agentcore.Message{
+		cm,
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("recent follow-up")}},
+	}
+	idx, prevDetails, prevSummary := FindPreviousCompaction(msgs)
+	if idx != 0 {
+		t.Fatalf("FindPreviousCompaction idx = %d, want 0", idx)
+	}
+	if prevSummary != "PRIOR_COMPACT_SUMMARY" {
+		t.Fatalf("prevSummary = %q, want PRIOR_COMPACT_SUMMARY", prevSummary)
+	}
+	if prevDetails == nil || len(prevDetails.ReadFiles) != 1 || prevDetails.ReadFiles[0] != "read.go" || len(prevDetails.ModifiedFiles) != 1 || prevDetails.ModifiedFiles[0] != "mod.go" {
+		t.Fatalf("prevDetails = %+v", prevDetails)
+	}
+
+	serialized := serializeConversation(msgs)
+	if !strings.Contains(serialized, "[Prior compaction summary]: PRIOR_COMPACT_SUMMARY") {
+		t.Errorf("serializeConversation missing CompactionMessage summary:\n%s", serialized)
+	}
+}
+
+func TestIterativeSecondCompactionPreservesPriorDetailsAndSummary(t *testing.T) {
+	details, _ := json.Marshal(CompactionDetails{
+		ReadFiles:     []string{"legacy_read.go"},
+		ModifiedFiles: []string{"legacy_mod.go"},
+	})
+	big := strings.Repeat("x", 100000) // forces FindCutPoint past index 1 with KeepRecentTokens=20000
+	msgs := []agentcore.Message{
+		agentcore.CompactionMessage{
+			RoleField: agentcore.RoleCompaction,
+			Summary:   "FIRST_SUMMARY",
+			Details:   details,
+		},
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("after-compact-1 " + big)}},
+		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("reply-1")}},
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("latest-2 " + big)}},
+		agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("reply-2")}},
+	}
+
+	var capturedPrompt string
+	stream := func(ctx context.Context, modelID string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		if len(llm.Messages) > 0 {
+			if um, ok := llm.Messages[0].(agentcore.UserMessage); ok {
+				capturedPrompt = textOf(um.Content)
+			}
+		}
+		s := provider.NewAssistantMessageEventStream(1)
+		_ = s.Emit(ctx, provider.StreamDoneEvent{
+			Message: agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				StopReason: agentcore.StopReasonEndTurn,
+				Content:    agentcore.ContentList{agentcore.NewTextContent("SECOND_UPDATED_SUMMARY")},
+			},
+		})
+		s.Close()
+		return s, nil
+	}
+
+	prevIdx, prevDetails, prevSummary := FindPreviousCompaction(msgs)
+	res, err := Compact(context.Background(), stream, provider.Model{Provider: "test", ID: "m"}, msgs, DefaultCompactionSettings, prevIdx, prevDetails, prevSummary, provider.StreamConfig{})
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if res == nil {
+		t.Fatal("expected non-nil second compaction result")
+	}
+	if !strings.Contains(capturedPrompt, "<previous-summary>\nFIRST_SUMMARY\n</previous-summary>") {
+		t.Errorf("second compaction prompt did not embed <previous-summary>:\n%s", capturedPrompt)
+	}
+	if !strings.Contains(res.Summary, "legacy_read.go") || !strings.Contains(res.Summary, "legacy_mod.go") {
+		t.Errorf("second compaction lost previous file details:\n%s", res.Summary)
+	}
+}

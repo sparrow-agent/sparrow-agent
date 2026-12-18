@@ -306,13 +306,9 @@ func verifySignature(header, secret string, body []byte) bool {
 // produced messages are appended back to the same session.
 func (s *Server) DefaultRunner() Runner {
 	return func(ctx context.Context, req ReviewRequest) error {
-		_, entries, err := s.Store.LoadEntries(req.SessionID)
+		_, msgs, _, err := s.Store.LoadActiveBranch(req.SessionID, "")
 		if err != nil {
 			return err
-		}
-		msgs := make(agentcore.MessageList, len(entries))
-		for i, e := range entries {
-			msgs[i] = e.Message
 		}
 		agentCtx := &agentcore.AgentContext{Messages: msgs, Tools: ReadOnlyTools(s.Workspace)}
 		creds := provider.NewCredentialStore(nil)
