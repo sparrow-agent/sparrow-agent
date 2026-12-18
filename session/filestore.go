@@ -478,6 +478,46 @@ func (s *FileStore) UpdateTitle(id, title string) error {
 	return UpdateTitle(s, id, title)
 }
 
+// WriteTranscript atomically creates or replaces session id with header and
+// entries in a single temp-file + rename commit, preserving explicit entry IDs
+// and ParentIDs.
+func (s *FileStore) WriteTranscript(header Header, entries []Entry) error {
+	if err := validateSessionID(header.ID); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if header.CreatedAt.IsZero() {
+		header.CreatedAt = now
+	}
+	if header.UpdatedAt.IsZero() {
+		header.UpdatedAt = header.CreatedAt
+	}
+	header.Version = SchemaVersion
+
+	prepared := cloneEntries(entries)
+	for i := range prepared {
+		if prepared[i].ID == "" {
+			prepared[i].ID = NewEntryID()
+		}
+		if prepared[i].Timestamp.IsZero() {
+			prepared[i].Timestamp = header.UpdatedAt
+		}
+		if err := validateEntry(prepared[i]); err != nil {
+			return fmt.Errorf("session: entry[%d]: %w", i, err)
+		}
+	}
+
+	mu := s.sessionLock(header.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := s.writeAtomicEntries(header.ID, header, prepared); err != nil {
+		return err
+	}
+	s.refreshCacheFromStat(header.ID, header, prepared)
+	return nil
+}
+
 // Fork creates a new independent session containing the root -> fromEntryID path
 // from sessionID with entries preserved verbatim. An empty fromEntryID produces
 // an empty session linked via ParentSession.

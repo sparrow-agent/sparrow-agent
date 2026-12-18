@@ -337,3 +337,52 @@ func TestDefaultDirRespectsSparrowHome(t *testing.T) {
 		t.Errorf("DefaultDir() = %q, want %q", dir, want)
 	}
 }
+
+func TestFileStoreWriteTranscriptAtomic(t *testing.T) {
+	fs, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	if _, err := fs.Create(session.Header{ID: "atomic-1", CreatedAt: now, UpdatedAt: now, Title: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Append("atomic-1", session.Entry{
+		ID:      "e1",
+		Type:    session.EntryTypeMessage,
+		Message: &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "keep me"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempting to overwrite with an invalid entry must fail BEFORE touching disk.
+	err = fs.WriteTranscript(
+		session.Header{ID: "atomic-1", CreatedAt: now, UpdatedAt: now, Title: "broken"},
+		[]session.Entry{{ID: "bad", Type: session.EntryType("unknown")}},
+	)
+	if err == nil {
+		t.Fatal("WriteTranscript with invalid entry succeeded, want error")
+	}
+
+	tr, err := fs.Get("atomic-1")
+	if err != nil {
+		t.Fatalf("Get after failed WriteTranscript: %v", err)
+	}
+	if tr.Header.Title != "original" || len(tr.Entries) != 1 || tr.Entries[0].ID != "e1" {
+		t.Fatalf("existing session corrupted after failed WriteTranscript: %+v", tr)
+	}
+
+	// Valid WriteTranscript atomically replaces header & entries and refreshes List cache.
+	if err := fs.WriteTranscript(
+		session.Header{ID: "atomic-1", CreatedAt: now, UpdatedAt: now.Add(time.Minute), Title: "replaced"},
+		[]session.Entry{
+			{ID: "r1", Type: session.EntryTypeMessage, Message: &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "new"}}}},
+		},
+	); err != nil {
+		t.Fatalf("WriteTranscript valid: %v", err)
+	}
+	sums, err := fs.List(session.ListFilter{IncludeAll: true})
+	if err != nil || len(sums) != 1 || sums[0].Title != "replaced" || sums[0].LeafID != "r1" {
+		t.Fatalf("List after WriteTranscript = %+v, err=%v", sums, err)
+	}
+}

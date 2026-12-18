@@ -324,11 +324,11 @@ func (s *Store) Save(header SessionHeader, messages agentcore.MessageList) error
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.replaceEntriesLocked(header, pubEntries)
+	return s.pub.WriteTranscript(toPubHeader(header), pubEntries)
 }
 
 // SaveEntries writes header plus the given entries verbatim, preserving their
-// IDs and ParentIDs, overwriting any existing file for header.ID.
+// IDs and ParentIDs, atomically overwriting any existing file for header.ID.
 func (s *Store) SaveEntries(header SessionHeader, entries []Entry) error {
 	if header.ID == "" {
 		return fmt.Errorf("session: header ID must not be empty")
@@ -351,42 +351,7 @@ func (s *Store) SaveEntries(header SessionHeader, entries []Entry) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.replaceEntriesLocked(header, pubEntries)
-}
-
-func (s *Store) replaceEntriesLocked(header SessionHeader, pubEntries []pubsession.Entry) error {
-	if err := s.pub.Delete(header.ID); err != nil && !errors.Is(err, pubsession.ErrSessionNotFound) {
-		return err
-	}
-	if _, err := s.pub.Create(toPubHeader(header)); err != nil {
-		return err
-	}
-	return s.appendVerbatimLocked(header.ID, pubEntries)
-}
-
-func (s *Store) appendVerbatimLocked(id string, pubEntries []pubsession.Entry) error {
-	if len(pubEntries) == 0 {
-		return nil
-	}
-	// If any entry after index 0 explicitly represents a root (ParentID == ""),
-	// append sequentially so FileStore.Append does not chain it onto the prior entry.
-	hasExtraRoot := false
-	for i := 1; i < len(pubEntries); i++ {
-		if pubEntries[i].ParentID == "" {
-			hasExtraRoot = true
-			break
-		}
-	}
-	if !hasExtraRoot {
-		_, err := s.pub.Append(id, pubEntries...)
-		return err
-	}
-	for _, pe := range pubEntries {
-		if _, err := s.pub.Append(id, pe); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.pub.WriteTranscript(toPubHeader(header), pubEntries)
 }
 
 // Load reads a session file and returns its header and linear messages.
@@ -404,17 +369,51 @@ func (s *Store) Load(id string) (SessionHeader, agentcore.MessageList, error) {
 	return fromPubHeader(tr.Header), msgs, nil
 }
 
-// LoadEntries reads a session file and returns its header plus all tree entries.
+// LoadEntries reads a session file and returns its header plus message-bearing
+// tree entries (guaranteeing non-nil Message on every returned Entry and
+// reparenting past skipped v4 metadata entries).
 func (s *Store) LoadEntries(id string) (SessionHeader, []Entry, error) {
 	tr, err := s.pub.Get(id)
 	if err != nil {
 		return SessionHeader{}, nil, wrapNotFound(err)
 	}
-	entries := make([]Entry, len(tr.Entries))
-	for i, pe := range tr.Entries {
-		entries[i] = fromPubEntry(pe)
+	return fromPubHeader(tr.Header), filterAndReparentMessageEntries(tr.Entries), nil
+}
+
+func filterAndReparentMessageEntries(pubEntries []pubsession.Entry) []Entry {
+	parentOf := make(map[string]string, len(pubEntries))
+	isMsg := make(map[string]bool, len(pubEntries))
+	for _, pe := range pubEntries {
+		parentOf[pe.ID] = pe.ParentID
+		if _, ok := pubEntryToMessage(pe); ok {
+			isMsg[pe.ID] = true
+		}
 	}
-	return fromPubHeader(tr.Header), entries, nil
+
+	out := make([]Entry, 0, len(pubEntries))
+	for _, pe := range pubEntries {
+		if !isMsg[pe.ID] {
+			continue
+		}
+		e := fromPubEntry(pe)
+		p := pe.ParentID
+		seen := map[string]bool{pe.ID: true}
+		for p != "" && !isMsg[p] {
+			if seen[p] {
+				p = ""
+				break
+			}
+			seen[p] = true
+			next, ok := parentOf[p]
+			if !ok {
+				break
+			}
+			p = next
+		}
+		e.ParentID = p
+		out = append(out, e)
+	}
+	return out
 }
 
 // LoadActiveBranch loads a session's header and resolves the active branch
@@ -510,31 +509,56 @@ func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, err := s.pub.Get(header.ID); err != nil {
+	existingTr, err := s.pub.Get(header.ID)
+	isNew := false
+	if err != nil {
 		if !errors.Is(err, pubsession.ErrSessionNotFound) {
 			return "", err
 		}
 		if _, cerr := s.pub.Create(toPubHeader(header)); cerr != nil {
 			return "", cerr
 		}
+		isNew = true
 	}
 
-	if len(messages) == 0 {
-		return parentLeafID, nil
+	leaf := parentLeafID
+	if len(messages) > 0 {
+		parent := parentLeafID
+		pubEntries := make([]pubsession.Entry, 0, len(messages))
+		for _, m := range messages {
+			pe := messageToPubEntry(m, pubsession.NewEntryID(), parent, now)
+			pubEntries = append(pubEntries, pe)
+			parent = pe.ID
+		}
+		appended, err := s.pub.Append(header.ID, pubEntries...)
+		if err != nil {
+			return "", err
+		}
+		leaf = appended[len(appended)-1].ID
 	}
 
-	parent := parentLeafID
-	pubEntries := make([]pubsession.Entry, 0, len(messages))
-	for _, m := range messages {
-		pe := messageToPubEntry(m, pubsession.NewEntryID(), parent, now)
-		pubEntries = append(pubEntries, pe)
-		parent = pe.ID
+	if !isNew {
+		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
+			(header.Provider != "" && header.Provider != existingTr.Header.Provider)
+		if modelChanged || (len(messages) == 0 && now.After(existingTr.Header.UpdatedAt)) {
+			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
+				if header.Model != "" {
+					h.Model = header.Model
+				}
+				if header.Provider != "" {
+					h.Provider = header.Provider
+				}
+				if now.After(h.UpdatedAt) {
+					h.UpdatedAt = now
+				}
+				return nil
+			}); err != nil {
+				return "", err
+			}
+		}
 	}
-	appended, err := s.pub.Append(header.ID, pubEntries...)
-	if err != nil {
-		return "", err
-	}
-	return appended[len(appended)-1].ID, nil
+
+	return leaf, nil
 }
 
 // Fork creates a new independent session containing the root -> leafID path
@@ -567,18 +591,11 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.pub.Create(toPubHeader(newHeader)); err != nil {
-		return SessionHeader{}, nil, err
-	}
-	if err := s.appendVerbatimLocked(newHeader.ID, copiedPub); err != nil {
+	if err := s.pub.WriteTranscript(toPubHeader(newHeader), copiedPub); err != nil {
 		return SessionHeader{}, nil, err
 	}
 
-	outEntries := make([]Entry, len(copiedPub))
-	for i, pe := range copiedPub {
-		outEntries[i] = fromPubEntry(pe)
-	}
-	return newHeader, outEntries, nil
+	return newHeader, filterAndReparentMessageEntries(copiedPub), nil
 }
 
 func toPubHeader(h SessionHeader) pubsession.Header {
@@ -621,7 +638,11 @@ func toPubEntry(e Entry) pubsession.Entry {
 		pe.Timestamp = e.Timestamp
 		return pe
 	}
-	return messageToPubEntry(e.Message, e.ID, e.ParentID, e.Timestamp)
+	pe := messageToPubEntry(e.Message, e.ID, e.ParentID, e.Timestamp)
+	if pe.Type == pubsession.EntryTypeCompaction && pe.Compaction != nil && e.pub != nil && e.pub.Compaction != nil {
+		pe.Compaction.FirstKeptEntryID = e.pub.Compaction.FirstKeptEntryID
+	}
+	return pe
 }
 
 func messageToPubEntry(m agentcore.Message, id, parentID string, ts time.Time) pubsession.Entry {

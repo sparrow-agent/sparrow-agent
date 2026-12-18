@@ -884,3 +884,76 @@ func TestForkInheritsCwd(t *testing.T) {
 		t.Errorf("Fork Cwd = %q, want /workspace/proj", forkHeader.Cwd)
 	}
 }
+
+func TestLoadEntriesFiltersNonMessageV4AndReparents(t *testing.T) {
+	s := newStore(t)
+	v4 := `{"version":4,"id":"v4-mixed","createdAt":"2026-12-18T00:00:00Z","updatedAt":"2026-12-18T00:00:00Z","cwd":"/repo"}` + "\n" +
+		`{"id":"m1","timestamp":"2026-12-18T00:00:01Z","type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}` + "\n" +
+		`{"id":"mc","parentId":"m1","timestamp":"2026-12-18T00:00:02Z","type":"model_change","modelChange":{"provider":"openai","model":"gpt-5.4"}}` + "\n" +
+		`{"id":"u1","parentId":"mc","timestamp":"2026-12-18T00:00:03Z","type":"usage","usage":{"source":"subagent","inputTokens":10}}` + "\n" +
+		`{"id":"c1","parentId":"u1","timestamp":"2026-12-18T00:00:04Z","type":"compaction","compaction":{"summary":"sum","firstKeptEntryId":"m1","tokensBefore":500}}` + "\n" +
+		`{"id":"m2","parentId":"c1","timestamp":"2026-12-18T00:00:05Z","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}` + "\n"
+	if err := writeFile(filepath.Join(s.Dir(), FileName("v4-mixed")), v4); err != nil {
+		t.Fatal(err)
+	}
+
+	h, entries, err := s.LoadEntries("v4-mixed")
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("entries len = %d, want 3 (non-message entries filtered)", len(entries))
+	}
+	for i, e := range entries {
+		if e.Message == nil {
+			t.Fatalf("entries[%d].Message is nil", i)
+		}
+		// Ensure Role() does not panic.
+		_ = e.Message.Role()
+	}
+	if entries[1].ID != "c1" || entries[1].ParentID != "m1" {
+		t.Errorf("compaction entry reparenting = (%s -> %s), want (c1 -> m1)", entries[1].ID, entries[1].ParentID)
+	}
+	path := PathToLeaf(entries, "m2")
+	if len(path) != 3 {
+		t.Errorf("PathToLeaf(m2) = %d, want 3", len(path))
+	}
+
+	// Re-saving entries must preserve Compaction.FirstKeptEntryID.
+	h.ID = "v4-resaved"
+	if err := s.SaveEntries(h, entries); err != nil {
+		t.Fatalf("SaveEntries: %v", err)
+	}
+	tr, err := s.Public().Get("v4-resaved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Entries[1].Compaction == nil || tr.Entries[1].Compaction.FirstKeptEntryID != "m1" {
+		t.Errorf("FirstKeptEntryID lost after SaveEntries: %+v", tr.Entries[1].Compaction)
+	}
+}
+
+func TestAppendBranchUpdatesChangedModelInList(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	h := SessionHeader{ID: NewID(now), CreatedAt: now, UpdatedAt: now, Model: "claude-opus-4-8", Provider: "anthropic"}
+	leaf, err := s.AppendBranch(h, "", sampleMessages()[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.Model = "gpt-5.4"
+	h.Provider = "openai"
+	h.UpdatedAt = now.Add(time.Minute)
+	if _, err := s.AppendBranch(h, leaf, sampleMessages()[1:2]); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List = %+v, err=%v", list, err)
+	}
+	if list[0].Model != "gpt-5.4" || list[0].Provider != "openai" {
+		t.Errorf("List header not updated: %+v", list[0])
+	}
+}

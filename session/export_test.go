@@ -141,3 +141,76 @@ func TestExportAllFormatsAndOptions(t *testing.T) {
 		t.Errorf("unknown LeafID err = %v, want ErrEntryNotFound", err)
 	}
 }
+
+func TestExportJSONRedactsRawJSONFields(t *testing.T) {
+	store := session.NewMemoryStore()
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	secret1 := "sk-" + strings.Repeat("b", 24)
+	secret2 := "ghp_" + strings.Repeat("y", 36)
+	secret3 := "AKIA" + strings.Repeat("3", 16)
+	secret4 := "xoxb-" + strings.Repeat("8", 15)
+	secret5 := "OPENAI_API_KEY=" + secret1
+
+	if _, err := store.Create(session.Header{ID: "redact-json", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.Append("redact-json",
+		session.Entry{
+			Type: session.EntryTypeMessage,
+			Message: &session.Message{
+				Role: session.RoleAssistant,
+				Content: []session.ContentBlock{
+					{Type: session.ContentTypeToolCall, ID: "c1", Name: "bash", Arguments: json.RawMessage(`{"cmd":"curl -H ` + secret1 + `"}`)},
+				},
+			},
+		},
+		session.Entry{
+			Type: session.EntryTypeMessage,
+			Message: &session.Message{
+				Role:       session.RoleToolResult,
+				ToolCallID: "c1",
+				ToolName:   "bash",
+				Content:    []session.ContentBlock{{Type: session.ContentTypeText, Text: "ok"}},
+				Details:    json.RawMessage(`{"nested":{"token":"` + secret2 + `"}}`),
+			},
+		},
+		session.Entry{
+			Type:       session.EntryTypeCompaction,
+			Compaction: &session.CompactionData{Summary: "sum", Details: json.RawMessage(`{"secret":"` + secret3 + `"}`)},
+		},
+		session.Entry{
+			Type:          session.EntryTypeBranchSummary,
+			BranchSummary: &session.BranchSummaryData{Summary: "bs", Details: json.RawMessage(`{"slack":"` + secret4 + `"}`)},
+		},
+		session.Entry{
+			Type:  session.EntryTypeUsage,
+			Usage: &session.UsageEntryData{Source: "subagent", Metadata: json.RawMessage(`{"env":"` + secret5 + `"}`)},
+		},
+		session.Entry{
+			Type:        session.EntryTypeContextEdit,
+			ContextEdit: &session.ContextEditData{Op: "edit", Payload: json.RawMessage(`{"k":"` + secret1 + `"}`)},
+		},
+		session.Entry{
+			Type:   session.EntryTypeCustom,
+			Custom: &session.CustomData{CustomType: "ext", Data: json.RawMessage(`{"arr":["` + secret2 + `"]}`)},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := store.Export("redact-json", &out, session.ExportOptions{Format: session.FormatJSON, Redact: true}); err != nil {
+		t.Fatalf("Export json: %v", err)
+	}
+	raw := out.String()
+	for _, s := range []string{secret1, secret2, secret3, secret4} {
+		if strings.Contains(raw, s) {
+			t.Errorf("JSON export leaked secret %q:\n%s", s, raw)
+		}
+	}
+	var tr session.Transcript
+	if err := json.Unmarshal(out.Bytes(), &tr); err != nil {
+		t.Fatalf("redacted JSON is not valid JSON: %v\n%s", err, raw)
+	}
+}

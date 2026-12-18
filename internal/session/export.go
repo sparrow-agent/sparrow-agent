@@ -20,18 +20,14 @@ func WriteJSONL(w io.Writer, header SessionHeader, entries []Entry) error {
 	return pubsession.WriteJSONL(w, toPubHeader(header), pubEntries)
 }
 
-// ReadJSONL decodes a JSONL export into a header and entries, migrating older
-// schemas transparently.
+// ReadJSONL decodes a JSONL export into a header and message-bearing entries,
+// migrating older schemas transparently and reparenting past non-message v4 entries.
 func ReadJSONL(r io.Reader) (SessionHeader, []Entry, error) {
 	ph, pes, err := pubsession.ReadJSONL(r)
 	if err != nil {
 		return SessionHeader{}, nil, err
 	}
-	entries := make([]Entry, len(pes))
-	for i, pe := range pes {
-		entries[i] = fromPubEntry(pe)
-	}
-	return fromPubHeader(ph), entries, nil
+	return fromPubHeader(ph), filterAndReparentMessageEntries(pes), nil
 }
 
 // Export writes the session identified by id to outPath.

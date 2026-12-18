@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -243,13 +244,11 @@ func redactEntry(e *Entry) {
 				e.Message.Content[i].Thinking = RedactText(e.Message.Content[i].Thinking)
 			}
 			if len(e.Message.Content[i].Arguments) > 0 {
-				redacted := RedactText(string(e.Message.Content[i].Arguments))
-				if json.Valid([]byte(redacted)) {
-					e.Message.Content[i].Arguments = json.RawMessage(redacted)
-				} else if b, err := json.Marshal(redacted); err == nil {
-					e.Message.Content[i].Arguments = b
-				}
+				e.Message.Content[i].Arguments = redactRawJSON(e.Message.Content[i].Arguments)
 			}
+		}
+		if len(e.Message.Details) > 0 {
+			e.Message.Details = redactRawJSON(e.Message.Details)
 		}
 		if e.Message.ErrorMessage != "" {
 			e.Message.ErrorMessage = RedactText(e.Message.ErrorMessage)
@@ -257,9 +256,67 @@ func redactEntry(e *Entry) {
 	}
 	if e.Compaction != nil {
 		e.Compaction.Summary = RedactText(e.Compaction.Summary)
+		if len(e.Compaction.Details) > 0 {
+			e.Compaction.Details = redactRawJSON(e.Compaction.Details)
+		}
 	}
 	if e.BranchSummary != nil {
 		e.BranchSummary.Summary = RedactText(e.BranchSummary.Summary)
+		if len(e.BranchSummary.Details) > 0 {
+			e.BranchSummary.Details = redactRawJSON(e.BranchSummary.Details)
+		}
+	}
+	if e.Usage != nil && len(e.Usage.Metadata) > 0 {
+		e.Usage.Metadata = redactRawJSON(e.Usage.Metadata)
+	}
+	if e.ContextEdit != nil && len(e.ContextEdit.Payload) > 0 {
+		e.ContextEdit.Payload = redactRawJSON(e.ContextEdit.Payload)
+	}
+	if e.Custom != nil && len(e.Custom.Data) > 0 {
+		e.Custom.Data = redactRawJSON(e.Custom.Data)
+	}
+}
+
+func redactRawJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		b, err := json.Marshal(RedactText(string(raw)))
+		if err != nil {
+			return raw
+		}
+		return b
+	}
+	redacted := redactJSONValue(v)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(redacted); err != nil {
+		return raw
+	}
+	return json.RawMessage(bytes.TrimSpace(buf.Bytes()))
+}
+
+func redactJSONValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		return RedactText(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = redactJSONValue(elem)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[RedactText(k)] = redactJSONValue(elem)
+		}
+		return out
+	default:
+		return v
 	}
 }
 
