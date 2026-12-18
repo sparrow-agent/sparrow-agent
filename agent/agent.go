@@ -267,7 +267,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			}
 		}
 	}
-	cwdChanged := needsFork || c.workingDirSet || (transcript.Header.Cwd != "" && !sameWorkingDir(transcript.Header.Cwd, effectiveCwd))
+	promptCwd := extractEnvironmentWorkingDir(transcript.Header.SystemPrompt)
+	cwdChanged := needsFork || c.workingDirSet ||
+		(transcript.Header.Cwd != "" && !sameWorkingDir(transcript.Header.Cwd, effectiveCwd)) ||
+		(promptCwd != "" && !sameWorkingDir(promptCwd, effectiveCwd))
 
 	sysPromptArg := ""
 	preserveSavedPrompt := false
@@ -337,6 +340,18 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			return nil, err
 		}
 		effectiveLeafID = res.LeafID
+		if err := store.UpdateHeader(effectiveID, func(h *session.Header) error {
+			h.SystemPrompt = env.SysPrompt
+			return nil
+		}); err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
 	}
 
 	creds := provider.NewCredentialStore(nil)
@@ -496,6 +511,19 @@ func sameWorkingDir(a, b string) bool {
 	return ra == rb
 }
 
+func extractEnvironmentWorkingDir(prompt string) string {
+	const marker = "\n\nEnvironment:\n- Working directory: "
+	idx := strings.Index(prompt, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := prompt[idx+len(marker):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	return strings.TrimSpace(rest)
+}
+
 func stripEnvironmentSection(prompt string) string {
 	if idx := strings.Index(prompt, "\n\nEnvironment:\n"); idx >= 0 {
 		return prompt[:idx]
@@ -597,6 +625,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		if targetModel != "" {
 			effectiveModel = targetModel
 		}
+		providerChanged := false
 		if targetProvider != "" && targetProvider != s.env.ProviderName {
 			var p provider.Provider
 			var pName string
@@ -611,10 +640,15 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 			}
 			nextProv = p
 			nextProvName = pName
+			providerChanged = true
 			configChanged = true
 		}
 
-		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
+		if providerChanged {
+			nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
+		} else {
+			nextModel = effectiveModel
+		}
 		if nextModel != s.model || nextProvName != s.env.ProviderName {
 			configChanged = true
 		}

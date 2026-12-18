@@ -92,4 +92,43 @@ func TestSwitchLeafRebuildsProviderStreamAndContextWindow(t *testing.T) {
 	if sess.runCfg.ContextWindow <= 0 {
 		t.Errorf("ContextWindow = %d, want positive", sess.runCfg.ContextWindow)
 	}
+
+	// Now test same-provider model switch (anthropic: claude-opus-4-8 -> claude-sonnet-4-6) updates Model + ContextWindow.
+	if _, err := store.Append(sess.ID(),
+		session.Entry{
+			ID:        "e-mc-same",
+			ParentID:  "e-root",
+			Timestamp: now.Add(3 * time.Second),
+			Type:      session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{
+				Provider: "openai",
+				Model:    "gpt-5.4",
+			},
+		},
+		session.Entry{
+			ID:        "e-mc-same-2",
+			ParentID:  "e-mc-same",
+			Timestamp: now.Add(4 * time.Second),
+			Type:      session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{
+				Provider: "openai",
+				Model:    "o3",
+			},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sess.SwitchLeaf(context.Background(), "e-mc-same"); err != nil {
+		t.Fatalf("SwitchLeaf same-branch 1: %v", err)
+	}
+	if sess.Model() != "gpt-5.4" || sess.runCfg.Model != "gpt-5.4" {
+		t.Fatalf("after switch to gpt-5.4: Model=%q runCfg.Model=%q", sess.Model(), sess.runCfg.Model)
+	}
+	if err := sess.SwitchLeaf(context.Background(), "e-mc-same-2"); err != nil {
+		t.Fatalf("SwitchLeaf same-provider model_change: %v", err)
+	}
+	if sess.Model() != "o3" || sess.runCfg.Model != "o3" {
+		t.Fatalf("same-provider SwitchLeaf ignored model_change: Model=%q runCfg.Model=%q", sess.Model(), sess.runCfg.Model)
+	}
 }

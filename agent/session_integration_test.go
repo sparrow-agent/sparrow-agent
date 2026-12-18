@@ -582,6 +582,24 @@ func TestResumeMissingCwdPolicies(t *testing.T) {
 	if forkTr.Header.ParentSession != sessID || forkTr.Header.Cwd != resolvedForkDir {
 		t.Errorf("forked header = %+v, want ParentSession=%q Cwd=%q", forkTr.Header, sessID, resolvedForkDir)
 	}
+	if !strings.Contains(forkTr.Header.SystemPrompt, resolvedForkDir) || strings.Contains(forkTr.Header.SystemPrompt, resolvedVanishing) {
+		t.Errorf("MissingCwdFork Header.SystemPrompt not updated to %q: %q", resolvedForkDir, forkTr.Header.SystemPrompt)
+	}
+
+	// Re-resuming the forked session directly (without WithWorkingDir) must keep using forkDir in its system prompt.
+	reResumedFork, err := agent.Resume(context.Background(), store, forkSess.ID(), baseResumeOpts...)
+	if err != nil {
+		t.Fatalf("re-resume fork: %v", err)
+	}
+	defer reResumedFork.Close()
+	if _, err := reResumedFork.Prompt(context.Background(), "on re-resumed fork"); err != nil {
+		t.Fatal(err)
+	}
+	reqs := srv.Requests()
+	lastForkSys := contentAsString(reqs[len(reqs)-1].Messages[0].Content)
+	if !strings.Contains(lastForkSys, resolvedForkDir) || strings.Contains(lastForkSys, resolvedVanishing) {
+		t.Errorf("re-resumed fork system prompt used stale directory: %q", lastForkSys)
+	}
 }
 
 func TestAutoCompactionNonDestructivePreservesTreeAndResumesCleanly(t *testing.T) {
