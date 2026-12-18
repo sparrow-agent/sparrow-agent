@@ -81,7 +81,6 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 	}
 	newPubHeader := pubsession.Header{
 		Version:       SchemaVersion,
-		ID:            NewID(now),
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Title:         srcHeader.Title,
@@ -95,8 +94,15 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.pub.WriteTranscript(newPubHeader, pubEntries); err != nil {
+	created, err := s.pub.Create(newPubHeader)
+	if err != nil {
 		return SessionHeader{}, nil, err
 	}
-	return fromPubHeader(newPubHeader), filterAndReparentMessageEntries(pubEntries), nil
+	if len(pubEntries) > 0 {
+		if err := s.pub.WriteTranscript(created, pubEntries); err != nil {
+			_ = s.pub.Delete(created.ID)
+			return SessionHeader{}, nil, err
+		}
+	}
+	return fromPubHeader(created), filterAndReparentMessageEntries(pubEntries), nil
 }

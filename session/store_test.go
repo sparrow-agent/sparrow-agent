@@ -457,3 +457,75 @@ func TestFileStoreAppendMigratesLegacyV1V2AndDeterministicIDs(t *testing.T) {
 		t.Errorf("ContextEntries = %d, want 4 (broken parent chain?)", len(res.ContextEntries))
 	}
 }
+
+func TestFileStoreHighConcurrencyAutoIDAndFork(t *testing.T) {
+	dir := t.TempDir()
+	fs1, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs2, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a source session for concurrent Fork stress testing.
+	src, err := fs1.Create(session.Header{Model: "m", Provider: "p", Cwd: "/proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appended, err := fs1.Append(src.ID, session.Entry{
+		Type: session.EntryTypeMessage,
+		Message: &session.Message{
+			Role:    session.RoleUser,
+			Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "seed"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafID := appended[0].ID
+
+	const workers = 40
+	var wg sync.WaitGroup
+	ids := make(chan string, workers*2)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			st := fs1
+			if w%2 == 1 {
+				st = fs2
+			}
+			created, err := st.Create(session.Header{Model: "m", Provider: "p"})
+			if err != nil {
+				t.Errorf("worker %d Create: %v", w, err)
+				return
+			}
+			ids <- created.ID
+
+			forked, err := st.Fork(src.ID, leafID, session.ForkOptions{})
+			if err != nil {
+				t.Errorf("worker %d Fork: %v", w, err)
+				return
+			}
+			ids <- forked.ID
+		}(w)
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]bool, workers*2)
+	for id := range ids {
+		if id == "" {
+			t.Error("allocated empty session id")
+		}
+		if seen[id] {
+			t.Errorf("duplicate session id allocated: %s", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != workers*2 {
+		t.Fatalf("unique ids = %d, want %d", len(seen), workers*2)
+	}
+}

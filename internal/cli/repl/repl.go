@@ -13,6 +13,7 @@ package repl
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -101,6 +102,10 @@ type replDeps struct {
 	// of rewriting the file as a single linear chain.
 	persisted   int
 	msgEntryIDs []string
+	// persistMu serializes concurrent reads/writes of curLeaf/persisted/msgEntryIDs
+	// between background compaction hooks and main-loop event/turn handling. It is
+	// a pointer so value copies of replDeps share one mutex.
+	persistMu *sync.Mutex
 
 	// goal holds the session's autonomous-goal state (mirrors pi-goal), driven by
 	// the /goal command. It is always non-nil (Run seeds an idle
@@ -183,7 +188,7 @@ const replScanBufInit = 64 * 1024
 // runs, or nil when no plugin subscribed. Returning nil (rather than a func that
 // dispatches to a nil notifier) keeps DrainStream's OnEvent unset in the common
 // no-plugin case, so the drain loop skips the per-event call entirely.
-func (deps replDeps) notifierHandle() func(agentcore.AgentEvent) {
+func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 	if deps.notifier == nil {
 		return nil
 	}
@@ -195,6 +200,9 @@ func (deps replDeps) notifierHandle() func(agentcore.AgentEvent) {
 // and status lines to out (os.Stdout). It is the interactive replacement for the
 // bubbletea program.
 func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
+	if deps.persistMu == nil {
+		deps.persistMu = &sync.Mutex{}
+	}
 	// Use the shared buffered reader so the main loop and the tool-call
 	// confirmation prompt read from the same buffer: input is never split
 	// between them the way it would be if the loop used a bufio.Scanner with
@@ -570,6 +578,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
 func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
+	if deps.persistMu == nil {
+		deps.persistMu = &sync.Mutex{}
+	}
 	content, err := ui.BuildUserContent(prompt)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: %v\n", err)
@@ -590,6 +601,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		RoleField: agentcore.RoleUser,
 		Content:   content,
 	})
+	var compactErrBuf bytes.Buffer
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         deps.live.Model,
@@ -609,7 +621,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		Reminders:   deps.reminders,
 		SessionID:   deps.header.ID,
 		MemoryRoot:  deps.memoryRoot,
-		OnCompacted: cli.CompactionHook(out, deps),
+		OnCompacted: cli.CompactionHook(&compactErrBuf, deps),
 	}
 	// Per-turn wiring of the tool-execution + Stop seams (PreToolUse/PostToolUse/
 	// Stop) onto this turn's freshly-built cfg; a nil dispatcher is a no-op so the
@@ -623,6 +635,8 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.schedule != nil {
 		cfg.GetFollowUpMessages = deps.schedule.FollowUpMessages
 	}
+	notifier := deps.notifierHandle()
+	telemetry := deps.telemetry
 	stream := runtime.StartRun(ctx, deps.agentCtx, cfg)
 
 	// The assistant reply is Markdown, which can only be laid out once the whole
@@ -651,12 +665,12 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	_, err = runtime.DrainStream(ctx, stream, runtime.StreamHandler{
 		OnEvent: func(ev agentcore.AgentEvent) {
 			// First call the notifier if present.
-			if notifier := deps.notifierHandle(); notifier != nil {
+			if notifier != nil {
 				notifier(ev)
 			}
 			// Capture TelemetryEvent and fold it into the holder.
-			if telemetry, ok := ev.(agentcore.TelemetryEvent); ok && deps.telemetry != nil {
-				deps.telemetry.Fold(telemetry)
+			if telemetryEv, ok := ev.(agentcore.TelemetryEvent); ok && telemetry != nil {
+				telemetry.Fold(telemetryEv)
 			}
 			// Deliver SessionEnd/PreCompact to any configured hook.
 			if hookEvent != nil {
@@ -720,6 +734,9 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// A run can end (error or interrupt) with buffered text from a final turn
 	// that never fired OnTurnEnd; flush it so no reply is silently dropped.
 	flushReply()
+	if compactErrBuf.Len() > 0 {
+		fmt.Fprint(out, compactErrBuf.String())
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(out, "^C interrupted")

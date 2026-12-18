@@ -157,13 +157,9 @@ func New(opts ...Option) (*Session, error) {
 	}
 	if s.store != nil {
 		now := time.Now().UTC()
-		id := c.sessionID
-		if id == "" {
-			id = session.NewID(now)
-		}
 		created, err := s.store.Create(session.Header{
 			Version:       session.SchemaVersion,
-			ID:            id,
+			ID:            c.sessionID,
 			CreatedAt:     now,
 			UpdatedAt:     now,
 			Cwd:           env.Cwd,

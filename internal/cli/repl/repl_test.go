@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,13 +80,14 @@ func newTestDeps(t *testing.T, p provider.Provider) (replDeps, *session.Store) {
 		Expand: func(args string) string { return "expanded: " + args },
 	})
 	deps := replDeps{
-		store:    store,
-		header:   session.SessionHeader{ID: session.NewID(time.Now().UTC()), Model: "faux", Provider: "faux"},
-		agentCtx: &agentcore.AgentContext{},
-		live:     live,
-		reg:      agenttool.NewToolRegistry(),
-		slash:    reg,
-		creds:    provider.NewCredentialStore(nil),
+		store:     store,
+		header:    session.SessionHeader{ID: session.NewID(time.Now().UTC()), Model: "faux", Provider: "faux"},
+		agentCtx:  &agentcore.AgentContext{},
+		live:      live,
+		reg:       agenttool.NewToolRegistry(),
+		slash:     reg,
+		creds:     provider.NewCredentialStore(nil),
+		persistMu: &sync.Mutex{},
 	}
 	return deps, store
 }

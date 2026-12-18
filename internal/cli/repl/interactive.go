@@ -253,6 +253,7 @@ func Run(opts Options) error {
 		cwd:         cwd,
 		in:          reader,
 		confirmMu:   &sync.Mutex{},
+		persistMu:   &sync.Mutex{},
 		curLeaf:     curLeaf,
 		persisted:   len(history),
 		msgEntryIDs: msgEntryIDs,
