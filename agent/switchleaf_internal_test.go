@@ -182,4 +182,17 @@ func TestSwitchLeafRebuildsProviderStreamAndContextWindow(t *testing.T) {
 	if sess.runCfg.Model != origModel || sess.runCfg.Provider != origProvName || sess.env.Provider != origProvider {
 		t.Errorf("Reset did not restore runCfg/env provider: runCfg=%q/%q", sess.runCfg.Provider, sess.runCfg.Model)
 	}
+
+	// Even if store.Get fails during Reset (e.g. session removed on disk), Reset falls back to base config.
+	if err := sess.SwitchLeaf(context.Background(), "e-tc"); err != nil {
+		t.Fatalf("SwitchLeaf(e-tc) before store-failure Reset: %v", err)
+	}
+	if err := store.Delete(sess.ID()); err != nil {
+		t.Fatal(err)
+	}
+	sess.Reset()
+	if sess.Provider() != origProvName || sess.Model() != origModel || sess.runCfg.ThinkingLevel != origThinking || sess.runCfg.ContextWindow != origWindow {
+		t.Errorf("Reset fallback on store error failed: provider=%q model=%q thinking=%q window=%d",
+			sess.Provider(), sess.Model(), sess.runCfg.ThinkingLevel, sess.runCfg.ContextWindow)
+	}
 }

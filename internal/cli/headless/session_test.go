@@ -223,7 +223,7 @@ func TestHeadlessHandleCompactedNonDestructive(t *testing.T) {
 }
 
 func TestHeadlessHandleCompactedFailureSurfacesAndRecovers(t *testing.T) {
-	t.Run("transient failure recovers via linear save and surfaces error", func(t *testing.T) {
+	t.Run("transient failure recovers non-destructively preserving history and branches", func(t *testing.T) {
 		t.Setenv("SPARROW_HOME", t.TempDir())
 		_, hs, err := openHeadlessSession("", "m", "p", "s")
 		if err != nil {
@@ -235,29 +235,70 @@ func TestHeadlessHandleCompactedFailureSurfacesAndRecovers(t *testing.T) {
 		}
 		origID := hs.header.ID
 
+		// Add a sibling branch off q1 to verify recovery never overwrites the tree.
+		trSeed, err := hs.store.Public().Get(origID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q1ID := trSeed.Entries[0].ID
+		if _, err := hs.store.Public().Append(origID, pubsession.Entry{
+			ID:        "sibling-leaf",
+			ParentID:  q1ID,
+			Timestamp: time.Now().UTC(),
+			Type:      pubsession.EntryTypeMessage,
+			Message: &pubsession.Message{
+				Role:    pubsession.RoleUser,
+				Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "sibling"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
 		ctx.Messages = append(ctx.Messages, textUser("q2"))
 		res := &compaction.CompactionResult{Summary: "hl-compacted-recover", FirstKeptIndex: 2, TokensBefore: 5000}
 		now := time.Now().UTC().UnixMilli()
 
-		// Force handleCompacted to fail (invalid ID rejects store append).
+		// Force handleCompacted to fail transiently (invalid ID rejects store append).
 		hs.header.ID = "bad/id"
 		hs.handleCompacted(ctx.Messages, res, now)
 		ctx.Messages = append(res.RebuildContext(ctx.Messages, now), textUser("q3"), textAssistant("a3"))
 
-		// Restore valid ID so persist's linear fallback Save succeeds.
+		// Restore valid ID so persist retries pending compaction non-destructively and appends q3/a3.
 		hs.header.ID = origID
 		perr := hs.persist(ctx)
 		if perr == nil || !strings.Contains(perr.Error(), "compaction persist failed") {
 			t.Fatalf("persist err = %v, want surfaced compaction persist error", perr)
 		}
 
-		// Compacted summary and post-compaction messages must not be lost.
+		// Active view must reflect the compaction summary + kept q2 + post-compaction q3/a3.
 		_, loaded, err := hs.store.Load(origID)
 		if err != nil {
 			t.Fatalf("Load recovered: %v", err)
 		}
 		if len(loaded) != len(ctx.Messages) {
 			t.Fatalf("recovered message count = %d, want %d", len(loaded), len(ctx.Messages))
+		}
+
+		// Raw on-disk tree must still preserve q1, a1, the sibling branch, and the compaction entry.
+		trAfter, err := hs.store.Public().Get(origID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawSibling, sawCompaction, sawQ1 bool
+		for _, e := range trAfter.Entries {
+			if e.ID == q1ID {
+				sawQ1 = true
+			}
+			if e.ID == "sibling-leaf" {
+				sawSibling = true
+			}
+			if e.Type == pubsession.EntryTypeCompaction && e.Compaction != nil && e.Compaction.Summary == "hl-compacted-recover" {
+				sawCompaction = true
+			}
+		}
+		if !sawQ1 || !sawSibling || !sawCompaction {
+			t.Errorf("non-destructive recovery missing entries: sawQ1=%v sawSibling=%v sawCompaction=%v (total=%d)",
+				sawQ1, sawSibling, sawCompaction, len(trAfter.Entries))
 		}
 	})
 

@@ -82,6 +82,12 @@ func MostRecentSessionID() (string, error) {
 	return headers[0].ID, nil
 }
 
+type pendingCompaction struct {
+	preMsgs agentcore.MessageList
+	res     *compaction.CompactionResult
+	now     int64
+}
+
 // headlessSession is the session state backing one headless run: the store, the
 // header (whose ID is the session id emitted and used for resume), and the
 // branch-tracking cursor (curLeaf/persisted) so the run's messages append as a
@@ -96,7 +102,7 @@ type headlessSession struct {
 	msgEntryIDs        []string
 	persistMu          sync.Mutex
 	compactionErr      error
-	needsLinearRewrite bool
+	pendingCompactions []pendingCompaction
 	// model/provider are the model and provider the run actually used, refreshed
 	// onto the header before persisting so a resumed run does not write back the
 	// original session's stale values (matching the REPL, repl.go persistTurn).
@@ -171,47 +177,42 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 	hs.persistMu.Lock()
 	defer hs.persistMu.Unlock()
 
-	if hs.needsLinearRewrite || hs.persisted > len(agentCtx.Messages) {
+	var recoveredCompErr error
+	if len(hs.pendingCompactions) > 0 {
+		priorErr := hs.compactionErr
+		if err := hs.flushPendingCompactionsLocked(); err != nil {
+			return err
+		}
+		hs.compactionErr = nil
+		recoveredCompErr = priorErr
+	} else if hs.compactionErr != nil {
+		return hs.compactionErr
+	}
+
+	if hs.persisted > len(agentCtx.Messages) {
+		hs.persisted = len(agentCtx.Messages)
+	}
+	tail := agentCtx.Messages[hs.persisted:]
+	if len(tail) > 0 {
+		// Refresh the header with the model/provider the run actually used so a
+		// resumed session's metadata is not written back stale (matching the REPL).
 		hs.header.Model = hs.model
 		hs.header.Provider = hs.provider
 		hs.header.UpdatedAt = time.Now().UTC()
-		if err := hs.store.Save(hs.header, agentCtx.Messages); err != nil {
-			if hs.compactionErr != nil {
-				return fmt.Errorf("compaction persist failed (%w); fallback save failed: %w", hs.compactionErr, err)
+		ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
+		if err != nil {
+			if recoveredCompErr != nil {
+				return fmt.Errorf("compaction recovered non-destructively (%w); tail append failed: %w", recoveredCompErr, err)
 			}
 			return err
 		}
+		hs.curLeaf = leaf
+		hs.msgEntryIDs = append(hs.msgEntryIDs, ids...)
 		hs.persisted = len(agentCtx.Messages)
-		hs.curLeaf = ""
-		hs.msgEntryIDs = nil
-		if _, _, ids, leaf, loadErr := hs.store.LoadActiveBranchWithIDs(hs.header.ID, ""); loadErr == nil {
-			hs.curLeaf = leaf
-			hs.msgEntryIDs = ids
-		}
-		compErr := hs.compactionErr
-		hs.compactionErr = nil
-		hs.needsLinearRewrite = false
-		if compErr != nil {
-			return fmt.Errorf("compaction persist failed (recovered via linear save): %w", compErr)
-		}
-		return nil
 	}
-	tail := agentCtx.Messages[hs.persisted:]
-	if len(tail) == 0 {
-		return nil
+	if recoveredCompErr != nil {
+		return fmt.Errorf("compaction persist failed (recovered non-destructively): %w", recoveredCompErr)
 	}
-	// Refresh the header with the model/provider the run actually used so a
-	// resumed session's metadata is not written back stale (matching the REPL).
-	hs.header.Model = hs.model
-	hs.header.Provider = hs.provider
-	hs.header.UpdatedAt = time.Now().UTC()
-	ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
-	if err != nil {
-		return err
-	}
-	hs.curLeaf = leaf
-	hs.msgEntryIDs = append(hs.msgEntryIDs, ids...)
-	hs.persisted = len(agentCtx.Messages)
 	return nil
 }
 
@@ -222,9 +223,27 @@ func (hs *headlessSession) handleCompacted(preMsgs agentcore.MessageList, res *c
 	hs.persistMu.Lock()
 	defer hs.persistMu.Unlock()
 
-	if hs.needsLinearRewrite {
-		return
+	hs.pendingCompactions = append(hs.pendingCompactions, pendingCompaction{
+		preMsgs: append(agentcore.MessageList(nil), preMsgs...),
+		res:     res,
+		now:     now,
+	})
+	_ = hs.flushPendingCompactionsLocked()
+}
+
+func (hs *headlessSession) flushPendingCompactionsLocked() error {
+	for i, pc := range hs.pendingCompactions {
+		if err := hs.persistCompactionLocked(pc.preMsgs, pc.res, pc.now); err != nil {
+			hs.pendingCompactions = hs.pendingCompactions[i:]
+			hs.compactionErr = err
+			return err
+		}
 	}
+	hs.pendingCompactions = nil
+	return nil
+}
+
+func (hs *headlessSession) persistCompactionLocked(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) error {
 	if hs.persisted > len(preMsgs) {
 		hs.persisted = len(preMsgs)
 	}
@@ -241,9 +260,7 @@ func (hs *headlessSession) handleCompacted(preMsgs agentcore.MessageList, res *c
 		tail := preMsgs[hs.persisted:]
 		ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
 		if err != nil {
-			hs.compactionErr = err
-			hs.needsLinearRewrite = true
-			return
+			return err
 		}
 		hs.curLeaf = leaf
 		hs.msgEntryIDs = append(hs.msgEntryIDs, ids...)
@@ -262,9 +279,7 @@ func (hs *headlessSession) handleCompacted(preMsgs agentcore.MessageList, res *c
 		hs.header, hs.curLeaf, firstKeptID, res.Summary, res.TokensBefore, details, time.UnixMilli(now).UTC(),
 	)
 	if err != nil {
-		hs.compactionErr = err
-		hs.needsLinearRewrite = true
-		return
+		return err
 	}
 	nextIDs := make([]string, 0, 1+len(hs.msgEntryIDs))
 	nextIDs = append(nextIDs, compID)
@@ -274,4 +289,5 @@ func (hs *headlessSession) handleCompacted(preMsgs agentcore.MessageList, res *c
 	hs.msgEntryIDs = nextIDs
 	hs.curLeaf = compID
 	hs.persisted = len(nextIDs)
+	return nil
 }

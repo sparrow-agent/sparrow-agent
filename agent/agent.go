@@ -35,6 +35,9 @@ type Session struct {
 
 	baseProv         provider.Provider
 	baseProvName     string
+	baseModel        string
+	baseThinking     agentcore.ThinkingLevel
+	baseWindow       int
 	creds            *provider.CredentialStore
 	baseURL          string
 	protocol         string
@@ -151,6 +154,9 @@ func New(opts ...Option) (*Session, error) {
 		model:            model,
 		baseProv:         env.Provider,
 		baseProvName:     env.ProviderName,
+		baseModel:        model,
+		baseThinking:     thinking,
+		baseWindow:       contextWindow,
 		creds:            creds,
 		baseURL:          c.baseURL,
 		protocol:         c.protocol,
@@ -391,6 +397,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		model:            model,
 		baseProv:         env.Provider,
 		baseProvName:     env.ProviderName,
+		baseModel:        model,
+		baseThinking:     thinking,
+		baseWindow:       contextWindow,
 		creds:            creds,
 		baseURL:          c.baseURL,
 		protocol:         c.protocol,
@@ -1001,19 +1010,35 @@ func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction
 }
 
 // Reset clears the conversation history, so the next Prompt starts a fresh
-// exchange. For a persisted Session, existing on-disk entries remain untouched
-// and the next Prompt starts a new root branch inside the same session. The
-// provider, tool set, and system prompt are unchanged.
+// exchange. For a persisted Session, existing on-disk entries remain untouched,
+// the next Prompt starts a new root branch inside the same session, and runtime
+// model/provider/thinking/context-window settings are restored to the session's
+// header/root defaults. The tool set and system prompt are unchanged.
 func (s *Session) Reset() {
 	s.agentCtx.Messages = nil
 	s.msgEntryIDs = nil
 	s.leafID = ""
+
 	if s.store != nil && s.id != "" {
 		if tr, err := s.store.Get(s.id); err == nil {
 			if plan, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
 				s.applyBranchConfig(plan)
+				return
 			}
 		}
+	}
+	if s.baseProv != nil || s.baseModel != "" || s.baseProvName != "" {
+		s.applyBranchConfig(branchConfigPlan{
+			nextProv:         s.baseProv,
+			nextProvName:     s.baseProvName,
+			nextModel:        s.baseModel,
+			nextWindow:       s.baseWindow,
+			resolvedThinking: s.baseThinking,
+			configChanged: s.model != s.baseModel ||
+				s.env.ProviderName != s.baseProvName ||
+				s.runCfg.ThinkingLevel != s.baseThinking ||
+				s.runCfg.ContextWindow != s.baseWindow,
+		})
 	}
 }
 
