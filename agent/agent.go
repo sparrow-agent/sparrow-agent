@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -31,6 +32,13 @@ type Session struct {
 	runCfg   runtime.RunConfig
 	agentCtx *agentcore.AgentContext
 	model    string
+
+	creds            *provider.CredentialStore
+	baseURL          string
+	protocol         string
+	apiKey           string
+	contextWindow    int
+	contextWindowSet bool
 
 	store       session.Store
 	id          string
@@ -138,8 +146,14 @@ func New(opts ...Option) (*Session, error) {
 			SystemPrompt: env.SysPrompt,
 			Tools:        env.Tools,
 		},
-		model: model,
-		store: c.sessionStore,
+		model:            model,
+		creds:            creds,
+		baseURL:          c.baseURL,
+		protocol:         c.protocol,
+		apiKey:           c.apiKey,
+		contextWindow:    c.contextWindow,
+		contextWindowSet: c.contextWindowSet,
+		store:            c.sessionStore,
 	}
 	if s.store != nil {
 		now := time.Now().UTC()
@@ -205,7 +219,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	effectiveID := id
 	effectiveLeafID := res.LeafID
-	targetDir, effectiveID, effectiveLeafID, transcript, res, err := resolveResumeCwd(store, id, c, effectiveLeafID, transcript, res)
+	targetDir, needsFork, err := planResumeCwd(id, c, transcript.Header.Cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -243,15 +257,27 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	policy := run.NewToolPolicy(c.allowedTools, c.disallowedTools)
 
+	effectiveCwd := targetDir
+	if effectiveCwd == "" {
+		if wd, wdErr := os.Getwd(); wdErr == nil {
+			if resolvedWd, rErr := resolveWorkingDir(wd); rErr == nil {
+				effectiveCwd = resolvedWd
+			} else {
+				effectiveCwd = wd
+			}
+		}
+	}
+	cwdChanged := needsFork || c.workingDirSet || (transcript.Header.Cwd != "" && !sameWorkingDir(transcript.Header.Cwd, effectiveCwd))
+
 	sysPromptArg := ""
 	preserveSavedPrompt := false
 	switch {
 	case c.systemPromptSet:
 		sysPromptArg = c.systemPrompt
-	case transcript.Header.SystemPrompt != "" && len(c.appendSystemPrompt) == 0:
+	case transcript.Header.SystemPrompt != "" && !cwdChanged && len(c.appendSystemPrompt) == 0:
 		preserveSavedPrompt = true
 	case transcript.Header.SystemPrompt != "":
-		sysPromptArg = transcript.Header.SystemPrompt
+		sysPromptArg = stripEnvironmentSection(transcript.Header.SystemPrompt)
 	}
 
 	env, err := run.SetupEnv(
@@ -275,6 +301,43 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		return nil, err
 	}
 	env.Tools = allTools
+
+	// Defer MissingCwdFork until all option/environment/tool checks succeed so
+	// validation errors leave no orphan fork session in store.
+	if needsFork {
+		forked, err := store.Fork(id, effectiveLeafID, session.ForkOptions{Cwd: targetDir})
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		effectiveID = forked.ID
+		transcript, err = store.Get(effectiveID)
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		res, err = store.ResolveBranch(effectiveID, forked.LeafID)
+		if err != nil {
+			if env.Plugins != nil {
+				_ = env.Plugins.Close()
+			}
+			if env.Memory != nil {
+				_ = env.Memory.Close()
+			}
+			return nil, err
+		}
+		effectiveLeafID = res.LeafID
+	}
 
 	creds := provider.NewCredentialStore(nil)
 	if c.apiKey != "" {
@@ -310,11 +373,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			Messages:     msgs,
 			Tools:        env.Tools,
 		},
-		model:       model,
-		store:       store,
-		id:          effectiveID,
-		leafID:      effectiveLeafID,
-		msgEntryIDs: entryIDs,
+		model:            model,
+		creds:            creds,
+		baseURL:          c.baseURL,
+		protocol:         c.protocol,
+		apiKey:           c.apiKey,
+		contextWindow:    c.contextWindow,
+		contextWindowSet: c.contextWindowSet,
+		store:            store,
+		id:               effectiveID,
+		leafID:           effectiveLeafID,
+		msgEntryIDs:      entryIDs,
 	}
 	s.runCfg.OnCompacted = s.handleCompacted
 
@@ -362,28 +431,20 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	return s, nil
 }
 
-func resolveResumeCwd(
-	store session.Store,
-	id string,
-	c config,
-	leafID string,
-	transcript *session.Transcript,
-	res *session.BranchResolution,
-) (string, string, string, *session.Transcript, *session.BranchResolution, error) {
-	recordedCwd := transcript.Header.Cwd
+func planResumeCwd(id string, c config, recordedCwd string) (string, bool, error) {
 	if recordedCwd == "" {
 		targetDir, err := resolveWorkingDir(c.workingDir)
-		return targetDir, id, leafID, transcript, res, err
+		return targetDir, false, err
 	}
 
 	info, statErr := os.Stat(recordedCwd)
 	if statErr == nil && info.IsDir() {
 		if c.workingDir != "" {
 			targetDir, err := resolveWorkingDir(c.workingDir)
-			return targetDir, id, leafID, transcript, res, err
+			return targetDir, false, err
 		}
 		targetDir, err := resolveWorkingDir(recordedCwd)
-		return targetDir, id, leafID, transcript, res, err
+		return targetDir, false, err
 	}
 
 	cause := statErr
@@ -393,43 +454,53 @@ func resolveResumeCwd(
 
 	switch c.missingCwdPolicy {
 	case session.MissingCwdFail:
-		return "", id, leafID, transcript, res, &session.MissingCwdError{
+		return "", false, &session.MissingCwdError{
 			SessionID:   id,
 			OriginalCwd: recordedCwd,
 			Cause:       cause,
 		}
 	case session.MissingCwdContinue:
 		targetDir, err := resolveWorkingDir(c.workingDir)
-		return targetDir, id, leafID, transcript, res, err
+		return targetDir, false, err
 	case session.MissingCwdFork:
 		forkDir := c.workingDir
 		if forkDir == "" {
 			wd, err := os.Getwd()
 			if err != nil {
-				return "", id, leafID, transcript, res, fmt.Errorf("resolve working directory: %w", err)
+				return "", false, fmt.Errorf("resolve working directory: %w", err)
 			}
 			forkDir = wd
 		}
 		resolvedForkDir, err := resolveWorkingDir(forkDir)
 		if err != nil {
-			return "", id, leafID, transcript, res, err
+			return "", false, err
 		}
-		forked, err := store.Fork(id, leafID, session.ForkOptions{Cwd: resolvedForkDir})
-		if err != nil {
-			return "", id, leafID, transcript, res, err
-		}
-		newTranscript, err := store.Get(forked.ID)
-		if err != nil {
-			return "", id, leafID, transcript, res, err
-		}
-		newRes, err := store.ResolveBranch(forked.ID, forked.LeafID)
-		if err != nil {
-			return "", id, leafID, transcript, res, err
-		}
-		return resolvedForkDir, forked.ID, newRes.LeafID, newTranscript, newRes, nil
+		return resolvedForkDir, true, nil
 	default:
-		return "", id, leafID, transcript, res, fmt.Errorf("agent: unknown MissingCwdPolicy (%d)", c.missingCwdPolicy)
+		return "", false, fmt.Errorf("agent: unknown MissingCwdPolicy (%d)", c.missingCwdPolicy)
 	}
+}
+
+func sameWorkingDir(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	ra, errA := resolveWorkingDir(a)
+	if errA != nil {
+		ra = filepath.Clean(a)
+	}
+	rb, errB := resolveWorkingDir(b)
+	if errB != nil {
+		rb = filepath.Clean(b)
+	}
+	return ra == rb
+}
+
+func stripEnvironmentSection(prompt string) string {
+	if idx := strings.Index(prompt, "\n\nEnvironment:\n"); idx >= 0 {
+		return prompt[:idx]
+	}
+	return prompt
 }
 
 type switchLeafConfig struct {
@@ -488,11 +559,17 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	}
 
 	var (
-		targetMsgs     agentcore.MessageList
-		targetIDs      []string
-		targetModel    string
-		targetProvider string
-		targetThinking string
+		targetMsgs       agentcore.MessageList
+		targetIDs        []string
+		targetModel      string
+		targetProvider   string
+		targetThinking   string
+		resolvedThinking agentcore.ThinkingLevel
+		nextProv         provider.Provider
+		nextProvName     string
+		nextModel        string
+		nextWindow       int
+		configChanged    bool
 	)
 	if entryID != "" {
 		res, err := s.store.ResolveBranch(s.id, entryID)
@@ -503,6 +580,48 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		targetModel = res.ActiveModel
 		targetProvider = res.ActiveProvider
 		targetThinking = res.ActiveThinkingLevel
+
+		resolvedThinking = s.runCfg.ThinkingLevel
+		if targetThinking != "" && agentcore.ThinkingLevel(targetThinking) != resolvedThinking {
+			tLvl, tErr := run.ResolveThinkingLevel(targetThinking)
+			if tErr != nil {
+				return tErr
+			}
+			resolvedThinking = tLvl
+			configChanged = true
+		}
+
+		nextProv = s.env.Provider
+		nextProvName = s.env.ProviderName
+		effectiveModel := s.model
+		if targetModel != "" {
+			effectiveModel = targetModel
+		}
+		if targetProvider != "" && targetProvider != s.env.ProviderName {
+			var p provider.Provider
+			var pName string
+			var pErr error
+			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
+				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
+			} else {
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
+			}
+			if pErr != nil {
+				return pErr
+			}
+			nextProv = p
+			nextProvName = pName
+			configChanged = true
+		}
+
+		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
+		if nextModel != s.model || nextProvName != s.env.ProviderName {
+			configChanged = true
+		}
+		nextWindow = s.contextWindow
+		if !s.contextWindowSet {
+			nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, nextModel, 0)
+		}
 	}
 
 	newLeafID := entryID
@@ -592,16 +711,27 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		}
 	}
 
-	if targetModel != "" && targetModel != s.model {
-		s.model = targetModel
-		s.runCfg.Model = targetModel
-	}
-	if targetProvider != "" && targetProvider != s.runCfg.Provider {
-		s.runCfg.Provider = targetProvider
-		s.env.ProviderName = targetProvider
-	}
-	if targetThinking != "" && agentcore.ThinkingLevel(targetThinking) != s.runCfg.ThinkingLevel {
-		s.runCfg.ThinkingLevel = agentcore.ThinkingLevel(targetThinking)
+	if configChanged {
+		if nextProv != nil && nextProvName != s.env.ProviderName {
+			if s.apiKey != "" && s.creds != nil {
+				s.creds.SetOverride(nextProvName, s.apiKey)
+			}
+			s.env.Provider = nextProv
+			s.env.ProviderName = nextProvName
+			s.runCfg.Provider = nextProvName
+			s.runCfg.Stream = provider.StreamFnFromProvider(nextProv)
+		}
+		if nextModel != "" && nextModel != s.model {
+			s.model = nextModel
+			s.runCfg.Model = nextModel
+		}
+		if nextWindow != s.runCfg.ContextWindow {
+			s.runCfg.ContextWindow = nextWindow
+		}
+		if resolvedThinking != s.runCfg.ThinkingLevel {
+			s.runCfg.ThinkingLevel = resolvedThinking
+		}
+		s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
 	}
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs

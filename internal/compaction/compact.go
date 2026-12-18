@@ -120,6 +120,27 @@ func (r *CompactionResult) Message(now int64) agentcore.CompactionMessage {
 	}
 }
 
+// FindPreviousCompaction scans msgs backwards for the latest CompactionMessage,
+// returning its index, unmarshaled Details (when valid JSON), and Summary. When
+// no CompactionMessage is present, it returns (-1, nil, "").
+func FindPreviousCompaction(msgs []agentcore.Message) (int, *CompactionDetails, string) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		cm, ok := msgs[i].(agentcore.CompactionMessage)
+		if !ok {
+			continue
+		}
+		var details *CompactionDetails
+		if len(cm.Details) > 0 {
+			var decoded CompactionDetails
+			if err := json.Unmarshal(cm.Details, &decoded); err == nil {
+				details = &decoded
+			}
+		}
+		return i, details, cm.Summary
+	}
+	return -1, nil, ""
+}
+
 // RebuildContext returns the post-compaction message list: the compaction
 // checkpoint followed by the retained recent messages (msgs[FirstKeptIndex:]).
 // The summarized prefix is dropped and replaced by the single checkpoint,

@@ -254,6 +254,10 @@ func serializeConversation(msgs []agentcore.Message) string {
 			if s := textOf(m.Content); s != "" {
 				parts = append(parts, "[Tool result]: "+truncateForSummary(s, toolResultMaxChars))
 			}
+		case agentcore.CompactionMessage:
+			if s := strings.TrimSpace(m.Summary); s != "" {
+				parts = append(parts, "[Prior compaction summary]: "+s)
+			}
 		}
 	}
 	return strings.Join(parts, "\n\n")

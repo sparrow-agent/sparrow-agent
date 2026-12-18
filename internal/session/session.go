@@ -27,8 +27,10 @@ type SessionHeader struct {
 	ID               string    `json:"id"`
 	CreatedAt        time.Time `json:"createdAt"`
 	UpdatedAt        time.Time `json:"updatedAt"`
+	Title            string    `json:"title,omitempty"`
 	Model            string    `json:"model,omitempty"`
 	Provider         string    `json:"provider,omitempty"`
+	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
 	ParentSession    string    `json:"parentSession,omitempty"`
 	Cwd              string    `json:"cwd,omitempty"`
@@ -463,8 +465,10 @@ func (s *Store) List() ([]SessionHeader, error) {
 			ID:            sum.ID,
 			CreatedAt:     sum.CreatedAt,
 			UpdatedAt:     sum.UpdatedAt,
+			Title:         sum.Title,
 			Model:         sum.Model,
 			Provider:      sum.Provider,
+			ThinkingLevel: sum.ThinkingLevel,
 			ParentSession: sum.ParentSession,
 			Cwd:           sum.Cwd,
 		}
@@ -654,12 +658,24 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		return SessionHeader{}, nil, wrapNotFound(err)
 	}
 	var copiedPub []pubsession.Entry
+	activeModel := src.Header.Model
+	activeProvider := src.Header.Provider
+	activeThinking := src.Header.ThinkingLevel
 	if leafID != "" {
 		res, err := pubsession.ResolveBranchEntries(src.Header, src.Entries, leafID)
 		if err != nil {
 			return SessionHeader{}, nil, err
 		}
 		copiedPub = res.Path
+		if res.ActiveModel != "" {
+			activeModel = res.ActiveModel
+		}
+		if res.ActiveProvider != "" {
+			activeProvider = res.ActiveProvider
+		}
+		if res.ActiveThinkingLevel != "" {
+			activeThinking = res.ActiveThinkingLevel
+		}
 	}
 
 	newHeader := SessionHeader{
@@ -667,8 +683,10 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		ID:            NewID(now),
 		CreatedAt:     now,
 		UpdatedAt:     now,
-		Model:         src.Header.Model,
-		Provider:      src.Header.Provider,
+		Title:         src.Header.Title,
+		Model:         activeModel,
+		Provider:      activeProvider,
+		ThinkingLevel: activeThinking,
 		SystemPrompt:  src.Header.SystemPrompt,
 		ParentSession: sourceID,
 		Cwd:           src.Header.Cwd,
@@ -689,9 +707,11 @@ func toPubHeader(h SessionHeader) pubsession.Header {
 		ID:               h.ID,
 		CreatedAt:        h.CreatedAt,
 		UpdatedAt:        h.UpdatedAt,
+		Title:            h.Title,
 		Cwd:              h.Cwd,
 		Model:            h.Model,
 		Provider:         h.Provider,
+		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
 		ParentSession:    h.ParentSession,
 		ContextFrom:      h.ContextFrom,
@@ -705,8 +725,10 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 		ID:               h.ID,
 		CreatedAt:        h.CreatedAt,
 		UpdatedAt:        h.UpdatedAt,
+		Title:            h.Title,
 		Model:            h.Model,
 		Provider:         h.Provider,
+		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
 		ParentSession:    h.ParentSession,
 		Cwd:              h.Cwd,

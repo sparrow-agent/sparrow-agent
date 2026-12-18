@@ -770,6 +770,116 @@ func TestResumeWithLeafIDAndPartialCancelPersistence(t *testing.T) {
 	}
 }
 
+func TestResumeMissingCwdForkNoOrphanOnValidationError(t *testing.T) {
+	hermetic(t)
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	srv := newMockLLMServer(t, func(req recordedRequest) mockLLMResponse {
+		return mockLLMResponse{Text: "ok"}
+	})
+	goneDir := filepath.Join(t.TempDir(), "gone")
+	if err := os.MkdirAll(goneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := agent.New(newOpenAIMockOptions(srv,
+		agent.WithSessionStore(store),
+		agent.WithWorkingDir(goneDir),
+	)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID := sess.ID()
+	_ = sess.Close()
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume with MissingCwdFork + invalid thinking level must fail WITHOUT creating an orphan fork.
+	_, rErr := agent.Resume(context.Background(), store, sessID,
+		agent.WithMissingCwdPolicy(session.MissingCwdFork),
+		agent.WithWorkingDir(t.TempDir()),
+		agent.WithThinkingLevel("bogus-level"),
+	)
+	if rErr == nil {
+		t.Fatal("expected Resume to fail on invalid thinking level")
+	}
+	all, err := store.List(session.ListFilter{IncludeAll: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].ID != sessID {
+		t.Fatalf("store.List after failed MissingCwdFork = %+v, want only original %q (no orphan fork)", all, sessID)
+	}
+}
+
+func TestResumeRebuildsSystemPromptAndAgentsOnWorkingDirChange(t *testing.T) {
+	hermetic(t)
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(oldDir, "AGENTS.md"), []byte("OLD_AGENTS_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newDir, "AGENTS.md"), []byte("NEW_AGENTS_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedNewDir, err := filepath.EvalSymlinks(newDir)
+	if err != nil {
+		resolvedNewDir = newDir
+	}
+
+	srv := newMockLLMServer(t, func(req recordedRequest) mockLLMResponse {
+		return mockLLMResponse{Text: "ok"}
+	})
+	sess, err := agent.New(newOpenAIMockOptions(srv,
+		agent.WithSessionStore(store),
+		agent.WithWorkingDir(oldDir),
+		agent.WithSystemPrompt("custom-base-persona"),
+	)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID := sess.ID()
+	if _, err := sess.Prompt(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	_ = sess.Close()
+
+	// Resume pointing at newDir: SystemPrompt must rebuild Environment + AGENTS.md for newDir while keeping custom-base-persona.
+	resumed, err := agent.Resume(context.Background(), store, sessID,
+		agent.WithBaseURL(srv.srv.URL),
+		agent.WithProtocol("openai"),
+		agent.WithAPIKey("test-key"),
+		agent.WithoutTools(),
+		agent.WithWorkingDir(newDir),
+	)
+	if err != nil {
+		t.Fatalf("Resume(WithWorkingDir): %v", err)
+	}
+	defer resumed.Close()
+
+	if _, err := resumed.Prompt(context.Background(), "after cwd switch"); err != nil {
+		t.Fatal(err)
+	}
+	reqs := srv.Requests()
+	lastReq := reqs[len(reqs)-1]
+	sysPrompt := contentAsString(lastReq.Messages[0].Content)
+	if !strings.Contains(sysPrompt, "custom-base-persona") {
+		t.Errorf("rebuilt SystemPrompt lost custom base instruction: %q", sysPrompt)
+	}
+	if !strings.Contains(sysPrompt, resolvedNewDir) || !strings.Contains(sysPrompt, "NEW_AGENTS_MARKER") {
+		t.Errorf("rebuilt SystemPrompt missing new WorkingDir/AGENTS.md: %q", sysPrompt)
+	}
+	if strings.Contains(sysPrompt, "OLD_AGENTS_MARKER") {
+		t.Errorf("rebuilt SystemPrompt leaked old AGENTS.md: %q", sysPrompt)
+	}
+}
+
 func TestSessionExportFormatsAndRedaction(t *testing.T) {
 	hermetic(t)
 	store, err := session.NewFileStore(t.TempDir())

@@ -1100,7 +1100,8 @@ func runManualCompact(out io.Writer, deps *replDeps) {
 		scfg.APIKey = deps.creds.GetAPIKey(context.Background(), deps.live.ProviderName)
 	}
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
-	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, -1, nil, "", scfg)
+	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
+	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, prevIdx, prevDetails, prevSummary, scfg)
 	if err != nil {
 		fmt.Fprintf(out, "compaction failed: %v (context left unchanged)\n", err)
 		return

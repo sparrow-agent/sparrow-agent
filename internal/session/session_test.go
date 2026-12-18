@@ -1050,3 +1050,47 @@ func TestStoreLoadActiveBranchAndLosslessImportAndCompaction(t *testing.T) {
 		t.Fatalf("imported entries = %d, want 6 (lossless v4)", len(importedTr.Entries))
 	}
 }
+
+func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
+	if _, err := s.Public().Create(pubsession.Header{
+		Version:       SchemaVersion,
+		ID:            "fork-meta-src",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Title:         "Important Refactor",
+		Model:         "claude-opus-4-8",
+		Provider:      "anthropic",
+		ThinkingLevel: "medium",
+		Cwd:           "/tmp/work",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Public().Append("fork-meta-src",
+		pubsession.Entry{ID: "e1", Timestamp: now, Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "step 1"}}}},
+		pubsession.Entry{ID: "mc", ParentID: "e1", Timestamp: now.Add(time.Second), Type: pubsession.EntryTypeModelChange, ModelChange: &pubsession.ModelChangeData{Provider: "openai", Model: "gpt-5.4"}},
+		pubsession.Entry{ID: "tc", ParentID: "mc", Timestamp: now.Add(2 * time.Second), Type: pubsession.EntryTypeThinkingLevelChange, ThinkingLevelChange: &pubsession.ThinkingLevelChangeData{Level: "high"}},
+		pubsession.Entry{ID: "e2", ParentID: "tc", Timestamp: now.Add(3 * time.Second), Type: pubsession.EntryTypeMessage, Message: &pubsession.Message{Role: pubsession.RoleUser, Content: []pubsession.ContentBlock{{Type: pubsession.ContentTypeText, Text: "step 2"}}}},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Forking at e1 (before model_change/thinking_level_change) must keep initial model/provider/thinking/title.
+	hEarly, _, err := s.Fork("fork-meta-src", "e1", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Fork early: %v", err)
+	}
+	if hEarly.Title != "Important Refactor" || hEarly.Model != "claude-opus-4-8" || hEarly.Provider != "anthropic" || hEarly.ThinkingLevel != "medium" {
+		t.Errorf("early fork header = %+v", hEarly)
+	}
+
+	// Forking at e2 (after model_change/thinking_level_change) must reflect active model/provider/thinking and title.
+	hLate, _, err := s.Fork("fork-meta-src", "e2", now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("Fork late: %v", err)
+	}
+	if hLate.Title != "Important Refactor" || hLate.Model != "gpt-5.4" || hLate.Provider != "openai" || hLate.ThinkingLevel != "high" {
+		t.Errorf("late fork header = %+v", hLate)
+	}
+}

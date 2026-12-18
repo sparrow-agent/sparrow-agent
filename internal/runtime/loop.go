@@ -413,7 +413,8 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 		}
 	}
 	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: cfg.ThinkingLevel}
-	return compaction.Compact(ctx, stream, model, msgs, cfg.Compaction, -1, nil, "", scfg)
+	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
+	return compaction.Compact(ctx, stream, model, msgs, cfg.Compaction, prevIdx, prevDetails, prevSummary, scfg)
 }
 
 // writeCompactionCheckpoint persists the just-produced compaction summary as a
