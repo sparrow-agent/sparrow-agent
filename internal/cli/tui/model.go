@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -121,6 +122,14 @@ type Model struct {
 	// It filters slash by the typed prefix; the model intercepts arrow/Tab/Enter
 	// keys to drive it before delegating to the textarea.
 	menu slashMenu
+	// fileMenu is the @ file/directory autocomplete popup shown when typing an
+	// @token in the composer.
+	fileMenu         fileMenu
+	fileIndex        []ui.FileEntry
+	fileIndexLoaded  bool
+	fileIndexLoading bool
+	fileIndexAt      time.Time
+	fileIndexFn      func(string) ([]ui.FileEntry, error)
 	// picker is the interactive model-selection overlay opened by bare `/model`
 	// when `[[models]]` entries are configured in config.toml.
 	picker modelPicker
@@ -201,6 +210,16 @@ type Model struct {
 	queued         []queuedInput
 	rebuilding     bool
 	redirectQueued bool
+
+	// User-initiated ! / !! shell execution state (shell.go). shellCancel is
+	// kept separate from interruptFn so shell cancellation never clobbers the
+	// session's agent interrupt hook.
+	shellRunning bool
+	shellCancel  context.CancelFunc
+	shellCard    *toolCard
+	shellOutput  string
+	shellSeq     int
+	shellRunFn   func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg)
 }
 
 const (
@@ -208,6 +227,7 @@ const (
 	quitConfirmHint   = "Press Ctrl+C again to exit"
 	copyHintDuration  = 1500 * time.Millisecond
 	copyHintText      = "Copied"
+	fileIndexTTL      = 15 * time.Second
 )
 
 // NewModel builds the root model from the assembled Options. It reads the
@@ -245,6 +265,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		live:         live,
 		creds:        creds,
 		menu:         newSlashMenu(theme),
+		fileMenu:     newFileMenu(theme),
 		picker:       newModelPicker(theme),
 		defaultModel: opts.DefaultModel,
 		spinner:      newSpinner(theme),
@@ -332,6 +353,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gitInfoMsg:
 		m.statusBar.SetGit(msg)
 		return m, nil
+
+	case fileIndexMsg:
+		m.fileIndexLoading = false
+		if msg.err == nil {
+			m.fileIndex = msg.entries
+			m.fileIndexLoaded = true
+			m.fileIndexAt = m.now()
+		}
+		if !m.picker.active && !m.menu.active {
+			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok {
+				if msg.err != nil && !m.fileIndexLoaded {
+					m.fileMenu.close()
+				} else {
+					m.fileMenu.refresh(query, m.input.Line(), startCol, endCol, m.fileIndex)
+				}
+				m.relayout()
+			}
+		}
+		return m, nil
+
+	case shellChunkMsg:
+		return m.handleShellChunk(msg)
+
+	case shellDoneMsg:
+		return m.handleShellDone(msg)
 
 	case tea.BackgroundColorMsg:
 		// Feed the terminal's real background to the Markdown renderer so glamour
@@ -589,6 +635,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case runEndMsg:
 		m.running = false
 		m.runCh = nil
+		m.fileIndexLoaded = false
 		m.spinner.unpin()
 		m.spinner.stop()
 		wasRedirect := m.redirectQueued
@@ -637,6 +684,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.transcript.addSystem("(remote input ignored: a run is in progress)")
 				m.relayout()
 			}
+			return m, m.waitRemoteInput()
+		}
+		if _, _, isShell := cli.ParseShellCommand(text); isShell {
+			m.transcript.addSystem("(remote shell commands (!) are disabled; run ! locally)")
+			m.relayout()
 			return m, m.waitRemoteInput()
 		}
 		var cmd tea.Cmd
@@ -726,6 +778,37 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// While the @ file picker popup is open (idle or running), arrow / Tab /
+	// Esc / Enter drive file selection instead of submitting or cycling history.
+	if !m.picker.active && !m.menu.active && m.fileMenu.active {
+		switch msg.String() {
+		case "up":
+			m.fileMenu.moveUp()
+			return m, nil
+		case "down":
+			m.fileMenu.moveDown()
+			return m, nil
+		case "tab":
+			if _, ok := m.fileMenu.current(); ok {
+				next, cmd := m.completeFileSelection(false)
+				next.relayout()
+				return next, cmd
+			}
+			return m, nil
+		case "esc":
+			m.fileMenu.dismiss()
+			m.relayout()
+			return m, nil
+		case "enter":
+			if _, ok := m.fileMenu.current(); ok {
+				next, cmd := m.completeFileSelection(true)
+				next.relayout()
+				return next, cmd
+			}
+			m.fileMenu.close()
+		}
+	}
+
 	// While a sub-agent run is streaming and the composer is empty, ↓ enters
 	// the live sub-agent status panel, and ↑ also enters it unless queued items
 	// are waiting to be recalled (once a row is selected, ↑/↓/Enter/Esc stay on
@@ -804,10 +887,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.enqueueFromComposer()
 	case "tab", "ctrl+enter":
-		// While running (except during /rebuild), Tab / Ctrl+Enter interrupts the
-		// current run and switches immediately to queued or newly composed input.
+		// While running (except during /rebuild or ! shell), Tab / Ctrl+Enter
+		// interrupts the current run and switches immediately to queued or newly
+		// composed input.
 		if m.running {
-			if !m.rebuilding {
+			if !m.rebuilding && !m.shellRunning {
 				return m.triggerInterruptAndRedirect()
 			}
 			return m, nil
@@ -869,8 +953,75 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
-	m.menu.refresh(m.input.Value(), m.slash)
+	syncCmd := m.syncComposerState()
 	m.relayout()
+	if syncCmd != nil {
+		return m, tea.Batch(cmd, syncCmd)
+	}
+	return m, cmd
+}
+
+func (m *Model) syncShellMode() {
+	_, exclude, isShell := cli.ParseShellCommand(m.input.Value())
+	switch {
+	case !isShell:
+		m.input.setShellMode(shellModeNone)
+	case exclude:
+		m.input.setShellMode(shellModeLocal)
+	default:
+		m.input.setShellMode(shellModeContext)
+	}
+	m.syncStatusHint()
+}
+
+func (m *Model) syncComposerState() tea.Cmd {
+	m.syncShellMode()
+	m.menu.refresh(m.input.Value(), m.slash)
+	if m.menu.active {
+		m.fileMenu.close()
+		return nil
+	}
+	query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column())
+	if !ok {
+		m.fileMenu.close()
+		return nil
+	}
+	if m.fileMenu.isDismissedAt(m.input.Line(), startCol) {
+		return nil
+	}
+	fresh := m.fileIndexLoaded && m.now().Sub(m.fileIndexAt) < fileIndexTTL
+	if fresh {
+		m.fileMenu.refresh(query, m.input.Line(), startCol, endCol, m.fileIndex)
+		return nil
+	}
+	if m.fileIndexLoaded {
+		m.fileMenu.refresh(query, m.input.Line(), startCol, endCol, m.fileIndex)
+	} else {
+		m.fileMenu.setLoading(m.input.Line(), startCol, endCol)
+	}
+	if !m.fileIndexLoading {
+		m.fileIndexLoading = true
+		return fetchFileIndexCmd(m.cwd, m.fileIndexFn)
+	}
+	return nil
+}
+
+func (m Model) completeFileSelection(isEnter bool) (Model, tea.Cmd) {
+	entry, ok := m.fileMenu.current()
+	if !ok {
+		return m, nil
+	}
+	addTrailingSpace := isEnter || !entry.IsDir
+	replacement := formatFileMention(entry, addTrailingSpace)
+	m.input.ReplaceSpan(m.fileMenu.row, m.fileMenu.startCol, m.fileMenu.endCol, replacement)
+	if addTrailingSpace {
+		m.fileMenu.close()
+	} else if strings.HasSuffix(replacement, `"`) && m.input.Column() > 0 {
+		// Keep the caret inside the closing quote so @"dir/" stays open for
+		// drilling into child entries while remaining syntactically valid.
+		m.input.ta.SetCursorColumn(m.input.Column() - 1)
+	}
+	cmd := m.syncComposerState()
 	return m, cmd
 }
 
@@ -897,10 +1048,26 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if strings.HasPrefix(prompt, "/") {
 		return m.runSlash(prompt)
 	}
+	if shellCmd, exclude, isShell := cli.ParseShellCommand(prompt); isShell {
+		m.input.Clear()
+		m.input.setShellMode(shellModeNone)
+		m.menu.close()
+		m.fileMenu.close()
+		m.syncStatusHint()
+		if shellCmd == "" {
+			m.transcript.addSystem(cli.ShellCommandUsage)
+			m.relayout()
+			return m, nil
+		}
+		return m.startShell(prompt, shellCmd, exclude)
+	}
 	m.transcript.addUser(prompt)
 	m.remoteEcho("\n> " + prompt + "\n")
 	m.input.Clear()
+	m.input.setShellMode(shellModeNone)
 	m.menu.close()
+	m.fileMenu.close()
+	m.syncStatusHint()
 	m.relayout()
 	return m.startPrompt(prompt)
 }
@@ -943,7 +1110,10 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	clearIfInteractive := func() {
 		if clearComposer {
 			m.input.Clear()
+			m.input.setShellMode(shellModeNone)
 			m.menu.close()
+			m.fileMenu.close()
+			m.syncStatusHint()
 		}
 	}
 	// /exit and /quit terminate the TUI, mirroring the REPL loop which intercepts
@@ -1187,7 +1357,9 @@ func (m Model) historyPrev(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if len(m.history) == 0 || m.input.Line() != 0 {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
+		m.syncShellMode()
 		m.menu.refresh(m.input.Value(), m.slash)
+		m.fileMenu.close()
 		m.relayout()
 		return m, cmd
 	}
@@ -1198,7 +1370,9 @@ func (m Model) historyPrev(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.histIdx--
 	}
 	m.input.SetValue(m.history[m.histIdx])
+	m.syncShellMode()
 	m.menu.refresh(m.input.Value(), m.slash)
+	m.fileMenu.close()
 	m.relayout()
 	return m, nil
 }
@@ -1211,7 +1385,9 @@ func (m Model) historyNext(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.histIdx >= len(m.history) || m.input.Line() != m.input.LineCount()-1 {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
+		m.syncShellMode()
 		m.menu.refresh(m.input.Value(), m.slash)
+		m.fileMenu.close()
 		m.relayout()
 		return m, cmd
 	}
@@ -1221,7 +1397,9 @@ func (m Model) historyNext(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	} else {
 		m.input.SetValue(m.history[m.histIdx])
 	}
+	m.syncShellMode()
 	m.menu.refresh(m.input.Value(), m.slash)
+	m.fileMenu.close()
 	m.relayout()
 	return m, nil
 }
@@ -1294,6 +1472,10 @@ func (m Model) effectiveStatusHint() string {
 		return copyHintText
 	case m.picker.active:
 		return modelPickerHint
+	case m.input.shellMode == shellModeContext:
+		return "Shell mode (output added to context)"
+	case m.input.shellMode == shellModeLocal:
+		return "Shell mode (local only, not sent to model)"
 	default:
 		return ""
 	}
@@ -1356,6 +1538,20 @@ func (m Model) handleEsc() (tea.Model, tea.Cmd) {
 		if m.rebuilding {
 			return m, nil
 		}
+		if m.shellRunning {
+			if m.shellCancel != nil {
+				m.shellCancel()
+			}
+			if len(m.queued) > 0 {
+				m.restoreQueuedToComposer(m.queued)
+				m.queued = nil
+				m.transcript.addSystem("(canceling shell command; queued input restored to composer)")
+				m.relayout()
+				return m, nil
+			}
+			m.transcript.addSystem("(canceling shell command…)")
+			return m, nil
+		}
 		m.redirectQueued = false
 		if m.interruptFn != nil {
 			m.interruptFn()
@@ -1397,6 +1593,13 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 			m.transcript.addSystem("(rebuild in progress; press Ctrl+C again to exit)")
 			return m, m.armQuit()
 		}
+		if m.shellRunning {
+			if m.shellCancel != nil {
+				m.shellCancel()
+			}
+			m.transcript.addSystem("(canceling shell command…)")
+			return m, m.armQuit()
+		}
 		if m.interruptFn != nil {
 			m.interruptFn()
 		}
@@ -1415,9 +1618,12 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.input.Value() != "" {
 		m.input.Clear()
+		m.input.setShellMode(shellModeNone)
 		m.pastes = make(map[int]string)
 		m.images = make(map[int]string)
 		m.menu.close()
+		m.fileMenu.close()
+		m.syncStatusHint()
 		m.histIdx = len(m.history)
 		m.histDraft = ""
 		if len(m.queued) > 0 {
@@ -1445,7 +1651,9 @@ func (m Model) shutdownRemote() {
 func (m Model) feedInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	m.syncShellMode()
 	m.menu.refresh(m.input.Value(), m.slash)
+	m.fileMenu.close()
 	m.relayout()
 	return m, cmd
 }
@@ -1636,6 +1844,9 @@ func (m Model) renderContent() string {
 	} else if menu := m.menu.view(width); menu != "" {
 		b.WriteString(menu)
 		b.WriteByte('\n')
+	} else if fmenu := m.fileMenu.view(width); fmenu != "" {
+		b.WriteString(fmenu)
+		b.WriteByte('\n')
 	}
 	b.WriteString(input)
 	b.WriteByte('\n')
@@ -1716,6 +1927,9 @@ func (m *Model) relayout() {
 	if overlayRows == 0 {
 		overlayRows = m.menu.rows()
 	}
+	if overlayRows == 0 {
+		overlayRows = m.fileMenu.rows()
+	}
 	rows := m.height - 1 - m.input.Height() - overlayRows - m.queuedRows()
 	if m.running {
 		rows-- // the working spinner occupies the row just above the input
@@ -1769,11 +1983,23 @@ func (m Model) spinnerHint() string {
 		}
 		return ""
 	}
+	if m.shellRunning {
+		if m.fileMenu.active {
+			return "Tab/Enter select file"
+		}
+		if strings.TrimSpace(m.input.Value()) != "" {
+			return "Enter queue · Esc cancel"
+		}
+		return "Esc cancel command"
+	}
 	if m.redirectQueued || len(m.queued) > 0 {
 		return ""
 	}
 	if m.menu.active {
 		return "Tab complete · Enter queue"
+	}
+	if m.fileMenu.active {
+		return "Tab/Enter select file · Enter queue"
 	}
 	if strings.TrimSpace(m.input.Value()) != "" {
 		return "Enter queue · Tab interrupt & send"

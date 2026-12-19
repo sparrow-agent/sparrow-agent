@@ -269,3 +269,84 @@ func TestResolveShell(t *testing.T) {
 		})
 	}
 }
+
+func TestRunShellCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+
+	t.Run("success and streaming", func(t *testing.T) {
+		dir := t.TempDir()
+		var mu sync.Mutex
+		var streamed strings.Builder
+		res := RunShellCommand(context.Background(), dir, "", "pwd; printf 'one '; printf 'two' >&2", 0, func(chunk string) {
+			mu.Lock()
+			streamed.WriteString(chunk)
+			mu.Unlock()
+		})
+		if res.Err != nil {
+			t.Fatalf("unexpected err: %v", res.Err)
+		}
+		if res.ExitCode != 0 || res.Canceled || res.TimedOut {
+			t.Fatalf("unexpected flags: %+v", res)
+		}
+		if !strings.Contains(res.Output, "one ") || !strings.Contains(res.Output, "two") {
+			t.Errorf("Output = %q, want to contain both 'one ' and 'two'", res.Output)
+		}
+		mu.Lock()
+		gotStreamed := streamed.String()
+		mu.Unlock()
+		if !strings.Contains(gotStreamed, "one ") || !strings.Contains(gotStreamed, "two") {
+			t.Errorf("streamed = %q, want to contain both 'one ' and 'two'", gotStreamed)
+		}
+	})
+
+	t.Run("non-zero exit", func(t *testing.T) {
+		res := RunShellCommand(context.Background(), "", "", "echo bad >&2; exit 7", 0, nil)
+		if res.Err == nil {
+			t.Fatal("expected error for non-zero exit")
+		}
+		if res.ExitCode != 7 {
+			t.Errorf("ExitCode = %d, want 7", res.ExitCode)
+		}
+		if res.Canceled || res.TimedOut {
+			t.Errorf("unexpected cancel/timeout flags: %+v", res)
+		}
+		if !strings.Contains(res.Output, "bad") {
+			t.Errorf("Output = %q, want 'bad'", res.Output)
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		res := RunShellCommand(ctx, "", "", "sleep 5", 0, nil)
+		if !res.Canceled {
+			t.Fatalf("expected Canceled=true, got %+v", res)
+		}
+		if res.TimedOut || res.Err == nil {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Errorf("cancel took too long: %s", time.Since(start))
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		start := time.Now()
+		res := RunShellCommand(context.Background(), "", "", "sleep 5", 80*time.Millisecond, nil)
+		if !res.TimedOut {
+			t.Fatalf("expected TimedOut=true, got %+v", res)
+		}
+		if res.Canceled || res.Err == nil {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Errorf("timeout took too long: %s", time.Since(start))
+		}
+	})
+}

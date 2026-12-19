@@ -400,7 +400,7 @@ func (s *runSession) rebuild() (string, error) {
 // waitForEvent Cmd so Update can pump the run's events. The context grows in
 // place (agentCtx is a pointer), so the next turn continues the conversation.
 func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
-	content, err := ui.BuildUserContent(prompt)
+	content, err := ui.BuildUserContentInDir(prompt, s.cwd)
 	if err != nil {
 		// A malformed image reference must not swallow the turn: fall back to the
 		// raw prompt as plain text so the run still starts.

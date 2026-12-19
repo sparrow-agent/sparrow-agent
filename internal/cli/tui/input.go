@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"strings"
+	"unicode/utf8"
+
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
@@ -28,6 +31,16 @@ import (
 // row accounting stays bounded and the transcript never collapses to nothing.
 const maxInputRows = 6
 
+// shellMode distinguishes whether the composer currently holds a !-prefixed
+// shell command so the border and status hint visually signal shell mode.
+type shellMode int
+
+const (
+	shellModeNone shellMode = iota
+	shellModeContext
+	shellModeLocal
+)
+
 // input is the prompt editor. It embeds a textarea.Model and exposes just the
 // surface the root model needs: value/clear, focus/blur (input is blurred while
 // a run is in flight so keystrokes never corrupt an in-flight prompt), a width
@@ -38,7 +51,8 @@ type input struct {
 	// is the span of the top/bottom rules drawn around the editor (Claude-Code
 	// style), kept separately because textarea's own Width() reports only the
 	// inner text area (prompt column excluded).
-	width int
+	width     int
+	shellMode shellMode
 }
 
 // newInput builds a focused editor. It starts one row tall and grows with the
@@ -47,7 +61,7 @@ type input struct {
 func newInput() input {
 	ta := textarea.New()
 	ta.Prompt = "> "
-	ta.Placeholder = "Type a message… (Enter to send, Shift+Enter for newline)"
+	ta.Placeholder = "Type a message… (@ file, ! cmd, / slash, Shift+Enter newline)"
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
 	// Let the textarea own its own height: DynamicHeight grows/shrinks it to the
@@ -135,12 +149,50 @@ func (in *input) Blur() { in.ta.Blur() }
 // Focused reports whether the editor currently accepts input.
 func (in input) Focused() bool { return in.ta.Focused() }
 
-// Line reports the zero-based index of the line the cursor is on, and LineCount
-// the total number of lines in the buffer. The model uses them to decide whether
-// ↑/↓ should walk the prompt history (caret on the first / last line) or move the
-// caret within a multi-line draft.
+// Line reports the zero-based index of the line the cursor is on, Column the
+// zero-based rune column on that line, and LineCount the total number of lines
+// in the buffer.
 func (in input) Line() int      { return in.ta.Line() }
+func (in input) Column() int    { return in.ta.Column() }
 func (in input) LineCount() int { return in.ta.LineCount() }
+
+func (in *input) setShellMode(mode shellMode) {
+	in.shellMode = mode
+}
+
+// ReplaceSpan replaces the rune range [startCol, endCol) on logical line row
+// with replacement and places the cursor immediately after the inserted text.
+func (in *input) ReplaceSpan(row, startCol, endCol int, replacement string) {
+	lines := strings.Split(in.ta.Value(), "\n")
+	if row < 0 || row >= len(lines) {
+		return
+	}
+	runes := []rune(lines[row])
+	if startCol < 0 {
+		startCol = 0
+	}
+	if startCol > len(runes) {
+		startCol = len(runes)
+	}
+	if endCol < startCol {
+		endCol = startCol
+	}
+	if endCol > len(runes) {
+		endCol = len(runes)
+	}
+	repRunes := []rune(replacement)
+	updated := make([]rune, 0, len(runes)-(endCol-startCol)+len(repRunes))
+	updated = append(updated, runes[:startCol]...)
+	updated = append(updated, repRunes...)
+	updated = append(updated, runes[endCol:]...)
+	lines[row] = string(updated)
+	in.ta.SetValue(strings.Join(lines, "\n"))
+
+	for guard := 0; in.ta.Line() > row && guard < 100000; guard++ {
+		in.ta.CursorUp()
+	}
+	in.ta.SetCursorColumn(startCol + utf8.RuneCountInString(replacement))
+}
 
 // SetWidth resizes the editor to the terminal width so wrapping and the prompt
 // column line up with the rest of the shell.
@@ -154,12 +206,16 @@ func (in *input) SetWidth(w int) {
 
 // View renders the editor to a string for embedding in the model's View. The
 // textarea is framed with a top and bottom rule (no side borders) in the muted
-// gray, mirroring Claude Code's composer — a pair of horizontal lines rather
-// than a background fill. The rules span the full editor width.
+// gray (or amber when in ! shell mode), mirroring Claude Code's composer — a
+// pair of horizontal lines rather than a background fill.
 func (in input) View() string {
+	borderColor := colorGray
+	if in.shellMode != shellModeNone {
+		borderColor = colorWarn
+	}
 	style := lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder(), true, false, true, false).
-		BorderForeground(lipgloss.Color(colorGray))
+		BorderForeground(lipgloss.Color(borderColor))
 	if in.width > 0 {
 		style = style.Width(in.width)
 	}

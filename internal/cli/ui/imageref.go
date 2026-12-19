@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -28,28 +29,62 @@ import (
 var imageRefPattern = regexp.MustCompile(`!\[[^\]]*\]\(([^)]+)\)|@image:(\S+)`)
 
 // BuildUserContent turns a raw prompt line into a content list. When the prompt
-// contains no image references it returns a single TextContent (the common
-// case). Otherwise it returns the interleaved text and image blocks, reading and
-// base64-encoding each referenced file. It returns an error if any referenced
-// file cannot be read, so the caller can surface it instead of sending a prompt
-// that silently omits the image.
+// contains no image or @file references it returns a single TextContent (the
+// common case). Otherwise it returns the interleaved text and image blocks,
+// reading and base64-encoding each referenced image file and appending a
+// lightweight <referenced-files> hint for referenced non-image files/dirs.
+// Relative paths are resolved against the process working directory.
 func BuildUserContent(prompt string) (agentcore.ContentList, error) {
+	return BuildUserContentInDir(prompt, "")
+}
+
+// BuildUserContentInDir is like BuildUserContent, resolving relative image and
+// @path references against baseDir (or the current working directory when
+// baseDir is empty).
+func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error) {
 	locs := imageRefPattern.FindAllStringSubmatchIndex(prompt, -1)
+	seenImages := make(map[string]bool)
+	seenRefs := make(map[string]bool)
+
 	if len(locs) == 0 {
-		return agentcore.ContentList{agentcore.NewTextContent(prompt)}, nil
+		imgs, refs := resolveFileMentions(prompt, baseDir, seenImages, seenRefs)
+		if len(imgs) == 0 && len(refs) == 0 {
+			return agentcore.ContentList{agentcore.NewTextContent(prompt)}, nil
+		}
+		text := prompt
+		if hint := formatReferencedFilesHint(refs); hint != "" {
+			if strings.TrimSpace(text) != "" {
+				text += "\n\n" + hint
+			} else {
+				text = hint
+			}
+		}
+		content := agentcore.ContentList{agentcore.NewTextContent(text)}
+		for _, img := range imgs {
+			content = append(content, img)
+		}
+		return content, nil
 	}
 
+	var fileRefs []fileRef
 	var content agentcore.ContentList
 	// addText appends a text block for the given [lo,hi) slice of prompt,
-	// trimming surrounding whitespace and skipping empties so we don't emit
-	// blank text blocks around the references.
+	// scanning it for @path mentions (attaching images and collecting non-image
+	// file/dir hints), trimming surrounding whitespace and skipping empties.
 	addText := func(lo, hi int) {
 		if lo >= hi {
 			return
 		}
-		if t := strings.TrimSpace(prompt[lo:hi]); t != "" {
-			content = append(content, agentcore.NewTextContent(t))
+		seg := strings.TrimSpace(prompt[lo:hi])
+		if seg == "" {
+			return
 		}
+		imgs, refs := resolveFileMentions(seg, baseDir, seenImages, seenRefs)
+		content = append(content, agentcore.NewTextContent(seg))
+		for _, img := range imgs {
+			content = append(content, img)
+		}
+		fileRefs = append(fileRefs, refs...)
 	}
 
 	prev := 0
@@ -64,19 +99,42 @@ func BuildUserContent(prompt string) (agentcore.ContentList, error) {
 		} else if loc[4] >= 0 {
 			path = prompt[loc[4]:loc[5]]
 		}
-		img, err := loadImageContent(strings.TrimSpace(path))
+		resolved := resolvePromptPath(baseDir, strings.TrimSpace(path))
+		img, err := loadImageContent(resolved)
 		if err != nil {
 			return nil, err
 		}
+		seenImages[filepath.Clean(resolved)] = true
 		content = append(content, img)
 		prev = end
 	}
 	addText(prev, len(prompt))
 
+	if hint := formatReferencedFilesHint(fileRefs); hint != "" {
+		appended := false
+		for i := len(content) - 1; i >= 0; i-- {
+			if tc, ok := content[i].(agentcore.TextContent); ok {
+				content[i] = agentcore.NewTextContent(tc.Text + "\n\n" + hint)
+				appended = true
+				break
+			}
+		}
+		if !appended {
+			content = append(content, agentcore.NewTextContent(hint))
+		}
+	}
+
 	if len(content) == 0 {
 		content = agentcore.ContentList{agentcore.NewTextContent("")}
 	}
 	return content, nil
+}
+
+func resolvePromptPath(baseDir, p string) string {
+	if baseDir == "" || p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(baseDir, p)
 }
 
 // loadImageContent reads an image file and returns an ImageContent with the
