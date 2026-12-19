@@ -175,10 +175,11 @@ func (s *Session) drainSteerMessages(ctx context.Context) []agentcore.AgentMessa
 }
 
 // drainFollowUpMessages pops pending steer messages (if a steer arrived during
-// a no-tool turn) or follow-up messages in FIFO order. If both queues are empty
-// it atomically closes the queue window under stateMu so a concurrent
-// Steer/FollowUp cannot succeed after the run has already decided to settle.
-func (s *Session) drainFollowUpMessages(ctx context.Context, _ *agentcore.AgentContext) []agentcore.AgentMessage {
+// a no-tool turn) or follow-up messages in FIFO order. When closeWhenEmpty is
+// true and both queues are empty, it atomically closes the queue window under
+// stateMu so a concurrent Steer/FollowUp cannot succeed after the run has
+// already decided to settle.
+func (s *Session) drainFollowUpMessages(ctx context.Context, _ *agentcore.AgentContext, closeWhenEmpty bool) []agentcore.AgentMessage {
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
@@ -197,6 +198,106 @@ func (s *Session) drainFollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 		s.followUpQueue = nil
 		return out
 	}
-	s.queueOpen = false
+	if closeWhenEmpty {
+		s.queueOpen = false
+	}
 	return nil
+}
+
+// repairResumedMessages applies RepairUnclosedToolCalls semantics to a resumed
+// branch while keeping entryIDs and leafID strictly index-aligned with msgs.
+//
+//   - Trailing empty aborted assistant messages are trimmed from msgs, entryIDs,
+//     and leafID (rewinding leafID to the last surviving entry so the next turn
+//     does not attach underneath the discarded placeholder).
+//   - Synthetic ToolResultMessages inserted mid-history receive an empty ID
+//     slot ("") while shifting all subsequent real entry IDs to their new
+//     indices so compaction/branch references remain accurate.
+//   - Synthetic ToolResultMessages appended strictly at the tail are left
+//     beyond len(entryIDs) so the next Prompt persists them naturally.
+func repairResumedMessages(msgs agentcore.MessageList, entryIDs []string, leafID string, now int64) (agentcore.MessageList, []string, string) {
+	if len(msgs) == 0 {
+		return msgs, entryIDs, leafID
+	}
+	repaired := agentcore.RepairUnclosedToolCalls(msgs, now)
+	if len(entryIDs) != len(msgs) {
+		return repaired, entryIDs, leafID
+	}
+
+	// 1. Check how many trailing empty aborted assistant messages were trimmed.
+	origEnd := len(msgs)
+	for origEnd > 0 {
+		am, ok := msgs[origEnd-1].(agentcore.AssistantMessage)
+		if !ok || am.StopReason != agentcore.StopReasonAborted || len(am.ToolCalls()) > 0 || agentcore.ContentToText(am.Content) != "" || hasNonEmptyAssistantBlock(am) {
+			break
+		}
+		origEnd--
+	}
+	if origEnd < len(msgs) {
+		trimmedIDs := entryIDs[:origEnd]
+		if origEnd == 0 {
+			leafID = ""
+		} else if entryIDs[len(msgs)-1] == leafID {
+			leafID = trimmedIDs[len(trimmedIDs)-1]
+		}
+		entryIDs = trimmedIDs
+		msgs = msgs[:origEnd]
+	}
+
+	if len(repaired) == len(msgs) {
+		return repaired, entryIDs, leafID
+	}
+
+	// 2. Align repaired messages with original entryIDs by matching the original
+	// slice in order; synthetic mid-history insertions get "", and trailing
+	// synthetic tool results are omitted from alignedIDs so they get persisted.
+	alignedIDs := make([]string, 0, len(repaired))
+	origIdx := 0
+	for i := 0; i < len(repaired); i++ {
+		if origIdx < len(msgs) && repaired[i].Role() == msgs[origIdx].Role() {
+			// Distinguish an original ToolResultMessage from a synthetic aborted one
+			// by checking ToolCallID when both are tool results.
+			if origTR, ok := msgs[origIdx].(agentcore.ToolResultMessage); ok {
+				if repTR, ok2 := repaired[i].(agentcore.ToolResultMessage); ok2 && repTR.ToolCallID == origTR.ToolCallID {
+					alignedIDs = append(alignedIDs, entryIDs[origIdx])
+					origIdx++
+					continue
+				}
+			} else {
+				alignedIDs = append(alignedIDs, entryIDs[origIdx])
+				origIdx++
+				continue
+			}
+		}
+		// Synthetic message inserted by RepairUnclosedToolCalls.
+		if origIdx < len(msgs) {
+			// Mid-history insertion: preserve index alignment for later entries.
+			alignedIDs = append(alignedIDs, "")
+		}
+		// Trailing insertion (origIdx == len(msgs)): omit from alignedIDs so
+		// the next Prompt persists these repaired tool results.
+	}
+	return repaired, alignedIDs, leafID
+}
+
+func hasNonEmptyAssistantBlock(am agentcore.AssistantMessage) bool {
+	for _, b := range am.Content {
+		switch v := b.(type) {
+		case agentcore.TextContent:
+			if v.Text != "" {
+				return true
+			}
+		case agentcore.ThinkingContent:
+			if v.Thinking != "" {
+				return true
+			}
+		case agentcore.ToolCallContent:
+			return true
+		case agentcore.ImageContent:
+			if v.Data != "" {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -413,32 +413,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	msgs, entryIDs := intsession.PubEntriesToMessages(res.ContextEntries)
-	// Repair any unclosed tool calls from legacy interrupted sessions in memory
-	// without mutating existing on-disk lines. Keep entryIDs index-aligned so
-	// subsequent prompts never re-persist already-stored messages.
-	origLen := len(msgs)
-	repaired := agentcore.RepairUnclosedToolCalls(msgs, time.Now().UnixMilli())
-	switch {
-	case len(repaired) < len(entryIDs):
-		entryIDs = entryIDs[:len(repaired)]
-	case len(repaired) > origLen && len(entryIDs) == origLen:
-		// If repairs were strictly appended at the tail, leave entryIDs at
-		// origLen so the next Prompt persists them; if inserted mid-history,
-		// align entryIDs so already-persisted trailing messages aren't duplicated.
-		tailOnly := true
-		for i := 0; i < origLen; i++ {
-			if repaired[i].Role() != msgs[i].Role() {
-				tailOnly = false
-				break
-			}
-		}
-		if !tailOnly {
-			aligned := make([]string, len(repaired))
-			copy(aligned, entryIDs)
-			entryIDs = aligned
-		}
-	}
-	msgs = repaired
+	// Repair any unclosed tool calls or trailing empty aborted assistant
+	// placeholders from legacy interrupted sessions in memory without mutating
+	// existing on-disk lines. Keep entryIDs and effectiveLeafID strictly aligned
+	// with the repaired message list.
+	msgs, entryIDs, effectiveLeafID = repairResumedMessages(msgs, entryIDs, effectiveLeafID, time.Now().UnixMilli())
 	s := &Session{
 		env:    env,
 		runCfg: runCfg,
@@ -1027,7 +1006,18 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 
 	runCfg := s.runCfg
 	runCfg.GetSteeringMessages = s.drainSteerMessages
-	runCfg.GetFollowUpMessages = s.drainFollowUpMessages
+	baseFollowUp := s.runCfg.GetFollowUpMessages
+	runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		if msgs := s.drainFollowUpMessages(c, agentCtx, false); len(msgs) > 0 {
+			return msgs
+		}
+		if baseFollowUp != nil {
+			if msgs := baseFollowUp(c, agentCtx); len(msgs) > 0 {
+				return msgs
+			}
+		}
+		return s.drainFollowUpMessages(c, agentCtx, true)
+	}
 	runCfg.OnMessagesAppended = s.handleMessagesAppended
 
 	stream := runtime.StartRun(runCtx, s.agentCtx, runCfg)
@@ -1146,7 +1136,12 @@ func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction
 	}
 	firstKeptID := ""
 	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
-		firstKeptID = s.msgEntryIDs[res.FirstKeptIndex]
+		for i := res.FirstKeptIndex; i < len(s.msgEntryIDs); i++ {
+			if s.msgEntryIDs[i] != "" {
+				firstKeptID = s.msgEntryIDs[i]
+				break
+			}
+		}
 	}
 	var details json.RawMessage
 	if b, err := json.Marshal(res.Details); err == nil {
@@ -1256,6 +1251,10 @@ func (s *Session) Provider() string { return s.env.ProviderName }
 // held by the session (any loaded plugin manager and the persistent memory
 // store when WithMemory was used). Close is idempotent; subsequent calls return
 // nil, and subsequent run/queue operations return ErrSessionClosed.
+//
+// Do not call Close from inside a running session's own callbacks (onText,
+// onEvent, or a tool's Execute); call Abort instead to avoid deadlocking on the
+// active run settling.
 func (s *Session) Close() error {
 	s.stateMu.Lock()
 	if s.state == stateClosed {
