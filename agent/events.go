@@ -376,6 +376,7 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 			ToolCallID:  value.ToolCallID,
 			Description: value.Description,
 			Activity:    value.Activity,
+			Tokens:      value.Tokens,
 		})
 	case agentcore.AgentEndEvent:
 		reason := "completed"

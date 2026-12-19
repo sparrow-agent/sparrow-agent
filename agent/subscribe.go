@@ -39,6 +39,40 @@ func (s *Session) setRunEventListener(fn func(Event)) {
 	s.subMu.Unlock()
 }
 
+// takeRunEventListener atomically retrieves and clears the active per-run
+// event listener so a settling run never clobbers a subsequent run's listener.
+func (s *Session) takeRunEventListener() func(Event) {
+	s.subMu.Lock()
+	fn := s.runOnEvent
+	s.runOnEvent = nil
+	s.subMu.Unlock()
+	return fn
+}
+
+// emitEventWithListener delivers ev to extraFn (if non-nil) and all
+// session-level subscribers without touching s.runOnEvent.
+func (s *Session) emitEventWithListener(extraFn func(Event), ev Event) {
+	if ev == nil {
+		return
+	}
+	s.subMu.RLock()
+	var listeners []func(Event)
+	if len(s.subs) > 0 {
+		listeners = make([]func(Event), len(s.subs))
+		for i, sub := range s.subs {
+			listeners[i] = sub.fn
+		}
+	}
+	s.subMu.RUnlock()
+
+	if extraFn != nil {
+		safeInvokeEvent(extraFn, ev)
+	}
+	for _, fn := range listeners {
+		safeInvokeEvent(fn, ev)
+	}
+}
+
 // emitEvent delivers ev to the active per-run listener (if any) and all
 // session-level subscribers, running callbacks outside all Session locks and
 // isolating panics so a misbehaving listener cannot disrupt runLoop or drop

@@ -146,11 +146,14 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		s.baseURL = effectiveBaseURL
 		s.protocol = effectiveProtocol
 	}
-	if cfg.apiKeySet {
-		s.apiKey = effectiveAPIKey
-	}
-	if effectiveAPIKey != "" && s.creds != nil && (cfg.apiKeySet || nextProvName == s.env.ProviderName) {
+	if cfg.apiKeySet && s.creds != nil {
+		// Store per-provider credential override without overwriting s.apiKey
+		// (which belongs to s.baseProvName) so switching back to another
+		// provider via SwitchLeaf/Reset never leaks this key cross-provider.
 		s.creds.SetOverride(nextProvName, effectiveAPIKey)
+		if nextProvName == s.baseProvName {
+			s.apiKey = effectiveAPIKey
+		}
 	}
 	s.env.Provider = nextProv
 	s.env.ProviderName = nextProvName

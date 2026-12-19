@@ -566,7 +566,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		allTools:         allPool,
 		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
 	}
-	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0
+	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
 	if res.HasActiveTools && !explicitToolOpts {
 		s.restoreToolsByNamesLocked(res.ActiveTools)
 	}
@@ -821,7 +821,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		return
 	}
 	if plan.nextProv != nil && plan.nextProvName != s.env.ProviderName {
-		if s.apiKey != "" && s.creds != nil {
+		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)
 		}
 		s.env.Provider = plan.nextProv
@@ -1131,6 +1131,12 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		settled = true
 		runCancel()
 
+		// Detach per-run state (turnID and per-call onEvent) BEFORE releasing
+		// the session to Idle so a new run started immediately after WaitForIdle
+		// or IsRunning()==false can never have its state clobbered.
+		s.setCurrentTurnID("")
+		detachedRunFn := s.takeRunEventListener()
+
 		s.stateMu.Lock()
 		s.queueOpen = false
 		s.runCancel = nil
@@ -1146,27 +1152,25 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		s.stateMu.Unlock()
 
 		if clearedSteer {
-			s.emitEvent(QueueUpdateEvent{Kind: "steer", Action: "cleared"})
+			s.emitEventWithListener(detachedRunFn, QueueUpdateEvent{Kind: "steer", Action: "cleared"})
 		}
 		if clearedFollow {
-			s.emitEvent(QueueUpdateEvent{Kind: "follow_up", Action: "cleared"})
+			s.emitEventWithListener(detachedRunFn, QueueUpdateEvent{Kind: "follow_up", Action: "cleared"})
 		}
 		if ch != nil {
 			close(ch)
 		}
-		s.setCurrentTurnID("")
 
 		if reason == "" {
 			reason = "error"
 		}
-		s.emitEvent(AgentSettledEvent{
+		s.emitEventWithListener(detachedRunFn, AgentSettledEvent{
 			TurnCount: mapper.turnSeq,
 			Reason:    reason,
 			Error:     errMsg,
 			FinalText: finalText,
 			Usage:     mapper.totalUsage,
 		})
-		s.setRunEventListener(nil)
 	}
 	defer func() {
 		if !settled {
