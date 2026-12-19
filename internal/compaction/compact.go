@@ -63,6 +63,23 @@ func Compact(
 	previousSummary string,
 	cfg provider.StreamConfig,
 ) (*CompactionResult, error) {
+	return CompactWithInstructions(ctx, stream, model, msgs, settings, prevCompactionIndex, prevDetails, previousSummary, "", cfg)
+}
+
+// CompactWithInstructions behaves like Compact and forwards customInstructions
+// (when non-empty) to the summarization prompt.
+func CompactWithInstructions(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	settings CompactionSettings,
+	prevCompactionIndex int,
+	prevDetails *CompactionDetails,
+	previousSummary string,
+	customInstructions string,
+	cfg provider.StreamConfig,
+) (*CompactionResult, error) {
 	cut := FindCutPoint(msgs, settings.KeepRecentTokens)
 
 	start := prevCompactionIndex + 1
@@ -90,7 +107,7 @@ func Compact(
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
 
-	summary, err := GenerateSummary(ctx, stream, model, toSummarize, settings.ReserveTokens, previousSummary, cfg)
+	summary, _, err := GenerateSummaryWithInstructions(ctx, stream, model, toSummarize, settings.ReserveTokens, previousSummary, customInstructions, cfg)
 	if err != nil {
 		return nil, err
 	}
