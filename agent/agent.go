@@ -86,8 +86,10 @@ type Session struct {
 	approvalMu      sync.Mutex
 	sessionTrusted  bool
 
-	allTools  []agentcore.AgentTool
-	baseTools []agentcore.AgentTool
+	allTools             []agentcore.AgentTool
+	baseTools            []agentcore.AgentTool
+	resumeToolUpperBound map[string]bool
+	hasResumeUpperBound  bool
 
 	subMu      sync.RWMutex
 	nextSubID  uint64
@@ -567,6 +569,13 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
 	}
 	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
+	if c.noTools || len(c.allowedTools) > 0 {
+		s.hasResumeUpperBound = true
+		s.resumeToolUpperBound = make(map[string]bool, len(env.Tools))
+		for _, t := range env.Tools {
+			s.resumeToolUpperBound[strings.ToLower(t.Name())] = true
+		}
+	}
 	if res.HasActiveTools && !explicitToolOpts {
 		s.restoreToolsByNamesLocked(res.ActiveTools)
 	}
@@ -1003,6 +1012,15 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.persistMu.Lock()
 	s.applyBranchConfig(plan)
 	if hasTargetTools {
+		if s.hasResumeUpperBound {
+			bounded := make([]string, 0, len(targetTools))
+			for _, name := range targetTools {
+				if s.resumeToolUpperBound[strings.ToLower(strings.TrimSpace(name))] {
+					bounded = append(bounded, name)
+				}
+			}
+			targetTools = bounded
+		}
 		s.restoreToolsByNamesLocked(targetTools)
 	}
 	s.agentCtx.Messages = targetMsgs
@@ -1114,6 +1132,7 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		emit:          s.emitEvent,
 		contextWindow: s.runCfg.ContextWindow,
 		onTurnChange:  s.setCurrentTurnID,
+		ctxErr:        runCtx.Err,
 	}
 	prevOnEvent := handler.OnEvent
 	handler.OnEvent = func(ev agentcore.AgentEvent) {
