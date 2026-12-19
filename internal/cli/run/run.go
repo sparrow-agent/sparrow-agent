@@ -29,13 +29,15 @@ import (
 )
 
 type subagentRuntimeConfig struct {
-	mu            sync.RWMutex
-	model         string
-	providerName  string
-	provider      provider.Provider
-	creds         *provider.CredentialStore
-	contextWindow int
-	compaction    compaction.CompactionSettings
+	mu             sync.RWMutex
+	model          string
+	providerName   string
+	provider       provider.Provider
+	creds          *provider.CredentialStore
+	contextWindow  int
+	compaction     compaction.CompactionSettings
+	beforeToolCall agentcore.BeforeToolCallFunc
+	afterToolCall  agentcore.AfterToolCallFunc
 }
 
 func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) runtime.RunConfig {
@@ -47,6 +49,8 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 	creds := c.creds
 	cw := c.contextWindow
 	cs := c.compaction
+	before := c.beforeToolCall
+	after := c.afterToolCall
 	c.mu.RUnlock()
 	var streamFn provider.StreamFn
 	if p != nil {
@@ -65,7 +69,13 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 			ContextWindow: cw,
 			Compaction:    cs,
 		},
-		Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: ToolRegistry(childTools)}},
+		Batch: agenttool.BatchConfig{
+			ToolExecutorConfig: agenttool.ToolExecutorConfig{
+				Registry:       ToolRegistry(childTools),
+				BeforeToolCall: before,
+				AfterToolCall:  after,
+			},
+		},
 	}
 }
 
@@ -124,6 +134,19 @@ func (e *Env) SetSubagentContext(contextWindow int, settings compaction.Compacti
 	e.subagentCtx.mu.Lock()
 	e.subagentCtx.contextWindow = contextWindow
 	e.subagentCtx.compaction = settings
+	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentToolHooks sets the BeforeToolCall and AfterToolCall hooks
+// inherited by child sub-agents spawned via the `task` tool so approval gates
+// and OnToolCall/OnToolResult hooks cannot be bypassed via sub-agents.
+func (e *Env) SetSubagentToolHooks(before agentcore.BeforeToolCallFunc, after agentcore.AfterToolCallFunc) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.beforeToolCall = before
+	e.subagentCtx.afterToolCall = after
 	e.subagentCtx.mu.Unlock()
 }
 

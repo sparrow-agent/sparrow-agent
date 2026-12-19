@@ -30,6 +30,10 @@ type LoopConfig struct {
 	// (context trimming/injection). Contract: must not error; on failure return
 	// a safe fallback. Runs first.
 	TransformContext func(ctx context.Context, msgs agentcore.MessageList) agentcore.MessageList
+	// TransformLLMContext optionally rewrites both the outbound system prompt
+	// and message list for this turn only (runs after TransformContext and
+	// before ConvertToLlm), without mutating agentCtx.
+	TransformLLMContext func(ctx context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList)
 	// ConvertToLlm optionally filters UI-only messages. Defaults to identity.
 	// Contract: must not error.
 	ConvertToLlm func(msgs agentcore.MessageList) agentcore.MessageList
@@ -67,8 +71,12 @@ type LoopConfig struct {
 func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentContext, cfg LoopConfig, emit agentcore.EmitFunc) (agentcore.AssistantMessage, error) {
 	// 1. transformContext (optional, must not error).
 	msgs := agentCtx.Messages
+	sysPrompt := agentCtx.SystemPrompt
 	if cfg.TransformContext != nil {
 		msgs = cfg.TransformContext(ctx, msgs)
+	}
+	if cfg.TransformLLMContext != nil {
+		sysPrompt, msgs = cfg.TransformLLMContext(ctx, sysPrompt, msgs)
 	}
 	// 2. convertToLlm (filter UI-only; default identity).
 	if cfg.ConvertToLlm != nil {
@@ -76,7 +84,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	}
 	// 3. shape the LLM context.
 	llm := provider.LlmContext{
-		SystemPrompt: agentCtx.SystemPrompt,
+		SystemPrompt: sysPrompt,
 		Messages:     msgs,
 		Tools:        agentCtx.Tools,
 	}

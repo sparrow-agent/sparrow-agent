@@ -19,6 +19,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	intsession "github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow-agent/trust"
 )
 
 var (
@@ -77,6 +78,13 @@ type Session struct {
 	leafID      string
 	msgEntryIDs []string
 	persistErr  error
+
+	hooks           []Hooks
+	trustMgr        *trust.Manager
+	approvalHandler ApprovalHandler
+	approvalTools   map[string]bool
+	approvalMu      sync.Mutex
+	sessionTrusted  bool
 }
 
 // New builds a Session from the given options. It resolves the provider and
@@ -138,7 +146,21 @@ func New(opts ...Option) (*Session, error) {
 	// them directly so the TUI can render its own startup warning block).
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 
-	allTools, err := adaptCustomTools(c.customTools, env.Tools)
+	extHooks, extTools, err := resolveExtensions(c.extensions)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
+	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
+	combinedCustomTools = append(combinedCustomTools, extTools...)
+	combinedCustomTools = append(combinedCustomTools, c.customTools...)
+
+	allTools, err := adaptCustomTools(combinedCustomTools, env.Tools)
 	if err != nil {
 		if env.Plugins != nil {
 			_ = env.Plugins.Close()
@@ -149,6 +171,17 @@ func New(opts ...Option) (*Session, error) {
 		return nil, err
 	}
 	env.Tools = allTools
+
+	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
 
 	// Resolve the API key by provider name: an explicit WithAPIKey overrides the
 	// provider's environment variable. The key is held only in the credential
@@ -191,7 +224,12 @@ func New(opts ...Option) (*Session, error) {
 		contextWindow:    c.contextWindow,
 		contextWindowSet: c.contextWindowSet,
 		store:            c.sessionStore,
+		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
+		trustMgr:         c.trustMgr,
+		approvalHandler:  c.approvalHandler,
+		approvalTools:    approvalTools,
 	}
+	s.installHooksAndApproval()
 	if s.store != nil {
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
@@ -326,7 +364,21 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 
-	allTools, err := adaptCustomTools(c.customTools, env.Tools)
+	extHooks, extTools, err := resolveExtensions(c.extensions)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
+	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
+	combinedCustomTools = append(combinedCustomTools, extTools...)
+	combinedCustomTools = append(combinedCustomTools, c.customTools...)
+
+	allTools, err := adaptCustomTools(combinedCustomTools, env.Tools)
 	if err != nil {
 		if env.Plugins != nil {
 			_ = env.Plugins.Close()
@@ -337,6 +389,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		return nil, err
 	}
 	env.Tools = allTools
+
+	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
 
 	// Defer MissingCwdFork until all option/environment/tool checks succeed so
 	// validation errors leave no orphan fork session in store.
@@ -442,7 +505,12 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		id:               effectiveID,
 		leafID:           effectiveLeafID,
 		msgEntryIDs:      entryIDs,
+		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
+		trustMgr:         c.trustMgr,
+		approvalHandler:  c.approvalHandler,
+		approvalTools:    approvalTools,
 	}
+	s.installHooksAndApproval()
 	s.runCfg.OnCompacted = s.handleCompacted
 
 	modelOverridden := (c.modelSet && c.model != "" && model != res.ActiveModel) ||
@@ -985,6 +1053,11 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	}
 	defer settle()
 
+	appendSysPrompt, err := s.runBeforeAgentStartHooks(runCtx, content)
+	if err != nil {
+		return "", err
+	}
+
 	s.persistMu.Lock()
 	s.persistErr = nil
 	// The loop expects the initiating user message already appended; it then
@@ -1005,6 +1078,25 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	s.persistMu.Unlock()
 
 	runCfg := s.runCfg
+	if appendSysPrompt != "" || s.hasOnContextHooks() {
+		baseTransformLLM := s.runCfg.TransformLLMContext
+		runCfg.TransformLLMContext = func(c context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList) {
+			if baseTransformLLM != nil {
+				sysPrompt, msgs = baseTransformLLM(c, sysPrompt, msgs)
+			}
+			if appendSysPrompt != "" {
+				if sysPrompt != "" {
+					sysPrompt = sysPrompt + "\n\n" + appendSysPrompt
+				} else {
+					sysPrompt = appendSysPrompt
+				}
+			}
+			if s.hasOnContextHooks() {
+				sysPrompt, msgs = s.runOnContextHooks(c, sysPrompt, msgs)
+			}
+			return sysPrompt, msgs
+		}
+	}
 	runCfg.GetSteeringMessages = s.drainSteerMessages
 	baseFollowUp := s.runCfg.GetFollowUpMessages
 	runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {

@@ -317,6 +317,21 @@ func GenerateSummaryWithUsage(
 	previousSummary string,
 	cfg provider.StreamConfig,
 ) (string, *agentcore.Usage, error) {
+	return GenerateSummaryWithInstructions(ctx, stream, model, msgs, reserveTokens, previousSummary, "", cfg)
+}
+
+// GenerateSummaryWithInstructions behaves like GenerateSummaryWithUsage and
+// appends customInstructions (when non-empty) to the summarization prompt.
+func GenerateSummaryWithInstructions(
+	ctx context.Context,
+	stream provider.StreamFn,
+	model provider.Model,
+	msgs []agentcore.Message,
+	reserveTokens int,
+	previousSummary string,
+	customInstructions string,
+	cfg provider.StreamConfig,
+) (string, *agentcore.Usage, error) {
 	base := summarizationPrompt
 	if previousSummary != "" {
 		base = updateSummarizationPrompt
@@ -333,6 +348,10 @@ func GenerateSummaryWithUsage(
 		b.WriteString("\n</previous-summary>\n\n")
 	}
 	b.WriteString(base)
+	if strings.TrimSpace(customInstructions) != "" {
+		b.WriteString("\n\nAdditional focus instructions:\n")
+		b.WriteString(strings.TrimSpace(customInstructions))
+	}
 
 	promptMsg := agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,

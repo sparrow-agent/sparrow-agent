@@ -106,7 +106,7 @@ func RebuildFromCheckpoint(
 	}
 
 	// No checkpoint: fall back to the ordinary lossy compaction path.
-	res, err := runCompaction(ctx, msgs, cfg)
+	res, err := runCompaction(ctx, msgs, cfg, "")
 	if err != nil {
 		return nil, err
 	}

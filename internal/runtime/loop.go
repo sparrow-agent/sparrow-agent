@@ -113,6 +113,11 @@ type RunConfig struct {
 	// disables checkpoint writing. A checkpoint write failure is non-fatal.
 	MemoryRoot string
 
+	// BeforeCompact, when set, is consulted immediately before auto-compaction
+	// runs. Returning cancel=true skips compaction silently; returning a non-nil
+	// overrideInstructions forwards those instructions to the summarizer.
+	BeforeCompact func(ctx context.Context, reason string, tokensBefore int, instructions string) (cancel bool, cancelReason string, overrideInstructions *string)
+
 	// OnCompacted is called synchronously after maybeAutoCompact produces a
 	// compaction result and before agentCtx.Messages is replaced with rebuilt.
 	// preMsgs is the complete pre-compaction message list that res.FirstKeptIndex
@@ -363,10 +368,29 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	if !compaction.ShouldCompact(before, cfg.ContextWindow, cfg.Compaction) {
 		return
 	}
+	var customInstructions string
+	if cfg.BeforeCompact != nil {
+		cancel, cancelReason, override := cfg.BeforeCompact(ctx, "threshold", before, "")
+		if cancel {
+			if cancelReason != "" {
+				_ = emit(agentcore.CompactionEvent{
+					Reason:       "threshold",
+					TokensBefore: before,
+					TokensAfter:  before,
+					KeptCount:    len(agentCtx.Messages),
+					ErrorMessage: cancelReason,
+				})
+			}
+			return
+		}
+		if override != nil {
+			customInstructions = *override
+		}
+	}
 	// Signal the start so a front-end can show an in-progress indicator while the
 	// summarization request (an LLM call that blocks the loop) is in flight.
 	_ = emit(agentcore.CompactionStartEvent{Reason: "threshold", TokensBefore: before})
-	res, err := runCompaction(ctx, agentCtx.Messages, cfg)
+	res, err := runCompaction(ctx, agentCtx.Messages, cfg, customInstructions)
 	kept := len(agentCtx.Messages)
 	if err != nil {
 		_ = emit(agentcore.CompactionEvent{
@@ -407,7 +431,7 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 // runCompaction invokes compaction.Compact with the loop's summarization config,
 // falling back to the primary Stream/Model when the summary-specific fields are
 // unset. Compact derives the cut point from settings.KeepRecentTokens.
-func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig) (*compaction.CompactionResult, error) {
+func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConfig, customInstructions string) (*compaction.CompactionResult, error) {
 	stream := cfg.SummaryStream
 	if stream == nil {
 		stream = cfg.Stream
@@ -427,7 +451,7 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	}
 	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: cfg.ThinkingLevel}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
-	return compaction.Compact(ctx, stream, model, msgs, cfg.Compaction, prevIdx, prevDetails, prevSummary, scfg)
+	return compaction.CompactWithInstructions(ctx, stream, model, msgs, cfg.Compaction, prevIdx, prevDetails, prevSummary, customInstructions, scfg)
 }
 
 // writeCompactionCheckpoint persists the just-produced compaction summary as a

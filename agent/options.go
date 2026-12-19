@@ -1,6 +1,9 @@
 package agent
 
-import "github.com/sparrow-agent/sparrow-agent/session"
+import (
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"github.com/sparrow-agent/sparrow-agent/trust"
+)
 
 // config is the resolved, unexported construction state for a Session. It is
 // populated only through Option values, so callers never name or mutate it
@@ -33,6 +36,12 @@ type config struct {
 	sessionID          string
 	leafID             string
 	missingCwdPolicy   session.MissingCwdPolicy
+	trustMgr           *trust.Manager
+	approvalHandler    ApprovalHandler
+	approvalTools      []string
+	approvalToolsSet   bool
+	hooks              []Hooks
+	extensions         []Extension
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -218,4 +227,47 @@ func WithLeafID(entryID string) Option {
 // [session.MissingCwdFail].
 func WithMissingCwdPolicy(policy session.MissingCwdPolicy) Option {
 	return func(c *config) { c.missingCwdPolicy = policy }
+}
+
+// WithTrustManager binds a directory trust manager to the Session. When paired
+// with [WithApprovalHandler], trusted directories automatically bypass approval
+// prompts and [ApprovalScopeDirectory] decisions are persisted to mgr.
+func WithTrustManager(mgr *trust.Manager) Option {
+	return func(c *config) { c.trustMgr = mgr }
+}
+
+// WithApprovalHandler enables interactive tool approval gating for the tools
+// configured by [WithApprovalTools] (defaulting to bash, write, and edit).
+// When unset (nil), tools execute automatically without prompting, preserving
+// Stage 1 default behavior.
+func WithApprovalHandler(fn ApprovalHandler) Option {
+	return func(c *config) { c.approvalHandler = fn }
+}
+
+// WithApprovalTools overrides the set of tool names gated by
+// [WithApprovalHandler]. Defaults to ["bash", "write", "edit"]. Passing no
+// names disables tool-name gating.
+func WithApprovalTools(names ...string) Option {
+	return func(c *config) {
+		c.approvalTools = append([]string(nil), names...)
+		c.approvalToolsSet = true
+	}
+}
+
+// WithHooks registers in-process lifecycle callbacks aligned with pi's
+// extension hooks. Repeated calls accumulate and execute in registration order
+// after any hooks registered by [WithExtensions].
+func WithHooks(h Hooks) Option {
+	return func(c *config) {
+		c.hooks = append(c.hooks, h)
+	}
+}
+
+// WithExtensions registers named modular extensions that contribute Hooks and
+// custom Tools to the Session. Extensions are validated and registered during
+// [New] or [Resume].
+func WithExtensions(exts ...Extension) Option {
+	return func(c *config) {
+		c.extensions = append(c.extensions, exts...)
+	}
 }
