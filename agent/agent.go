@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -20,13 +21,28 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/session"
 )
 
+var (
+	// ErrSessionBusy indicates that an operation requires an idle session while
+	// a run (Prompt/Stream/StreamEvents/StreamContent) is currently active.
+	ErrSessionBusy = errors.New("agent: session is busy")
+
+	// ErrSessionIdle indicates that a run-only operation (such as Steer or
+	// FollowUp) was called when no run is currently active.
+	ErrSessionIdle = errors.New("agent: session is idle")
+
+	// ErrSessionClosed indicates that Close has been called on the session.
+	ErrSessionClosed = errors.New("agent: session is closed")
+)
+
 // Session is a single, stateful sparrow agent conversation. Create one with New,
 // drive it with Prompt or Stream, and release its resources with Close. The
 // conversation history accumulates across calls, so follow-up prompts see the
 // earlier exchange; call Reset to start over on the same session.
 //
-// A Session is not safe for concurrent use. Drive it from a single goroutine, or
-// give each goroutine its own Session.
+// Session is concurrency-safe for control operations: IsRunning, Abort,
+// WaitForIdle, Steer, FollowUp, and Close may be called from other goroutines
+// while a run is active. Concurrent runs are rejected fail-fast with
+// ErrSessionBusy.
 type Session struct {
 	env      run.Env
 	runCfg   runtime.RunConfig
@@ -45,6 +61,17 @@ type Session struct {
 	contextWindow    int
 	contextWindowSet bool
 
+	stateMu       sync.Mutex
+	state         sessionState
+	opBusy        bool
+	closing       bool
+	queueOpen     bool
+	runCancel     context.CancelFunc
+	idleCh        chan struct{}
+	steerQueue    []agentcore.AgentMessage
+	followUpQueue []agentcore.AgentMessage
+
+	persistMu   sync.Mutex
 	store       session.Store
 	id          string
 	leafID      string
@@ -386,6 +413,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	msgs, entryIDs := intsession.PubEntriesToMessages(res.ContextEntries)
+	// Repair any unclosed tool calls or trailing empty aborted assistant
+	// placeholders from legacy interrupted sessions in memory without mutating
+	// existing on-disk lines. Keep entryIDs and effectiveLeafID strictly aligned
+	// with the repaired message list.
+	msgs, entryIDs, effectiveLeafID = repairResumedMessages(msgs, entryIDs, effectiveLeafID, time.Now().UnixMilli())
 	s := &Session{
 		env:    env,
 		runCfg: runCfg,
@@ -575,7 +607,11 @@ func (s *Session) ID() string { return s.id }
 
 // LeafID returns the active tree leaf entry ID, or "" when running purely in
 // memory or before any entry has been persisted.
-func (s *Session) LeafID() string { return s.leafID }
+func (s *Session) LeafID() string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.leafID
+}
 
 type branchConfigPlan struct {
 	nextProv         provider.Provider
@@ -684,6 +720,23 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 // [WithBranchSummarizer] to persist a summary of abandoned branch entries onto
 // the target branch.
 func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...SwitchLeafOption) error {
+	s.stateMu.Lock()
+	switch {
+	case s.state == stateClosed || s.closing:
+		s.stateMu.Unlock()
+		return ErrSessionClosed
+	case s.state != stateIdle || s.opBusy:
+		s.stateMu.Unlock()
+		return ErrSessionBusy
+	}
+	s.opBusy = true
+	s.stateMu.Unlock()
+	defer func() {
+		s.stateMu.Lock()
+		s.opBusy = false
+		s.stateMu.Unlock()
+	}()
+
 	if s.store == nil {
 		return errors.New("agent: SwitchLeaf requires a session store")
 	}
@@ -811,10 +864,12 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		}
 	}
 
+	s.persistMu.Lock()
 	s.applyBranchConfig(plan)
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
+	s.persistMu.Unlock()
 	return nil
 }
 
@@ -878,43 +933,134 @@ func (s *Session) StreamEvents(ctx context.Context, prompt string, onEvent func(
 }
 
 func (s *Session) run(ctx context.Context, prompt string, handler runtime.StreamHandler) (string, error) {
-	s.persistErr = nil
+	return s.runContent(ctx, agentcore.ContentList{agentcore.NewTextContent(prompt)}, handler)
+}
 
+func (s *Session) runContent(ctx context.Context, content agentcore.ContentList, handler runtime.StreamHandler) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.stateMu.Lock()
+	if s.state == stateClosed || s.closing {
+		s.stateMu.Unlock()
+		return "", ErrSessionClosed
+	}
+	if s.state != stateIdle || s.opBusy {
+		s.stateMu.Unlock()
+		return "", ErrSessionBusy
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+	idleCh := make(chan struct{})
+	s.state = stateRunning
+	s.queueOpen = true
+	s.runCancel = runCancel
+	s.idleCh = idleCh
+	s.steerQueue = nil
+	s.followUpQueue = nil
+	s.stateMu.Unlock()
+
+	settled := false
+	settle := func() {
+		if settled {
+			return
+		}
+		settled = true
+		runCancel()
+
+		s.stateMu.Lock()
+		s.queueOpen = false
+		s.runCancel = nil
+		s.steerQueue = nil
+		s.followUpQueue = nil
+		if s.state != stateClosed {
+			s.state = stateIdle
+		}
+		ch := s.idleCh
+		s.idleCh = nil
+		s.stateMu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	}
+	defer settle()
+
+	s.persistMu.Lock()
+	s.persistErr = nil
 	// The loop expects the initiating user message already appended; it then
 	// mutates agentCtx.Messages in place (assistant + tool results), which is
 	// what carries the conversation forward across calls.
 	s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
-		Content:   agentcore.ContentList{agentcore.NewTextContent(prompt)},
+		Content:   content,
 		Timestamp: time.Now().UnixMilli(),
 	})
 	if s.store != nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
-		if err := s.persistMessages(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
 			s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
+			s.persistMu.Unlock()
 			return "", err
 		}
 	}
+	s.persistMu.Unlock()
 
-	stream := runtime.StartRun(ctx, s.agentCtx, s.runCfg)
-	final, runErr := runtime.DrainStream(ctx, stream, handler)
+	runCfg := s.runCfg
+	runCfg.GetSteeringMessages = s.drainSteerMessages
+	baseFollowUp := s.runCfg.GetFollowUpMessages
+	runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+		if msgs := s.drainFollowUpMessages(c, agentCtx, false); len(msgs) > 0 {
+			return msgs
+		}
+		if baseFollowUp != nil {
+			if msgs := baseFollowUp(c, agentCtx); len(msgs) > 0 {
+				return msgs
+			}
+		}
+		return s.drainFollowUpMessages(c, agentCtx, true)
+	}
+	runCfg.OnMessagesAppended = s.handleMessagesAppended
 
+	stream := runtime.StartRun(runCtx, s.agentCtx, runCfg)
+	final, runErr := runtime.DrainStream(runCtx, stream, handler)
+
+	if runErr == nil {
+		switch {
+		case ctx.Err() != nil:
+			runErr = ctx.Err()
+		case runCtx.Err() != nil:
+			runErr = runCtx.Err()
+		case final != nil && final.StopReason == agentcore.StopReasonAborted:
+			runErr = context.Canceled
+		}
+	}
+
+	// Authoritative idempotent repair before final persistence so interrupted
+	// tool calls always have matching error ToolResultMessages on disk and in
+	// memory, using a non-canceled lifecycle.
+	s.agentCtx.Messages = agentcore.RepairUnclosedToolCalls(s.agentCtx.Messages, time.Now().UnixMilli())
+
+	s.persistMu.Lock()
 	if s.store != nil && s.persistErr == nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
-		if err := s.persistMessages(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
 			s.persistErr = err
 		}
 	}
 	if s.store != nil && s.persistErr != nil {
-		s.resyncFromLeaf()
+		s.resyncFromLeafLocked()
 	}
+	persistErr := s.persistErr
+	s.persistMu.Unlock()
 
-	if runErr != nil && s.persistErr != nil {
-		return "", errors.Join(runErr, s.persistErr)
+	settle()
+
+	if runErr != nil && persistErr != nil {
+		return "", errors.Join(runErr, persistErr)
 	}
 	if runErr != nil {
 		return "", runErr
 	}
-	if s.persistErr != nil {
-		return "", s.persistErr
+	if persistErr != nil {
+		return "", persistErr
 	}
 	if final == nil {
 		return "", nil
@@ -922,7 +1068,18 @@ func (s *Session) run(ctx context.Context, prompt string, handler runtime.Stream
 	return agentcore.ContentToText(final.Content), nil
 }
 
-func (s *Session) resyncFromLeaf() {
+func (s *Session) handleMessagesAppended(msgs agentcore.MessageList) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if s.store == nil || s.persistErr != nil || len(msgs) <= len(s.msgEntryIDs) {
+		return
+	}
+	if err := s.persistMessagesLocked(msgs[len(s.msgEntryIDs):]); err != nil {
+		s.persistErr = err
+	}
+}
+
+func (s *Session) resyncFromLeafLocked() {
 	if s.store == nil {
 		return
 	}
@@ -940,7 +1097,7 @@ func (s *Session) resyncFromLeaf() {
 	s.msgEntryIDs = ids
 }
 
-func (s *Session) persistMessages(msgs agentcore.MessageList) error {
+func (s *Session) persistMessagesLocked(msgs agentcore.MessageList) error {
 	if s.store == nil || len(msgs) == 0 {
 		return nil
 	}
@@ -966,18 +1123,25 @@ func (s *Session) persistMessages(msgs agentcore.MessageList) error {
 }
 
 func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	if s.store == nil || res == nil || s.persistErr != nil {
 		return
 	}
 	if len(preMsgs) > len(s.msgEntryIDs) {
-		if err := s.persistMessages(preMsgs[len(s.msgEntryIDs):]); err != nil {
+		if err := s.persistMessagesLocked(preMsgs[len(s.msgEntryIDs):]); err != nil {
 			s.persistErr = err
 			return
 		}
 	}
 	firstKeptID := ""
 	if res.FirstKeptIndex >= 0 && res.FirstKeptIndex < len(s.msgEntryIDs) {
-		firstKeptID = s.msgEntryIDs[res.FirstKeptIndex]
+		for i := res.FirstKeptIndex; i < len(s.msgEntryIDs); i++ {
+			if s.msgEntryIDs[i] != "" {
+				firstKeptID = s.msgEntryIDs[i]
+				break
+			}
+		}
 	}
 	var details json.RawMessage
 	if b, err := json.Marshal(res.Details); err == nil {
@@ -1015,9 +1179,24 @@ func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction
 // model/provider/thinking/context-window settings are restored to the session's
 // header/root defaults. The tool set and system prompt are unchanged.
 func (s *Session) Reset() {
+	s.stateMu.Lock()
+	if s.state != stateIdle || s.opBusy || s.closing {
+		s.stateMu.Unlock()
+		return
+	}
+	s.opBusy = true
+	s.stateMu.Unlock()
+	defer func() {
+		s.stateMu.Lock()
+		s.opBusy = false
+		s.stateMu.Unlock()
+	}()
+
+	s.persistMu.Lock()
 	s.agentCtx.Messages = nil
 	s.msgEntryIDs = nil
 	s.leafID = ""
+	s.persistMu.Unlock()
 
 	if s.store != nil && s.id != "" {
 		if tr, err := s.store.Get(s.id); err == nil {
@@ -1068,11 +1247,52 @@ func (s *Session) WorkingDir() string { return s.env.Cwd }
 // which is inferred from the model id unless WithProvider was set.
 func (s *Session) Provider() string { return s.env.ProviderName }
 
-// Close releases resources held by the session: any loaded plugin manager and
-// the persistent memory store (when WithMemory was used). It is safe to call
-// once, and safe to call on a session that holds neither. After Close the
-// session must not be used again.
+// Close aborts any active run, waits for it to settle, and releases resources
+// held by the session (any loaded plugin manager and the persistent memory
+// store when WithMemory was used). Close is idempotent; subsequent calls return
+// nil, and subsequent run/queue operations return ErrSessionClosed.
+//
+// Do not call Close from inside a running session's own callbacks (onText,
+// onEvent, or a tool's Execute); call Abort instead to avoid deadlocking on the
+// active run settling.
 func (s *Session) Close() error {
+	s.stateMu.Lock()
+	if s.state == stateClosed {
+		s.stateMu.Unlock()
+		return nil
+	}
+	var (
+		waitCh chan struct{}
+		cancel context.CancelFunc
+	)
+	if s.state == stateRunning || s.state == stateAborting {
+		cancel = s.runCancel
+		s.state = stateAborting
+		s.queueOpen = false
+		s.steerQueue = nil
+		s.followUpQueue = nil
+		waitCh = s.idleCh
+	}
+	s.closing = true
+	s.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if waitCh != nil {
+		<-waitCh
+	}
+
+	s.stateMu.Lock()
+	if s.state == stateClosed {
+		s.stateMu.Unlock()
+		return nil
+	}
+	s.state = stateClosed
+	s.queueOpen = false
+	s.runCancel = nil
+	s.stateMu.Unlock()
+
 	var firstErr error
 	if s.env.Plugins != nil {
 		if err := s.env.Plugins.Close(); err != nil && firstErr == nil {

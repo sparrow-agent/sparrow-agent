@@ -119,6 +119,11 @@ type RunConfig struct {
 	// indexes into, allowing callers to persist unsaved tail messages and a
 	// non-destructive compaction entry without rewriting the session file.
 	OnCompacted func(preMsgs agentcore.MessageList, res *compaction.CompactionResult, now int64)
+
+	// OnMessagesAppended is called synchronously after steering or follow-up
+	// messages are appended to agentCtx.Messages, passing the full message list
+	// so callers can persist newly dequeued messages before the next LLM turn.
+	OnMessagesAppended func(msgs agentcore.MessageList)
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries
@@ -179,11 +184,13 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		return stream.Emit(c, ev)
 	}
 
-	// finish emits the telemetry summary then agent_end (unless suppressed by a
-	// prior emit error), records the run result, and closes the stream exactly
-	// once. Telemetry is emitted first so a consumer sees the run's structured
-	// metrics immediately before the terminal event.
+	// finish repairs any unclosed tool calls, emits the telemetry summary then
+	// agent_end (unless suppressed by a prior emit error), records the run
+	// result, and closes the stream exactly once. Telemetry is emitted first so
+	// a consumer sees the run's structured metrics immediately before the
+	// terminal event.
 	finish := func() {
+		agentCtx.Messages = agentcore.RepairUnclosedToolCalls(agentCtx.Messages, nowMillis())
 		_ = emit(tel.summary())
 		msgs := newMessages()
 		_ = emit(agentcore.AgentEndEvent{Messages: msgs})
@@ -275,6 +282,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		if cfg.GetFollowUpMessages != nil {
 			if follow := cfg.GetFollowUpMessages(ctx, agentCtx); len(follow) > 0 {
 				agentCtx.Messages = append(agentCtx.Messages, follow...)
+				if cfg.OnMessagesAppended != nil {
+					cfg.OnMessagesAppended(agentCtx.Messages)
+				}
 				continue // outer loop with the follow-ups as new input
 			}
 		}
@@ -308,6 +318,9 @@ func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunCo
 	if hadToolExecution && cfg.GetSteeringMessages != nil {
 		if steer := cfg.GetSteeringMessages(ctx); len(steer) > 0 {
 			agentCtx.Messages = append(agentCtx.Messages, steer...)
+			if cfg.OnMessagesAppended != nil {
+				cfg.OnMessagesAppended(agentCtx.Messages)
+			}
 		}
 	}
 	if cfg.PrepareNextTurn != nil {

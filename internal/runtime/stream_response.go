@@ -115,21 +115,25 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		case provider.StreamStartEvent:
 			backfill(e.Partial)
 			if err := emit(ctx, agentcore.MessageStartEvent{Message: e.Partial}); err != nil {
+				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamTextEvent:
 			backfill(e.Partial)
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
+				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamThinkingEvent:
 			backfill(e.Partial)
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
+				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamToolCallEvent:
 			backfill(e.Partial)
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
+				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamDoneEvent:
@@ -139,24 +143,80 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 			}
 			return e.Message, nil
 		case provider.StreamErrorEvent:
-			finalizeMessage(agentCtx, e.Message, &addedPartial)
-			if err := emit(ctx, agentcore.MessageEndEvent{Message: e.Message}); err != nil {
+			msg := mergeErrorFinalMessage(agentCtx, e.Message, addedPartial, ctx.Err())
+			finalizeMessage(agentCtx, msg, &addedPartial)
+			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
 			}
-			return e.Message, nil
+			return msg, nil
 		}
 	}
 
 	// 7. stream ended without done/error: fall back to the stream result.
 	final, resErr := stream.Result(ctx)
 	if resErr != nil {
-		return newErrorAssistantMessage(cfg, resErr), nil
+		errMsg := newErrorAssistantMessage(cfg, resErr)
+		if ctx.Err() != nil {
+			errMsg.StopReason = agentcore.StopReasonAborted
+		}
+		if addedPartial {
+			msg := mergeErrorFinalMessage(agentCtx, errMsg, addedPartial, ctx.Err())
+			finalizeMessage(agentCtx, msg, &addedPartial)
+			return msg, nil
+		}
+		return errMsg, nil
 	}
 	finalizeMessage(agentCtx, final, &addedPartial)
 	if err := emit(ctx, agentcore.MessageEndEvent{Message: final}); err != nil {
 		return agentcore.AssistantMessage{}, err
 	}
 	return final, nil
+}
+
+func markBackfilledAborted(agentCtx *agentcore.AgentContext, addedPartial bool, ctxErr error) {
+	if !addedPartial || len(agentCtx.Messages) == 0 {
+		return
+	}
+	am, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage)
+	if !ok {
+		return
+	}
+	if am.StopReason == "" {
+		am.StopReason = agentcore.StopReasonAborted
+	}
+	if am.ErrorMessage == "" && ctxErr != nil {
+		am.ErrorMessage = ctxErr.Error()
+	}
+	agentCtx.Messages[len(agentCtx.Messages)-1] = am
+}
+
+// mergeErrorFinalMessage preserves any partial content already streamed into
+// agentCtx.Messages when a terminal error/abort event carries an empty payload,
+// and normalizes StopReasonError to StopReasonAborted when ctx is canceled.
+func mergeErrorFinalMessage(agentCtx *agentcore.AgentContext, final agentcore.AssistantMessage, addedPartial bool, ctxErr error) agentcore.AssistantMessage {
+	if addedPartial && len(agentCtx.Messages) > 0 {
+		if prev, ok := agentCtx.Messages[len(agentCtx.Messages)-1].(agentcore.AssistantMessage); ok {
+			if len(final.Content) == 0 && len(prev.Content) > 0 {
+				final.Content = prev.Content
+			}
+			if final.Model == "" {
+				final.Model = prev.Model
+			}
+			if final.Provider == "" {
+				final.Provider = prev.Provider
+			}
+			if final.API == "" {
+				final.API = prev.API
+			}
+			if final.Usage == nil {
+				final.Usage = prev.Usage
+			}
+		}
+	}
+	if ctxErr != nil && (final.StopReason == "" || final.StopReason == agentcore.StopReasonError) {
+		final.StopReason = agentcore.StopReasonAborted
+	}
+	return final
 }
 
 // finalizeMessage replaces the placeholder partial with the final message, or
