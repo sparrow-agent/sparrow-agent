@@ -161,6 +161,7 @@ func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 		} else if shellCmd, exclude, isShell := cli.ParseShellCommand(item.expanded); isShell {
 			if shellCmd == "" {
 				m.transcript.addSystem(cli.ShellCommandUsage)
+				next = m
 			} else {
 				next, cmd = m.startShell(item.expanded, shellCmd, exclude)
 			}

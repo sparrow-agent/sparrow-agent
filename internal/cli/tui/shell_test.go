@@ -207,6 +207,23 @@ func TestTUIShellBareUsageCancelQueueAndRemoteGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("queued bare ! prints usage after active agent run", func(t *testing.T) {
+		m := NewModel(Options{})
+		m.running = true
+		m1 := typeInto(t, m, "!")
+		queuedRes, _ := m1.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		gm := queuedRes.(Model)
+		if len(gm.queued) != 1 {
+			t.Fatalf("queued len = %d, want 1", len(gm.queued))
+		}
+		ended, _ := gm.Update(runEndMsg{})
+		gm = ended.(Model)
+		joined := strings.Join(blockTexts(gm.transcript), "\n")
+		if !strings.Contains(joined, cli.ShellCommandUsage) {
+			t.Errorf("expected usage message in transcript after queued bare !, got %q", joined)
+		}
+	})
+
 	t.Run("Ctrl+C cancel restores queued input when quitArmed", func(t *testing.T) {
 		m := NewModel(Options{})
 		m.shellRunFn = func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg) {
