@@ -434,6 +434,24 @@ func TestSetToolsIncrementalPersistenceAndResume(t *testing.T) {
 	if len(gotNames) != 2 || !slices.Contains(gotNames, "read") || !slices.Contains(gotNames, "grep") {
 		t.Fatalf("Resumed ToolNames = %v, want [read grep]", gotNames)
 	}
+
+	// Resume with explicit WithTools("read") must enforce it as an upper bound even after SwitchLeaf.
+	resumedRestricted, err := agent.Resume(context.Background(), store, sessID,
+		agent.WithBaseURL(srv.srv.URL),
+		agent.WithProtocol("openai"),
+		agent.WithAPIKey("test-key"),
+		agent.WithTools("read"),
+	)
+	if err != nil {
+		t.Fatalf("Resume(WithTools): %v", err)
+	}
+	defer resumedRestricted.Close()
+	if err := resumedRestricted.SwitchLeaf(context.Background(), leafBeforeToolChange); err != nil {
+		t.Fatalf("SwitchLeaf on restricted session: %v", err)
+	}
+	if slices.Contains(resumedRestricted.ToolNames(), "bash") || !slices.Contains(resumedRestricted.ToolNames(), "read") {
+		t.Fatalf("SwitchLeaf widened Resume WithTools upper bound: %v", resumedRestricted.ToolNames())
+	}
 }
 
 func TestStreamContentCompactAndConcurrentAppendUsage(t *testing.T) {

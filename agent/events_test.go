@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -202,4 +203,84 @@ func TestEventMapperIgnoresNonAssistantMessages(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("events = %#v, want none", got)
 	}
+}
+
+func TestEventMapperContextUsedTokensByAPI(t *testing.T) {
+	t.Run("anthropic protocol under non-anthropic provider name includes cache read", func(t *testing.T) {
+		var got []Event
+		m := eventMapper{emit: func(ev Event) { got = append(got, ev) }, contextWindow: 100000}
+		m.handle(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			API:       "anthropic",
+			Provider:  "minimax",
+			Model:     "MiniMax-M2.7",
+			Usage:     &agentcore.Usage{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 80},
+		}})
+		var ue *UsageEvent
+		for _, ev := range got {
+			if u, ok := ev.(UsageEvent); ok {
+				cp := u
+				ue = &cp
+			}
+		}
+		if ue == nil || ue.Usage.ContextUsedTokens != 200 {
+			t.Fatalf("Anthropic-API ContextUsedTokens = %+v, want 200", ue)
+		}
+	})
+
+	t.Run("openai protocol does not double-count cached tokens", func(t *testing.T) {
+		var got []Event
+		m := eventMapper{emit: func(ev Event) { got = append(got, ev) }, contextWindow: 100000}
+		m.handle(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			API:       "openai",
+			Provider:  "openai",
+			Model:     "gpt-4o",
+			Usage:     &agentcore.Usage{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 80},
+		}})
+		var ue *UsageEvent
+		for _, ev := range got {
+			if u, ok := ev.(UsageEvent); ok {
+				cp := u
+				ue = &cp
+			}
+		}
+		if ue == nil || ue.Usage.ContextUsedTokens != 120 {
+			t.Fatalf("OpenAI-API ContextUsedTokens = %+v, want 120", ue)
+		}
+	})
+}
+
+func TestEventMapperAgentEndReasonWithoutAssistantMessage(t *testing.T) {
+	t.Run("early stream build error via TurnEndEvent overrides earlier turn assistant message", func(t *testing.T) {
+		var got []Event
+		m := eventMapper{emit: func(ev Event) { got = append(got, ev) }}
+		m.handle(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			StopReason: agentcore.StopReasonError,
+		}})
+		m.handle(agentcore.AgentEndEvent{Messages: []agentcore.AgentMessage{
+			agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				StopReason: agentcore.StopReasonToolUse,
+			},
+		}})
+		end, ok := got[len(got)-1].(AgentEndEvent)
+		if !ok || end.Reason != "error" {
+			t.Fatalf("AgentEndEvent = %+v, want Reason=error", got)
+		}
+	})
+
+	t.Run("aborted before first chunk via ctxErr", func(t *testing.T) {
+		var got []Event
+		m := eventMapper{
+			emit:   func(ev Event) { got = append(got, ev) },
+			ctxErr: func() error { return context.Canceled },
+		}
+		m.handle(agentcore.AgentEndEvent{Messages: nil})
+		end, ok := got[len(got)-1].(AgentEndEvent)
+		if !ok || end.Reason != "aborted" {
+			t.Fatalf("AgentEndEvent = %+v, want Reason=aborted", got)
+		}
+	})
 }

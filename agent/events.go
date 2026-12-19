@@ -244,12 +244,14 @@ type eventMapper struct {
 	emit             func(Event)
 	contextWindow    int
 	onTurnChange     func(turnID string)
+	ctxErr           func() error
 
-	turnSeq    int
-	msgSeq     int
-	turnID     string
-	messageID  string
-	totalUsage Usage
+	turnSeq        int
+	msgSeq         int
+	turnID         string
+	messageID      string
+	lastStopReason string
+	totalUsage     Usage
 }
 
 func (m *eventMapper) handle(event agentcore.AgentEvent) {
@@ -304,7 +306,10 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 			if m.contextWindow > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || m.turnID != "" {
 				// Anthropic's input_tokens excludes cache read/write tokens,
 				// whereas OpenAI/Responses prompt_tokens already includes cached_tokens.
-				if strings.EqualFold(message.Provider, "anthropic") || u.CacheWriteTokens > 0 {
+				isAnthropicAPI := strings.EqualFold(message.API, "anthropic") ||
+					(message.API == "" && strings.EqualFold(message.Provider, "anthropic")) ||
+					u.CacheWriteTokens > 0
+				if isAnthropicAPI {
 					u.ContextUsedTokens = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
 				} else {
 					u.ContextUsedTokens = u.InputTokens + u.OutputTokens
@@ -378,14 +383,26 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 			Activity:    value.Activity,
 			Tokens:      value.Tokens,
 		})
+	case agentcore.TurnEndEvent:
+		if value.Message.StopReason != "" {
+			m.lastStopReason = value.Message.StopReason
+		}
 	case agentcore.AgentEndEvent:
 		reason := "completed"
-		if last := agentcore.LastAssistantOf(value.Messages); last != nil {
-			switch last.StopReason {
-			case agentcore.StopReasonAborted:
+		stopReason := m.lastStopReason
+		if stopReason == "" {
+			if last := agentcore.LastAssistantOf(value.Messages); last != nil {
+				stopReason = last.StopReason
+			}
+		}
+		switch stopReason {
+		case agentcore.StopReasonAborted:
+			reason = "aborted"
+		case agentcore.StopReasonError:
+			reason = "error"
+		default:
+			if m.ctxErr != nil && m.ctxErr() != nil {
 				reason = "aborted"
-			case agentcore.StopReasonError:
-				reason = "error"
 			}
 		}
 		m.emitEvent(AgentEndEvent{

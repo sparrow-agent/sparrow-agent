@@ -204,8 +204,17 @@ func ApplyToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) []agentcore
 	}
 	selected := tools
 	if len(policy.Allow) > 0 {
+		// Fail-closed baseline for pure additive allowlists (e.g. --allowed-tools "+bash"):
+		// only start from the full tool set when at least one removal ("-name") is present.
+		base := []agentcore.AgentTool{}
+		for _, tok := range policy.Allow {
+			if strings.HasPrefix(tok, "-") {
+				base = tools
+				break
+			}
+		}
 		var err error
-		selected, err = EvaluateToolRules(tools, tools, policy.Allow)
+		selected, err = EvaluateToolRules(tools, base, policy.Allow)
 		if err != nil {
 			// Fallback to strict allowlist if unvalidated rules are passed directly.
 			allowSet := nameSet(policy.Allow)

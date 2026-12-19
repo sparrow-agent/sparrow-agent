@@ -174,3 +174,19 @@ func TestValidateToolPolicySkipsEmptyToolSet(t *testing.T) {
 		t.Errorf("ValidateToolPolicy(nil tools) = %v, want nil", err)
 	}
 }
+
+func TestApplyToolPolicyIncrementalFailClosed(t *testing.T) {
+	all := toolSet("read", "grep", "bash")
+
+	// Pure additive allowlist "+bash" must be fail-closed (only bash, not all tools).
+	gotAdd := ApplyToolPolicy(all, NewToolPolicy([]string{"+bash"}, nil))
+	if len(gotAdd) != 1 || gotAdd[0].Name() != "bash" {
+		t.Fatalf("ApplyToolPolicy(+bash) = %v, want [bash]", gotAdd)
+	}
+
+	// Subtractive allowlist "-bash" removes bash from the full tool set.
+	gotSub := ApplyToolPolicy(all, NewToolPolicy([]string{"-bash"}, nil))
+	if len(gotSub) != 2 || gotSub[0].Name() != "read" || gotSub[1].Name() != "grep" {
+		t.Fatalf("ApplyToolPolicy(-bash) = %v, want [read grep]", gotSub)
+	}
+}
