@@ -252,14 +252,19 @@ func TestEventMapperContextUsedTokensByAPI(t *testing.T) {
 }
 
 func TestEventMapperAgentEndReasonWithoutAssistantMessage(t *testing.T) {
-	t.Run("early stream build error via TurnEndEvent", func(t *testing.T) {
+	t.Run("early stream build error via TurnEndEvent overrides earlier turn assistant message", func(t *testing.T) {
 		var got []Event
 		m := eventMapper{emit: func(ev Event) { got = append(got, ev) }}
 		m.handle(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
 			RoleField:  agentcore.RoleAssistant,
 			StopReason: agentcore.StopReasonError,
 		}})
-		m.handle(agentcore.AgentEndEvent{Messages: nil})
+		m.handle(agentcore.AgentEndEvent{Messages: []agentcore.AgentMessage{
+			agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				StopReason: agentcore.StopReasonToolUse,
+			},
+		}})
 		end, ok := got[len(got)-1].(AgentEndEvent)
 		if !ok || end.Reason != "error" {
 			t.Fatalf("AgentEndEvent = %+v, want Reason=error", got)

@@ -390,8 +390,10 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 	case agentcore.AgentEndEvent:
 		reason := "completed"
 		stopReason := m.lastStopReason
-		if last := agentcore.LastAssistantOf(value.Messages); last != nil && last.StopReason != "" {
-			stopReason = last.StopReason
+		if stopReason == "" {
+			if last := agentcore.LastAssistantOf(value.Messages); last != nil {
+				stopReason = last.StopReason
+			}
 		}
 		switch stopReason {
 		case agentcore.StopReasonAborted:
