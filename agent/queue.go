@@ -36,12 +36,20 @@ func (s *Session) Abort() {
 	cancel := s.runCancel
 	s.state = stateAborting
 	s.queueOpen = false
+	clearedSteer := len(s.steerQueue) > 0
+	clearedFollow := len(s.followUpQueue) > 0
 	s.steerQueue = nil
 	s.followUpQueue = nil
 	s.stateMu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if clearedSteer {
+		s.emitEvent(QueueUpdateEvent{Kind: "steer", Action: "cleared"})
+	}
+	if clearedFollow {
+		s.emitEvent(QueueUpdateEvent{Kind: "follow_up", Action: "cleared"})
 	}
 }
 
@@ -154,6 +162,20 @@ func (s *Session) enqueueMessage(ctx context.Context, isSteer bool, parts []Cont
 		} else {
 			s.followUpQueue = append(s.followUpQueue, msg)
 		}
+		steerCount := len(s.steerQueue)
+		followCount := len(s.followUpQueue)
+		s.stateMu.Unlock()
+		kind := "follow_up"
+		if isSteer {
+			kind = "steer"
+		}
+		s.emitEvent(QueueUpdateEvent{
+			Kind:          kind,
+			Action:        "enqueued",
+			SteerCount:    steerCount,
+			FollowUpCount: followCount,
+		})
+		return nil
 	}
 	s.stateMu.Unlock()
 	return nil
@@ -165,12 +187,21 @@ func (s *Session) drainSteerMessages(ctx context.Context) []agentcore.AgentMessa
 		return nil
 	}
 	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
 	if s.state != stateRunning || !s.queueOpen || len(s.steerQueue) == 0 {
+		s.stateMu.Unlock()
 		return nil
 	}
 	out := s.steerQueue
 	s.steerQueue = nil
+	followCount := len(s.followUpQueue)
+	s.stateMu.Unlock()
+
+	s.emitEvent(QueueUpdateEvent{
+		Kind:          "steer",
+		Action:        "dequeued",
+		SteerCount:    0,
+		FollowUpCount: followCount,
+	})
 	return out
 }
 
@@ -184,23 +215,40 @@ func (s *Session) drainFollowUpMessages(ctx context.Context, _ *agentcore.AgentC
 		return nil
 	}
 	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
 	if s.state != stateRunning || !s.queueOpen {
+		s.stateMu.Unlock()
 		return nil
 	}
 	if len(s.steerQueue) > 0 {
 		out := s.steerQueue
 		s.steerQueue = nil
+		followCount := len(s.followUpQueue)
+		s.stateMu.Unlock()
+		s.emitEvent(QueueUpdateEvent{
+			Kind:          "steer",
+			Action:        "dequeued",
+			SteerCount:    0,
+			FollowUpCount: followCount,
+		})
 		return out
 	}
 	if len(s.followUpQueue) > 0 {
 		out := s.followUpQueue
 		s.followUpQueue = nil
+		steerCount := len(s.steerQueue)
+		s.stateMu.Unlock()
+		s.emitEvent(QueueUpdateEvent{
+			Kind:          "follow_up",
+			Action:        "dequeued",
+			SteerCount:    steerCount,
+			FollowUpCount: 0,
+		})
 		return out
 	}
 	if closeWhenEmpty {
 		s.queueOpen = false
 	}
+	s.stateMu.Unlock()
 	return nil
 }
 

@@ -1,0 +1,650 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/session"
+)
+
+type setModelConfig struct {
+	provider    string
+	providerSet bool
+	apiKey      string
+	apiKeySet   bool
+	baseURL     string
+	protocol    string
+	baseURLSet  bool
+}
+
+// SetModelOption configures [Session.SetModel].
+type SetModelOption func(*setModelConfig)
+
+// WithModelProvider explicitly selects the provider name for [Session.SetModel].
+func WithModelProvider(name string) SetModelOption {
+	return func(c *setModelConfig) {
+		c.provider = name
+		c.providerSet = true
+	}
+}
+
+// WithModelAPIKey overrides the API key for the target model's provider.
+func WithModelAPIKey(key string) SetModelOption {
+	return func(c *setModelConfig) {
+		c.apiKey = key
+		c.apiKeySet = true
+	}
+}
+
+// WithModelBaseURL points the switched model at a custom endpoint and protocol
+// ("openai" or "anthropic").
+func WithModelBaseURL(baseURL, protocol string) SetModelOption {
+	return func(c *setModelConfig) {
+		c.baseURL = baseURL
+		c.protocol = protocol
+		c.baseURLSet = true
+	}
+}
+
+// SetModel switches the active model (and optionally provider/credentials) while
+// the session is idle. Returns ErrSessionBusy if a run is active, or
+// ErrSessionClosed if closed. When bound to a session.Store, appends a
+// model_change entry and advances LeafID.
+func (s *Session) SetModel(model string, opts ...SetModelOption) error {
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return errors.New("agent: SetModel requires a non-empty model id")
+	}
+
+	var cfg setModelConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	effectiveBaseURL := s.baseURL
+	effectiveProtocol := s.protocol
+	if cfg.baseURLSet {
+		effectiveBaseURL = cfg.baseURL
+		effectiveProtocol = cfg.protocol
+	}
+	effectiveAPIKey := s.apiKey
+	if cfg.apiKeySet {
+		effectiveAPIKey = cfg.apiKey
+	}
+
+	var (
+		nextProv     provider.Provider
+		nextProvName string
+		pErr         error
+	)
+	switch {
+	case cfg.baseURLSet && effectiveBaseURL != "":
+		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
+	case cfg.providerSet && cfg.provider != "":
+		if _, ok := provider.LookupProviderSpec(cfg.provider); ok {
+			nextProv, nextProvName, pErr = provider.ResolveNamedProvider(cfg.provider, model, "", "", os.Getenv)
+		} else {
+			nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
+		}
+	case effectiveBaseURL != "":
+		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, "", os.Getenv)
+	default:
+		nextProv, nextProvName, pErr = provider.ResolveProvider(model, "", "", "", os.Getenv)
+	}
+	if pErr != nil {
+		return pErr
+	}
+
+	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
+	nextWindow := s.contextWindow
+	if !s.contextWindowSet {
+		nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, resolvedModel, 0)
+	}
+
+	// Idempotent no-op when model, provider, endpoint, and API key are unchanged.
+	if resolvedModel == s.model && nextProvName == s.env.ProviderName && !cfg.apiKeySet && !cfg.baseURLSet {
+		return nil
+	}
+
+	s.persistMu.Lock()
+	if s.store != nil {
+		entry := session.Entry{
+			ID:        session.NewEntryID(),
+			ParentID:  s.leafID,
+			Timestamp: time.Now().UTC(),
+			Type:      session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{
+				Provider: nextProvName,
+				Model:    resolvedModel,
+			},
+		}
+		appended, aErr := s.store.Append(s.id, entry)
+		if aErr != nil {
+			s.persistMu.Unlock()
+			return aErr
+		}
+		s.leafID = appended[len(appended)-1].ID
+	}
+
+	if cfg.baseURLSet {
+		s.baseURL = effectiveBaseURL
+		s.protocol = effectiveProtocol
+	}
+	if cfg.apiKeySet {
+		s.apiKey = effectiveAPIKey
+	}
+	if effectiveAPIKey != "" && s.creds != nil {
+		s.creds.SetOverride(nextProvName, effectiveAPIKey)
+	}
+	s.env.Provider = nextProv
+	s.env.ProviderName = nextProvName
+	s.model = resolvedModel
+	s.runCfg.Provider = nextProvName
+	s.runCfg.Model = resolvedModel
+	s.runCfg.Stream = provider.StreamFnFromProvider(nextProv)
+	s.runCfg.ContextWindow = nextWindow
+	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	s.persistMu.Unlock()
+	return nil
+}
+
+// SetThinkingLevel updates the active reasoning effort ("off"|"minimal"|"low"|
+// "medium"|"high"|"xhigh"|"max") while idle. Returns ErrSessionBusy if running
+// or ErrSessionClosed if closed. When bound to a session.Store, appends a
+// thinking_level_change entry and advances LeafID.
+func (s *Session) SetThinkingLevel(level string) error {
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	resolved, err := run.ResolveThinkingLevel(level)
+	if err != nil {
+		return err
+	}
+	if resolved == s.runCfg.ThinkingLevel {
+		return nil
+	}
+
+	s.persistMu.Lock()
+	if s.store != nil {
+		entry := session.Entry{
+			ID:        session.NewEntryID(),
+			ParentID:  s.leafID,
+			Timestamp: time.Now().UTC(),
+			Type:      session.EntryTypeThinkingLevelChange,
+			ThinkingLevelChange: &session.ThinkingLevelChangeData{
+				Level: string(resolved),
+			},
+		}
+		appended, aErr := s.store.Append(s.id, entry)
+		if aErr != nil {
+			s.persistMu.Unlock()
+			return aErr
+		}
+		s.leafID = appended[len(appended)-1].ID
+	}
+	s.runCfg.ThinkingLevel = resolved
+	s.persistMu.Unlock()
+	return nil
+}
+
+// ThinkingLevel returns the session's active reasoning-effort level string.
+func (s *Session) ThinkingLevel() string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return string(s.runCfg.ThinkingLevel)
+}
+
+// SetTools adjusts the active tool set dynamically using *, name, +name, -name
+// rules while the session is idle. Updates both the model-advertised tool list
+// and sub-agent inheritance. Returns ErrSessionBusy if running or
+// ErrSessionClosed if closed. When bound to a session.Store, appends a
+// "sparrow.tool_set" custom entry and advances LeafID.
+func (s *Session) SetTools(rules ...string) error {
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	nextTools, err := run.EvaluateToolRules(s.allTools, s.env.Tools, rules)
+	if err != nil {
+		return err
+	}
+
+	names := make([]string, len(nextTools))
+	for i, t := range nextTools {
+		names[i] = t.Name()
+	}
+
+	s.persistMu.Lock()
+	if s.store != nil {
+		payload, mErr := json.Marshal(struct {
+			Tools []string `json:"tools"`
+		}{Tools: names})
+		if mErr != nil {
+			s.persistMu.Unlock()
+			return mErr
+		}
+		entry := session.Entry{
+			ID:        session.NewEntryID(),
+			ParentID:  s.leafID,
+			Timestamp: time.Now().UTC(),
+			Type:      session.EntryTypeCustom,
+			Custom: &session.CustomData{
+				CustomType: session.ToolSetCustomType,
+				Data:       payload,
+			},
+		}
+		appended, aErr := s.store.Append(s.id, entry)
+		if aErr != nil {
+			s.persistMu.Unlock()
+			return aErr
+		}
+		s.leafID = appended[len(appended)-1].ID
+	}
+	s.applyActiveToolsLocked(nextTools)
+	s.persistMu.Unlock()
+	return nil
+}
+
+func (s *Session) applyActiveToolsLocked(tools []agentcore.AgentTool) {
+	s.env.Tools = tools
+	s.agentCtx.Tools = tools
+	s.runCfg.Batch.Registry = run.ToolRegistry(tools)
+	s.env.SetSubagentTools(tools)
+}
+
+func (s *Session) restoreToolsByNamesLocked(names []string) {
+	if len(s.allTools) == 0 {
+		s.applyActiveToolsLocked(nil)
+		return
+	}
+	if len(names) == 0 {
+		s.applyActiveToolsLocked([]agentcore.AgentTool{})
+		return
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	selected := make([]agentcore.AgentTool, 0, len(names))
+	for _, t := range s.allTools {
+		if want[strings.ToLower(t.Name())] {
+			selected = append(selected, t)
+		}
+	}
+	s.applyActiveToolsLocked(selected)
+}
+
+type compactConfig struct {
+	instructions string
+}
+
+// CompactOption configures [Session.Compact].
+type CompactOption func(*compactConfig)
+
+// WithCompactInstructions provides custom focus guidance for manual compaction.
+func WithCompactInstructions(instructions string) CompactOption {
+	return func(c *compactConfig) { c.instructions = instructions }
+}
+
+// CompactionResult summarizes the outcome of a manual [Session.Compact] call.
+type CompactionResult struct {
+	Summary         string `json:"summary"`
+	TokensBefore    int    `json:"tokensBefore"`
+	TokensAfter     int    `json:"tokensAfter"`
+	SummarizedCount int    `json:"summarizedCount"`
+	KeptCount       int    `json:"keptCount"`
+	Usage           Usage  `json:"usage,omitempty"`
+}
+
+// Compact manually triggers context compaction on the active branch while idle.
+// Returns ErrSessionBusy if running or ErrSessionClosed if closed. Invokes
+// Hooks.BeforeCompact, emits EventCompactionStart/End and
+// EventUsage(source="compaction"), and appends EntryTypeCompaction +
+// EntryTypeUsage when bound to a Store.
+func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*CompactionResult, error) {
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var cfg compactConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	before := compaction.EstimateContextTokens(s.agentCtx.Messages).Tokens
+	effectiveInstr := cfg.instructions
+	if cancel, cancelReason, override := s.runBeforeCompactHooks(ctx, "manual", before, effectiveInstr); cancel {
+		if cancelReason == "" {
+			cancelReason = "compaction canceled by BeforeCompact hook"
+		}
+		s.emitEvent(CompactionEndEvent{
+			Reason:       "manual",
+			TokensBefore: before,
+			TokensAfter:  before,
+			KeptCount:    len(s.agentCtx.Messages),
+			ErrorMessage: cancelReason,
+		})
+		return nil, errors.New(cancelReason)
+	} else if override != nil {
+		effectiveInstr = *override
+	}
+
+	s.emitEvent(CompactionStartEvent{
+		Reason:       "manual",
+		TokensBefore: before,
+	})
+
+	sumModel := provider.Model{
+		Provider:      s.env.ProviderName,
+		ID:            s.model,
+		ContextWindow: s.runCfg.ContextWindow,
+	}
+	key := s.runCfg.APIKey
+	if s.runCfg.GetAPIKey != nil {
+		if dyn := s.runCfg.GetAPIKey(ctx, s.env.ProviderName); dyn != "" {
+			key = dyn
+		}
+	}
+	settings := s.runCfg.Compaction
+	if settings.ReserveTokens <= 0 {
+		settings.ReserveTokens = compaction.DefaultCompactionSettings.ReserveTokens
+	}
+	if settings.KeepRecentTokens <= 0 {
+		settings.KeepRecentTokens = compaction.DefaultCompactionSettings.KeepRecentTokens
+	}
+	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: s.runCfg.ThinkingLevel}
+	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(s.agentCtx.Messages)
+
+	res, err := compaction.CompactWithInstructions(
+		ctx, s.runCfg.Stream, sumModel, s.agentCtx.Messages, settings,
+		prevIdx, prevDetails, prevSummary, effectiveInstr, scfg,
+	)
+	if err != nil {
+		s.emitEvent(CompactionEndEvent{
+			Reason:       "manual",
+			TokensBefore: before,
+			TokensAfter:  before,
+			KeptCount:    len(s.agentCtx.Messages),
+			ErrorMessage: err.Error(),
+		})
+		return nil, err
+	}
+	if res == nil {
+		s.emitEvent(CompactionEndEvent{
+			Reason:       "manual",
+			TokensBefore: before,
+			TokensAfter:  before,
+			KeptCount:    len(s.agentCtx.Messages),
+		})
+		return &CompactionResult{
+			TokensBefore: before,
+			TokensAfter:  before,
+			KeptCount:    len(s.agentCtx.Messages),
+		}, nil
+	}
+
+	now := time.Now().UnixMilli()
+	s.persistMu.Lock()
+	s.persistErr = nil
+	s.persistMu.Unlock()
+	s.handleCompacted(s.agentCtx.Messages, res, now)
+	s.persistMu.Lock()
+	pErr := s.persistErr
+	s.persistMu.Unlock()
+	if pErr != nil {
+		s.emitEvent(CompactionEndEvent{
+			Reason:       "manual",
+			TokensBefore: before,
+			TokensAfter:  before,
+			KeptCount:    len(s.agentCtx.Messages),
+			ErrorMessage: pErr.Error(),
+		})
+		return nil, pErr
+	}
+
+	rebuilt := res.RebuildContext(s.agentCtx.Messages, now)
+	summarized := len(s.agentCtx.Messages) - (len(rebuilt) - 1)
+	s.agentCtx.Messages = rebuilt
+	after := compaction.EstimateContextTokens(rebuilt).Tokens
+
+	var pubUsage Usage
+	if res.Usage != nil {
+		pubUsage = Usage{
+			InputTokens:         res.Usage.InputTokens,
+			OutputTokens:        res.Usage.OutputTokens,
+			CacheReadTokens:     res.Usage.CacheReadTokens,
+			CacheWriteTokens:    res.Usage.CacheWriteTokens,
+			EstimatedCostUSD:    res.Usage.EstimatedCostUSD,
+			ContextUsedTokens:   after,
+			ContextWindowTokens: s.runCfg.ContextWindow,
+		}
+		if uErr := s.AppendUsage(UsageRecord{
+			Source:           "compaction",
+			Provider:         s.env.ProviderName,
+			Model:            s.model,
+			InputTokens:      res.Usage.InputTokens,
+			OutputTokens:     res.Usage.OutputTokens,
+			CacheReadTokens:  res.Usage.CacheReadTokens,
+			CacheWriteTokens: res.Usage.CacheWriteTokens,
+			EstimatedCostUSD: res.Usage.EstimatedCostUSD,
+		}); uErr != nil {
+			return nil, uErr
+		}
+	}
+
+	s.emitEvent(CompactionEndEvent{
+		Reason:          "manual",
+		TokensBefore:    before,
+		TokensAfter:     after,
+		SummarizedCount: summarized,
+		KeptCount:       len(rebuilt) - 1,
+	})
+
+	return &CompactionResult{
+		Summary:         res.Summary,
+		TokensBefore:    before,
+		TokensAfter:     after,
+		SummarizedCount: summarized,
+		KeptCount:       len(rebuilt) - 1,
+		Usage:           pubUsage,
+	}, nil
+}
+
+// UsageRecord records non-message token/cost usage (such as sub-agent runs,
+// hooks, compactions, or extensions).
+type UsageRecord struct {
+	Source           string         `json:"source"`
+	Provider         string         `json:"provider,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	InputTokens      int            `json:"inputTokens,omitempty"`
+	OutputTokens     int            `json:"outputTokens,omitempty"`
+	CacheReadTokens  int            `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int            `json:"cacheWriteTokens,omitempty"`
+	EstimatedCostUSD float64        `json:"estimatedCostUsd,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+// AppendUsage records non-message token/cost usage onto the active branch and
+// notifies EventUsage subscribers. Safe to call concurrently, including while a
+// run is active.
+func (s *Session) AppendUsage(rec UsageRecord) error {
+	s.stateMu.Lock()
+	if s.state == stateClosed || s.closing {
+		s.stateMu.Unlock()
+		return ErrSessionClosed
+	}
+	s.stateMu.Unlock()
+
+	if strings.TrimSpace(rec.Source) == "" {
+		return fmt.Errorf("agent: AppendUsage requires a non-empty source")
+	}
+
+	s.persistMu.Lock()
+	if rec.Provider == "" {
+		rec.Provider = s.env.ProviderName
+	}
+	if rec.Model == "" {
+		rec.Model = s.model
+	}
+	ctxWindow := s.runCfg.ContextWindow
+	if s.store != nil {
+		var rawMeta json.RawMessage
+		if len(rec.Metadata) > 0 {
+			b, mErr := json.Marshal(rec.Metadata)
+			if mErr != nil {
+				s.persistMu.Unlock()
+				return fmt.Errorf("agent: AppendUsage marshal metadata: %w", mErr)
+			}
+			rawMeta = b
+		}
+		entry := session.Entry{
+			ID:        session.NewEntryID(),
+			ParentID:  s.leafID,
+			Timestamp: time.Now().UTC(),
+			Type:      session.EntryTypeUsage,
+			Usage: &session.UsageEntryData{
+				Source:           rec.Source,
+				Provider:         rec.Provider,
+				Model:            rec.Model,
+				InputTokens:      rec.InputTokens,
+				OutputTokens:     rec.OutputTokens,
+				CacheReadTokens:  rec.CacheReadTokens,
+				CacheWriteTokens: rec.CacheWriteTokens,
+				EstimatedCostUSD: rec.EstimatedCostUSD,
+				Metadata:         rawMeta,
+			},
+		}
+		appended, err := s.store.Append(s.id, entry)
+		if err != nil {
+			s.persistMu.Unlock()
+			return err
+		}
+		s.leafID = appended[len(appended)-1].ID
+	}
+	s.persistMu.Unlock()
+
+	s.emitEvent(UsageEvent{
+		Source:   rec.Source,
+		Provider: rec.Provider,
+		Model:    rec.Model,
+		Usage: Usage{
+			InputTokens:         rec.InputTokens,
+			OutputTokens:        rec.OutputTokens,
+			CacheReadTokens:     rec.CacheReadTokens,
+			CacheWriteTokens:    rec.CacheWriteTokens,
+			EstimatedCostUSD:    rec.EstimatedCostUSD,
+			ContextWindowTokens: ctxWindow,
+		},
+	})
+	return nil
+}
+
+func (s *Session) acquireIdleOp() (func(), error) {
+	s.stateMu.Lock()
+	switch {
+	case s.state == stateClosed || s.closing:
+		s.stateMu.Unlock()
+		return nil, ErrSessionClosed
+	case s.state != stateIdle || s.opBusy:
+		s.stateMu.Unlock()
+		return nil, ErrSessionBusy
+	}
+	s.opBusy = true
+	s.stateMu.Unlock()
+	return func() {
+		s.stateMu.Lock()
+		s.opBusy = false
+		s.stateMu.Unlock()
+	}, nil
+}
+
+// sanitizeCrossModelThinking strips ThinkingContent blocks from outbound
+// AssistantMessages that originated from a different (provider, model) pair
+// than the active model, without mutating agentCtx.Messages or on-disk JSONL
+// (pi v1.3 Clean Model Switching).
+func sanitizeCrossModelThinking(msgs agentcore.MessageList, activeProvider, activeModel string) agentcore.MessageList {
+	if len(msgs) == 0 || activeModel == "" {
+		return msgs
+	}
+	var out agentcore.MessageList
+	for i, m := range msgs {
+		am, ok := m.(agentcore.AssistantMessage)
+		if !ok {
+			if out != nil {
+				out = append(out, m)
+			}
+			continue
+		}
+		// Only strip when the message explicitly came from a different model or
+		// provider, or has thinking blocks without matching model metadata.
+		sameModel := am.Model == activeModel && (am.Provider == "" || activeProvider == "" || am.Provider == activeProvider)
+		if sameModel {
+			if out != nil {
+				out = append(out, m)
+			}
+			continue
+		}
+		hasThinking := false
+		for _, b := range am.Content {
+			if _, isThink := b.(agentcore.ThinkingContent); isThink {
+				hasThinking = true
+				break
+			}
+		}
+		if !hasThinking {
+			if out != nil {
+				out = append(out, m)
+			}
+			continue
+		}
+		if out == nil {
+			out = make(agentcore.MessageList, i, len(msgs))
+			copy(out, msgs[:i])
+		}
+		filtered := make(agentcore.ContentList, 0, len(am.Content))
+		for _, b := range am.Content {
+			if _, isThink := b.(agentcore.ThinkingContent); !isThink {
+				filtered = append(filtered, b)
+			}
+		}
+		if len(filtered) == 0 {
+			filtered = agentcore.ContentList{agentcore.NewTextContent(" ")}
+		}
+		am.Content = filtered
+		out = append(out, am)
+	}
+	if out == nil {
+		return msgs
+	}
+	return out
+}

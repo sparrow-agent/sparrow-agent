@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -11,6 +12,7 @@ import (
 type EventType string
 
 const (
+	// v1 events (preserved with additive TurnID/MessageID fields)
 	EventMessageDelta        EventType = "message_delta"
 	EventMessageEnd          EventType = "message_end"
 	EventThinkingDelta       EventType = "thinking_delta"
@@ -18,10 +20,22 @@ const (
 	EventToolExecutionUpdate EventType = "tool_execution_update"
 	EventToolExecutionEnd    EventType = "tool_execution_end"
 	EventUsage               EventType = "usage"
+
+	// v2 events
+	EventAgentStart       EventType = "agent_start"
+	EventAgentEnd         EventType = "agent_end"
+	EventAgentSettled     EventType = "agent_settled"
+	EventQueueUpdate      EventType = "queue_update"
+	EventApprovalRequired EventType = "approval_required"
+	EventApprovalResolved EventType = "approval_resolved"
+	EventCompactionStart  EventType = "compaction_start"
+	EventCompactionEnd    EventType = "compaction_end"
+	EventSubagentUpdate   EventType = "subagent_update"
+	EventError            EventType = "error"
 )
 
 // Event is the sealed interface implemented by the public structured event
-// types emitted by StreamEvents.
+// types emitted by StreamEvents, StreamContent, and Subscribe.
 type Event interface {
 	EventType() EventType
 	isEvent()
@@ -33,30 +47,39 @@ type Event interface {
 // can repeat text. Treat [MessageEndEvent.Text] as authoritative for the
 // complete message text.
 type MessageDeltaEvent struct {
-	Text string `json:"text"`
+	TurnID    string `json:"turnId,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	Text      string `json:"text"`
 }
 
 // MessageEndEvent carries the complete text of one finished assistant message.
 type MessageEndEvent struct {
-	Text string `json:"text"`
+	TurnID    string `json:"turnId,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	Text      string `json:"text"`
 }
 
 // ThinkingDeltaEvent carries only newly appended assistant reasoning text.
 type ThinkingDeltaEvent struct {
-	Text string `json:"text"`
+	TurnID    string `json:"turnId,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	Text      string `json:"text"`
 }
 
 // ToolExecutionStartEvent is emitted immediately before a tool invocation.
 type ToolExecutionStartEvent struct {
+	TurnID     string          `json:"turnId,omitempty"`
+	MessageID  string          `json:"messageId,omitempty"`
 	ToolCallID string          `json:"toolCallId"`
 	ToolName   string          `json:"toolName"`
 	Arguments  json.RawMessage `json:"arguments"`
 }
 
 // ToolExecutionUpdateEvent carries a partial tool result published while a
-// tool runs. The executor offers this channel to built-in tools as well as
-// custom ones, so the event may fire for any tool that streams partials.
+// tool runs.
 type ToolExecutionUpdateEvent struct {
+	TurnID     string     `json:"turnId,omitempty"`
+	MessageID  string     `json:"messageId,omitempty"`
 	ToolCallID string     `json:"toolCallId"`
 	ToolName   string     `json:"toolName"`
 	Result     ToolResult `json:"result"`
@@ -64,21 +87,119 @@ type ToolExecutionUpdateEvent struct {
 
 // ToolExecutionEndEvent carries the final tool result and its error status.
 type ToolExecutionEndEvent struct {
+	TurnID     string     `json:"turnId,omitempty"`
+	MessageID  string     `json:"messageId,omitempty"`
 	ToolCallID string     `json:"toolCallId"`
 	ToolName   string     `json:"toolName"`
 	Result     ToolResult `json:"result"`
 	IsError    bool       `json:"isError"`
 }
 
-// Usage is provider-reported token accounting for one assistant message.
+// Usage is provider-reported token and cost accounting for one assistant
+// message or run.
 type Usage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	InputTokens         int     `json:"inputTokens"`
+	OutputTokens        int     `json:"outputTokens"`
+	CacheReadTokens     int     `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens    int     `json:"cacheWriteTokens,omitempty"`
+	EstimatedCostUSD    float64 `json:"estimatedCostUsd,omitempty"`
+	ContextUsedTokens   int     `json:"contextUsedTokens,omitempty"`
+	ContextWindowTokens int     `json:"contextWindowTokens,omitempty"`
 }
 
-// UsageEvent carries token accounting for one completed assistant message.
+// UsageEvent carries token accounting for one completed assistant message or
+// non-message usage record.
 type UsageEvent struct {
-	Usage Usage `json:"usage"`
+	TurnID    string `json:"turnId,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Usage     Usage  `json:"usage"`
+}
+
+// AgentStartEvent signals the start of an agent loop run.
+type AgentStartEvent struct {
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+// AgentEndEvent signals the end of the inner agent loop run.
+type AgentEndEvent struct {
+	TurnCount int    `json:"turnCount"`
+	Reason    string `json:"reason"` // "completed" | "aborted" | "error"
+}
+
+// AgentSettledEvent is guaranteed to be emitted exactly once at the end of a
+// run after repair, persistence, queue cleanup, and return to idle state.
+type AgentSettledEvent struct {
+	TurnCount int    `json:"turnCount"`
+	Reason    string `json:"reason"` // "completed" | "aborted" | "error"
+	Error     string `json:"error,omitempty"`
+	FinalText string `json:"finalText,omitempty"`
+	Usage     Usage  `json:"usage"`
+}
+
+// QueueUpdateEvent reports changes to the steer or follow-up message queues.
+type QueueUpdateEvent struct {
+	Kind          string `json:"kind"`   // "steer" | "follow_up"
+	Action        string `json:"action"` // "enqueued" | "dequeued" | "cleared"
+	SteerCount    int    `json:"steerCount"`
+	FollowUpCount int    `json:"followUpCount"`
+}
+
+// ApprovalRequiredEvent signals that a gated tool call is waiting on approval.
+type ApprovalRequiredEvent struct {
+	ApprovalID string          `json:"approvalId"`
+	TurnID     string          `json:"turnId,omitempty"`
+	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
+	Summary    string          `json:"summary"`
+	Arguments  json.RawMessage `json:"arguments"`
+	WorkingDir string          `json:"workingDir"`
+}
+
+// ApprovalResolvedEvent reports the outcome of a tool approval decision.
+type ApprovalResolvedEvent struct {
+	ApprovalID string        `json:"approvalId"`
+	TurnID     string        `json:"turnId,omitempty"`
+	ToolCallID string        `json:"toolCallId"`
+	ToolName   string        `json:"toolName"`
+	Allowed    bool          `json:"allowed"`
+	Scope      ApprovalScope `json:"scope,omitempty"`
+	Reason     string        `json:"reason,omitempty"`
+}
+
+// CompactionStartEvent signals that context compaction has started.
+type CompactionStartEvent struct {
+	Reason       string `json:"reason"` // "manual" | "threshold" | "overflow"
+	TokensBefore int    `json:"tokensBefore"`
+}
+
+// CompactionEndEvent reports the outcome of a context compaction pass.
+type CompactionEndEvent struct {
+	Reason          string `json:"reason"`
+	TokensBefore    int    `json:"tokensBefore"`
+	TokensAfter     int    `json:"tokensAfter"`
+	SummarizedCount int    `json:"summarizedCount"`
+	KeptCount       int    `json:"keptCount"`
+	ErrorMessage    string `json:"errorMessage,omitempty"`
+}
+
+// SubagentUpdateEvent carries progress reported by a dispatched sub-agent.
+type SubagentUpdateEvent struct {
+	TurnID      string `json:"turnId,omitempty"`
+	ToolCallID  string `json:"toolCallId"`
+	Description string `json:"description,omitempty"`
+	Activity    string `json:"activity"`
+	Tokens      int    `json:"tokens,omitempty"`
+}
+
+// ErrorEvent reports a recoverable or terminal runtime/hook error.
+type ErrorEvent struct {
+	TurnID      string `json:"turnId,omitempty"`
+	Code        string `json:"code,omitempty"`
+	Message     string `json:"message"`
+	Recoverable bool   `json:"recoverable"`
 }
 
 func (MessageDeltaEvent) isEvent()        {}
@@ -88,6 +209,16 @@ func (ToolExecutionStartEvent) isEvent()  {}
 func (ToolExecutionUpdateEvent) isEvent() {}
 func (ToolExecutionEndEvent) isEvent()    {}
 func (UsageEvent) isEvent()               {}
+func (AgentStartEvent) isEvent()          {}
+func (AgentEndEvent) isEvent()            {}
+func (AgentSettledEvent) isEvent()        {}
+func (QueueUpdateEvent) isEvent()         {}
+func (ApprovalRequiredEvent) isEvent()    {}
+func (ApprovalResolvedEvent) isEvent()    {}
+func (CompactionStartEvent) isEvent()     {}
+func (CompactionEndEvent) isEvent()       {}
+func (SubagentUpdateEvent) isEvent()      {}
+func (ErrorEvent) isEvent()               {}
 
 func (MessageDeltaEvent) EventType() EventType        { return EventMessageDelta }
 func (MessageEndEvent) EventType() EventType          { return EventMessageEnd }
@@ -96,19 +227,55 @@ func (ToolExecutionStartEvent) EventType() EventType  { return EventToolExecutio
 func (ToolExecutionUpdateEvent) EventType() EventType { return EventToolExecutionUpdate }
 func (ToolExecutionEndEvent) EventType() EventType    { return EventToolExecutionEnd }
 func (UsageEvent) EventType() EventType               { return EventUsage }
+func (AgentStartEvent) EventType() EventType          { return EventAgentStart }
+func (AgentEndEvent) EventType() EventType            { return EventAgentEnd }
+func (AgentSettledEvent) EventType() EventType        { return EventAgentSettled }
+func (QueueUpdateEvent) EventType() EventType         { return EventQueueUpdate }
+func (ApprovalRequiredEvent) EventType() EventType    { return EventApprovalRequired }
+func (ApprovalResolvedEvent) EventType() EventType    { return EventApprovalResolved }
+func (CompactionStartEvent) EventType() EventType     { return EventCompactionStart }
+func (CompactionEndEvent) EventType() EventType       { return EventCompactionEnd }
+func (SubagentUpdateEvent) EventType() EventType      { return EventSubagentUpdate }
+func (ErrorEvent) EventType() EventType               { return EventError }
 
 type eventMapper struct {
 	previousText     string
 	previousThinking string
 	emit             func(Event)
+	contextWindow    int
+	onTurnChange     func(turnID string)
+
+	turnSeq    int
+	msgSeq     int
+	turnID     string
+	messageID  string
+	totalUsage Usage
 }
 
 func (m *eventMapper) handle(event agentcore.AgentEvent) {
 	switch value := event.(type) {
+	case agentcore.AgentStartEvent:
+		m.emitEvent(AgentStartEvent{SessionID: value.SessionID})
+	case agentcore.TurnStartEvent:
+		m.turnSeq++
+		m.turnID = fmt.Sprintf("turn-%d", m.turnSeq)
+		m.messageID = ""
+		if m.onTurnChange != nil {
+			m.onTurnChange(m.turnID)
+		}
+	case agentcore.MessageStartEvent:
+		if _, ok := value.Message.(agentcore.AssistantMessage); ok {
+			m.msgSeq++
+			m.messageID = fmt.Sprintf("msg-%d", m.msgSeq)
+		}
 	case agentcore.MessageUpdateEvent:
 		message, ok := value.Message.(agentcore.AssistantMessage)
 		if !ok {
 			return
+		}
+		if m.turnID != "" && m.messageID == "" {
+			m.msgSeq++
+			m.messageID = fmt.Sprintf("msg-%d", m.msgSeq)
 		}
 		m.handleMessageUpdate(message)
 	case agentcore.MessageEndEvent:
@@ -116,12 +283,41 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 		if !ok {
 			return
 		}
-		m.emitEvent(MessageEndEvent{Text: agentcore.ContentToText(message.Content)})
+		if m.turnID != "" && m.messageID == "" {
+			m.msgSeq++
+			m.messageID = fmt.Sprintf("msg-%d", m.msgSeq)
+		}
+		m.emitEvent(MessageEndEvent{
+			TurnID:    m.turnID,
+			MessageID: m.messageID,
+			Text:      agentcore.ContentToText(message.Content),
+		})
 		if message.Usage != nil {
-			m.emitEvent(UsageEvent{Usage: Usage{
-				InputTokens:  message.Usage.InputTokens,
-				OutputTokens: message.Usage.OutputTokens,
-			}})
+			u := Usage{
+				InputTokens:         message.Usage.InputTokens,
+				OutputTokens:        message.Usage.OutputTokens,
+				CacheReadTokens:     message.Usage.CacheReadTokens,
+				CacheWriteTokens:    message.Usage.CacheWriteTokens,
+				EstimatedCostUSD:    message.Usage.EstimatedCostUSD,
+				ContextWindowTokens: m.contextWindow,
+			}
+			if m.contextWindow > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || m.turnID != "" {
+				u.ContextUsedTokens = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
+			}
+			m.totalUsage.InputTokens += u.InputTokens
+			m.totalUsage.OutputTokens += u.OutputTokens
+			m.totalUsage.CacheReadTokens += u.CacheReadTokens
+			m.totalUsage.CacheWriteTokens += u.CacheWriteTokens
+			m.totalUsage.EstimatedCostUSD += u.EstimatedCostUSD
+			m.totalUsage.ContextUsedTokens = u.ContextUsedTokens
+			m.totalUsage.ContextWindowTokens = u.ContextWindowTokens
+			m.emitEvent(UsageEvent{
+				TurnID:    m.turnID,
+				MessageID: m.messageID,
+				Provider:  message.Provider,
+				Model:     message.Model,
+				Usage:     u,
+			})
 		}
 		m.previousText = ""
 		m.previousThinking = ""
@@ -131,22 +327,63 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 			arguments = []byte("null")
 		}
 		m.emitEvent(ToolExecutionStartEvent{
+			TurnID:     m.turnID,
+			MessageID:  m.messageID,
 			ToolCallID: value.ToolCallID,
 			ToolName:   value.ToolName,
 			Arguments:  append(json.RawMessage(nil), arguments...),
 		})
 	case agentcore.ToolExecutionUpdateEvent:
 		m.emitEvent(ToolExecutionUpdateEvent{
+			TurnID:     m.turnID,
+			MessageID:  m.messageID,
 			ToolCallID: value.ToolCallID,
 			ToolName:   value.ToolName,
 			Result:     toolResultFromInternal(value.PartialResult),
 		})
 	case agentcore.ToolExecutionEndEvent:
 		m.emitEvent(ToolExecutionEndEvent{
+			TurnID:     m.turnID,
+			MessageID:  m.messageID,
 			ToolCallID: value.ToolCallID,
 			ToolName:   value.ToolName,
 			Result:     toolResultFromInternal(value.Result),
 			IsError:    value.IsError,
+		})
+	case agentcore.CompactionStartEvent:
+		m.emitEvent(CompactionStartEvent{
+			Reason:       value.Reason,
+			TokensBefore: value.TokensBefore,
+		})
+	case agentcore.CompactionEvent:
+		m.emitEvent(CompactionEndEvent{
+			Reason:          value.Reason,
+			TokensBefore:    value.TokensBefore,
+			TokensAfter:     value.TokensAfter,
+			SummarizedCount: value.SummarizedCount,
+			KeptCount:       value.KeptCount,
+			ErrorMessage:    value.ErrorMessage,
+		})
+	case agentcore.SubAgentProgressEvent:
+		m.emitEvent(SubagentUpdateEvent{
+			TurnID:      m.turnID,
+			ToolCallID:  value.ToolCallID,
+			Description: value.Description,
+			Activity:    value.Activity,
+		})
+	case agentcore.AgentEndEvent:
+		reason := "completed"
+		if last := agentcore.LastAssistantOf(value.Messages); last != nil {
+			switch last.StopReason {
+			case agentcore.StopReasonAborted:
+				reason = "aborted"
+			case agentcore.StopReasonError:
+				reason = "error"
+			}
+		}
+		m.emitEvent(AgentEndEvent{
+			TurnCount: m.turnSeq,
+			Reason:    reason,
 		})
 	}
 }
@@ -162,13 +399,21 @@ func (m *eventMapper) handleMessageUpdate(message agentcore.AssistantMessage) {
 			delta, remaining := contentBlockDelta(value.Text, textSkip)
 			textSkip = remaining
 			if delta != "" {
-				m.emitEvent(MessageDeltaEvent{Text: delta})
+				m.emitEvent(MessageDeltaEvent{
+					TurnID:    m.turnID,
+					MessageID: m.messageID,
+					Text:      delta,
+				})
 			}
 		case agentcore.ThinkingContent:
 			delta, remaining := contentBlockDelta(value.Thinking, thinkingSkip)
 			thinkingSkip = remaining
 			if delta != "" {
-				m.emitEvent(ThinkingDeltaEvent{Text: delta})
+				m.emitEvent(ThinkingDeltaEvent{
+					TurnID:    m.turnID,
+					MessageID: m.messageID,
+					Text:      delta,
+				})
 			}
 		}
 	}

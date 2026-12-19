@@ -313,9 +313,18 @@ func (s *Session) runOnContextHooks(ctx context.Context, sysPrompt string, msgs 
 			Messages:     cloneContextMessages(curView),
 		}
 		res, err := h.OnContext(ctx, ev)
-		if err != nil || res == nil {
-			// Hook errors are recoverable in OnContext: skip this hook and keep
-			// the previous view (Spec 2B §3.4).
+		if err != nil {
+			// Hook errors are recoverable in OnContext: surface via EventError,
+			// skip this hook, and keep the previous view (Spec 2B §3.4).
+			s.emitEvent(ErrorEvent{
+				TurnID:      s.currentTurnID(),
+				Code:        "hook_on_context_error",
+				Message:     err.Error(),
+				Recoverable: true,
+			})
+			continue
+		}
+		if res == nil {
 			continue
 		}
 		if res.SystemPrompt != nil {
@@ -499,6 +508,13 @@ func (s *Session) runOnProjectTrustHooks(ctx context.Context, decision trust.Dec
 		if h.OnProjectTrust == nil {
 			continue
 		}
-		_ = h.OnProjectTrust(ctx, ev)
+		if err := h.OnProjectTrust(ctx, ev); err != nil {
+			s.emitEvent(ErrorEvent{
+				TurnID:      s.currentTurnID(),
+				Code:        "hook_on_project_trust_error",
+				Message:     err.Error(),
+				Recoverable: true,
+			})
+		}
 	}
 }
