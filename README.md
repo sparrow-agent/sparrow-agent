@@ -470,13 +470,19 @@ reply, err := sess.Prompt(context.Background(), "用一句话介绍什么是编�
 fmt.Println(reply)
 ```
 
-- **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用内置工具）加以约束；`WithCustomTools` 可注册调用方自有工具（配合 `WithoutTools` 得到「仅自定义工具」会话）。
+- **公开包分层**：
+  - `agent`：核心嵌入式 Agent 会话（`New` / `Resume`、`Prompt` / `Stream` / `StreamEvents` / `StreamContent`、并发运行时控制、审批、Go Hooks / Extension、Events v2 与动态配置）。
+  - `session`：纯标准库 Schema v4 树状 JSONL 会话存储（`FileStore` / `MemStore`），与 CLI（TUI / REPL / Headless / `session export`）100% 双向互通。
+  - `trust`：纯标准库、并发安全的目录信任存储（兼容 `~/.sparrow/trust.json`），与 `agent.WithTrustManager` / `agent.WithApprovalHandler` 配合实现交互式工具审批。
+- **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用内置工具）加以约束；`WithCustomTools` 可注册调用方自有工具（配合 `WithoutTools` 得到「仅自定义工具」会话）。如需对副作用工具（默认 `bash`/`write`/`edit`，可用 `WithApprovalTools` 自定义）做交互式确认，接入 `WithTrustManager` + `WithApprovalHandler`（支持 `Once` / `Session` / `Directory` 三档授权范围，并自动透传至 `task` 子 Agent）。
+- **进程内 Go Hooks 与扩展**：通过 `WithHooks` 或 `WithExtensions` 挂载 6 个生命周期钩子（`BeforeAgentStart` / `OnContext` / `OnToolCall` / `OnToolResult` / `BeforeCompact` / `OnProjectTrust`），可在进程内拦截工具、改写参数或结果、调整出站上下文或取消压缩，无需启动外部子进程。
 - **技能与记忆默认关闭，外部插件仍会加载**：`WithSkills` / `WithMemory` 默认关闭，不读写本机共享技能与记忆；但只要未使用 `WithoutTools`，`agent.New` 仍会按 `$SPARROW_HOME/plugins` 发现并启动外部插件进程。如需完全隔离，请将 `SPARROW_HOME` 指向空目录。
+- **会话持久化与树状分支**：通过 `WithSessionStore` / `WithSessionID` 持久化会话，用 `agent.Resume` 恢复历史会话，`SwitchLeaf` 在树状历史任意节点间跳转（可选生成分支摘要）。
+- **并发控制与运行时队列**：同一 `Session` 的并发控制操作是并发安全的——可在运行期间从其他 goroutine 调用 `IsRunning` / `Abort` / `WaitForIdle` / `Steer` / `SteerContent` / `FollowUp` / `FollowUpContent` / `Subscribe` / `Close`；并发重复发起运行会立即返回 `ErrSessionBusy`（空闲时调用队列操作返回 `ErrSessionIdle`，关闭后返回 `ErrSessionClosed`）。
+- **Events v2 与动态热切换**：支持 `Subscribe` 注册多路并发安全、panic 隔离的事件监听器（含 `AgentStart/End/Settled`、`QueueUpdate`、`ApprovalRequired/Resolved`、`CompactionStart/End`、`SubagentUpdate`、`Error` 以及带 `TurnID`/`MessageID` 与缓存 token 统计的 `UsageEvent`）；空闲时可动态调用 `SetModel`（内置 Clean Model Switching，跨模型切换自动清洗不兼容 thinking 块且磁盘无损）、`SetThinkingLevel`、`SetTools`（支持 `*` / `name` / `+name` / `-name` 增量语法并持久化到 Schema v4）、`Compact`（手动压缩）与 `AppendUsage`。
 - **常用 Option**：`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithContextWindow`（覆盖上下文窗口大小；未设时按内置模型预置窗口或默认 128K，`0` 禁用自动压缩）、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
-- **运行与事件**：`Prompt`（一次性文本）、`Stream`（文本增量回调）、`StreamEvents`（结构化事件流：`MessageDeltaEvent` / `MessageEndEvent` / `ThinkingDeltaEvent` / `ToolExecution*Event` / `UsageEvent`）。
-- **多轮对话与自省**：同一个 `Session` 会跨调用保留历史；`Reset` 清空历史；`ToolNames` / `Model` / `Provider` / `WorkingDir` 查询当前配置。`Session` 非并发安全。
 
-完整的可运行示例（01~07：最小调用、流式输出、模型与推理强度、系统提示词、工具策略、多轮对话、自定义 Provider）见 [`examples/sdk/`](examples/sdk/)，API 文档见 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
+完整的可运行示例（01~10：最小调用、流式输出、模型与推理强度、系统提示词、工具策略、多轮对话、自定义 Provider、会话持久化与分支切换、信任审批与 Go Hooks、交互式运行时队列与动态控制）见 [`examples/sdk/`](examples/sdk/)，API 文档见 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
 
 ---
 

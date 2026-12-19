@@ -204,6 +204,10 @@ func main() {
 		// name stays package-update (handled by pkgcmd). This is the US-003 dispatch
 		// split, with updateIsSelfUpdate as the pure classifier so routing is
 		// unit-testable (TestUpdateIsSelfUpdate).
+		if os.Args[1] == "update" && hasHelpFlag(os.Args[2:]) {
+			writeUpdateUsage(os.Stdout, os.Args[0])
+			os.Exit(0)
+		}
 		if os.Args[1] == "update" && updateIsSelfUpdate(os.Args[2:]) {
 			os.Exit(selfupdate.Run(context.Background(), version, os.Stdout, os.Stderr))
 		}
@@ -884,6 +888,27 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 	printFlags()
 	fmt.Fprintln(out)
 	cli.PrintProviderHelp(out)
+}
+
+// hasHelpFlag reports whether args contains -h or --help before any "--"
+// end-of-flags separator.
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+// writeUpdateUsage prints help text for `sparrow update`.
+func writeUpdateUsage(out io.Writer, prog string) {
+	fmt.Fprintf(out, "Usage:\n")
+	fmt.Fprintf(out, "  %s update              self-update the sparrow binary to the latest GitHub release\n", prog)
+	fmt.Fprintf(out, "  %s update <pkg>...     update installed packages to their latest versions\n", prog)
 }
 
 // updateIsSelfUpdate classifies the arguments that follow `sparrow update` (US-003)
