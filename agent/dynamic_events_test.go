@@ -97,7 +97,37 @@ func TestEventsV2SubscribeAndCacheTokensAnthropic(t *testing.T) {
 			return
 		}
 
-		// Turn 2 after SetModel: return plain text.
+		if cur == 2 {
+			// Same-model Turn 2: return plain text; test asserts Turn 1's thinking block was preserved!
+			send("message_start", map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id":    "msg_ant_same",
+					"model": "claude-sonnet-4-6",
+					"usage": map[string]any{"input_tokens": 60, "output_tokens": 1},
+				},
+			})
+			send("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         0,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			})
+			send("content_block_delta", map[string]any{
+				"type":  "content_block_delta",
+				"index": 0,
+				"delta": map[string]any{"type": "text_delta", "text": "same model ok"},
+			})
+			send("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+			send("message_delta", map[string]any{
+				"type":  "message_delta",
+				"delta": map[string]any{"stop_reason": "end_turn"},
+				"usage": map[string]any{"output_tokens": 10},
+			})
+			send("message_stop", map[string]any{"type": "message_stop"})
+			return
+		}
+
+		// Turn 3 after SetModel: return plain text.
 		send("message_start", map[string]any{
 			"type": "message_start",
 			"message": map[string]any{
@@ -229,7 +259,22 @@ func TestEventsV2SubscribeAndCacheTokensAnthropic(t *testing.T) {
 	unsub()
 	countBefore := len(evs)
 
-	// Switch model + thinking level and run turn 2: Clean Model Switching must
+	// Same-model Turn 2: thinking block + signature MUST be preserved verbatim.
+	replySame, err := sess.Prompt(context.Background(), "turn 2 same model")
+	if err != nil {
+		t.Fatalf("Prompt turn 2 same model: %v", err)
+	}
+	if replySame != "same model ok" {
+		t.Fatalf("replySame = %q, want same model ok", replySame)
+	}
+	mu.Lock()
+	reqSameBytes, _ := json.Marshal(requests[1])
+	mu.Unlock()
+	if !strings.Contains(string(reqSameBytes), "deep thought") {
+		t.Fatalf("same-model turn unexpectedly stripped thinking block: %s", reqSameBytes)
+	}
+
+	// Switch model + thinking level and run turn 3: Clean Model Switching must
 	// strip turn 1's thinking block from outbound request while keeping disk intact.
 	if err := sess.SetModel("claude-opus-4-8", agent.WithModelBaseURL(srv.URL, "anthropic")); err != nil {
 		t.Fatalf("SetModel: %v", err)
@@ -241,9 +286,9 @@ func TestEventsV2SubscribeAndCacheTokensAnthropic(t *testing.T) {
 		t.Fatalf("after switch: model=%q thinking=%q", sess.Model(), sess.ThinkingLevel())
 	}
 
-	reply2, err := sess.Prompt(context.Background(), "turn 2")
+	reply2, err := sess.Prompt(context.Background(), "turn 3 switched")
 	if err != nil {
-		t.Fatalf("Prompt turn 2: %v", err)
+		t.Fatalf("Prompt turn 3: %v", err)
 	}
 	if reply2 != "switched ok" {
 		t.Fatalf("reply2 = %q, want switched ok", reply2)
@@ -256,12 +301,12 @@ func TestEventsV2SubscribeAndCacheTokensAnthropic(t *testing.T) {
 	}
 	evMu.Unlock()
 
-	// Verify outbound request 2 stripped the previous model's thinking block.
+	// Verify outbound request 3 stripped the previous model's thinking block.
 	mu.Lock()
-	req2Bytes, _ := json.Marshal(requests[1])
+	req3Bytes, _ := json.Marshal(requests[2])
 	mu.Unlock()
-	if strings.Contains(string(req2Bytes), "deep thought") {
-		t.Fatalf("Clean Model Switching failed to strip prior model's thinking block: %s", req2Bytes)
+	if strings.Contains(string(req3Bytes), "deep thought") {
+		t.Fatalf("Clean Model Switching failed to strip prior model's thinking block: %s", req3Bytes)
 	}
 
 	// Verify disk JSONL kept original thinking block, cache usage, model_change, and thinking_level_change.

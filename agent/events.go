@@ -302,7 +302,13 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 				ContextWindowTokens: m.contextWindow,
 			}
 			if m.contextWindow > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || m.turnID != "" {
-				u.ContextUsedTokens = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
+				// Anthropic's input_tokens excludes cache read/write tokens,
+				// whereas OpenAI/Responses prompt_tokens already includes cached_tokens.
+				if strings.EqualFold(message.Provider, "anthropic") || u.CacheWriteTokens > 0 {
+					u.ContextUsedTokens = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens + u.OutputTokens
+				} else {
+					u.ContextUsedTokens = u.InputTokens + u.OutputTokens
+				}
 			}
 			m.totalUsage.InputTokens += u.InputTokens
 			m.totalUsage.OutputTokens += u.OutputTokens

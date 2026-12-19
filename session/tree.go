@@ -59,7 +59,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 			ActiveProvider:      header.Provider,
 			ActiveThinkingLevel: header.ThinkingLevel,
 			ActiveTools:         append([]string(nil), header.ActiveTools...),
-			HasActiveTools:      header.ActiveTools != nil,
+			HasActiveTools:      header.ActiveTools != nil || header.HasActiveTools,
 		}, nil
 	}
 
@@ -85,7 +85,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 	thinking := header.ThinkingLevel
 	var activeTools []string
 	hasActiveTools := false
-	if header.ActiveTools != nil {
+	if header.ActiveTools != nil || header.HasActiveTools {
 		activeTools = append([]string(nil), header.ActiveTools...)
 		hasActiveTools = true
 	}

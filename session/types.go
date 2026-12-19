@@ -60,6 +60,7 @@ type Header struct {
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
 	ActiveTools      []string  `json:"activeTools,omitempty"`
+	HasActiveTools   bool      `json:"hasActiveTools,omitempty"`
 	ParentSession    string    `json:"parentSession,omitempty"`
 	ContextFrom      string    `json:"contextFrom,omitempty"`
 	ContextWatermark int       `json:"contextWatermark,omitempty"`

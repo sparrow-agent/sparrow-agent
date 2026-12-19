@@ -149,7 +149,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	if cfg.apiKeySet {
 		s.apiKey = effectiveAPIKey
 	}
-	if effectiveAPIKey != "" && s.creds != nil {
+	if effectiveAPIKey != "" && s.creds != nil && (cfg.apiKeySet || nextProvName == s.env.ProviderName) {
 		s.creds.SetOverride(nextProvName, effectiveAPIKey)
 	}
 	s.env.Provider = nextProv
@@ -605,9 +605,14 @@ func sanitizeCrossModelThinking(msgs agentcore.MessageList, activeProvider, acti
 			}
 			continue
 		}
-		// Only strip when the message explicitly came from a different model or
-		// provider, or has thinking blocks without matching model metadata.
-		sameModel := am.Model == activeModel && (am.Provider == "" || activeProvider == "" || am.Provider == activeProvider)
+		// Compare against Model (falling back to ResponseModel for providers or
+		// legacy histories that only populated ResponseModel). Only strip when
+		// the message came from a different model or provider.
+		msgModel := am.Model
+		if msgModel == "" {
+			msgModel = am.ResponseModel
+		}
+		sameModel := msgModel == activeModel && (am.Provider == "" || activeProvider == "" || am.Provider == activeProvider)
 		if sameModel {
 			if out != nil {
 				out = append(out, m)

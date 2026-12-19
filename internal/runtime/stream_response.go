@@ -145,13 +145,14 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamDoneEvent:
-			finalizeMessage(agentCtx, e.Message, &addedPartial)
-			if err := emit(ctx, agentcore.MessageEndEvent{Message: e.Message}); err != nil {
+			msg := tagAssistantMetadata(e.Message, cfg)
+			finalizeMessage(agentCtx, msg, &addedPartial)
+			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
 			}
-			return e.Message, nil
+			return msg, nil
 		case provider.StreamErrorEvent:
-			msg := mergeErrorFinalMessage(agentCtx, e.Message, addedPartial, ctx.Err())
+			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, e.Message, addedPartial, ctx.Err()), cfg)
 			finalizeMessage(agentCtx, msg, &addedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
@@ -168,17 +169,28 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 			errMsg.StopReason = agentcore.StopReasonAborted
 		}
 		if addedPartial {
-			msg := mergeErrorFinalMessage(agentCtx, errMsg, addedPartial, ctx.Err())
+			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, errMsg, addedPartial, ctx.Err()), cfg)
 			finalizeMessage(agentCtx, msg, &addedPartial)
 			return msg, nil
 		}
 		return errMsg, nil
 	}
+	final = tagAssistantMetadata(final, cfg)
 	finalizeMessage(agentCtx, final, &addedPartial)
 	if err := emit(ctx, agentcore.MessageEndEvent{Message: final}); err != nil {
 		return agentcore.AssistantMessage{}, err
 	}
 	return final, nil
+}
+
+func tagAssistantMetadata(msg agentcore.AssistantMessage, cfg LoopConfig) agentcore.AssistantMessage {
+	if msg.Model == "" && cfg.Model != "" {
+		msg.Model = cfg.Model
+	}
+	if msg.Provider == "" && cfg.Provider != "" {
+		msg.Provider = cfg.Provider
+	}
+	return msg
 }
 
 func markBackfilledAborted(agentCtx *agentcore.AgentContext, addedPartial bool, ctxErr error) {

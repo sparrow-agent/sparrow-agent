@@ -110,15 +110,20 @@ func (s *Session) setCurrentTurnID(id string) {
 	s.turnIDMu.Unlock()
 }
 
-func buildAllToolsPool(envAll, active []agentcore.AgentTool) []agentcore.AgentTool {
+func buildAllToolsPool(envAll, active []agentcore.AgentTool, denied []string) []agentcore.AgentTool {
+	denySet := make(map[string]bool, len(denied))
+	for _, n := range run.SplitToolNames(denied) {
+		denySet[n] = true
+	}
 	pool := make([]agentcore.AgentTool, 0, len(envAll)+len(active))
 	seen := make(map[string]bool, len(envAll)+len(active))
 	for _, t := range envAll {
 		k := strings.ToLower(t.Name())
-		if !seen[k] {
-			seen[k] = true
-			pool = append(pool, t)
+		if denySet[k] || seen[k] {
+			continue
 		}
+		seen[k] = true
+		pool = append(pool, t)
 	}
 	for _, t := range active {
 		k := strings.ToLower(t.Name())
@@ -213,7 +218,7 @@ func New(opts ...Option) (*Session, error) {
 		}
 		return nil, err
 	}
-	allPool := buildAllToolsPool(env.AllTools, allTools)
+	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
@@ -279,16 +284,17 @@ func New(opts ...Option) (*Session, error) {
 	if s.store != nil {
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
-			Version:       session.SchemaVersion,
-			ID:            c.sessionID,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-			Cwd:           env.Cwd,
-			Model:         model,
-			Provider:      env.ProviderName,
-			ThinkingLevel: string(thinking),
-			SystemPrompt:  env.SysPrompt,
-			ActiveTools:   s.ToolNames(),
+			Version:        session.SchemaVersion,
+			ID:             c.sessionID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Cwd:            env.Cwd,
+			Model:          model,
+			Provider:       env.ProviderName,
+			ThinkingLevel:  string(thinking),
+			SystemPrompt:   env.SysPrompt,
+			ActiveTools:    s.ToolNames(),
+			HasActiveTools: true,
 		})
 		if err != nil {
 			_ = s.Close()
@@ -435,7 +441,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 		return nil, err
 	}
-	allPool := buildAllToolsPool(env.AllTools, allTools)
+	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
@@ -901,7 +907,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		if err != nil {
 			return err
 		}
-		if tr.Header.ActiveTools != nil {
+		if tr.Header.ActiveTools != nil || tr.Header.HasActiveTools {
 			targetTools = tr.Header.ActiveTools
 			hasTargetTools = true
 		}
