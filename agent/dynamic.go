@@ -98,7 +98,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
 	case cfg.providerSet && cfg.provider != "":
 		if _, ok := provider.LookupProviderSpec(cfg.provider); ok {
-			nextProv, nextProvName, pErr = provider.ResolveNamedProvider(cfg.provider, model, "", "", os.Getenv)
+			nextProv, nextProvName, pErr = provider.ResolveNamedProvider(cfg.provider, model, effectiveBaseURL, effectiveProtocol, os.Getenv)
 		} else {
 			nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
 		}

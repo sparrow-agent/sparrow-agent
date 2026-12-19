@@ -187,7 +187,11 @@ func tagAssistantMetadata(msg agentcore.AssistantMessage, cfg LoopConfig) agentc
 	if msg.Model == "" && cfg.Model != "" {
 		msg.Model = cfg.Model
 	}
-	if msg.Provider == "" && cfg.Provider != "" {
+	// Always stamp the runtime's authoritative logical provider name when set,
+	// overriding wire-protocol defaults like "anthropic"/"openai" set by
+	// generic SSE decoders so providers such as minimax/bedrock/openrouter
+	// preserve their true provider identity for Clean Model Switching.
+	if cfg.Provider != "" {
 		msg.Provider = cfg.Provider
 	}
 	return msg
