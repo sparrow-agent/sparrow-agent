@@ -1,8 +1,8 @@
 // Package agent is the public, embeddable SDK for driving a sparrow agent from
 // your own Go program. It wraps sparrow's internal run-assembly, provider, and
 // agent-loop packages behind a stable public surface of SDK-owned values and
-// callbacks. No exported signature mentions a sparrow internal type, so sparrow can
-// evolve its implementation packages without forcing consumers to depend on
+// callbacks. No exported signature mentions a sparrow internal type, so sparrow
+// can evolve its implementation packages without forcing consumers to depend on
 // them.
 //
 // # Quick start
@@ -43,6 +43,27 @@
 // [WithoutTools]. Explicit caller-owned tools can be added with [WithCustomTools];
 // combining WithoutTools with WithCustomTools creates a custom-only session.
 //
+// # Interactive approval and directory trust
+//
+// To require interactive confirmation for side-effecting tools (by default
+// bash, write, and edit, customizable via [WithApprovalTools]), attach a
+// [WithApprovalHandler] and optionally a [trust.Manager] via [WithTrustManager].
+// Approval decisions support [ApprovalScopeOnce], [ApprovalScopeSession]
+// (isolated to the current Session), and [ApprovalScopeDirectory] (persisted
+// into the trust manager, compatible with ~/.sparrow/trust.json). Approval
+// gating and tool hooks are also propagated to task sub-agents.
+//
+// # In-process Hooks and Extensions
+//
+// Embedders can observe or intercept the agent lifecycle in-process via
+// [WithHooks] (or modular [Extension] bundles via [WithExtensions]):
+//   - BeforeAgentStart: inspect/mutate user input or inject system prompt text
+//   - OnContext: transform the outbound LLM context view without mutating disk history
+//   - OnToolCall: block a tool invocation or rewrite its JSON arguments
+//   - OnToolResult: modify tool output, error status, or details
+//   - BeforeCompact: cancel or customize auto/manual context compaction
+//   - OnProjectTrust: react when directory trust changes during the session
+//
 // # Working directory
 //
 // By default a session is rooted at the process working directory, exactly
@@ -62,20 +83,54 @@
 // system prompt is a fixed sub-agent instruction: they do not receive the
 // session's Environment block or AGENTS.md content.
 //
-// # Streaming
+// # Persistent sessions and tree branching
+//
+// Pass a [session.Store] (such as [session.NewFileStore] or [session.NewMemStore])
+// via [WithSessionStore] to persist conversation history in sparrow's Schema v4
+// tree-structured JSONL format, 100% interoperable with the sparrow CLI. Use
+// [Resume] to reopen an existing session by ID and [Session.SwitchLeaf] to jump
+// to any historical node (optionally summarizing the abandoned branch).
+//
+// # Streaming and Events v2
 //
 // [Session.Stream] reports incremental assistant text. [Session.StreamEvents]
-// reports SDK-owned structured message, thinking, tool, and usage events while
-// returning the same final assistant text as Prompt.
+// and [Session.StreamContent] (supporting multimodal [TextPart] / [ImagePart]
+// input) report SDK-owned structured events while returning the final assistant
+// text. For UI / daemon hosts that need push-based event fan-out across runs,
+// register one or more concurrent-safe, panic-isolated listeners with
+// [Session.Subscribe] (covering [AgentStartEvent], [AgentEndEvent],
+// [AgentSettledEvent], [MessageDeltaEvent], [MessageEndEvent],
+// [ThinkingDeltaEvent], [ToolExecutionStartEvent], [ToolExecutionUpdateEvent],
+// [ToolExecutionEndEvent], [UsageEvent], [QueueUpdateEvent],
+// [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
+// [CompactionEndEvent], [SubagentUpdateEvent], and [ErrorEvent]).
 //
-// # Conversation state
+// # Concurrency, runtime queue, and dynamic controls
 //
-// A [Session] keeps the running conversation: each [Session.Prompt],
-// [Session.Stream], or [Session.StreamEvents] call appends to the same
-// history, so follow-up prompts see what came before. Call [Session.Reset] to
-// start a fresh conversation on the same session, or [Session.Close] when you
-// are done. A Session is NOT safe for concurrent use — drive it from one
-// goroutine, or create one Session per goroutine.
+// A [Session] keeps conversation history across turns; call [Session.Reset] to
+// start a fresh conversation, or [Session.Close] to abort any active run, wait
+// for it to settle, and release resources.
+//
+// Control operations are safe to call concurrently from other goroutines while
+// a run is in flight:
+//   - [Session.IsRunning], [Session.Abort], and [Session.WaitForIdle]
+//   - [Session.Steer] / [Session.SteerContent] (interrupt after the current tool)
+//   - [Session.FollowUp] / [Session.FollowUpContent] (enqueue for the next turn)
+//   - [Session.Subscribe] / [Session.AppendUsage] / [Session.Close]
+//
+// Concurrent prompt runs on the same Session are rejected fail-fast with
+// [ErrSessionBusy] (likewise [ErrSessionIdle] for Steer/FollowUp when idle, and
+// [ErrSessionClosed] after Close).
+//
+// Between runs, callers can dynamically reconfigure a live session without
+// recreating it:
+//   - [Session.SetModel] (with Clean Model Switching that strips incompatible
+//     cross-model thinking blocks on the outbound wire view while keeping disk
+//     history lossless)
+//   - [Session.SetThinkingLevel] / [Session.ThinkingLevel]
+//   - [Session.SetTools] (full replacement or incremental "*", "+name", "-name"
+//     rules, persisted in Schema v4 sessions)
+//   - [Session.Compact] (manual context compaction)
 //
 // # Defaults
 //

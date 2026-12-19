@@ -48,6 +48,9 @@ go run ./examples/sdk/01-minimal
 | 05 | [`05-tools`](05-tools) | Allowlist / denylist tools; inspect the set. · 工具白名单/黑名单，并查看生效的工具集。 |
 | 06 | [`06-conversation`](06-conversation) | Multi-turn memory in one session; `Reset`. · 单会话内的多轮记忆；以及 `Reset`。 |
 | 07 | [`07-provider`](07-provider) | Target a custom / named provider endpoint. · 指向自定义或具名的服务商端点。 |
+| 08 | [`08-session-persistence`](08-session-persistence) | Persist sessions with `session.FileStore`, `Resume`, and `SwitchLeaf`. · 使用 `session.FileStore` 持久化会话、`Resume` 恢复与 `SwitchLeaf` 分支切换。 |
+| 09 | [`09-approval-and-hooks`](09-approval-and-hooks) | Directory trust (`trust.Manager`), interactive `ApprovalHandler`, and in-process Go `Hooks`. · 目录信任（`trust.Manager`）、交互式 `ApprovalHandler` 审批与进程内 Go `Hooks`。 |
+| 10 | [`10-interactive-runtime`](10-interactive-runtime) | `Subscribe` v2 events, concurrent `Steer`/`FollowUp`/`Abort`/`WaitForIdle`, `SetModel`/`SetTools`/`Compact`. · `Subscribe` v2 事件订阅、并发 `Steer`/`FollowUp`/`Abort`/`WaitForIdle` 与运行时热切换 `SetModel`/`SetTools`/`Compact`。 |
 
 ## Minimal usage · 最小用法
 
@@ -100,15 +103,19 @@ not read or write the machine's shared sparrow state unless you opt in.
 Full docs: `go doc github.com/sparrow-agent/sparrow-agent/agent`. 完整文档见
 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
 
-- `New(opts ...Option) (*Session, error)` — build a session; validates provider, tools, and thinking level up front, no network call. · 构建会话；预先校验服务商、工具与推理等级，不发起网络请求。
-- `(*Session) Prompt(ctx, prompt) (string, error)` — one turn, returns final text. · 单轮对话，返回最终文本。
-- `(*Session) Stream(ctx, prompt, onText) (string, error)` — same, with incremental output. · 同上，但支持增量输出。
-- `(*Session) Reset()` — clear conversation history. · 清空对话历史。
-- `(*Session) ToolNames() []string` / `Model()` / `Provider()` — introspection. · 内省查询。
-- `(*Session) Close() error` — release resources. · 释放资源。
+- `New(opts ...Option) (*Session, error)` / `Resume(ctx, store, id, opts...) (*Session, error)` — build or resume a session; validates provider, tools, and thinking level up front. · 构建或恢复会话；预先校验服务商、工具与推理等级。
+- `(*Session) Prompt(ctx, prompt)` / `Stream(ctx, prompt, onText)` / `StreamEvents(ctx, prompt, onEvent)` / `StreamContent(ctx, parts, onEvent)` — run a turn with text or multimodal `[]ContentPart` input. · 执行单轮对话，支持纯文本或 `[]ContentPart` 多模态输入与结构化事件流。
+- `(*Session) Subscribe(fn) (unsubscribe func())` — register concurrent-safe, panic-isolated v2 event listeners across runs. · 注册跨轮次的并发安全、panic 隔离 v2 事件监听器。
+- `(*Session) IsRunning()` / `Abort()` / `WaitForIdle(ctx)` / `Steer(ctx, text)` / `FollowUp(ctx, text)` — concurrency-safe runtime control while a turn is running. · 运行中的并发安全控制与消息队列注入。
+- `(*Session) SetModel(model, opts...)` / `SetThinkingLevel(level)` / `SetTools(rules...)` / `Compact(ctx, opts...)` / `SwitchLeaf(ctx, entryID, opts...)` — dynamic runtime controls and tree navigation between runs. · 空闲时的模型/推理强度/工具集热切换、手动压缩与树状分支切换。
+- `(*Session) Reset()` / `Close()` — clear history or gracefully abort, wait for settle, and release resources. · 清空历史，或优雅中断、等待收尾并释放资源。
+- `(*Session) ID()` / `LeafID()` / `ToolNames()` / `Model()` / `Provider()` / `ThinkingLevel()` / `WorkingDir()` — introspection. · 内省查询。
 
-A `Session` keeps conversation state across calls and is **not** safe for
-concurrent use — drive it from one goroutine, or create one per goroutine.
+A `Session` keeps conversation state across calls. Control operations
+(`IsRunning`, `Abort`, `WaitForIdle`, `Steer`, `FollowUp`, `Subscribe`,
+`AppendUsage`, `Close`) are safe to call concurrently from other goroutines;
+concurrent prompt runs on the same `Session` fail fast with `ErrSessionBusy`.
 
-`Session` 会跨调用保留对话状态，且**不是**并发安全的——请在单个 goroutine 中使用，
-或为每个 goroutine 创建各自的会话。
+`Session` 会跨调用保留对话状态。控制类操作（`IsRunning`、`Abort`、`WaitForIdle`、
+`Steer`、`FollowUp`、`Subscribe`、`AppendUsage`、`Close`）可安全地从其他 goroutine
+并发调用；对同一 `Session` 并发发起运行会立即返回 `ErrSessionBusy`。

@@ -204,6 +204,39 @@ func TestUpdateIsSelfUpdate(t *testing.T) {
 	}
 }
 
+func TestHasHelpFlagAndWriteUpdateUsage(t *testing.T) {
+	tests := []struct {
+		args []string
+		want bool
+	}{
+		{args: nil, want: false},
+		{args: []string{"-h"}, want: true},
+		{args: []string{"--help"}, want: true},
+		{args: []string{"pkg", "-h"}, want: true},
+		{args: []string{"--", "-h"}, want: false},
+		{args: []string{"pi-mcp-adapter"}, want: false},
+	}
+	for _, tt := range tests {
+		if got := hasHelpFlag(tt.args); got != tt.want {
+			t.Errorf("hasHelpFlag(%v) = %v, want %v", tt.args, got, tt.want)
+		}
+	}
+
+	var buf bytes.Buffer
+	writeUpdateUsage(&buf, "sparrow")
+	out := buf.String()
+	for _, want := range []string{
+		"sparrow update",
+		"self-update the sparrow binary",
+		"sparrow update <pkg>...",
+		"update installed packages",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("update usage missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // --- config.toml overlay ---
 
 // changedSet turns a set of flag names into a lookup func for applyFileConfig.
