@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0 - 2026-12-19
+
+- **公开树状会话 SDK（`session/`）**：新增纯标准库 Schema v4 树状 `.jsonl` 会话存储 `session.FileStore` / `session.MemStore`，兼容读取 v1/v2/v3，支持 8 类 Entry（`message`、`model_change`、`thinking_level_change`、`compaction`、`branch_summary`、`usage`、`context_edit`、`custom`）、按 `Cwd` 分组与 `mtime` 缓存、Fork、树内分支解析及 Markdown / JSON / HTML 脱敏导出（#38、#45）。
+- **`agent.Session` 持久化与 CLI 双向互通**：新增 `WithSessionStore` / `WithSessionID` / `agent.Resume` / `SwitchLeaf`（含分支摘要钩子）/ `MissingCwdPolicy` / `OnCompacted`，与 CLI（TUI / Headless / REPL / Goal / `session export`）会话存储 100% 双向互通（#39）。
+- **TUI & REPL `@` 文件选择与 `!`/`!!` Shell 执行**：TUI 新增 `@` 异步文件/目录模糊补全弹窗（优先 `git ls-files`、遵守 `.gitignore`、支持多行/CJK 游标就地替换与目录 `Tab` 下钻）及 `!`（输出注入上下文）/ `!!`（仅本地执行）流式输出卡片与琥珀色 Shell 模式指示；`--no-tui` REPL 同步支持 `!`/`!!` 与 `@path` 轻量引用提示（图片自动挂载为 `ImageContent`）（#16、#47）。
+- **并发安全、稳定性与性能优化**：消除自动 ID 碰撞与 REPL Compaction 数据竞争，修复分支追加后的缓存失效、根配置重置与 CLI 活跃配置对齐，优化 `FileStore` 锁粒度与 `Cwd` 缓存并补齐 8 类 Entry 导出与格式校验（#43、#44、#45）。
+- **CLI 与发布体验**：顶层 `--help` 补充子命令清单（#37），修复 GoReleaser v2 `--release-notes` 通道避免 Release 正文为空。
+
 ## v0.1.2 - 2026-12-17
 
 - **模型清单与 `/model` 选择器**：支持 `config.toml` `[[models]]` 声明常用模型清单与条目级凭据/端点覆盖；TUI 无参 `/model` 打开方向键选择器，支持 `Ctrl+S` 设为启动默认并安全写回 `config.toml`（兼容多行值与引号键）、状态栏常驻操作提示，REPL `/model` 清单同步标记默认模型（#12、#27、#28、#35）。
