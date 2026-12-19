@@ -6,7 +6,7 @@
 //
 //   - Queue FollowUp messages concurrently from another goroutine while running
 //
-//   - Dynamically adjust tools, thinking level, model, and compact between runs
+//   - Dynamically adjust tools and thinking level between runs (see also SetModel / Compact)
 //
 //     export ANTHROPIC_API_KEY=sk-...
 //     go run ./examples/sdk/10-interactive-runtime
@@ -85,7 +85,7 @@ func main() {
 		log.Fatalf("wait for idle: %v", err)
 	}
 
-	// 3. Dynamically adjust tools, thinking level, and model while idle.
+	// 3. Dynamically adjust tools and thinking level while idle.
 	if err := sess.SetTools("-grep", "+bash"); err != nil {
 		log.Fatalf("set tools: %v", err)
 	}

@@ -50,7 +50,7 @@ go run ./examples/sdk/01-minimal
 | 07 | [`07-provider`](07-provider) | Target a custom / named provider endpoint. · 指向自定义或具名的服务商端点。 |
 | 08 | [`08-session-persistence`](08-session-persistence) | Persist sessions with `session.FileStore`, `Resume`, and `SwitchLeaf`. · 使用 `session.FileStore` 持久化会话、`Resume` 恢复与 `SwitchLeaf` 分支切换。 |
 | 09 | [`09-approval-and-hooks`](09-approval-and-hooks) | Directory trust (`trust.Manager`), interactive `ApprovalHandler`, and in-process Go `Hooks`. · 目录信任（`trust.Manager`）、交互式 `ApprovalHandler` 审批与进程内 Go `Hooks`。 |
-| 10 | [`10-interactive-runtime`](10-interactive-runtime) | `Subscribe` v2 events, concurrent `Steer`/`FollowUp`/`Abort`/`WaitForIdle`, `SetModel`/`SetTools`/`Compact`. · `Subscribe` v2 事件订阅、并发 `Steer`/`FollowUp`/`Abort`/`WaitForIdle` 与运行时热切换 `SetModel`/`SetTools`/`Compact`。 |
+| 10 | [`10-interactive-runtime`](10-interactive-runtime) | `Subscribe` v2 events, `StreamContent`, concurrent `FollowUp`/`WaitForIdle`, and dynamic `SetTools`/`SetThinkingLevel`. · `Subscribe` v2 事件订阅、`StreamContent`、并发 `FollowUp`/`WaitForIdle` 与运行时热切换 `SetTools`/`SetThinkingLevel`。 |
 
 ## Minimal usage · 最小用法
 

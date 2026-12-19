@@ -57,7 +57,7 @@
 //
 // Embedders can observe or intercept the agent lifecycle in-process via
 // [WithHooks] (or modular [Extension] bundles via [WithExtensions]):
-//   - BeforeAgentStart: inspect/mutate user input or inject system prompt text
+//   - BeforeAgentStart: inspect user input, append system prompt text, or cancel the run
 //   - OnContext: transform the outbound LLM context view without mutating disk history
 //   - OnToolCall: block a tool invocation or rewrite its JSON arguments
 //   - OnToolResult: modify tool output, error status, or details
