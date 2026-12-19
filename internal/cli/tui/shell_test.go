@@ -207,12 +207,44 @@ func TestTUIShellBareUsageCancelQueueAndRemoteGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("Ctrl+C cancel restores queued input when quitArmed", func(t *testing.T) {
+		m := NewModel(Options{})
+		m.shellRunFn = func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg) {
+			<-ctx.Done()
+			ch <- shellDoneMsg{
+				res:     agenttool.ShellCommandResult{Command: command, ExitCode: -1, Canceled: true, Err: ctx.Err()},
+				exclude: exclude,
+			}
+		}
+		m1 := typeInto(t, m, "!sleep 10")
+		submitted, _ := m1.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		queued := typeInto(t, submitted, "follow up prompt")
+		queuedRes, _ := queued.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		ctrlCRes, _ := queuedRes.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		gm := drainActiveRun(t, ctrlCRes.(Model))
+		if len(gm.queued) != 0 {
+			t.Errorf("queued should be drained into composer, got %d items", len(gm.queued))
+		}
+		if gm.input.Value() != "follow up prompt" {
+			t.Errorf("restored composer = %q, want %q", gm.input.Value(), "follow up prompt")
+		}
+	})
+
 	t.Run("remote !cmd is rejected", func(t *testing.T) {
 		m := NewModel(Options{})
 		got, _ := m.Update(remoteInputMsg{text: "!whoami"})
 		joined := strings.Join(blockTexts(got.(Model).transcript), "\n")
 		if !strings.Contains(joined, "disabled") {
 			t.Errorf("expected remote rejection message, got %q", joined)
+		}
+	})
+
+	t.Run("remote markdown image is not treated as ! shell command", func(t *testing.T) {
+		m := NewModel(Options{})
+		got, _ := m.Update(remoteInputMsg{text: "![alt](/tmp/nonexistent.png)"})
+		joined := strings.Join(blockTexts(got.(Model).transcript), "\n")
+		if strings.Contains(joined, "remote shell commands") {
+			t.Errorf("markdown image should not trigger remote shell rejection: %q", joined)
 		}
 	})
 }

@@ -13,11 +13,12 @@ import (
 const ShellCommandUsage = "usage: !<command> (or !!<command> to exclude from context)"
 
 // ParseShellCommand parses a user-entered shell shortcut (!<cmd> or !!<cmd>).
-// Leading whitespace is ignored. When ok is true and cmd is empty, the user
+// Leading whitespace is ignored. Markdown image references (![alt](path)) are
+// not treated as shell commands. When ok is true and cmd is empty, the user
 // submitted a bare "!" or "!!".
 func ParseShellCommand(input string) (cmd string, excludeFromContext bool, ok bool) {
 	trimmed := strings.TrimSpace(input)
-	if !strings.HasPrefix(trimmed, "!") {
+	if !strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "![") {
 		return "", false, false
 	}
 	if strings.HasPrefix(trimmed, "!!") {

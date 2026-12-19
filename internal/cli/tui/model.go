@@ -1016,6 +1016,10 @@ func (m Model) completeFileSelection(isEnter bool) (Model, tea.Cmd) {
 	m.input.ReplaceSpan(m.fileMenu.row, m.fileMenu.startCol, m.fileMenu.endCol, replacement)
 	if addTrailingSpace {
 		m.fileMenu.close()
+	} else if strings.HasSuffix(replacement, `"`) && m.input.Column() > 0 {
+		// Keep the caret inside the closing quote so @"dir/" stays open for
+		// drilling into child entries while remaining syntactically valid.
+		m.input.ta.SetCursorColumn(m.input.Column() - 1)
 	}
 	cmd := m.syncComposerState()
 	return m, cmd

@@ -26,6 +26,8 @@ func TestParseShellCommand(t *testing.T) {
 		{"bare double bang spaces", "  !!  ", "", true, true},
 		{"plain text", "hello world", "", false, false},
 		{"non-leading bang", "hello !world", "", false, false},
+		{"markdown image syntax", "![alt](/tmp/a.png)", "", false, false},
+		{"markdown image with leading space", "  ![img](pic.png)", "", false, false},
 		{"slash command", "/help", "", false, false},
 	}
 

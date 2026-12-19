@@ -155,6 +155,43 @@ func TestFileMenuNavigationTabDirAndEnter(t *testing.T) {
 		}
 	})
 
+	t.Run("Tab on directory with spaces keeps picker open inside quotes", func(t *testing.T) {
+		spacedEntries := []ui.FileEntry{
+			{Path: "my dir/", IsDir: true},
+			{Path: "my dir/sub file.txt"},
+		}
+		ms := newFileMenuTestModel(spacedEntries)
+		ms.fileIndex = spacedEntries
+		ms.fileIndexLoaded = true
+		ms.fileIndexAt = ms.now()
+
+		m1 := typeInto(t, ms, "open @my").(Model)
+		for i, c := range m1.fileMenu.filtered {
+			if c.IsDir {
+				m1.fileMenu.selected = i
+				break
+			}
+		}
+		afterTab, _ := m1.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		gm := afterTab.(Model)
+		if gm.input.Value() != `open @"my dir/"` {
+			t.Errorf("buffer after spaced dir Tab = %q, want %q", gm.input.Value(), `open @"my dir/"`)
+		}
+		if !gm.fileMenu.active {
+			t.Fatalf("fileMenu should stay active inside spaced dir quotes")
+		}
+		// Typing inside the directory filters and selects the child file cleanly.
+		mChild := typeInto(t, gm, "sub")
+		afterEnter, _ := mChild.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		gmChild := afterEnter.(Model)
+		if gmChild.input.Value() != `open @"my dir/sub file.txt" ` {
+			t.Errorf("buffer after child Enter = %q, want %q", gmChild.input.Value(), `open @"my dir/sub file.txt" `)
+		}
+		if gmChild.fileMenu.active {
+			t.Errorf("fileMenu should close after selecting child file")
+		}
+	})
+
 	t.Run("Enter on path with spaces quotes and does not submit", func(t *testing.T) {
 		mSpace := typeInto(t, newModel(), "看看 @my").(Model)
 		afterEnter, _ := mSpace.Update(tea.KeyPressMsg{Code: tea.KeyEnter})

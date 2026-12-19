@@ -109,9 +109,13 @@ func (m Model) handleShellDone(msg shellDoneMsg) (tea.Model, tea.Cmd) {
 	}
 
 	focus := m.input.Focus()
-	if len(m.queued) > 0 && !m.quitting && !m.quitArmed {
+	if len(m.queued) > 0 && !m.quitting && !m.quitArmed && !msg.res.Canceled {
 		next, qCmd := m.dispatchQueued()
 		return next, tea.Batch(focus, fetchGitCmd(m.cwd), qCmd)
+	}
+	if len(m.queued) > 0 && !m.quitting {
+		m.restoreQueuedToComposer(m.queued)
+		m.queued = nil
 	}
 	m.relayout()
 	return m, tea.Batch(focus, fetchGitCmd(m.cwd))
