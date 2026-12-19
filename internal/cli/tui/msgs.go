@@ -1,6 +1,10 @@
 package tui
 
-import "github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+import (
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+)
 
 // This file defines the tea.Msg types the event bridge (bridge.go) produces from
 // a run's AgentEvents (US-004, SPEC 5.1). Each raw runtime signal is converted to
@@ -92,3 +96,24 @@ type quitArmExpireMsg struct{ seq int }
 // bar notice expires. Its sequence number prevents a stale timer from clearing
 // a newer copy confirmation.
 type copyHintExpireMsg struct{ seq int }
+
+// fileIndexMsg delivers the asynchronously indexed workspace files for @
+// completion.
+type fileIndexMsg struct {
+	entries []ui.FileEntry
+	err     error
+}
+
+// shellChunkMsg carries a streaming stdout/stderr chunk from a user-initiated !
+// or !! shell command.
+type shellChunkMsg struct {
+	id    string
+	chunk string
+}
+
+// shellDoneMsg signals that a user-initiated ! or !! shell command has exited.
+type shellDoneMsg struct {
+	id      string
+	res     agenttool.ShellCommandResult
+	exclude bool
+}

@@ -520,6 +520,54 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			continue
 		}
 
+		if shellCmd, exclude, isShell := cli.ParseShellCommand(line); isShell {
+			if fromRemote {
+				fmt.Fprintln(out, "sparrow: remote shell commands (!) are disabled; run ! locally")
+				continue
+			}
+			if shellCmd == "" {
+				fmt.Fprintln(out, cli.ShellCommandUsage)
+				continue
+			}
+			runCtx, cancel := context.WithCancel(context.Background())
+			setCancel(cancel)
+			var outMu sync.Mutex
+			var wroteAny bool
+			var lastByte byte
+			res := agenttool.RunShellCommand(runCtx, deps.cwd, "", shellCmd, 0, func(chunk string) {
+				if chunk == "" {
+					return
+				}
+				outMu.Lock()
+				_, _ = io.WriteString(out, chunk)
+				wroteAny = true
+				lastByte = chunk[len(chunk)-1]
+				outMu.Unlock()
+			})
+			cancel()
+			setCancel(nil)
+			if wroteAny && lastByte != '\n' {
+				fmt.Fprintln(out)
+			}
+			switch {
+			case res.Canceled:
+				fmt.Fprintln(out, "[canceled]")
+			case res.TimedOut:
+				fmt.Fprintln(out, "[timed out]")
+			case res.ExitCode > 0:
+				fmt.Fprintf(out, "[exit code %d]\n", res.ExitCode)
+			case res.Err != nil:
+				fmt.Fprintf(out, "sparrow: %v\n", res.Err)
+			}
+			if !exclude {
+				deps.agentCtx.Messages = append(deps.agentCtx.Messages, cli.ShellContextUserMessage(res))
+				deps.header.Model = deps.live.Model
+				deps.header.Provider = deps.live.ProviderName
+				cli.PersistTurn(out, &deps)
+			}
+			continue
+		}
+
 		// Resolve slash-commands: an action command runs and prints its message
 		// (no agent run); a prompt command or skill expands to the text we run; a
 		// hybrid (plugin) command runs its side effect, prints its message
@@ -581,7 +629,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
-	content, err := ui.BuildUserContent(prompt)
+	content, err := ui.BuildUserContentInDir(prompt, deps.cwd)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: %v\n", err)
 		return

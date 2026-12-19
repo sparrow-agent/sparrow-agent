@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
@@ -44,9 +45,12 @@ func (m *Model) consumeComposer() (queuedInput, bool) {
 		}
 	}
 	m.input.Clear()
+	m.input.setShellMode(shellModeNone)
 	m.pastes = make(map[int]string)
 	m.images = make(map[int]string)
 	m.menu.close()
+	m.fileMenu.close()
+	m.syncStatusHint()
 	return queuedInput{
 		raw:      raw,
 		expanded: expanded,
@@ -83,7 +87,9 @@ func (m *Model) restoreQueuedToComposer(items []queuedInput) {
 		parts = append(parts, cur)
 	}
 	m.input.SetValue(strings.Join(parts, "\n\n"))
+	m.syncShellMode()
 	m.menu.refresh(m.input.Value(), m.slash)
+	m.fileMenu.close()
 }
 
 // enqueueFromComposer appends the current composer contents to the mid-run
@@ -111,7 +117,7 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 // interrupts the active run, and marks the run to immediately dispatch the
 // queued input as soon as cancellation completes.
 func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
-	if !m.running || m.rebuilding {
+	if !m.running || m.rebuilding || m.shellRunning {
 		return m, nil
 	}
 	if item, ok := m.consumeComposer(); ok {
@@ -148,10 +154,16 @@ func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 	for len(m.queued) > 0 && !m.running && !m.quitting && !m.picker.active {
 		item := m.queued[0]
 		m.queued = m.queued[1:]
-		var next tea.Model
+		var next tea.Model = m
 		var cmd tea.Cmd
 		if strings.HasPrefix(item.expanded, "/") {
 			next, cmd = m.execSlash(item.expanded, false)
+		} else if shellCmd, exclude, isShell := cli.ParseShellCommand(item.expanded); isShell {
+			if shellCmd == "" {
+				m.transcript.addSystem(cli.ShellCommandUsage)
+			} else {
+				next, cmd = m.startShell(item.expanded, shellCmd, exclude)
+			}
 		} else {
 			m.transcript.addUser(item.expanded)
 			m.remoteEcho("\n> " + item.expanded + "\n")
@@ -189,7 +201,7 @@ func (m Model) queuedPreviewLines(width int) []string {
 	if len(m.queued) == 0 || width <= 0 {
 		return nil
 	}
-	canRecall := m.input.Value() == "" && !m.menu.active && !m.picker.active && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
+	canRecall := m.input.Value() == "" && !m.menu.active && !m.fileMenu.active && !m.picker.active && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
 	hint := "(queued)"
 	if canRecall {
 		hint = "(↑ edit)"
@@ -203,12 +215,20 @@ func (m Model) queuedPreviewLines(width int) []string {
 		} else {
 			hint = "(runs after rebuild)"
 		}
+	case m.shellRunning:
+		if canRecall {
+			hint = "(runs after shell · ↑ edit)"
+		} else {
+			hint = "(runs after shell)"
+		}
 	case m.picker.active:
 		hint = "(runs after model selection)"
 	case m.running:
 		switch {
 		case m.menu.active:
 			hint = "(Tab complete · Enter queue)"
+		case m.fileMenu.active:
+			hint = "(Tab/Enter select file · Enter queue)"
 		case canRecall:
 			hint = "(Tab interrupt & send · ↑ edit)"
 		case m.subagents.active() > 0 && m.input.Value() == "" && m.subagents.hasSelection():

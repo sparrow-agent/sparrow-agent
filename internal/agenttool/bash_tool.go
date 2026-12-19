@@ -326,3 +326,104 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 		Details: map[string]any{"bash_id": job.ID, "background": true},
 	}, nil
 }
+
+// ShellCommandResult summarizes a user-initiated shell command execution (! / !!).
+type ShellCommandResult struct {
+	Command  string
+	Output   string // combined stdout+stderr, truncated via truncateBashOutput
+	ExitCode int    // 0 on success, non-zero exit code, -1 on start error / cancel / timeout
+	Canceled bool
+	TimedOut bool
+	Err      error // nil on exit 0; non-nil on start failure, cancel, timeout, or non-zero exit
+}
+
+// chunkStreamWriter appends written bytes to buf under mu and invokes onChunk
+// outside the lock so slow consumers never stall concurrent stdout/stderr writes.
+type chunkStreamWriter struct {
+	mu      *sync.Mutex
+	buf     *bytes.Buffer
+	onChunk func(chunk string)
+}
+
+func (w chunkStreamWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.buf.Write(p)
+	w.mu.Unlock()
+	if w.onChunk != nil && len(p) > 0 {
+		w.onChunk(string(p))
+	}
+	return len(p), nil
+}
+
+// RunShellCommand executes a shell command directly in dir (or the current
+// working directory when dir is empty), streaming combined stdout/stderr chunks
+// to onChunk. Output in the returned ShellCommandResult is bounded by
+// truncateBashOutput.
+func RunShellCommand(ctx context.Context, dir, explicitShell, command string, timeout time.Duration, onChunk func(chunk string)) ShellCommandResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = bashDefaultTimeout
+	}
+	if timeout > bashMaxTimeout {
+		timeout = bashMaxTimeout
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	shell, flag := resolveShell(explicitShell, runtime.GOOS, shellLookPath)
+	cmd := exec.CommandContext(runCtx, shell, flag, command)
+	cmd.WaitDelay = 200 * time.Millisecond
+	if dir != "" {
+		cmd.Dir = dir
+	}
+
+	var mu sync.Mutex
+	var combined bytes.Buffer
+	cw := chunkStreamWriter{mu: &mu, buf: &combined, onChunk: onChunk}
+	cmd.Stdout = cw
+	cmd.Stderr = cw
+
+	err := cmd.Run()
+
+	mu.Lock()
+	output := combined.String()
+	mu.Unlock()
+
+	output = truncateBashOutput(output)
+
+	res := ShellCommandResult{
+		Command: command,
+		Output:  output,
+	}
+	if runCtx.Err() == context.DeadlineExceeded {
+		res.ExitCode = -1
+		res.TimedOut = true
+		res.Err = fmt.Errorf("command timed out after %s", timeout)
+		return res
+	}
+	if ctx.Err() == context.Canceled {
+		res.ExitCode = -1
+		res.Canceled = true
+		res.Err = fmt.Errorf("command canceled")
+		return res
+	}
+	var execErr *exec.Error
+	if errors.As(err, &execErr) {
+		res.ExitCode = -1
+		res.Err = fmt.Errorf("could not start shell %q: %w", shell, execErr.Err)
+		return res
+	}
+	if err != nil {
+		res.ExitCode = -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			res.ExitCode = ee.ExitCode()
+		}
+		res.Err = err
+		return res
+	}
+	return res
+}
