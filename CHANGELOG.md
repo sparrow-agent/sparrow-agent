@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0 - 2026-12-19
+
+- **运行时状态机、`Steer`/`FollowUp` 排队与中断修复（Spec 2A，#48）**：`agent.Session` 新增并发安全控制操作（`IsRunning`、`Abort`、`WaitForIdle`、`Steer`、`SteerContent`、`FollowUp`、`FollowUpContent`、`Close` 等待收尾）与哨兵错误（`ErrSessionBusy`、`ErrSessionIdle`、`ErrSessionClosed`）；在 `Abort` 与 `Resume` 路径统一修复未闭合 `tool_use` 防止续聊协议 400 错误，并对齐 `leafID` / `entryID` 映射。
+- **公开目录信任包、Go Hooks 与工具权限审批（Spec 2B，#49）**：新增纯标准库 `trust/` 包（原子持久化兼容 `~/.sparrow/trust.json`、`NewMemoryManager`、`List`）；新增 6 个进程内 Go 生命周期 Hooks（`BeforeAgentStart`、`OnContext`、`OnToolCall`、`OnToolResult`、`BeforeCompact`、`OnProjectTrust`）与 `Extension` 注册器；支持 `WithTrustManager` + `WithApprovalHandler` + `WithApprovalTools`（`Once`/`Session`/`Directory` 三档作用域，严格按 `Session` 隔离并响应 `ctx.Done()`，自动透传至 `task` 子 Agent）。
+- **Events v2、`Subscribe`、动态控制与多模态（Spec 2C，#50、#51）**：升级 `agent` 事件体系（补充 `TurnID`/`MessageID` 与缓存/上下文 `Usage` 指标，新增 `AgentStart/End/Settled`、`QueueUpdate`、`ApprovalRequired/Resolved`、`CompactionStart/End`、`SubagentUpdate`、`Error`）；新增并发安全、panic 隔离的 `Session.Subscribe`；新增 `SetModel`（含 Clean Model Switching 跨模型自动清洗不兼容 thinking 块且磁盘无损）、`SetThinkingLevel`、`SetTools`（`*`/`name`/`+name`/`-name` 增量语法并持久化至 Schema v4）、`StreamContent` 多模态入口、`Compact` 手动压缩与 `AppendUsage` 独立记账。
+- **SDK 文档、示例与 CLI 修复（#52）**：更新 `agent/doc.go`、`README.md` 与 `examples/sdk/README.md`，新增 `08-session-persistence`、`09-approval-and-hooks`、`10-interactive-runtime` 三个可运行示例；修复 `sparrow update -h` / `--help` 直接触发自更新而不打印帮助的问题。
+
 ## v0.2.0 - 2026-12-19
 
 - **公开树状会话 SDK（`session/`）**：新增纯标准库 Schema v4 树状 `.jsonl` 会话存储 `session.FileStore` / `session.MemStore`，兼容读取 v1/v2/v3，支持 8 类 Entry（`message`、`model_change`、`thinking_level_change`、`compaction`、`branch_summary`、`usage`、`context_edit`、`custom`）、按 `Cwd` 分组与 `mtime` 缓存、Fork、树内分支解析及 Markdown / JSON / HTML 脱敏导出（#38、#45）。
