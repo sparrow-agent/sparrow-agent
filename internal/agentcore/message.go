@@ -35,8 +35,11 @@ type AgentMessage = Message
 
 // Usage reports token accounting for an assistant response.
 type Usage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	InputTokens      int     `json:"inputTokens"`
+	OutputTokens     int     `json:"outputTokens"`
+	CacheReadTokens  int     `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int     `json:"cacheWriteTokens,omitempty"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd,omitempty"`
 }
 
 // UserMessage is input from the user. Content is restricted at construction to

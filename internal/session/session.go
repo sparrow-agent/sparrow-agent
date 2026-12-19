@@ -886,8 +886,11 @@ func toPubMessage(m agentcore.Message) *pubsession.Message {
 		var usage *pubsession.MessageUsage
 		if msg.Usage != nil {
 			usage = &pubsession.MessageUsage{
-				InputTokens:  msg.Usage.InputTokens,
-				OutputTokens: msg.Usage.OutputTokens,
+				InputTokens:      msg.Usage.InputTokens,
+				OutputTokens:     msg.Usage.OutputTokens,
+				CacheReadTokens:  msg.Usage.CacheReadTokens,
+				CacheWriteTokens: msg.Usage.CacheWriteTokens,
+				EstimatedCostUSD: msg.Usage.EstimatedCostUSD,
 			}
 		}
 		return &pubsession.Message{
@@ -942,8 +945,11 @@ func fromPubMessage(pm *pubsession.Message) agentcore.Message {
 		var usage *agentcore.Usage
 		if pm.Usage != nil {
 			usage = &agentcore.Usage{
-				InputTokens:  pm.Usage.InputTokens,
-				OutputTokens: pm.Usage.OutputTokens,
+				InputTokens:      pm.Usage.InputTokens,
+				OutputTokens:     pm.Usage.OutputTokens,
+				CacheReadTokens:  pm.Usage.CacheReadTokens,
+				CacheWriteTokens: pm.Usage.CacheWriteTokens,
+				EstimatedCostUSD: pm.Usage.EstimatedCostUSD,
 			}
 		}
 		return agentcore.AssistantMessage{

@@ -59,6 +59,8 @@ type Header struct {
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
+	ActiveTools      []string  `json:"activeTools,omitempty"`
+	HasActiveTools   bool      `json:"hasActiveTools,omitempty"`
 	ParentSession    string    `json:"parentSession,omitempty"`
 	ContextFrom      string    `json:"contextFrom,omitempty"`
 	ContextWatermark int       `json:"contextWatermark,omitempty"`
@@ -252,12 +254,14 @@ type Transcript struct {
 // BranchResolution is the reconstructed linear branch and active configuration
 // produced by Store.ResolveBranch / ResolveBranchEntries.
 type BranchResolution struct {
-	LeafID              string  `json:"leafId,omitempty"`
-	Path                []Entry `json:"path"`
-	ContextEntries      []Entry `json:"contextEntries"`
-	ActiveModel         string  `json:"activeModel,omitempty"`
-	ActiveProvider      string  `json:"activeProvider,omitempty"`
-	ActiveThinkingLevel string  `json:"activeThinkingLevel,omitempty"`
+	LeafID              string   `json:"leafId,omitempty"`
+	Path                []Entry  `json:"path"`
+	ContextEntries      []Entry  `json:"contextEntries"`
+	ActiveModel         string   `json:"activeModel,omitempty"`
+	ActiveProvider      string   `json:"activeProvider,omitempty"`
+	ActiveThinkingLevel string   `json:"activeThinkingLevel,omitempty"`
+	ActiveTools         []string `json:"activeTools,omitempty"`
+	HasActiveTools      bool     `json:"hasActiveTools,omitempty"`
 }
 
 // ListFilter filters and paginates Store.List results.

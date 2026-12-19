@@ -104,6 +104,7 @@ func quoteNames(names []string) string {
 // plugins), because plugin and memory tool names are only known at runtime;
 // validating right after flag parsing would reject legitimate plugin names.
 //
+// Allow entries may use incremental syntax: "*", "name", "+name", or "-name".
 // An empty tool set (--no-tools) skips validation entirely: there is nothing to
 // constrain, and reporting every name as unknown would be noise.
 func ValidateToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) error {
@@ -111,7 +112,7 @@ func ValidateToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) error {
 		return nil
 	}
 	known := toolNameSet(tools)
-	unknownAllow := unknownNames(known, policy.Allow)
+	unknownAllow := unknownRuleNames(known, policy.Allow)
 	unknownDeny := unknownNames(known, policy.Deny)
 	if len(unknownAllow) == 0 && len(unknownDeny) == 0 {
 		return nil
@@ -126,6 +127,36 @@ func ValidateToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) error {
 		UnknownDisallowed: unknownDeny,
 		Available:         available,
 	}
+}
+
+func unknownRuleNames(known map[string]struct{}, rules []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		if r == "*" {
+			continue
+		}
+		name := r
+		if strings.HasPrefix(name, "+") || strings.HasPrefix(name, "-") {
+			name = normalizeToolName(name[1:])
+		}
+		if name == "" {
+			if _, dup := seen[r]; !dup {
+				seen[r] = struct{}{}
+				out = append(out, r)
+			}
+			continue
+		}
+		if _, ok := known[name]; ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
 }
 
 // unknownNames returns the entries of names absent from known, preserving input
@@ -171,22 +202,100 @@ func ApplyToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) []agentcore
 	if len(tools) == 0 || policy.IsZero() {
 		return tools
 	}
-	allowSet := nameSet(policy.Allow)
-	denySet := nameSet(policy.Deny)
-	out := make([]agentcore.AgentTool, 0, len(tools))
-	for _, t := range tools {
-		name := normalizeToolName(t.Name())
-		if len(allowSet) > 0 {
-			if _, ok := allowSet[name]; !ok {
-				continue
+	selected := tools
+	if len(policy.Allow) > 0 {
+		var err error
+		selected, err = EvaluateToolRules(tools, tools, policy.Allow)
+		if err != nil {
+			// Fallback to strict allowlist if unvalidated rules are passed directly.
+			allowSet := nameSet(policy.Allow)
+			filtered := make([]agentcore.AgentTool, 0, len(tools))
+			for _, t := range tools {
+				if _, ok := allowSet[normalizeToolName(t.Name())]; ok {
+					filtered = append(filtered, t)
+				}
 			}
+			selected = filtered
 		}
-		if _, denied := denySet[name]; denied {
+	}
+	if len(policy.Deny) == 0 {
+		return selected
+	}
+	denySet := nameSet(policy.Deny)
+	out := make([]agentcore.AgentTool, 0, len(selected))
+	for _, t := range selected {
+		if _, denied := denySet[normalizeToolName(t.Name())]; denied {
 			continue
 		}
 		out = append(out, t)
 	}
 	return out
+}
+
+// EvaluateToolRules evaluates incremental tool rules ("*", "name", "+name",
+// "-name", comma-separated and case-insensitive) left-to-right against
+// allTools, starting from currentTools when all tokens are incremental
+// ("+name"/"-name") or from an empty/full base when a plain name or "*"
+// appears. Preserves the ordering of allTools.
+func EvaluateToolRules(allTools, currentTools []agentcore.AgentTool, rawRules []string) ([]agentcore.AgentTool, error) {
+	tokens := SplitToolNames(rawRules)
+	if len(tokens) == 0 {
+		return []agentcore.AgentTool{}, nil
+	}
+	known := toolNameSet(allTools)
+	if unk := unknownRuleNames(known, tokens); len(unk) > 0 {
+		available := make([]string, 0, len(known))
+		for n := range known {
+			available = append(available, n)
+		}
+		sort.Strings(available)
+		return nil, &ToolPolicyError{
+			UnknownAllowed: unk,
+			Available:      available,
+		}
+	}
+
+	incrementalOnly := true
+	for _, tok := range tokens {
+		if tok == "*" || (!strings.HasPrefix(tok, "+") && !strings.HasPrefix(tok, "-")) {
+			incrementalOnly = false
+			break
+		}
+	}
+
+	active := make(map[string]bool, len(allTools))
+	if incrementalOnly {
+		base := currentTools
+		if base == nil {
+			base = allTools
+		}
+		for _, t := range base {
+			active[normalizeToolName(t.Name())] = true
+		}
+	}
+
+	for _, tok := range tokens {
+		switch {
+		case tok == "*":
+			for n := range known {
+				active[n] = true
+			}
+		case strings.HasPrefix(tok, "+"):
+			active[normalizeToolName(tok[1:])] = true
+		case strings.HasPrefix(tok, "-"):
+			delete(active, normalizeToolName(tok[1:]))
+		default:
+			active[tok] = true
+		}
+	}
+
+	out := make([]agentcore.AgentTool, 0, len(active))
+	for _, t := range allTools {
+		if active[normalizeToolName(t.Name())] {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 // nameSet indexes already-normalized names for lookup.

@@ -29,19 +29,20 @@ import (
 )
 
 type subagentRuntimeConfig struct {
-	mu             sync.RWMutex
-	model          string
-	providerName   string
-	provider       provider.Provider
-	creds          *provider.CredentialStore
-	contextWindow  int
-	compaction     compaction.CompactionSettings
-	beforeToolCall agentcore.BeforeToolCallFunc
-	afterToolCall  agentcore.AfterToolCallFunc
+	mu              sync.RWMutex
+	model           string
+	providerName    string
+	provider        provider.Provider
+	creds           *provider.CredentialStore
+	contextWindow   int
+	compaction      compaction.CompactionSettings
+	beforeToolCall  agentcore.BeforeToolCallFunc
+	afterToolCall   agentcore.AfterToolCallFunc
+	overrideTools   []agentcore.AgentTool
+	hasToolOverride bool
 }
 
 func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) runtime.RunConfig {
-	childTools := ChildToolSet(cwd, policy)
 	c.mu.RLock()
 	m := c.model
 	pn := c.providerName
@@ -51,7 +52,22 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 	cs := c.compaction
 	before := c.beforeToolCall
 	after := c.afterToolCall
+	hasOverride := c.hasToolOverride
+	overrideTools := append([]agentcore.AgentTool(nil), c.overrideTools...)
 	c.mu.RUnlock()
+
+	var childTools []agentcore.AgentTool
+	if hasOverride {
+		childTools = make([]agentcore.AgentTool, 0, len(overrideTools))
+		for _, t := range overrideTools {
+			if normalizeToolName(t.Name()) == "task" {
+				continue
+			}
+			childTools = append(childTools, t)
+		}
+	} else {
+		childTools = ChildToolSet(cwd, policy)
+	}
 	var streamFn provider.StreamFn
 	if p != nil {
 		streamFn = provider.StreamFnFromProvider(p)
@@ -83,8 +99,12 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 // rooted at it, the resolved provider, and the system prompt. It is assembled
 // once (SetupEnv) and consumed by whichever driver runs.
 type Env struct {
-	Cwd          string
-	Tools        []agentcore.AgentTool
+	Cwd   string
+	Tools []agentcore.AgentTool
+	// AllTools holds the complete pre-policy tool pool assembled by SetupEnv so
+	// callers (such as agent.Session.SetTools) can dynamically enable/disable
+	// tools via *, +name, -name rules at runtime.
+	AllTools     []agentcore.AgentTool
 	Provider     provider.Provider
 	ProviderName string
 	SysPrompt    string
@@ -147,6 +167,18 @@ func (e *Env) SetSubagentToolHooks(before agentcore.BeforeToolCallFunc, after ag
 	e.subagentCtx.mu.Lock()
 	e.subagentCtx.beforeToolCall = before
 	e.subagentCtx.afterToolCall = after
+	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentTools updates the tool set inherited by child sub-agents (with
+// "task" excluded automatically to preserve the nesting guard).
+func (e *Env) SetSubagentTools(tools []agentcore.AgentTool) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.overrideTools = append([]agentcore.AgentTool(nil), tools...)
+	e.subagentCtx.hasToolOverride = true
 	e.subagentCtx.mu.Unlock()
 }
 
@@ -282,6 +314,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	if err := ValidateToolPolicy(tools, policy); err != nil {
 		return Env{}, err
 	}
+	allTools := append([]agentcore.AgentTool(nil), tools...)
 	tools = ApplyToolPolicy(tools, policy)
 	if len(tools) == 0 && !noTools && !policy.IsZero() {
 		fmt.Fprintln(os.Stderr, "sparrow: warning: the tool policy removed every tool; the model will run without tools")
@@ -314,6 +347,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	return Env{
 		Cwd:           cwd,
 		Tools:         tools,
+		AllTools:      allTools,
 		Provider:      prov,
 		ProviderName:  resolvedName,
 		SysPrompt:     sysPrompt,

@@ -244,10 +244,11 @@ func (d *responsesDriver) mapResponse(resp *responses.Response) agentcore.Assist
 	if sawToolCall {
 		msg.StopReason = agentcore.StopReasonToolUse
 	}
-	if resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0 {
+	if resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0 || resp.Usage.InputTokensDetails.CachedTokens != 0 {
 		msg.Usage = &agentcore.Usage{
-			InputTokens:  int(resp.Usage.InputTokens),
-			OutputTokens: int(resp.Usage.OutputTokens),
+			InputTokens:     int(resp.Usage.InputTokens),
+			OutputTokens:    int(resp.Usage.OutputTokens),
+			CacheReadTokens: int(resp.Usage.InputTokensDetails.CachedTokens),
 		}
 	}
 	return msg

@@ -1,11 +1,20 @@
 package session
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
+
+// ToolSetCustomType is the EntryTypeCustom discriminator used to persist
+// dynamic active tool-set updates along a session branch.
+const ToolSetCustomType = "sparrow.tool_set"
+
+type toolSetPayload struct {
+	Tools []string `json:"tools"`
+}
 
 // PathToLeaf walks the ParentID chain starting from leafID back to its root and
 // returns the entries in root -> leaf order. An empty or unknown leafID returns
@@ -49,6 +58,8 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 			ActiveModel:         header.Model,
 			ActiveProvider:      header.Provider,
 			ActiveThinkingLevel: header.ThinkingLevel,
+			ActiveTools:         append([]string(nil), header.ActiveTools...),
+			HasActiveTools:      header.ActiveTools != nil || header.HasActiveTools,
 		}, nil
 	}
 
@@ -72,6 +83,12 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 	model := header.Model
 	prov := header.Provider
 	thinking := header.ThinkingLevel
+	var activeTools []string
+	hasActiveTools := false
+	if header.ActiveTools != nil || header.HasActiveTools {
+		activeTools = append([]string(nil), header.ActiveTools...)
+		hasActiveTools = true
+	}
 
 	lastCompactionIdx := -1
 	for i, e := range path {
@@ -86,6 +103,18 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 		case EntryTypeThinkingLevelChange:
 			if e.ThinkingLevelChange != nil && e.ThinkingLevelChange.Level != "" {
 				thinking = e.ThinkingLevelChange.Level
+			}
+		case EntryTypeCustom:
+			if e.Custom != nil && e.Custom.CustomType == ToolSetCustomType && len(e.Custom.Data) > 0 {
+				var p toolSetPayload
+				if err := json.Unmarshal(e.Custom.Data, &p); err == nil {
+					if p.Tools == nil {
+						activeTools = []string{}
+					} else {
+						activeTools = append([]string(nil), p.Tools...)
+					}
+					hasActiveTools = true
+				}
 			}
 		case EntryTypeCompaction:
 			lastCompactionIdx = i
@@ -130,6 +159,8 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 		ActiveModel:         model,
 		ActiveProvider:      prov,
 		ActiveThinkingLevel: thinking,
+		ActiveTools:         activeTools,
+		HasActiveTools:      hasActiveTools,
 	}, nil
 }
 

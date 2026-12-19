@@ -85,6 +85,54 @@ type Session struct {
 	approvalTools   map[string]bool
 	approvalMu      sync.Mutex
 	sessionTrusted  bool
+
+	allTools  []agentcore.AgentTool
+	baseTools []agentcore.AgentTool
+
+	subMu      sync.RWMutex
+	nextSubID  uint64
+	subs       []eventSubscriber
+	runOnEvent func(Event)
+
+	turnIDMu  sync.RWMutex
+	curTurnID string
+}
+
+func (s *Session) currentTurnID() string {
+	s.turnIDMu.RLock()
+	defer s.turnIDMu.RUnlock()
+	return s.curTurnID
+}
+
+func (s *Session) setCurrentTurnID(id string) {
+	s.turnIDMu.Lock()
+	s.curTurnID = id
+	s.turnIDMu.Unlock()
+}
+
+func buildAllToolsPool(envAll, active []agentcore.AgentTool, denied []string) []agentcore.AgentTool {
+	denySet := make(map[string]bool, len(denied))
+	for _, n := range run.SplitToolNames(denied) {
+		denySet[n] = true
+	}
+	pool := make([]agentcore.AgentTool, 0, len(envAll)+len(active))
+	seen := make(map[string]bool, len(envAll)+len(active))
+	for _, t := range envAll {
+		k := strings.ToLower(t.Name())
+		if denySet[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		pool = append(pool, t)
+	}
+	for _, t := range active {
+		k := strings.ToLower(t.Name())
+		if !seen[k] {
+			seen[k] = true
+			pool = append(pool, t)
+		}
+	}
+	return pool
 }
 
 // New builds a Session from the given options. It resolves the provider and
@@ -170,6 +218,7 @@ func New(opts ...Option) (*Session, error) {
 		}
 		return nil, err
 	}
+	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
@@ -228,20 +277,24 @@ func New(opts ...Option) (*Session, error) {
 		trustMgr:         c.trustMgr,
 		approvalHandler:  c.approvalHandler,
 		approvalTools:    approvalTools,
+		allTools:         allPool,
+		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
 	}
 	s.installHooksAndApproval()
 	if s.store != nil {
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
-			Version:       session.SchemaVersion,
-			ID:            c.sessionID,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-			Cwd:           env.Cwd,
-			Model:         model,
-			Provider:      env.ProviderName,
-			ThinkingLevel: string(thinking),
-			SystemPrompt:  env.SysPrompt,
+			Version:        session.SchemaVersion,
+			ID:             c.sessionID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Cwd:            env.Cwd,
+			Model:          model,
+			Provider:       env.ProviderName,
+			ThinkingLevel:  string(thinking),
+			SystemPrompt:   env.SysPrompt,
+			ActiveTools:    s.ToolNames(),
+			HasActiveTools: true,
 		})
 		if err != nil {
 			_ = s.Close()
@@ -388,6 +441,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 		return nil, err
 	}
+	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
@@ -509,6 +563,12 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		trustMgr:         c.trustMgr,
 		approvalHandler:  c.approvalHandler,
 		approvalTools:    approvalTools,
+		allTools:         allPool,
+		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
+	}
+	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
+	if res.HasActiveTools && !explicitToolOpts {
+		s.restoreToolsByNamesLocked(res.ActiveTools)
 	}
 	s.installHooksAndApproval()
 	s.runCfg.OnCompacted = s.handleCompacted
@@ -761,7 +821,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		return
 	}
 	if plan.nextProv != nil && plan.nextProvName != s.env.ProviderName {
-		if s.apiKey != "" && s.creds != nil {
+		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)
 		}
 		s.env.Provider = plan.nextProv
@@ -820,9 +880,11 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	}
 
 	var (
-		targetMsgs agentcore.MessageList
-		targetIDs  []string
-		plan       branchConfigPlan
+		targetMsgs     agentcore.MessageList
+		targetIDs      []string
+		plan           branchConfigPlan
+		targetTools    []string
+		hasTargetTools bool
 	)
 	if entryID != "" {
 		res, err := s.store.ResolveBranch(s.id, entryID)
@@ -834,6 +896,8 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		if err != nil {
 			return err
 		}
+		targetTools = res.ActiveTools
+		hasTargetTools = res.HasActiveTools
 	} else {
 		tr, err := s.store.Get(s.id)
 		if err != nil {
@@ -842,6 +906,10 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		plan, err = s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel)
 		if err != nil {
 			return err
+		}
+		if tr.Header.ActiveTools != nil || tr.Header.HasActiveTools {
+			targetTools = tr.Header.ActiveTools
+			hasTargetTools = true
 		}
 	}
 
@@ -934,6 +1002,9 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 
 	s.persistMu.Lock()
 	s.applyBranchConfig(plan)
+	if hasTargetTools {
+		s.restoreToolsByNamesLocked(targetTools)
+	}
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
@@ -989,22 +1060,30 @@ func (s *Session) Prompt(ctx context.Context, prompt string) (string, error) {
 // also returned. Tool calls still run automatically between text chunks. A nil
 // onText makes Stream behave exactly like Prompt.
 func (s *Session) Stream(ctx context.Context, prompt string, onText func(string)) (string, error) {
-	return s.run(ctx, prompt, runtime.StreamHandler{OnText: onText})
+	return s.runContent(ctx, agentcore.ContentList{agentcore.NewTextContent(prompt)}, runtime.StreamHandler{OnText: onText}, nil)
 }
 
 // StreamEvents is Prompt with stable structured events. onEvent, if non-nil,
-// receives message/thinking deltas, tool execution lifecycle events, message
-// completion, and usage in agent-loop order. The complete final assistant text
-// is also returned. A nil onEvent behaves exactly like Prompt.
+// receives v2 lifecycle, message/thinking delta, tool execution, queue,
+// approval, compaction, usage, and settled events in agent-loop order. The
+// complete final assistant text is also returned. A nil onEvent behaves
+// exactly like Prompt.
 func (s *Session) StreamEvents(ctx context.Context, prompt string, onEvent func(Event)) (string, error) {
-	return s.run(ctx, prompt, structuredStreamHandler(onEvent))
+	return s.runContent(ctx, agentcore.ContentList{agentcore.NewTextContent(prompt)}, runtime.StreamHandler{}, onEvent)
 }
 
-func (s *Session) run(ctx context.Context, prompt string, handler runtime.StreamHandler) (string, error) {
-	return s.runContent(ctx, agentcore.ContentList{agentcore.NewTextContent(prompt)}, handler)
+// StreamContent is StreamEvents with structured multi-modal user input (text
+// and base64 images). Shares the same state-machine, concurrency, and
+// persistence guarantees as Prompt/Stream/StreamEvents.
+func (s *Session) StreamContent(ctx context.Context, parts []ContentPart, onEvent func(Event)) (string, error) {
+	content, err := validateUserParts(parts)
+	if err != nil {
+		return "", err
+	}
+	return s.runContent(ctx, content, runtime.StreamHandler{}, onEvent)
 }
 
-func (s *Session) runContent(ctx context.Context, content agentcore.ContentList, handler runtime.StreamHandler) (string, error) {
+func (s *Session) runContent(ctx context.Context, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event)) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1028,17 +1107,41 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	s.followUpQueue = nil
 	s.stateMu.Unlock()
 
+	s.setRunEventListener(onEvent)
+	s.setCurrentTurnID("")
+
+	mapper := &eventMapper{
+		emit:          s.emitEvent,
+		contextWindow: s.runCfg.ContextWindow,
+		onTurnChange:  s.setCurrentTurnID,
+	}
+	prevOnEvent := handler.OnEvent
+	handler.OnEvent = func(ev agentcore.AgentEvent) {
+		if prevOnEvent != nil {
+			prevOnEvent(ev)
+		}
+		mapper.handle(ev)
+	}
+
 	settled := false
-	settle := func() {
+	settle := func(reason, errMsg, finalText string) {
 		if settled {
 			return
 		}
 		settled = true
 		runCancel()
 
+		// Detach per-run state (turnID and per-call onEvent) BEFORE releasing
+		// the session to Idle so a new run started immediately after WaitForIdle
+		// or IsRunning()==false can never have its state clobbered.
+		s.setCurrentTurnID("")
+		detachedRunFn := s.takeRunEventListener()
+
 		s.stateMu.Lock()
 		s.queueOpen = false
 		s.runCancel = nil
+		clearedSteer := len(s.steerQueue) > 0
+		clearedFollow := len(s.followUpQueue) > 0
 		s.steerQueue = nil
 		s.followUpQueue = nil
 		if s.state != stateClosed {
@@ -1047,14 +1150,37 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		ch := s.idleCh
 		s.idleCh = nil
 		s.stateMu.Unlock()
+
+		if clearedSteer {
+			s.emitEventWithListener(detachedRunFn, QueueUpdateEvent{Kind: "steer", Action: "cleared"})
+		}
+		if clearedFollow {
+			s.emitEventWithListener(detachedRunFn, QueueUpdateEvent{Kind: "follow_up", Action: "cleared"})
+		}
 		if ch != nil {
 			close(ch)
 		}
+
+		if reason == "" {
+			reason = "error"
+		}
+		s.emitEventWithListener(detachedRunFn, AgentSettledEvent{
+			TurnCount: mapper.turnSeq,
+			Reason:    reason,
+			Error:     errMsg,
+			FinalText: finalText,
+			Usage:     mapper.totalUsage,
+		})
 	}
-	defer settle()
+	defer func() {
+		if !settled {
+			settle("error", "run aborted abnormally", "")
+		}
+	}()
 
 	appendSysPrompt, err := s.runBeforeAgentStartHooks(runCtx, content)
 	if err != nil {
+		settle("error", err.Error(), "")
 		return "", err
 	}
 
@@ -1072,30 +1198,34 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
 			s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
 			s.persistMu.Unlock()
+			settle("error", err.Error(), "")
 			return "", err
 		}
 	}
+	activeProvider := s.env.ProviderName
+	activeModel := s.model
 	s.persistMu.Unlock()
 
 	runCfg := s.runCfg
-	if appendSysPrompt != "" || s.hasOnContextHooks() {
-		baseTransformLLM := s.runCfg.TransformLLMContext
-		runCfg.TransformLLMContext = func(c context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList) {
-			if baseTransformLLM != nil {
-				sysPrompt, msgs = baseTransformLLM(c, sysPrompt, msgs)
-			}
-			if appendSysPrompt != "" {
-				if sysPrompt != "" {
-					sysPrompt = sysPrompt + "\n\n" + appendSysPrompt
-				} else {
-					sysPrompt = appendSysPrompt
-				}
-			}
-			if s.hasOnContextHooks() {
-				sysPrompt, msgs = s.runOnContextHooks(c, sysPrompt, msgs)
-			}
-			return sysPrompt, msgs
+	baseTransformLLM := s.runCfg.TransformLLMContext
+	runCfg.TransformLLMContext = func(c context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList) {
+		// Clean Model Switching: strip thinking blocks from messages produced
+		// by a different (provider, model) without mutating persisted history.
+		msgs = sanitizeCrossModelThinking(msgs, activeProvider, activeModel)
+		if baseTransformLLM != nil {
+			sysPrompt, msgs = baseTransformLLM(c, sysPrompt, msgs)
 		}
+		if appendSysPrompt != "" {
+			if sysPrompt != "" {
+				sysPrompt = sysPrompt + "\n\n" + appendSysPrompt
+			} else {
+				sysPrompt = appendSysPrompt
+			}
+		}
+		if s.hasOnContextHooks() {
+			sysPrompt, msgs = s.runOnContextHooks(c, sysPrompt, msgs)
+		}
+		return sysPrompt, msgs
 	}
 	runCfg.GetSteeringMessages = s.drainSteerMessages
 	baseFollowUp := s.runCfg.GetFollowUpMessages
@@ -1143,21 +1273,39 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	persistErr := s.persistErr
 	s.persistMu.Unlock()
 
-	settle()
-
+	var finalErr error
 	if runErr != nil && persistErr != nil {
-		return "", errors.Join(runErr, persistErr)
+		finalErr = errors.Join(runErr, persistErr)
+	} else if runErr != nil {
+		finalErr = runErr
+	} else if persistErr != nil {
+		finalErr = persistErr
 	}
-	if runErr != nil {
-		return "", runErr
+
+	finalText := ""
+	if final != nil {
+		finalText = agentcore.ContentToText(final.Content)
 	}
-	if persistErr != nil {
-		return "", persistErr
+	reason := "completed"
+	errMsg := ""
+	if finalErr != nil {
+		errMsg = finalErr.Error()
+		if errors.Is(finalErr, context.Canceled) || errors.Is(finalErr, context.DeadlineExceeded) {
+			reason = "aborted"
+		} else {
+			reason = "error"
+		}
+	} else if final != nil && final.StopReason == agentcore.StopReasonError {
+		reason = "error"
+		errMsg = final.ErrorMessage
 	}
-	if final == nil {
-		return "", nil
+
+	settle(reason, errMsg, finalText)
+
+	if finalErr != nil {
+		return "", finalErr
 	}
-	return agentcore.ContentToText(final.Content), nil
+	return finalText, nil
 }
 
 func (s *Session) handleMessagesAppended(msgs agentcore.MessageList) {
@@ -1318,6 +1466,8 @@ func (s *Session) Reset() {
 // tool policy and explicitly registered custom tools. A WithoutTools session is
 // empty unless WithCustomTools supplied an explicit custom set.
 func (s *Session) ToolNames() []string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	names := make([]string, len(s.env.Tools))
 	for i, t := range s.env.Tools {
 		names[i] = t.Name()
@@ -1325,8 +1475,12 @@ func (s *Session) ToolNames() []string {
 	return names
 }
 
-// Model returns the model id the session was created with.
-func (s *Session) Model() string { return s.model }
+// Model returns the active model id for this session.
+func (s *Session) Model() string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.model
+}
 
 // WorkingDir returns the session's working directory: the root of the built-in
 // file tools' workspace, the bash working directory, and the anchor of the
@@ -1335,9 +1489,13 @@ func (s *Session) Model() string { return s.model }
 // form of the given directory.
 func (s *Session) WorkingDir() string { return s.env.Cwd }
 
-// Provider returns the resolved provider name (e.g. "anthropic", "openrouter"),
+// Provider returns the active provider name (e.g. "anthropic", "openrouter"),
 // which is inferred from the model id unless WithProvider was set.
-func (s *Session) Provider() string { return s.env.ProviderName }
+func (s *Session) Provider() string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.env.ProviderName
+}
 
 // Close aborts any active run, waits for it to settle, and releases resources
 // held by the session (any loaded plugin manager and the persistent memory

@@ -123,6 +123,7 @@ func (s *Session) installHooksAndApproval() {
 				}
 				ev := &ToolCallEvent{
 					SessionID:  s.id,
+					TurnID:     s.currentTurnID(),
 					WorkingDir: s.WorkingDir(),
 					ToolCallID: call.ID,
 					ToolName:   call.Name,
@@ -203,6 +204,7 @@ func (s *Session) installHooksAndApproval() {
 				}
 				ev := &ToolResultEvent{
 					SessionID:  s.id,
+					TurnID:     s.currentTurnID(),
 					ToolCallID: call.ID,
 					ToolName:   call.Name,
 					Result:     toolResultFromInternal(cur),
@@ -262,8 +264,10 @@ func (s *Session) checkToolApproval(ctx context.Context, call agentcore.AgentToo
 		return nil
 	}
 
+	turnID := s.currentTurnID()
 	req := ApprovalRequest{
 		ID:         fmt.Sprintf("apr_%d", approvalReqSeq.Add(1)),
+		TurnID:     turnID,
 		ToolCallID: call.ID,
 		ToolName:   call.Name,
 		Summary:    inttrust.ToolCallSummary(call),
@@ -271,13 +275,39 @@ func (s *Session) checkToolApproval(ctx context.Context, call agentcore.AgentToo
 		WorkingDir: s.WorkingDir(),
 	}
 
+	s.emitEvent(ApprovalRequiredEvent{
+		ApprovalID: req.ID,
+		TurnID:     req.TurnID,
+		ToolCallID: req.ToolCallID,
+		ToolName:   req.ToolName,
+		Summary:    req.Summary,
+		Arguments:  append(json.RawMessage(nil), req.Arguments...),
+		WorkingDir: req.WorkingDir,
+	})
+
 	dec, err := s.approvalHandler(ctx, req)
 	if ctx.Err() != nil {
 		s.approvalMu.Unlock()
+		s.emitEvent(ApprovalResolvedEvent{
+			ApprovalID: req.ID,
+			TurnID:     req.TurnID,
+			ToolCallID: req.ToolCallID,
+			ToolName:   req.ToolName,
+			Allowed:    false,
+			Reason:     "aborted",
+		})
 		return blockToolDecision(fmt.Sprintf("tool %q aborted during approval", call.Name))
 	}
 	if err != nil {
 		s.approvalMu.Unlock()
+		s.emitEvent(ApprovalResolvedEvent{
+			ApprovalID: req.ID,
+			TurnID:     req.TurnID,
+			ToolCallID: req.ToolCallID,
+			ToolName:   req.ToolName,
+			Allowed:    false,
+			Reason:     err.Error(),
+		})
 		return blockToolDecision(fmt.Sprintf("tool %q approval failed: %v", call.Name, err))
 	}
 	if !dec.Allow {
@@ -286,32 +316,54 @@ func (s *Session) checkToolApproval(ctx context.Context, call agentcore.AgentToo
 		if reason == "" {
 			reason = fmt.Sprintf("tool %q denied by approval policy", call.Name)
 		}
+		s.emitEvent(ApprovalResolvedEvent{
+			ApprovalID: req.ID,
+			TurnID:     req.TurnID,
+			ToolCallID: req.ToolCallID,
+			ToolName:   req.ToolName,
+			Allowed:    false,
+			Reason:     reason,
+		})
 		return blockToolDecision(reason)
 	}
 
 	fireProjectTrust := false
+	effectiveScope := ApprovalScopeOnce
 	switch dec.Scope {
 	case ApprovalScopeSession:
 		s.sessionTrusted = true
+		effectiveScope = ApprovalScopeSession
 	case ApprovalScopeDirectory:
 		if s.trustMgr != nil {
 			if saveErr := s.trustMgr.SetDecision(s.WorkingDir(), trust.Trusted); saveErr == nil {
 				fireProjectTrust = true
+				effectiveScope = ApprovalScopeDirectory
 			} else {
 				// Fallback to session-scoped trust if disk persistence fails.
 				s.sessionTrusted = true
+				effectiveScope = ApprovalScopeSession
 			}
 		} else {
 			s.sessionTrusted = true
+			effectiveScope = ApprovalScopeSession
 		}
 	case "", ApprovalScopeOnce:
-		// Single call only.
+		effectiveScope = ApprovalScopeOnce
 	}
 	s.approvalMu.Unlock()
 
 	if fireProjectTrust {
 		s.runOnProjectTrustHooks(ctx, trust.Trusted, "approval_handler")
 	}
+	s.emitEvent(ApprovalResolvedEvent{
+		ApprovalID: req.ID,
+		TurnID:     req.TurnID,
+		ToolCallID: req.ToolCallID,
+		ToolName:   req.ToolName,
+		Allowed:    true,
+		Scope:      effectiveScope,
+		Reason:     dec.Reason,
+	})
 	return nil
 }
 

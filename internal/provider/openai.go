@@ -46,12 +46,13 @@ type OpenAIDecoder struct {
 	toolCalls map[int]*openaiToolCall
 	toolOrder []int // tool-call indices in first-seen order
 
-	responseID    string
-	responseModel string
-	inputTokens   int
-	outputTokens  int
-	stopReason    string // mapped sparrow stop reason (empty until finish_reason)
-	done          bool
+	responseID      string
+	responseModel   string
+	inputTokens     int
+	outputTokens    int
+	cacheReadTokens int
+	stopReason      string // mapped sparrow stop reason (empty until finish_reason)
+	done            bool
 }
 
 // NewOpenAIDecoder builds a fresh decoder for one streamed response.
@@ -78,8 +79,11 @@ type openaiChunk struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	// Some gateways surface an error object inline on the stream.
 	Error *struct {
@@ -124,6 +128,9 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 	if chunk.Usage != nil {
 		d.inputTokens = chunk.Usage.PromptTokens
 		d.outputTokens = chunk.Usage.CompletionTokens
+		if chunk.Usage.PromptTokensDetails != nil {
+			d.cacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+		}
 	}
 
 	var events []StreamEvent
@@ -202,8 +209,12 @@ func (d *OpenAIDecoder) partial() agentcore.AssistantMessage {
 		ResponseID:    d.responseID,
 		ResponseModel: d.responseModel,
 	}
-	if d.inputTokens != 0 || d.outputTokens != 0 {
-		msg.Usage = &agentcore.Usage{InputTokens: d.inputTokens, OutputTokens: d.outputTokens}
+	if d.inputTokens != 0 || d.outputTokens != 0 || d.cacheReadTokens != 0 {
+		msg.Usage = &agentcore.Usage{
+			InputTokens:     d.inputTokens,
+			OutputTokens:    d.outputTokens,
+			CacheReadTokens: d.cacheReadTokens,
+		}
 	}
 	if d.thinking.Len() > 0 {
 		msg.Content = append(msg.Content, agentcore.NewThinkingContent(d.thinking.String()))

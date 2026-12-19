@@ -36,6 +36,9 @@ type CompactionResult struct {
 	TokensBefore int
 	// Details holds the file operations extracted from the compacted range.
 	Details CompactionDetails
+	// Usage carries provider-reported token accounting from the summarization
+	// call when available.
+	Usage *agentcore.Usage
 }
 
 // Compact prepares and generates a compaction over msgs. It cuts at
@@ -107,7 +110,7 @@ func CompactWithInstructions(
 	}
 	readFiles, modifiedFiles := computeFileLists(ops)
 
-	summary, _, err := GenerateSummaryWithInstructions(ctx, stream, model, toSummarize, settings.ReserveTokens, previousSummary, customInstructions, cfg)
+	summary, usage, err := GenerateSummaryWithInstructions(ctx, stream, model, toSummarize, settings.ReserveTokens, previousSummary, customInstructions, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -118,6 +121,7 @@ func CompactWithInstructions(
 		FirstKeptIndex: cut.FirstKeptIndex,
 		TokensBefore:   EstimateContextTokens(msgs).Tokens,
 		Details:        CompactionDetails{ReadFiles: readFiles, ModifiedFiles: modifiedFiles},
+		Usage:          usage,
 	}, nil
 }
 
