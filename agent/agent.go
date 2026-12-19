@@ -172,6 +172,17 @@ func New(opts ...Option) (*Session, error) {
 	}
 	env.Tools = allTools
 
+	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
+
 	// Resolve the API key by provider name: an explicit WithAPIKey overrides the
 	// provider's environment variable. The key is held only in the credential
 	// store and never logged.
@@ -216,7 +227,7 @@ func New(opts ...Option) (*Session, error) {
 		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
 		trustMgr:         c.trustMgr,
 		approvalHandler:  c.approvalHandler,
-		approvalTools:    buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools),
+		approvalTools:    approvalTools,
 	}
 	s.installHooksAndApproval()
 	if s.store != nil {
@@ -379,6 +390,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	env.Tools = allTools
 
+	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
+	if err != nil {
+		if env.Plugins != nil {
+			_ = env.Plugins.Close()
+		}
+		if env.Memory != nil {
+			_ = env.Memory.Close()
+		}
+		return nil, err
+	}
+
 	// Defer MissingCwdFork until all option/environment/tool checks succeed so
 	// validation errors leave no orphan fork session in store.
 	if needsFork {
@@ -486,7 +508,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
 		trustMgr:         c.trustMgr,
 		approvalHandler:  c.approvalHandler,
-		approvalTools:    buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools),
+		approvalTools:    approvalTools,
 	}
 	s.installHooksAndApproval()
 	s.runCfg.OnCompacted = s.handleCompacted

@@ -56,6 +56,13 @@ func TestHooksAndExtensionLifecycle(t *testing.T) {
 	if _, err := agent.New(agent.WithModel("mock-model"), agent.WithoutTools(), agent.WithExtensions(nil)); err == nil {
 		t.Fatal("nil extension should fail New")
 	}
+	var typedNilExt *sampleExtension
+	if _, err := agent.New(agent.WithModel("mock-model"), agent.WithoutTools(), agent.WithExtensions(typedNilExt)); err == nil {
+		t.Fatal("typed-nil extension should fail New without panicking")
+	}
+	if _, err := agent.New(agent.WithModel("mock-model"), agent.WithoutTools(), agent.WithApprovalTools("nonexistent_tool")); err == nil {
+		t.Fatal("unknown tool in WithApprovalTools should fail New")
+	}
 	var fired atomic.Bool
 	dup := sampleExtension{name: "dup", hookFired: &fired}
 	if _, err := agent.New(agent.WithModel("mock-model"), agent.WithoutTools(), agent.WithExtensions(dup, dup)); err == nil {
@@ -718,5 +725,138 @@ func TestBeforeCompactHookCancelAndInstructions(t *testing.T) {
 	}
 	if !foundInstr {
 		t.Fatalf("BeforeCompact custom instructions missing from summary prompt: %q", gotPrompts[0])
+	}
+}
+
+func TestSubagentInheritsApprovalAndToolHooks(t *testing.T) {
+	hermetic(t)
+
+	workDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(workDir); err == nil {
+		workDir = resolved
+	}
+
+	var mu sync.Mutex
+	var callNum int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req openaiRequest
+		_ = json.Unmarshal(raw, &req)
+
+		mu.Lock()
+		callNum++
+		cur := callNum
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		switch cur {
+		case 1:
+			// Parent invokes task sub-agent.
+			writeSSE(w, flusher, map[string]any{
+				"id":    "p1",
+				"model": "mock-model",
+				"choices": []any{map[string]any{
+					"delta": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "tc_task",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "task",
+								"arguments": `{"description":"run cmd","prompt":"run bash echo hi"}`,
+							},
+						}},
+					},
+				}},
+			})
+			writeSSE(w, flusher, map[string]any{
+				"id":      "p1",
+				"model":   "mock-model",
+				"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "tool_calls"}},
+			})
+		case 2:
+			// Child sub-agent attempts to run bash.
+			writeSSE(w, flusher, map[string]any{
+				"id":    "c1",
+				"model": "mock-model",
+				"choices": []any{map[string]any{
+					"delta": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "tc_child_bash",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "bash",
+								"arguments": `{"command":"echo should-not-bypass"}`,
+							},
+						}},
+					},
+				}},
+			})
+			writeSSE(w, flusher, map[string]any{
+				"id":      "c1",
+				"model":   "mock-model",
+				"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "tool_calls"}},
+			})
+		default:
+			writeSSE(w, flusher, map[string]any{
+				"id":      "done",
+				"model":   "mock-model",
+				"choices": []any{map[string]any{"delta": map[string]any{"role": "assistant", "content": "finished"}}},
+			})
+			writeSSE(w, flusher, map[string]any{
+				"id":      "done",
+				"model":   "mock-model",
+				"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "stop"}},
+			})
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	var childBashApproved atomic.Int32
+	var childBashHooked atomic.Int32
+	sess, err := agent.New(
+		agent.WithModel("mock-model"),
+		agent.WithBaseURL(srv.URL),
+		agent.WithProtocol("openai"),
+		agent.WithAPIKey("test-key"),
+		agent.WithWorkingDir(workDir),
+		agent.WithTools("task", "bash"),
+		agent.WithApprovalHandler(func(_ context.Context, req agent.ApprovalRequest) (agent.ApprovalDecision, error) {
+			if req.ToolName == "bash" {
+				childBashApproved.Add(1)
+			}
+			return agent.ApprovalDecision{Allow: false, Reason: "subagent bash denied"}, nil
+		}),
+		agent.WithHooks(agent.Hooks{
+			OnToolCall: func(_ context.Context, ev *agent.ToolCallEvent) (*agent.ToolCallDecision, error) {
+				if ev.ToolName == "bash" {
+					childBashHooked.Add(1)
+				}
+				return nil, nil
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	defer sess.Close()
+
+	if _, err := sess.Prompt(context.Background(), "delegate to subagent"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if childBashHooked.Load() == 0 {
+		t.Fatal("sub-agent bash call bypassed OnToolCall hook")
+	}
+	if childBashApproved.Load() == 0 {
+		t.Fatal("sub-agent bash call bypassed ApprovalHandler")
 	}
 }

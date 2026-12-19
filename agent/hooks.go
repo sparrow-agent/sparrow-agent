@@ -182,7 +182,7 @@ func resolveExtensions(exts []Extension) ([]Hooks, []Tool, error) {
 	reg := &ExtensionRegistry{}
 	seen := make(map[string]bool, len(exts))
 	for i, ext := range exts {
-		if ext == nil {
+		if ext == nil || isNilInterfaceValue(ext) {
 			return nil, nil, fmt.Errorf("agent: extension[%d] is nil", i)
 		}
 		name := strings.TrimSpace(ext.Name())
@@ -198,6 +198,19 @@ func resolveExtensions(exts []Extension) ([]Hooks, []Tool, error) {
 		}
 	}
 	return reg.hooks, reg.tools, nil
+}
+
+func isNilInterfaceValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func contentListToParts(cl agentcore.ContentList) []ContentPart {

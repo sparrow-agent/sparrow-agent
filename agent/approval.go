@@ -59,18 +59,26 @@ func defaultApprovalTools() map[string]bool {
 	}
 }
 
-func buildApprovalToolsSet(set bool, names []string) map[string]bool {
+func buildApprovalToolsSet(set bool, names []string, tools []agentcore.AgentTool) (map[string]bool, error) {
 	if !set {
-		return defaultApprovalTools()
+		return defaultApprovalTools(), nil
+	}
+	known := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		known[strings.ToLower(t.Name())] = true
 	}
 	out := make(map[string]bool, len(names))
 	for _, n := range names {
 		trimmed := strings.ToLower(strings.TrimSpace(n))
-		if trimmed != "" {
-			out[trimmed] = true
+		if trimmed == "" {
+			continue
 		}
+		if !known[trimmed] {
+			return nil, fmt.Errorf("agent: WithApprovalTools: unknown tool %q", n)
+		}
+		out[trimmed] = true
 	}
-	return out
+	return out, nil
 }
 
 func (s *Session) installHooksAndApproval() {
@@ -237,6 +245,9 @@ func (s *Session) installHooksAndApproval() {
 
 	if hasBeforeCompact {
 		s.runCfg.BeforeCompact = s.runBeforeCompactHooks
+	}
+	if s.runCfg.Batch.BeforeToolCall != nil || s.runCfg.Batch.AfterToolCall != nil {
+		s.env.SetSubagentToolHooks(s.runCfg.Batch.BeforeToolCall, s.runCfg.Batch.AfterToolCall)
 	}
 }
 

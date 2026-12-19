@@ -370,8 +370,17 @@ func maybeAutoCompact(ctx context.Context, agentCtx *agentcore.AgentContext, cfg
 	}
 	var customInstructions string
 	if cfg.BeforeCompact != nil {
-		cancel, _, override := cfg.BeforeCompact(ctx, "threshold", before, "")
+		cancel, cancelReason, override := cfg.BeforeCompact(ctx, "threshold", before, "")
 		if cancel {
+			if cancelReason != "" {
+				_ = emit(agentcore.CompactionEvent{
+					Reason:       "threshold",
+					TokensBefore: before,
+					TokensAfter:  before,
+					KeptCount:    len(agentCtx.Messages),
+					ErrorMessage: cancelReason,
+				})
+			}
 			return
 		}
 		if override != nil {
