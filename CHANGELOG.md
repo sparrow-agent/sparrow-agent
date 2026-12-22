@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.1 - 2026-12-22
+
+- **交互命令补齐：`/clear`、`/new`、`/resume`、`/rename` 与 TUI 命令对齐（#55、#75）**：TUI 与 REPL 双端新增 `/clear`（及别名 `/new`）重置会话并自动持久化旧会话、重绑 Hook 与重置遥测/文件回滚快照/定时提醒/一次性 reminder；新增 `/resume [id|n|query|--all]`（TUI 提供支持目录/全局作用域切换、实时过滤与 UTF-8 退格的交互式会话选择器，REPL 支持按实际展示列表编号及 ID/前缀/`last`/关键字恢复并回放历史）；新增 `/rename <title>`（落盘成功后更新内存，并在 `/session` 中展示标题）；补齐 TUI 中 `/compact`（异步压缩）、`/copy`、`/export` 拦截，并在 `/help` 与补全菜单注册 `/clear`、`/new`、`/resume`、`/rename`、`/memory`、`/rebuild`。
+- **`@` 引用支持绝对路径、`~/` 家目录与跨组件传递（#54、#73、#74）**：TUI `@` 补全支持绝对路径与 `~/` 目录按需非递归列举和缓存（支持符号链接目录、macOS `/tmp` 等）；`BuildUserContentWithRefs` 扩展 `~` 并在提交 Hook 通过后向只读工具（`Read`/`Grep`/`Find`/`Ls`）动态授予读取根目录（排除根目录 `/` 与 `C:\`，不放开写/改工具）；`/btw` 同步接入 `@` 文件引用，子 Agent 继承父会话的动态读取根目录。
+- **Prompt Cache 友好化与热路径性能优化（#56、#58、#60、#63）**：优化 LLM 请求结构以提升 Prompt Cache 命中率；优化 `runtime`、`provider`、`tui` 热路径内存分配并批量处理 TUI 流式渲染更新。
+- **安全、并发、流式与工具可靠性修复（#57、#59、#61、#62、#64–#72）**：加固核心安全、并发、流式与工具可靠性；跳过裸有序列表标记的 Markdown 渲染避免解析异常；修复 `provider` 流式错误事件先于 `TryEmit` 回退发送（#65）；集中修复 PR #60–#65 评审跟进问题（#66–#71）；统一 `resolveWithin` 返回 POSIX 规范化路径（#72）。
+
 ## v0.3.0 - 2026-12-19
 
 - **运行时状态机、`Steer`/`FollowUp` 排队与中断修复（Spec 2A，#48）**：`agent.Session` 新增并发安全控制操作（`IsRunning`、`Abort`、`WaitForIdle`、`Steer`、`SteerContent`、`FollowUp`、`FollowUpContent`、`Close` 等待收尾）与哨兵错误（`ErrSessionBusy`、`ErrSessionIdle`、`ErrSessionClosed`）；在 `Abort` 与 `Resume` 路径统一修复未闭合 `tool_use` 防止续聊协议 400 错误，并对齐 `leafID` / `entryID` 映射。
