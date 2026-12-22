@@ -158,3 +158,85 @@ func TestResolveWithinRejectsSymlinkDotDotTraversal(t *testing.T) {
 		t.Errorf("valid internal dotdot rejected: %v", err)
 	}
 }
+
+// TestResolveWithinReturnsConsistentSymlinkDotDotTarget verifies that when ".."
+// follows an in-workspace symlink (link -> sub/deep), resolveWithin returns the
+// same POSIX-resolved target it validated (sub/a.txt) rather than a lexically
+// cleaned path (a.txt), so ReadTool and WriteTool operate on the validated file.
+func TestResolveWithinReturnsConsistentSymlinkDotDotTarget(t *testing.T) {
+	target := t.TempDir()
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(target, "sub", "deep")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "a.txt"), []byte("from-root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "sub", "a.txt"), []byte("from-sub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("sub", "deep"), filepath.Join(target, "link")); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+
+	sep := string(filepath.Separator)
+	oneUp := "link" + sep + ".." + sep + "a.txt"
+	got, err := resolveWithin(target, oneUp)
+	if err != nil {
+		t.Fatalf("resolveWithin(%q): %v", oneUp, err)
+	}
+	want := filepath.Join(realTarget, "sub", "a.txt")
+	if got != want {
+		t.Errorf("resolveWithin(%q) = %q, want %q", oneUp, got, want)
+	}
+
+	twoUp := "link" + sep + ".." + sep + ".." + sep + "a.txt"
+	got, err = resolveWithin(target, twoUp)
+	if err != nil {
+		t.Fatalf("resolveWithin(%q): %v", twoUp, err)
+	}
+	wantRoot := filepath.Join(realTarget, "a.txt")
+	if got != wantRoot {
+		t.Errorf("resolveWithin(%q) = %q, want %q", twoUp, got, wantRoot)
+	}
+
+	// End-to-end ReadTool reads sub/a.txt, not root a.txt.
+	readTool := &ReadTool{Root: target}
+	readArgs, err := json.Marshal(map[string]string{"path": oneUp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := readTool.Execute(context.Background(), "r1", readArgs, nil)
+	if err != nil {
+		t.Fatalf("ReadTool.Execute: %v", err)
+	}
+	text := agentcore.ContentToText(res.Content)
+	if !strings.Contains(text, "from-sub") || strings.Contains(text, "from-root") {
+		t.Errorf("ReadTool(%q) = %q, want from-sub (not from-root)", oneUp, text)
+	}
+
+	// End-to-end WriteTool writes sub/created.txt, not root created.txt.
+	createdRel := "link" + sep + ".." + sep + "created.txt"
+	writeTool := &WriteTool{Root: target, Snap: NewFileSnapshotRecorder()}
+	writeArgs, err := json.Marshal(map[string]string{"path": createdRel, "content": "inside-sub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeTool.Execute(context.Background(), "w1", writeArgs, nil); err != nil {
+		t.Fatalf("WriteTool.Execute: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(target, "sub", "created.txt"))
+	if err != nil {
+		t.Fatalf("expected sub/created.txt to exist: %v", err)
+	}
+	if string(data) != "inside-sub" {
+		t.Errorf("sub/created.txt = %q, want %q", string(data), "inside-sub")
+	}
+	if _, err := os.Stat(filepath.Join(target, "created.txt")); !os.IsNotExist(err) {
+		t.Errorf("unexpected root created.txt created instead of sub/created.txt")
+	}
+}

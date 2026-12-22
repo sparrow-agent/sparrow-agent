@@ -28,14 +28,14 @@ const searchMaxResults = 1000
 // tools call it directly, and ReadTool/WriteTool/EditTool.resolvePath delegate
 // to it, so the path-traversal guard lives in exactly one place.
 //
-// The comparison is made on physical (symlink-resolved) forms: a root spelled
-// through a symlink (/tmp/task) and its target (/private/tmp/task) must be the
-// same workspace, and on macOS the OS itself reports physical paths
-// (os.Getwd), so the model may legitimately name either spelling. A candidate
-// is resolved physically through itself when it exists, or through its deepest
-// existing ancestor for a not-yet-created file; only when nothing resolves
-// (a path into directories that do not exist yet, below an unresolvable root)
-// does the comparison fall back to the lexical spellings.
+// Resolution and boundary checking both use left-to-right physical (POSIX
+// namei) symlink resolution via evalSymlinksPreserveMissing (handling dangling
+// symlinks and not-yet-created trailing segments). Returning the exact physical
+// path that was validated keeps callers from silently operating on a different
+// lexically-cleaned target when ".." follows an in-workspace symlink (e.g.
+// link -> sub/deep with "link/../a.txt" resolves to sub/a.txt, not a.txt), and
+// naturally treats a root spelled through a symlink (/tmp/task) and its target
+// (/private/tmp/task) as the same workspace.
 func resolveWithin(root, p string) (string, error) {
 	if root == "" {
 		wd, err := os.Getwd()
@@ -48,82 +48,30 @@ func resolveWithin(root, p string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid root: %w", err)
 	}
-	cmpRoot := absRoot
-	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-		cmpRoot = resolved
-	}
-	var full string
-	if filepath.IsAbs(p) {
-		full = filepath.Clean(p)
-	} else {
-		full = filepath.Join(absRoot, p)
-	}
-	// Resolve the candidate physically when possible: itself when it exists,
-	// otherwise through its deepest existing ancestor (a write to a new file).
-	// Only when neither resolves does the comparison fall back to the lexical
-	// spellings — and that fallback is authoritative only because resolution
-	// was impossible, never a second chance after a resolved rejection.
-	cmpFull := full
-	resolved := false
-	if r, err := filepath.EvalSymlinks(full); err == nil {
-		cmpFull, resolved = r, true
-	} else {
-		// The candidate does not exist yet (a write to a new file). Walk up to
-		// the deepest existing ancestor, resolve it physically, and re-attach
-		// the not-yet-existing tail lexically: a path that only escapes through
-		// a symlink must be rejected here, because WriteTool creates the
-		// missing parents — an allowed-but-escaping path would land outside
-		// the workspace. Stopping at filepath.Dir(full) is not enough: that
-		// directory may itself be a not-yet-created child of an escaping link.
-		prefix := full
-		var tail []string
-		for {
-			parent := filepath.Dir(prefix)
-			if parent == prefix {
-				break // filesystem root reached with nothing to resolve against
-			}
-			tail = append([]string{filepath.Base(prefix)}, tail...)
-			prefix = parent
-			if _, err := os.Stat(prefix); err != nil {
-				continue
-			}
-			if r, perr := filepath.EvalSymlinks(prefix); perr == nil {
-				cmpFull = filepath.Join(append([]string{r}, tail...)...)
-				resolved = true
-			}
-			break
-		}
-	}
-	rel, err := filepath.Rel(absRoot, full)
-	if resolved {
-		rel, err = filepath.Rel(cmpRoot, cmpFull)
-	}
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q is outside the workspace root", p)
-	}
-	// Also verify left-to-right symlink resolution (POSIX namei semantics) on
-	// the raw joined path so "linkdir/../outside" cannot bypass lexical Clean.
 	raw := p
 	if !filepath.IsAbs(p) {
+		if filepath.VolumeName(p) != "" {
+			return "", fmt.Errorf("path %q is outside the workspace root", p)
+		}
 		if p == "" {
 			raw = absRoot
 		} else {
 			raw = strings.TrimRight(absRoot, string(filepath.Separator)) + string(filepath.Separator) + p
 		}
 	}
-	realRoot, rerr := evalSymlinksPreserveMissing(absRoot)
-	if rerr != nil {
+	realRoot, err := evalSymlinksPreserveMissing(absRoot)
+	if err != nil {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	realRaw, rerr := evalSymlinksPreserveMissing(raw)
-	if rerr != nil {
+	realRaw, err := evalSymlinksPreserveMissing(raw)
+	if err != nil {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	realRel, rerr := filepath.Rel(realRoot, realRaw)
-	if rerr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+	realRel, err := filepath.Rel(realRoot, realRaw)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
-	return full, nil
+	return realRaw, nil
 }
 
 const maxSymlinkEvalDepth = 40
