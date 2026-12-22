@@ -310,6 +310,11 @@ func buildResponsesParams(req CompletionRequest) responses.ResponseNewParams {
 	if tools := buildResponsesTools(req.Context.Tools); len(tools) > 0 {
 		params.Tools = tools
 	}
+	if key := promptCacheKeyFor(req); key != "" {
+		// Responses shares the Chat prompt_cache_key semantics: requests with
+		// the same key and prefix hit the same cache node.
+		params.PromptCacheKey = openai.String(key)
+	}
 
 	items := make(responses.ResponseInputParam, 0, len(req.Context.Messages))
 	for _, m := range req.Context.Messages {

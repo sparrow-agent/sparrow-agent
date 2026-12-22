@@ -133,6 +133,9 @@ func encodeOpenAIRequest(req CompletionRequest) ([]byte, error) {
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body["tools"] = tools
 	}
+	if key := promptCacheKeyFor(req); key != "" {
+		body["prompt_cache_key"] = key
+	}
 	return json.Marshal(body)
 }
 
@@ -335,7 +338,7 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		"stream":   true,
 	}
 	if sp := req.Context.SystemPrompt; sp != "" {
-		body["system"] = sp
+		body["system"] = anthropicSystem(sp)
 	}
 	maxTok := maxOutputTokensFor(req)
 	if maxTok <= 0 {
@@ -361,7 +364,81 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 	if tools := encodeAnthropicTools(req.Context.Tools); len(tools) > 0 {
 		body["tools"] = tools
 	}
+	if body["system"] != nil || body["tools"] != nil || len(msgs) > 0 {
+		// At most three breakpoints (system, last tool, last message); below
+		// the four the API allows, so no request can be rejected for count.
+		tools, _ := body["tools"].([]map[string]any)
+		applyAnthropicCacheControl(msgs, tools)
+	}
 	return json.Marshal(body)
+}
+
+// promptCacheKeyFor returns the caller-supplied prompt_cache_key from the
+// request's Extra map, else "". The runtime sets it to the session ID so every
+// turn of one session hashes to the same cache node; other callers can leave
+// it unset and the key is omitted from the wire.
+func promptCacheKeyFor(req CompletionRequest) string {
+	if req.Config.Extra == nil {
+		return ""
+	}
+	if k, ok := req.Config.Extra["prompt_cache_key"].(string); ok {
+		return k
+	}
+	return ""
+}
+
+// anthropicSystem shapes the system prompt as a one-block array with
+// cache_control ephemeral, so Anthropic caches through the system block and
+// into the tools/messages that follow.
+func anthropicSystem(sp string) []map[string]any {
+	return []map[string]any{{
+		"type": "text",
+		"text": sp,
+		"cache_control": map[string]string{
+			"type": "ephemeral",
+		},
+	}}
+}
+
+// toAnthropicBlocks normalizes a message's content field (string or block
+// slice) into a []map[string]any slice so cache_control can be attached.
+func toAnthropicBlocks(v any) []map[string]any {
+	switch c := v.(type) {
+	case string:
+		if c == "" {
+			return nil
+		}
+		return []map[string]any{{"type": "text", "text": c}}
+	case []map[string]any:
+		return c
+	default:
+		return nil
+	}
+}
+
+// applyAnthropicCacheControl marks the last message's last content block and
+// the last tool with cache_control ephemeral. Only text/thinking/tool_use/
+// tool_result blocks accept the marker; a trailing redacted_thinking block
+// does not, so it is left alone.
+func applyAnthropicCacheControl(msgs []map[string]any, tools []map[string]any) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		blocks := toAnthropicBlocks(msgs[i]["content"])
+		if len(blocks) == 0 {
+			continue
+		}
+		last := blocks[len(blocks)-1]
+		if t, _ := last["type"].(string); t == "redacted_thinking" {
+			break
+		}
+		if _, has := last["cache_control"]; !has {
+			last["cache_control"] = map[string]string{"type": "ephemeral"}
+		}
+		msgs[i]["content"] = blocks
+		break
+	}
+	if n := len(tools); n > 0 && tools[n-1]["cache_control"] == nil {
+		tools[n-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+	}
 }
 
 // anthropicResponseHeadroom is the token margin reserved for the visible reply
