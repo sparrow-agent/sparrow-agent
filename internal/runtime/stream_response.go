@@ -124,53 +124,66 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		return newErrorAssistantMessage(cfg, err), nil
 	}
 
-	// 6. drain the stream, back-filling the partial into the context.
-	addedPartial := false
-	backfill := func(partial agentcore.AssistantMessage) {
-		if !addedPartial {
+	// 6. drain the stream. Keep the latest partial locally and write it into the
+	// context only when the stream settles (or aborts). The partial is copied
+	// into the Message interface on every write, so avoiding one write per delta
+	// removes an allocation from the hottest streaming path.
+	var partial agentcore.AssistantMessage
+	havePartial := false
+	storedPartial := false
+	storePartial := func() {
+		if !havePartial {
+			return
+		}
+		if !storedPartial {
 			agentCtx.Messages = append(agentCtx.Messages, partial)
-			addedPartial = true
 		} else {
 			agentCtx.Messages[len(agentCtx.Messages)-1] = partial
 		}
+		storedPartial = true
 	}
 
 	for ev := range stream.Events() {
 		switch e := ev.(type) {
 		case provider.StreamStartEvent:
-			backfill(e.Partial)
+			partial, havePartial = e.Partial, true
 			if err := emit(ctx, agentcore.MessageStartEvent{Message: e.Partial}); err != nil {
-				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
+				storePartial()
+				markBackfilledAborted(agentCtx, storedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamTextEvent:
-			backfill(e.Partial)
+			partial, havePartial = e.Partial, true
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
-				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
+				storePartial()
+				markBackfilledAborted(agentCtx, storedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamThinkingEvent:
-			backfill(e.Partial)
+			partial, havePartial = e.Partial, true
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
-				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
+				storePartial()
+				markBackfilledAborted(agentCtx, storedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamToolCallEvent:
-			backfill(e.Partial)
+			partial, havePartial = e.Partial, true
 			if err := emit(ctx, agentcore.MessageUpdateEvent{Message: e.Partial, AssistantMessageEvent: e}); err != nil {
-				markBackfilledAborted(agentCtx, addedPartial, ctx.Err())
+				storePartial()
+				markBackfilledAborted(agentCtx, storedPartial, ctx.Err())
 				return agentcore.AssistantMessage{}, err
 			}
 		case provider.StreamDoneEvent:
 			msg := tagAssistantMetadata(e.Message, cfg)
-			finalizeMessage(agentCtx, msg, &addedPartial)
+			finalizeMessage(agentCtx, msg, &storedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
 			}
 			return msg, nil
 		case provider.StreamErrorEvent:
-			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, e.Message, addedPartial, ctx.Err()), cfg)
-			finalizeMessage(agentCtx, msg, &addedPartial)
+			storePartial()
+			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, e.Message, storedPartial, ctx.Err()), cfg)
+			finalizeMessage(agentCtx, msg, &storedPartial)
 			if err := emit(ctx, agentcore.MessageEndEvent{Message: msg}); err != nil {
 				return agentcore.AssistantMessage{}, err
 			}
@@ -181,19 +194,20 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	// 7. stream ended without done/error: fall back to the stream result.
 	final, resErr := stream.Result(ctx)
 	if resErr != nil {
+		storePartial()
 		errMsg := newErrorAssistantMessage(cfg, resErr)
 		if ctx.Err() != nil {
 			errMsg.StopReason = agentcore.StopReasonAborted
 		}
-		if addedPartial {
-			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, errMsg, addedPartial, ctx.Err()), cfg)
-			finalizeMessage(agentCtx, msg, &addedPartial)
+		if storedPartial {
+			msg := tagAssistantMetadata(mergeErrorFinalMessage(agentCtx, errMsg, storedPartial, ctx.Err()), cfg)
+			finalizeMessage(agentCtx, msg, &storedPartial)
 			return msg, nil
 		}
 		return errMsg, nil
 	}
 	final = tagAssistantMetadata(final, cfg)
-	finalizeMessage(agentCtx, final, &addedPartial)
+	finalizeMessage(agentCtx, final, &storedPartial)
 	if err := emit(ctx, agentcore.MessageEndEvent{Message: final}); err != nil {
 		return agentcore.AssistantMessage{}, err
 	}

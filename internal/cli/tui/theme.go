@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
@@ -150,7 +151,7 @@ func wrapLine(out *strings.Builder, line string, width int) {
 	cur := 0 // display width accumulated on the current output line
 	first := true
 	for _, r := range line {
-		rw := ui.Width(string(r))
+		rw := runewidth.RuneWidth(r)
 		if !first && cur+rw > width {
 			out.WriteByte('\n')
 			cur = 0
@@ -185,7 +186,7 @@ func TruncateToWidth(s string, width int) string {
 	var b strings.Builder
 	used := 0
 	for _, r := range s {
-		rw := ui.Width(string(r))
+		rw := runewidth.RuneWidth(r)
 		if used+rw > budget {
 			break
 		}
@@ -202,7 +203,7 @@ func fitRunes(s string, width int) string {
 	var b strings.Builder
 	used := 0
 	for _, r := range s {
-		rw := ui.Width(string(r))
+		rw := runewidth.RuneWidth(r)
 		if used+rw > width {
 			break
 		}
