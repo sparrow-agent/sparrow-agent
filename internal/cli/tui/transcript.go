@@ -43,9 +43,33 @@ const (
 // points at the live tool card (#389); the pointer lets a later toolEndMsg /
 // Ctrl+O mutate the card in place and have it re-render on the next reflow.
 type transcriptBlock struct {
-	role blockRole
-	text string
-	card *toolCard
+	role   blockRole
+	text   string
+	stream *strings.Builder
+	card   *toolCard
+
+	rendered          string
+	renderedWidth     int
+	renderedStreaming bool
+	renderedValid     bool
+	altRendered       string
+	altWidth          int
+	altStreaming      bool
+	altValid          bool
+}
+
+func (b *transcriptBlock) invalidateRender() {
+	b.renderedValid = false
+	b.altValid = false
+}
+
+// displayText returns the current streaming body while a delta turn is in
+// progress, or the finalized block text otherwise.
+func (b transcriptBlock) displayText() string {
+	if b.stream != nil {
+		return b.stream.String()
+	}
+	return b.text
 }
 
 // transcript is the scrolling message log. It wraps a viewport.Model and keeps
@@ -158,10 +182,20 @@ func (t *transcript) addToolCard(c *toolCard) {
 // has not scrolled up.
 func (t *transcript) appendDelta(delta string) {
 	if t.activeAssistant < 0 {
-		t.blocks = append(t.blocks, transcriptBlock{role: roleAssistant})
+		t.blocks = append(t.blocks, transcriptBlock{
+			role:   roleAssistant,
+			stream: &strings.Builder{},
+		})
 		t.activeAssistant = len(t.blocks) - 1
 	}
-	t.blocks[t.activeAssistant].text += delta
+	blk := &t.blocks[t.activeAssistant]
+	if blk.stream == nil {
+		blk.stream = &strings.Builder{}
+		blk.stream.WriteString(blk.text)
+		blk.text = ""
+	}
+	blk.stream.WriteString(delta)
+	blk.invalidateRender()
 	t.reflow()
 }
 
@@ -171,9 +205,15 @@ func (t *transcript) appendDelta(delta string) {
 func (t *transcript) finalizeTurn(msg agentcore.AssistantMessage) {
 	text := agentcore.ContentToText(msg.Content)
 	if t.activeAssistant >= 0 {
+		blk := &t.blocks[t.activeAssistant]
 		if text != "" {
-			t.blocks[t.activeAssistant].text = text
+			blk.text = text
+			blk.stream = nil
+		} else if blk.stream != nil {
+			blk.text = blk.stream.String()
+			blk.stream = nil
 		}
+		blk.invalidateRender()
 	} else if text != "" {
 		t.blocks = append(t.blocks, transcriptBlock{role: roleAssistant, text: text})
 	}
@@ -374,16 +414,47 @@ func (t *transcript) reflow() {
 // a new user turn so requests read as visually distinct.
 func (t *transcript) renderAll() string {
 	var b strings.Builder
-	for i, blk := range t.blocks {
+	for i := range t.blocks {
 		if i > 0 {
 			b.WriteByte('\n')
-			if blk.role == roleUser {
+			if t.blocks[i].role == roleUser {
 				b.WriteByte('\n')
 			}
 		}
-		b.WriteString(t.renderBlock(blk, i == t.activeAssistant))
+		b.WriteString(t.renderBlockCached(i))
 	}
 	return b.String()
+}
+
+// renderBlockCached renders one block, reusing the cached result when its
+// content, width, and streaming state are unchanged. Keeping two slots avoids
+// cache thrashing when reflow tries totalWidth and totalWidth-1 in one frame.
+func (t *transcript) renderBlockCached(index int) string {
+	blk := &t.blocks[index]
+	streaming := index == t.activeAssistant
+	// Tool cards mutate through shared pointers, so render them fresh rather
+	// than tracking every nested field mutation.
+	if blk.role == roleTool {
+		return t.renderBlock(*blk, streaming)
+	}
+	if blk.renderedValid && blk.renderedWidth == t.width && blk.renderedStreaming == streaming {
+		return blk.rendered
+	}
+	if blk.altValid && blk.altWidth == t.width && blk.altStreaming == streaming {
+		return blk.altRendered
+	}
+	rendered := t.renderBlock(*blk, streaming)
+	if blk.renderedValid {
+		blk.altRendered = blk.rendered
+		blk.altWidth = blk.renderedWidth
+		blk.altStreaming = blk.renderedStreaming
+		blk.altValid = true
+	}
+	blk.rendered = rendered
+	blk.renderedWidth = t.width
+	blk.renderedStreaming = streaming
+	blk.renderedValid = true
+	return rendered
 }
 
 // renderBlock wraps a block's text to the content width and applies the role's
@@ -407,9 +478,10 @@ func (t transcript) renderBlock(blk transcriptBlock, streaming bool) string {
 	case roleWarning:
 		return t.theme.Warn.Render(WrapToWidth(blk.text, t.width))
 	default:
+		text := blk.displayText()
 		if streaming {
-			return t.theme.Assistant.Render(WrapToWidth(blk.text, t.width))
+			return t.theme.Assistant.Render(WrapToWidth(text, t.width))
 		}
-		return renderMarkdown(blk.text, t.width)
+		return renderMarkdown(text, t.width)
 	}
 }
