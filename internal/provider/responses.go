@@ -118,7 +118,7 @@ func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEven
 	var completed *responses.Response
 	for sse.Next() {
 		if ctx.Err() != nil {
-			d.emitError(stream, ctx.Err())
+			d.emitError(ctx, stream, ctx.Err())
 			return
 		}
 		switch variant := sse.Current().AsAny().(type) {
@@ -152,15 +152,15 @@ func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEven
 			r := variant.Response
 			completed = &r
 		case responses.ResponseFailedEvent:
-			d.emitError(stream, fmt.Errorf("response failed"))
+			d.emitError(ctx, stream, fmt.Errorf("response failed"))
 			return
 		case responses.ResponseErrorEvent:
-			d.emitError(stream, fmt.Errorf("%s", variant.Message))
+			d.emitError(ctx, stream, fmt.Errorf("%s", variant.Message))
 			return
 		}
 	}
 	if err := sse.Err(); err != nil {
-		d.emitError(stream, err)
+		d.emitError(ctx, stream, err)
 		return
 	}
 
@@ -197,11 +197,12 @@ func (d *responsesDriver) buildPartial(thinking, text string, toolCalls []agentc
 	return msg
 }
 
-// emitError emits a terminal StreamErrorEvent tagged for this provider without
-// blocking when no consumer is draining Events (so pump always closes and frees
-// its HTTP stream).
-func (d *responsesDriver) emitError(stream *AssistantMessageEventStream, err error) {
-	stream.TryEmit(StreamErrorEvent{
+// emitError emits a terminal StreamErrorEvent tagged for this provider. It
+// waits for the consumer to drain any prior buffered event while ctx is live,
+// matching StreamDoneEvent, and falls back to non-blocking TryEmit once ctx is
+// cancelled so the terminal error result is still recorded without blocking.
+func (d *responsesDriver) emitError(ctx context.Context, stream *AssistantMessageEventStream, err error) {
+	ev := StreamErrorEvent{
 		Message: agentcore.AssistantMessage{
 			RoleField:    agentcore.RoleAssistant,
 			API:          "openai",
@@ -210,7 +211,10 @@ func (d *responsesDriver) emitError(stream *AssistantMessageEventStream, err err
 			ErrorMessage: err.Error(),
 		},
 		Err: fmt.Errorf("%s: %w", d.name, err),
-	})
+	}
+	if emitErr := stream.Emit(ctx, ev); emitErr != nil {
+		stream.TryEmit(ev)
+	}
 }
 
 // newPartial builds an empty assistant message tagged for this provider, the
