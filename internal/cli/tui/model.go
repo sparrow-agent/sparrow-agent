@@ -130,6 +130,9 @@ type Model struct {
 	fileIndexLoading bool
 	fileIndexAt      time.Time
 	fileIndexFn      func(string) ([]ui.FileEntry, error)
+	absDirCache      map[string]absDirCacheEntry
+	absDirLoadingDir string
+	absDirListFn     func(string) ([]ui.FileEntry, error)
 	// picker is the interactive model-selection overlay opened by bare `/model`
 	// when `[[models]]` entries are configured in config.toml.
 	picker modelPicker
@@ -229,6 +232,11 @@ const (
 	copyHintText      = "Copied"
 	fileIndexTTL      = 15 * time.Second
 )
+
+type absDirCacheEntry struct {
+	entries []ui.FileEntry
+	at      time.Time
+}
 
 // NewModel builds the root model from the assembled Options. It reads the
 // current working directory (for the status bar's path display and git probe)
@@ -362,13 +370,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.fileIndexAt = m.now()
 		}
 		if !m.picker.active && !m.menu.active {
-			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok {
+			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok && !ui.IsFilesystemPathQuery(query) {
 				if msg.err != nil && !m.fileIndexLoaded {
 					m.fileMenu.close()
 				} else {
 					m.fileMenu.refresh(query, m.input.Line(), startCol, endCol, m.fileIndex)
 				}
 				m.relayout()
+			}
+		}
+		return m, nil
+
+	case absDirListMsg:
+		if m.absDirLoadingDir == msg.fsDir {
+			m.absDirLoadingDir = ""
+		}
+		if msg.err == nil {
+			if m.absDirCache == nil || len(m.absDirCache) >= 64 {
+				m.absDirCache = make(map[string]absDirCacheEntry)
+			}
+			m.absDirCache[msg.fsDir] = absDirCacheEntry{
+				entries: msg.entries,
+				at:      m.now(),
+			}
+		}
+		if !m.picker.active && !m.menu.active {
+			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok &&
+				!m.fileMenu.isDismissedAt(m.input.Line(), startCol) &&
+				ui.IsFilesystemPathQuery(query) {
+				if displayDir, fsDir, baseQuery, splitOK := ui.SplitFilesystemPathQuery(query); splitOK && fsDir == msg.fsDir {
+					if msg.err != nil {
+						if _, has := m.absDirCache[fsDir]; !has {
+							m.fileMenu.close()
+						}
+					} else {
+						m.fileMenu.setFiltered(ui.MatchDirectoryEntries(msg.entries, displayDir, baseQuery, fileMenuMaxCandidates), m.input.Line(), startCol, endCol)
+					}
+					m.relayout()
+				}
 			}
 		}
 		return m, nil
@@ -636,6 +675,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running = false
 		m.runCh = nil
 		m.fileIndexLoaded = false
+		m.absDirCache = nil
 		m.spinner.unpin()
 		m.spinner.stop()
 		wasRedirect := m.redirectQueued
@@ -987,6 +1027,38 @@ func (m *Model) syncComposerState() tea.Cmd {
 		return nil
 	}
 	if m.fileMenu.isDismissedAt(m.input.Line(), startCol) {
+		return nil
+	}
+	if ui.IsFilesystemPathQuery(query) {
+		if query == "~" {
+			if entry, homeOK := ui.HomeDirEntry(); homeOK {
+				m.fileMenu.setFiltered([]ui.FileEntry{entry}, m.input.Line(), startCol, endCol)
+			} else if m.absDirListFn != nil {
+				m.fileMenu.setFiltered([]ui.FileEntry{{Path: "~/", IsDir: true}}, m.input.Line(), startCol, endCol)
+			} else {
+				m.fileMenu.close()
+			}
+			return nil
+		}
+		displayDir, fsDir, baseQuery, splitOK := ui.SplitFilesystemPathQuery(query)
+		if !splitOK {
+			m.fileMenu.close()
+			return nil
+		}
+		cached, hasCached := m.absDirCache[fsDir]
+		if hasCached && m.now().Sub(cached.at) < fileIndexTTL {
+			m.fileMenu.setFiltered(ui.MatchDirectoryEntries(cached.entries, displayDir, baseQuery, fileMenuMaxCandidates), m.input.Line(), startCol, endCol)
+			return nil
+		}
+		if hasCached {
+			m.fileMenu.setFiltered(ui.MatchDirectoryEntries(cached.entries, displayDir, baseQuery, fileMenuMaxCandidates), m.input.Line(), startCol, endCol)
+		} else {
+			m.fileMenu.setLoading(m.input.Line(), startCol, endCol)
+		}
+		if m.absDirLoadingDir != fsDir {
+			m.absDirLoadingDir = fsDir
+			return fetchAbsDirCmd(fsDir, m.absDirListFn)
+		}
 		return nil
 	}
 	fresh := m.fileIndexLoaded && m.now().Sub(m.fileIndexAt) < fileIndexTTL

@@ -154,3 +154,149 @@ func TestFuzzyMatchFiles(t *testing.T) {
 		}
 	})
 }
+
+func setTestHomeDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
+func TestIsFilesystemPathQuery(t *testing.T) {
+	cases := []struct {
+		query string
+		want  bool
+	}{
+		{"", false},
+		{"main.go", false},
+		{"internal/cli/", false},
+		{"./foo", false},
+		{"~foo", false},
+		{"/", true},
+		{"/Users/dev/file.go", true},
+		{"~", true},
+		{"~/", true},
+		{"~/docs/a.md", true},
+		{`~\docs\a.md`, true},
+		{"C:/Users/dev", true},
+		{`C:\Users\dev`, true},
+	}
+	for _, tc := range cases {
+		if got := IsFilesystemPathQuery(tc.query); got != tc.want {
+			t.Errorf("IsFilesystemPathQuery(%q) = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}
+
+func TestSplitFilesystemPathQuery(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+
+	t.Run("unix root and nested", func(t *testing.T) {
+		d, fs, b, ok := SplitFilesystemPathQuery("/")
+		if !ok || d != "/" || fs != filepath.FromSlash("/") || b != "" {
+			t.Errorf("Split(/) = (%q, %q, %q, %v)", d, fs, b, ok)
+		}
+		d, fs, b, ok = SplitFilesystemPathQuery("/a/b")
+		if !ok || d != "/a/" || fs != filepath.FromSlash("/a/") || b != "b" {
+			t.Errorf("Split(/a/b) = (%q, %q, %q, %v)", d, fs, b, ok)
+		}
+		d, fs, b, ok = SplitFilesystemPathQuery("/a/b/")
+		if !ok || d != "/a/b/" || fs != filepath.FromSlash("/a/b/") || b != "" {
+			t.Errorf("Split(/a/b/) = (%q, %q, %q, %v)", d, fs, b, ok)
+		}
+	})
+
+	t.Run("home dir", func(t *testing.T) {
+		d, fs, b, ok := SplitFilesystemPathQuery("~/")
+		if !ok || d != "~/" || fs != home || b != "" {
+			t.Errorf("Split(~/) = (%q, %q, %q, %v), want home=%q", d, fs, b, ok, home)
+		}
+		d, fs, b, ok = SplitFilesystemPathQuery("~/sub/f")
+		wantFS := filepath.Join(home, "sub")
+		if !ok || d != "~/sub/" || fs != wantFS || b != "f" {
+			t.Errorf("Split(~/sub/f) = (%q, %q, %q, %v), want fs=%q", d, fs, b, ok, wantFS)
+		}
+		if _, _, _, ok := SplitFilesystemPathQuery("~"); ok {
+			t.Errorf("Split(~) should return ok=false")
+		}
+	})
+
+	t.Run("windows drive path", func(t *testing.T) {
+		d, fs, b, ok := SplitFilesystemPathQuery(`C:\Users\ge`)
+		if !ok || d != "C:/Users/" || fs != filepath.FromSlash("C:/Users/") || b != "ge" {
+			t.Errorf("Split(windows) = (%q, %q, %q, %v)", d, fs, b, ok)
+		}
+		d, fs, b, ok = SplitFilesystemPathQuery("C:/Users/ge")
+		if !ok || d != "C:/Users/" || fs != filepath.FromSlash("C:/Users/") || b != "ge" {
+			t.Errorf("Split(windows slash) = (%q, %q, %q, %v)", d, fs, b, ok)
+		}
+	})
+}
+
+func TestListDirectoryEntriesAndMatch(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, "real_dir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "alpha.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".secret"), []byte("s"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink to directory should be reported as IsDir=true with trailing slash.
+	if err := os.Symlink(subDir, filepath.Join(root, "link_dir")); err != nil {
+		t.Logf("skipping symlink assertion: %v", err)
+	}
+
+	raw, err := ListDirectoryEntries(root)
+	if err != nil {
+		t.Fatalf("ListDirectoryEntries: %v", err)
+	}
+	byName := make(map[string]FileEntry)
+	for _, e := range raw {
+		byName[e.Path] = e
+	}
+	if e, ok := byName[".secret"]; !ok || e.IsDir {
+		t.Errorf("ListDirectoryEntries should retain dotfile .secret: %+v", raw)
+	}
+	if e, ok := byName["real_dir/"]; !ok || !e.IsDir {
+		t.Errorf("missing real_dir/: %+v", raw)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "link_dir")); err == nil {
+		if e, ok := byName["link_dir/"]; !ok || !e.IsDir {
+			t.Errorf("symlink to dir should have trailing slash and IsDir=true: %+v", raw)
+		}
+	}
+
+	// Default hides dotfiles and matches basename only (not displayDir chars).
+	visible := MatchDirectoryEntries(raw, "/xyz_unique_dir/", "", 50)
+	for _, e := range visible {
+		if filepath.Base(e.Path) == ".secret" {
+			t.Errorf("dotfile should be hidden when baseQuery has no leading dot: %+v", visible)
+		}
+		if !filepath.IsAbs(e.Path) && e.Path[:len("/xyz_unique_dir/")] != "/xyz_unique_dir/" {
+			t.Errorf("expected displayDir prefix, got %q", e.Path)
+		}
+	}
+	if got := MatchDirectoryEntries(raw, "/xyz_unique_dir/", "xyz", 50); len(got) != 0 {
+		t.Errorf("MatchDirectoryEntries must not match chars from displayDir, got %+v", got)
+	}
+	hidden := MatchDirectoryEntries(raw, "/xyz_unique_dir/", ".", 50)
+	foundSecret := false
+	for _, e := range hidden {
+		if e.Path == "/xyz_unique_dir/.secret" {
+			foundSecret = true
+		}
+	}
+	if !foundSecret {
+		t.Errorf("expected /xyz_unique_dir/.secret when baseQuery starts with '.', got %+v", hidden)
+	}
+	// Ensure raw entries were not mutated with displayDir prefix.
+	for _, e := range raw {
+		if e.Path == "/xyz_unique_dir/alpha.txt" {
+			t.Fatalf("MatchDirectoryEntries mutated rawEntries: %+v", raw)
+		}
+	}
+}

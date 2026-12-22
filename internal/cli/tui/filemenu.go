@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
@@ -125,7 +126,7 @@ func (mn *fileMenu) setLoading(row, startCol, endCol int) {
 	mn.endCol = endCol
 }
 
-func (mn *fileMenu) refresh(query string, row, startCol, endCol int, entries []ui.FileEntry) {
+func (mn *fileMenu) setFiltered(entries []ui.FileEntry, row, startCol, endCol int) {
 	if mn.isDismissedAt(row, startCol) {
 		mn.active = false
 		return
@@ -135,13 +136,20 @@ func (mn *fileMenu) refresh(query string, row, startCol, endCol int, entries []u
 	mn.row = row
 	mn.startCol = startCol
 	mn.endCol = endCol
-
-	out := ui.FuzzyMatchFiles(entries, query, fileMenuMaxCandidates)
-	mn.filtered = out
-	mn.active = len(out) > 0
-	if mn.selected >= len(out) || mn.selected < 0 {
+	mn.filtered = entries
+	mn.active = len(entries) > 0
+	if mn.selected >= len(entries) || mn.selected < 0 {
 		mn.selected = 0
 	}
+}
+
+func (mn *fileMenu) refresh(query string, row, startCol, endCol int, entries []ui.FileEntry) {
+	if mn.isDismissedAt(row, startCol) {
+		mn.active = false
+		return
+	}
+	out := ui.FuzzyMatchFiles(entries, query, fileMenuMaxCandidates)
+	mn.setFiltered(out, row, startCol, endCol)
 }
 
 func (mn *fileMenu) dismiss() {
@@ -238,7 +246,7 @@ func (mn fileMenu) view(width int) string {
 	var b strings.Builder
 	for i := start; i < end; i++ {
 		e := mn.filtered[i]
-		line := TruncateToWidth("@"+e.Path, rowWidth)
+		line := truncateFileMenuLine(e.Path, rowWidth)
 		if i == mn.selected {
 			b.WriteString(mn.theme.Accent.Render("› " + line))
 		} else {
@@ -249,6 +257,37 @@ func (mn fileMenu) view(width int) string {
 		}
 	}
 	return b.String()
+}
+
+// truncateFileMenuLine renders "@"+path within width columns. When a long
+// absolute path overflows, it keeps the leading "@…" and as many trailing runes
+// as fit so the filename remains visible.
+func truncateFileMenuLine(path string, width int) string {
+	full := "@" + path
+	if width <= 0 {
+		return ""
+	}
+	if ui.Width(full) <= width {
+		return full
+	}
+	prefix := "@" + ellipsis
+	prefixW := ui.Width(prefix)
+	if width <= prefixW {
+		return TruncateToWidth(full, width)
+	}
+	budget := width - prefixW
+	runes := []rune(path)
+	used := 0
+	start := len(runes)
+	for i := len(runes) - 1; i >= 0; i-- {
+		rw := runewidth.RuneWidth(runes[i])
+		if used+rw > budget {
+			break
+		}
+		used += rw
+		start = i
+	}
+	return prefix + string(runes[start:])
 }
 
 func fetchFileIndexCmd(cwd string, fn func(string) ([]ui.FileEntry, error)) tea.Cmd {
@@ -263,5 +302,20 @@ func fetchFileIndexCmd(cwd string, fn func(string) ([]ui.FileEntry, error)) tea.
 			entries, err = ui.ListWorkspaceFiles(context.Background(), cwd, 0)
 		}
 		return fileIndexMsg{entries: entries, err: err}
+	}
+}
+
+func fetchAbsDirCmd(fsDir string, fn func(string) ([]ui.FileEntry, error)) tea.Cmd {
+	return func() tea.Msg {
+		var (
+			entries []ui.FileEntry
+			err     error
+		)
+		if fn != nil {
+			entries, err = fn(fsDir)
+		} else {
+			entries, err = ui.ListDirectoryEntries(fsDir)
+		}
+		return absDirListMsg{fsDir: fsDir, entries: entries, err: err}
 	}
 }

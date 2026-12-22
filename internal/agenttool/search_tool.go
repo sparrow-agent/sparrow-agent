@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -190,6 +191,145 @@ func resolveWithinAny(roots []string, p string) (string, error) {
 	return resolveWithin("", p)
 }
 
+// ReadRootAllower is implemented by read-only file/search tools that can expand
+// their allowed read roots at runtime when a user explicitly references an
+// external path via @path. Write/edit tools must never implement it.
+type ReadRootAllower interface {
+	AllowReadRoots(paths ...string)
+}
+
+// AllowReadRoots grants read-only access to the given absolute paths on every
+// tool in tools implementing ReadRootAllower. Empty paths and filesystem roots
+// (such as "/" or "C:\") are ignored.
+func AllowReadRoots(tools []agentcore.AgentTool, paths ...string) {
+	if len(paths) == 0 {
+		return
+	}
+	for _, t := range tools {
+		if a, ok := t.(ReadRootAllower); ok {
+			a.AllowReadRoots(paths...)
+		}
+	}
+}
+
+type extraRootSet struct {
+	mu    sync.RWMutex
+	roots []string
+}
+
+func (s *extraRootSet) add(paths ...string) {
+	if len(paths) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if !filepath.IsAbs(clean) {
+			abs, err := filepath.Abs(clean)
+			if err != nil {
+				continue
+			}
+			clean = abs
+		}
+		if filepath.Dir(clean) == clean {
+			// Never allow filesystem roots such as "/" or "C:\".
+			continue
+		}
+		if real, err := evalSymlinksPreserveMissing(clean); err == nil && filepath.Dir(real) == real {
+			continue
+		}
+		dup := false
+		for _, existing := range s.roots {
+			if existing == clean {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			s.roots = append(s.roots, clean)
+		}
+	}
+}
+
+func (s *extraRootSet) snapshot(static []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.roots) == 0 {
+		return static
+	}
+	out := make([]string, 0, len(static)+len(s.roots))
+	out = append(out, static...)
+	out = append(out, s.roots...)
+	return out
+}
+
+// resolvePathWithRoot resolves p against primaryRoot first, then against each
+// entry in extraRoots. It returns both the symlink-resolved target path and the
+// resolved root that authorized it (either primaryRoot or the matched extra
+// root). Relative paths are always resolved against primaryRoot; Windows
+// drive-relative paths fail closed.
+func resolvePathWithRoot(primaryRoot string, extraRoots []string, p string) (full, matchedRoot string, err error) {
+	full, err = resolveWithin(primaryRoot, p)
+	if err == nil {
+		realPrimary, rerr := resolveWithin(primaryRoot, "")
+		if rerr != nil {
+			return "", "", rerr
+		}
+		return full, realPrimary, nil
+	}
+	if len(extraRoots) == 0 {
+		return "", "", err
+	}
+	if primaryRoot == "" {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil {
+			return "", "", err
+		}
+		primaryRoot = wd
+	}
+	absPrimary, absErr := filepath.Abs(primaryRoot)
+	if absErr != nil {
+		return "", "", err
+	}
+	raw := p
+	if !filepath.IsAbs(p) {
+		if filepath.VolumeName(p) != "" {
+			return "", "", fmt.Errorf("path %q is outside the workspace root", p)
+		}
+		if p == "" {
+			raw = absPrimary
+		} else {
+			raw = strings.TrimRight(absPrimary, string(filepath.Separator)) + string(filepath.Separator) + p
+		}
+	}
+	realRaw, rerr := evalSymlinksPreserveMissing(raw)
+	if rerr != nil {
+		return "", "", err
+	}
+	for _, extra := range extraRoots {
+		if extra == "" {
+			continue
+		}
+		absExtra, aerr := filepath.Abs(extra)
+		if aerr != nil {
+			continue
+		}
+		realExtra, eerr := evalSymlinksPreserveMissing(absExtra)
+		if eerr != nil {
+			continue
+		}
+		rel, relErr := filepath.Rel(realExtra, realRaw)
+		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return realRaw, realExtra, nil
+		}
+	}
+	return "", "", err
+}
+
 // gitignore is a minimal .gitignore matcher. It supports the common subset:
 // blank lines and #-comments are skipped; a leading "/" anchors to the root;
 // a trailing "/" matches directories only; "!" negation re-includes; and plain
@@ -304,6 +444,14 @@ func (g *gitignore) ignored(relPath string, isDir bool) bool {
 type GrepTool struct {
 	// Root bounds the search; empty defaults to the current working directory.
 	Root string
+	// ExtraRoots are additional trusted read-only directories or files.
+	ExtraRoots   []string
+	dynamicRoots extraRootSet
+}
+
+// AllowReadRoots implements ReadRootAllower.
+func (t *GrepTool) AllowReadRoots(paths ...string) {
+	t.dynamicRoots.add(paths...)
 }
 
 type grepToolArgs struct {
@@ -353,12 +501,13 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		return errorResult("grep: " + err.Error()), nil
 	}
 	start := root
+	effectiveRoot := root
 	if a.Path != "" {
-		if start, err = resolveWithin(t.Root, a.Path); err != nil {
+		if start, effectiveRoot, err = resolvePathWithRoot(t.Root, t.dynamicRoots.snapshot(t.ExtraRoots), a.Path); err != nil {
 			return errorResult("grep: " + err.Error()), nil
 		}
 	}
-	gi := loadGitignore(root)
+	gi := loadGitignore(effectiveRoot)
 
 	var matches []string
 	count := 0
@@ -370,8 +519,8 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		if err != nil {
 			return nil // skip unreadable entries
 		}
-		rel, _ := filepath.Rel(root, path)
-		if rel == "." {
+		rel, _ := filepath.Rel(effectiveRoot, path)
+		if rel == "." && d.IsDir() {
 			return nil
 		}
 		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
@@ -395,7 +544,7 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			}
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			if _, err := resolveWithin(root, path); err != nil {
+			if _, err := resolveWithin(effectiveRoot, path); err != nil {
 				return nil
 			}
 		}
@@ -404,6 +553,10 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			return nil
 		}
 		defer f.Close()
+		displayPath := rel
+		if effectiveRoot != root {
+			displayPath = path
+		}
 		sc := bufio.NewScanner(f)
 		sc.Buffer(scanBuf, grepScanBufMax)
 		lineNo := 0
@@ -411,7 +564,7 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			lineNo++
 			line := sc.Text()
 			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
+				matches = append(matches, fmt.Sprintf("%s:%d:%s", displayPath, lineNo, line))
 				count++
 				if count >= searchMaxResults {
 					return filepath.SkipAll
@@ -441,6 +594,14 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 type FindTool struct {
 	// Root bounds the search; empty defaults to the current working directory.
 	Root string
+	// ExtraRoots are additional trusted read-only directories or files.
+	ExtraRoots   []string
+	dynamicRoots extraRootSet
+}
+
+// AllowReadRoots implements ReadRootAllower.
+func (t *FindTool) AllowReadRoots(paths ...string) {
+	t.dynamicRoots.add(paths...)
 }
 
 type findToolArgs struct {
@@ -482,12 +643,13 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		return errorResult("find: " + err.Error()), nil
 	}
 	start := root
+	effectiveRoot := root
 	if a.Path != "" {
-		if start, err = resolveWithin(t.Root, a.Path); err != nil {
+		if start, effectiveRoot, err = resolvePathWithRoot(t.Root, t.dynamicRoots.snapshot(t.ExtraRoots), a.Path); err != nil {
 			return errorResult("find: " + err.Error()), nil
 		}
 	}
-	gi := loadGitignore(root)
+	gi := loadGitignore(effectiveRoot)
 
 	var found []string
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
@@ -497,8 +659,8 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		if err != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(root, path)
-		if rel == "." {
+		rel, _ := filepath.Rel(effectiveRoot, path)
+		if rel == "." && d.IsDir() {
 			return nil
 		}
 		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
@@ -517,7 +679,11 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			return nil
 		}
 		if ok, _ := filepath.Match(a.Glob, d.Name()); ok {
-			found = append(found, rel)
+			displayPath := rel
+			if effectiveRoot != root {
+				displayPath = path
+			}
+			found = append(found, displayPath)
 			if len(found) >= searchMaxResults {
 				return filepath.SkipAll
 			}
@@ -543,6 +709,14 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 type LsTool struct {
 	// Root bounds the listing; empty defaults to the current working directory.
 	Root string
+	// ExtraRoots are additional trusted read-only directories.
+	ExtraRoots   []string
+	dynamicRoots extraRootSet
+}
+
+// AllowReadRoots implements ReadRootAllower.
+func (t *LsTool) AllowReadRoots(paths ...string) {
+	t.dynamicRoots.add(paths...)
 }
 
 type lsToolArgs struct {
@@ -570,7 +744,7 @@ func (t *LsTool) Execute(ctx context.Context, id string, args json.RawMessage, o
 	if bad != nil {
 		return *bad, nil
 	}
-	full, err := resolveWithin(t.Root, a.Path)
+	full, _, err := resolvePathWithRoot(t.Root, t.dynamicRoots.snapshot(t.ExtraRoots), a.Path)
 	if err != nil {
 		return errorResult("ls: " + err.Error()), nil
 	}

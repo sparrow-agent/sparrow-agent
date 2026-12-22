@@ -223,3 +223,74 @@ func TestGitignoreMatchModes(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchAllowReadRootsFileAndDir(t *testing.T) {
+	work := t.TempDir()
+	ext := t.TempDir()
+	other := t.TempDir()
+
+	extFile := filepath.Join(ext, "needle.txt")
+	sibling := filepath.Join(ext, "sibling.txt")
+	secret := filepath.Join(other, "secret.txt")
+	for p, body := range map[string]string{
+		extFile: "magic_token inside allowed\n",
+		sibling: "magic_token inside sibling\n",
+		secret:  "magic_token inside secret\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("single external file allowed on grep only", func(t *testing.T) {
+		grep := &GrepTool{Root: work}
+		AllowReadRoots([]agentcore.AgentTool{grep}, extFile)
+
+		res := runSearch(t, grep, map[string]any{"pattern": "magic_token", "path": extFile})
+		txt := resultText(res)
+		if !strings.Contains(txt, "magic_token inside allowed") {
+			t.Fatalf("expected match in allowed external file, got %q", txt)
+		}
+		res = runSearch(t, grep, map[string]any{"pattern": "magic_token", "path": sibling})
+		if !strings.Contains(resultText(res), "outside the workspace root") {
+			t.Fatalf("sibling file must stay blocked, got %q", resultText(res))
+		}
+	})
+
+	t.Run("external directory allowed on grep, find, ls with symlink escape guard", func(t *testing.T) {
+		escapeLink := filepath.Join(ext, "escape.txt")
+		if err := os.Symlink(secret, escapeLink); err != nil {
+			t.Logf("skipping symlink escape test: %v", err)
+		}
+		grep := &GrepTool{Root: work}
+		find := &FindTool{Root: work}
+		ls := &LsTool{Root: work}
+		AllowReadRoots([]agentcore.AgentTool{grep, find, ls}, ext)
+
+		gRes := runSearch(t, grep, map[string]any{"pattern": "magic_token", "path": ext})
+		gTxt := resultText(gRes)
+		if !strings.Contains(gTxt, "magic_token inside allowed") {
+			t.Fatalf("grep missing allowed match: %q", gTxt)
+		}
+		if strings.Contains(gTxt, "magic_token inside secret") {
+			t.Fatalf("grep followed symlink outside allowed dir: %q", gTxt)
+		}
+
+		fRes := runSearch(t, find, map[string]any{"glob": "*.txt", "path": ext})
+		fTxt := resultText(fRes)
+		if !strings.Contains(fTxt, "needle.txt") {
+			t.Fatalf("find missing needle.txt: %q", fTxt)
+		}
+
+		lRes := runSearch(t, ls, map[string]any{"path": ext})
+		lTxt := resultText(lRes)
+		if !strings.Contains(lTxt, "needle.txt") {
+			t.Fatalf("ls missing needle.txt: %q", lTxt)
+		}
+		// Outside dir stays blocked.
+		lRes = runSearch(t, ls, map[string]any{"path": other})
+		if !strings.Contains(resultText(lRes), "outside the workspace root") {
+			t.Fatalf("ls must block unrelated dir: %q", resultText(lRes))
+		}
+	})
+}

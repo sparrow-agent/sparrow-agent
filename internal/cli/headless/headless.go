@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -53,7 +54,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// appending the returned prompt is the accepted behavior. A non-plugin prompt
 	// or unknown command is left untouched.
 	headlessPrompt := resolveHeadlessPluginCommand(p.Prompt, env.Plugins, errOut)
-	promptContent, err := ui.BuildUserContent(headlessPrompt)
+	promptContent, refs, err := ui.BuildUserContentWithRefs(headlessPrompt, env.Cwd)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 1
@@ -129,6 +130,13 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "sparrow: prompt blocked by hook: %s\n", reason)
 			return 1
 		}
+	}
+	if len(refs) > 0 {
+		refPaths := make([]string, len(refs))
+		for i, ref := range refs {
+			refPaths[i] = ref.Path
+		}
+		agenttool.AllowReadRoots(env.Tools, refPaths...)
 	}
 
 	cfg := runtime.HeadlessConfig{

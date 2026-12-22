@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -275,4 +276,180 @@ func TestFileMenuEscDismissAndPasteNoPopup(t *testing.T) {
 	if mPaste.(Model).fileMenu.active {
 		t.Fatal("pasting @Override must not open fileMenu")
 	}
+}
+
+func TestFileMenuAbsolutePathCompletion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	workspaceEntries := []ui.FileEntry{{Path: "main.go"}, {Path: "README.md"}}
+	dirMap := map[string][]ui.FileEntry{
+		filepath.FromSlash("/abs/dir/"): {
+			{Path: "sub/", IsDir: true},
+			{Path: "report.txt"},
+			{Path: ".hidden"},
+		},
+		filepath.FromSlash("/abs/dir/sub/"): {
+			{Path: "nested.go"},
+		},
+		filepath.FromSlash("/tmp/my dir/"): {
+			{Path: "child file.md"},
+		},
+		home: {
+			{Path: "notes.md"},
+		},
+	}
+
+	newModel := func() Model {
+		m := newFileMenuTestModel(workspaceEntries)
+		m.fileIndex = workspaceEntries
+		m.fileIndexLoaded = true
+		m.fileIndexAt = m.now()
+		m.absDirListFn = func(dir string) ([]ui.FileEntry, error) {
+			return dirMap[dir], nil
+		}
+		return m
+	}
+
+	t.Run("load, filter by basename, Tab drill down, Enter selects file", func(t *testing.T) {
+		var model tea.Model = newModel()
+		var cmd tea.Cmd
+		for _, r := range "@/abs/dir/" {
+			var c tea.Cmd
+			model, c = model.Update(runeKey(r))
+			if c != nil {
+				cmd = c
+			}
+		}
+		gm := model.(Model)
+		if !gm.fileMenu.active || !gm.fileMenu.loading {
+			t.Fatalf("expected loading fileMenu for @/abs/dir/, got active=%v loading=%v", gm.fileMenu.active, gm.fileMenu.loading)
+		}
+		gm = runSyncCmds(gm, cmd)
+		if gm.fileMenu.loading || !gm.fileMenu.active {
+			t.Fatalf("expected loaded abs fileMenu, got active=%v loading=%v", gm.fileMenu.active, gm.fileMenu.loading)
+		}
+		// Dotfile hidden by default; only sub/ and report.txt visible.
+		if len(gm.fileMenu.filtered) != 2 {
+			t.Fatalf("filtered = %+v, want 2 visible entries", gm.fileMenu.filtered)
+		}
+
+		// Stale workspace fileIndexMsg must not overwrite active absolute menu.
+		stale, _ := gm.Update(fileIndexMsg{entries: workspaceEntries})
+		gm = stale.(Model)
+		if len(gm.fileMenu.filtered) == 0 || !strings.HasPrefix(gm.fileMenu.filtered[0].Path, "/abs/dir/") {
+			t.Fatalf("stale fileIndexMsg overwrote abs menu: %+v", gm.fileMenu.filtered)
+		}
+
+		// Filter by basename "rep" (should match report.txt only).
+		mRep := typeInto(t, gm, "rep").(Model)
+		if len(mRep.fileMenu.filtered) != 1 || mRep.fileMenu.filtered[0].Path != "/abs/dir/report.txt" {
+			t.Fatalf("filtered for rep = %+v", mRep.fileMenu.filtered)
+		}
+
+		// Backspace back to /abs/dir/ and Tab into sub/.
+		mBack := mRep
+		for i := 0; i < 3; i++ {
+			next, _ := mBack.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+			mBack = next.(Model)
+		}
+		for i, c := range mBack.fileMenu.filtered {
+			if c.IsDir {
+				mBack.fileMenu.selected = i
+				break
+			}
+		}
+		afterTab, tabCmd := mBack.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		gmSub := afterTab.(Model)
+		if gmSub.input.Value() != "@/abs/dir/sub/" {
+			t.Fatalf("after Tab on abs dir = %q, want %q", gmSub.input.Value(), "@/abs/dir/sub/")
+		}
+		gmSub = runSyncCmds(gmSub, tabCmd)
+		if len(gmSub.fileMenu.filtered) != 1 || gmSub.fileMenu.filtered[0].Path != "/abs/dir/sub/nested.go" {
+			t.Fatalf("sub dir entries = %+v", gmSub.fileMenu.filtered)
+		}
+
+		// Stale absDirListMsg for parent dir must not clobber child dir menu.
+		afterStale, _ := gmSub.Update(absDirListMsg{
+			fsDir:   filepath.FromSlash("/abs/dir/"),
+			entries: dirMap[filepath.FromSlash("/abs/dir/")],
+		})
+		gmSub = afterStale.(Model)
+		if len(gmSub.fileMenu.filtered) != 1 || gmSub.fileMenu.filtered[0].Path != "/abs/dir/sub/nested.go" {
+			t.Fatalf("stale absDirListMsg clobbered sub dir menu: %+v", gmSub.fileMenu.filtered)
+		}
+
+		afterEnter, _ := gmSub.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		gmDone := afterEnter.(Model)
+		if gmDone.input.Value() != "@/abs/dir/sub/nested.go " {
+			t.Errorf("after Enter = %q, want %q", gmDone.input.Value(), "@/abs/dir/sub/nested.go ")
+		}
+		if gmDone.fileMenu.active {
+			t.Errorf("fileMenu should close after selecting file")
+		}
+	})
+
+	t.Run("switch from abs back to relative restores workspace candidates", func(t *testing.T) {
+		m := typeInto(t, newModel(), "@/").(Model)
+		// Backspace the '/' so token is "@", then type "main".
+		next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+		mRel := typeInto(t, next.(Model), "main").(Model)
+		if len(mRel.fileMenu.filtered) == 0 || mRel.fileMenu.filtered[0].Path != "main.go" {
+			t.Errorf("expected workspace main.go, got %+v", mRel.fileMenu.filtered)
+		}
+	})
+
+	t.Run("quoted absolute directory with spaces stays open on Tab", func(t *testing.T) {
+		var model tea.Model = newModel()
+		var cmd tea.Cmd
+		for _, r := range `@"/tmp/my dir/` {
+			var c tea.Cmd
+			model, c = model.Update(runeKey(r))
+			if c != nil {
+				cmd = c
+			}
+		}
+		gm := runSyncCmds(model.(Model), cmd)
+		if len(gm.fileMenu.filtered) != 1 || gm.fileMenu.filtered[0].Path != "/tmp/my dir/child file.md" {
+			t.Fatalf("spaced dir entries = %+v", gm.fileMenu.filtered)
+		}
+		afterEnter, _ := gm.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		gmDone := afterEnter.(Model)
+		if gmDone.input.Value() != `@"/tmp/my dir/child file.md" ` {
+			t.Errorf("after Enter = %q, want %q", gmDone.input.Value(), `@"/tmp/my dir/child file.md" `)
+		}
+		if gmDone.fileMenu.active {
+			t.Errorf("fileMenu should close after Enter")
+		}
+	})
+
+	t.Run("home dir ~ suggests ~/ and drills into home", func(t *testing.T) {
+		m := typeInto(t, newModel(), "@~").(Model)
+		if !m.fileMenu.active || len(m.fileMenu.filtered) != 1 || m.fileMenu.filtered[0].Path != "~/" {
+			t.Fatalf("expected ~/ suggestion for @~, got active=%v filtered=%+v", m.fileMenu.active, m.fileMenu.filtered)
+		}
+		afterTab, tabCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		gm := runSyncCmds(afterTab.(Model), tabCmd)
+		if gm.input.Value() != "@~/" {
+			t.Errorf("after Tab = %q, want @~/", gm.input.Value())
+		}
+		if len(gm.fileMenu.filtered) != 1 || gm.fileMenu.filtered[0].Path != "~/notes.md" {
+			t.Errorf("expected ~/notes.md, got %+v", gm.fileMenu.filtered)
+		}
+	})
+
+	t.Run("long absolute path truncates prefix keeping filename visible", func(t *testing.T) {
+		longPath := "/very/long/directory/hierarchy/with/many/segments/important_file.go"
+		got := truncateFileMenuLine(longPath, 30)
+		if !strings.HasPrefix(got, "@…") {
+			t.Errorf("truncated = %q, want @… prefix", got)
+		}
+		if !strings.HasSuffix(got, "important_file.go") {
+			t.Errorf("truncated = %q, want trailing filename preserved", got)
+		}
+		if ui.Width(got) > 30 {
+			t.Errorf("ui.Width(%q) = %d > 30", got, ui.Width(got))
+		}
+	})
 }

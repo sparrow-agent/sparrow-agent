@@ -176,6 +176,156 @@ func sortFileEntries(entries []FileEntry) {
 	})
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	return len(s) >= 3 && isASCIIAlpha(s[0]) && s[1] == ':' && (s[2] == '/' || s[2] == '\\')
+}
+
+func isUNCPath(s string) bool {
+	return strings.HasPrefix(s, `\\`)
+}
+
+// IsFilesystemPathQuery reports whether query targets an absolute or home-dir
+// filesystem path rather than a workspace-relative path.
+func IsFilesystemPathQuery(query string) bool {
+	if query == "" {
+		return false
+	}
+	return strings.HasPrefix(query, "/") ||
+		query == "~" ||
+		strings.HasPrefix(query, "~/") ||
+		strings.HasPrefix(query, `~\`) ||
+		hasWindowsDrivePrefix(query) ||
+		isUNCPath(query) ||
+		filepath.IsAbs(query)
+}
+
+// SplitFilesystemPathQuery splits an absolute or ~/ filesystem query into its
+// normalized display directory prefix, the OS directory path to read, and the
+// basename filter query. Bare "~" returns ok=false (handled via HomeDirEntry).
+func SplitFilesystemPathQuery(query string) (displayDir, fsDir, baseQuery string, ok bool) {
+	if strings.HasPrefix(query, "~/") || strings.HasPrefix(query, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", "", "", false
+		}
+		idx := strings.LastIndexAny(query, `/\`)
+		if idx < 1 {
+			return "", "", "", false
+		}
+		displayDir = strings.ReplaceAll(query[:idx+1], `\`, "/")
+		rel := strings.ReplaceAll(query[2:idx+1], `\`, "/")
+		fsDir = filepath.Join(home, filepath.FromSlash(rel))
+		baseQuery = query[idx+1:]
+		return displayDir, fsDir, baseQuery, true
+	}
+	if query == "~" {
+		return "", "", "", false
+	}
+	if !(strings.HasPrefix(query, "/") || hasWindowsDrivePrefix(query) || isUNCPath(query) || filepath.IsAbs(query)) {
+		return "", "", "", false
+	}
+
+	unc := isUNCPath(query)
+	allowBackslash := os.PathSeparator == '\\' || hasWindowsDrivePrefix(query) || unc
+	var idx int
+	if allowBackslash {
+		idx = strings.LastIndexAny(query, `/\`)
+	} else {
+		idx = strings.LastIndexByte(query, '/')
+	}
+	if idx < 0 {
+		return "", "", "", false
+	}
+	rawDir := query[:idx+1]
+	baseQuery = query[idx+1:]
+	if unc {
+		displayDir = `\\` + strings.ReplaceAll(rawDir[2:], `\`, "/")
+		fsDir = rawDir
+	} else {
+		displayDir = strings.ReplaceAll(rawDir, `\`, "/")
+		fsDir = filepath.FromSlash(displayDir)
+	}
+	return displayDir, fsDir, baseQuery, true
+}
+
+// HomeDirEntry returns the ~/ completion candidate when the user's home
+// directory can be resolved.
+func HomeDirEntry() (FileEntry, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return FileEntry{}, false
+	}
+	return FileEntry{Path: "~/", IsDir: true}, true
+}
+
+// ListDirectoryEntries lists a single directory (non-recursively) for absolute
+// or ~/ @-path completion, retaining dotfiles and resolving symlinks to
+// directories (e.g. macOS /tmp -> private/tmp).
+func ListDirectoryEntries(dir string) ([]FileEntry, error) {
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]FileEntry, 0, len(dirEntries))
+	for _, d := range dirEntries {
+		isDir := d.IsDir()
+		if !isDir && d.Type()&os.ModeSymlink != 0 {
+			if fi, statErr := os.Stat(filepath.Join(dir, d.Name())); statErr == nil && fi.IsDir() {
+				isDir = true
+			}
+		}
+		name := d.Name()
+		if isDir {
+			name += "/"
+		}
+		entries = append(entries, FileEntry{Path: name, IsDir: isDir})
+	}
+	sortFileEntries(entries)
+	return entries, nil
+}
+
+// MatchDirectoryEntries filters and ranks raw single-directory entries strictly
+// by basename against baseQuery (hiding dotfiles unless baseQuery starts with
+// ".") and returns new entries prefixed with displayDir.
+func MatchDirectoryEntries(rawEntries []FileEntry, displayDir, baseQuery string, limit int) []FileEntry {
+	showHidden := strings.HasPrefix(baseQuery, ".")
+	visible := make([]FileEntry, 0, len(rawEntries))
+	for _, e := range rawEntries {
+		if !showHidden && strings.HasPrefix(e.Path, ".") {
+			continue
+		}
+		visible = append(visible, e)
+	}
+	matched := FuzzyMatchFiles(visible, baseQuery, limit)
+	out := make([]FileEntry, len(matched))
+	for i, m := range matched {
+		out[i] = FileEntry{
+			Path:  displayDir + m.Path,
+			IsDir: m.IsDir,
+		}
+	}
+	return out
+}
+
+func expandHomePath(p string) string {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, filepath.FromSlash(strings.ReplaceAll(p[2:], `\`, "/")))
+		}
+	}
+	return p
+}
+
 // FuzzyMatchFiles ranks entries against query (case-insensitive subsequence match)
 // and returns up to limit matches. When query is empty, shallower paths come first.
 func FuzzyMatchFiles(entries []FileEntry, query string, limit int) []FileEntry {
