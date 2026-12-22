@@ -49,11 +49,12 @@ import (
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
 // by Run and reused across every prompt in the session.
 type replDeps struct {
-	store    *session.Store
-	header   session.SessionHeader
-	agentCtx *agentcore.AgentContext
-	live     *cli.LiveConfig
-	reg      *agenttool.ToolRegistry
+	store         *session.Store
+	header        session.SessionHeader
+	agentCtx      *agentcore.AgentContext
+	baseSysPrompt string
+	live          *cli.LiveConfig
+	reg           *agenttool.ToolRegistry
 	// reminders holds the per-turn system-reminder providers (US-002). It is nil
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.
@@ -172,6 +173,11 @@ type replDeps struct {
 	// exit its still-running jobs are killed so background processes are not
 	// orphaned. nil when the shell tool is disabled.
 	jobs *agenttool.BashJobStore
+
+	// lastResumeIDs records the session IDs in the exact order shown by the most
+	// recent `/resume` or `/resume --all` listing so a following `/resume <n>`
+	// resolves against what the user actually saw.
+	lastResumeIDs []string
 }
 
 // replScanBufInit is the initial size of the shared input reader. A REPL user
@@ -202,6 +208,9 @@ func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
+	}
+	if deps.baseSysPrompt == "" && deps.agentCtx != nil {
+		deps.baseSysPrompt = deps.agentCtx.SystemPrompt
 	}
 	// Use the shared buffered reader so the main loop and the tool-call
 	// confirmation prompt read from the same buffer: input is never split
@@ -379,6 +388,18 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		}
 		if line == "/exit" || line == "/quit" {
 			return nil
+		}
+		if line == "/clear" || line == "/new" {
+			runClear(out, &deps)
+			continue
+		}
+		if line == "/resume" || strings.HasPrefix(line, "/resume ") {
+			runResume(out, &deps, line)
+			continue
+		}
+		if line == "/rename" || strings.HasPrefix(line, "/rename ") {
+			runRename(out, &deps, line)
+			continue
 		}
 		if line == "/compact" {
 			// /compact is intercepted here (like /exit) because compaction must run
@@ -628,6 +649,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
+	}
+	if deps.baseSysPrompt == "" && deps.agentCtx != nil {
+		deps.baseSysPrompt = deps.agentCtx.SystemPrompt
 	}
 	content, refs, err := ui.BuildUserContentWithRefs(prompt, deps.cwd)
 	if err != nil {
@@ -1009,14 +1033,248 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 // can be given as /export "my session.html"). It returns "" when line is not the
 // given command or carries no argument.
 func pathCommandArg(line, cmd string) string {
-	if line != cmd && !strings.HasPrefix(line, cmd+" ") {
-		return ""
+	return cli.PathCommandArg(line, cmd)
+}
+
+func runClear(out io.Writer, deps *replDeps) {
+	cli.PersistTurn(out, deps)
+	now := time.Now().UTC()
+	newID := cli.NextUniqueSessionID(deps.store, deps.header.ID, now)
+	model := deps.header.Model
+	providerName := deps.header.Provider
+	if deps.live != nil {
+		model = deps.live.Model
+		providerName = deps.live.ProviderName
 	}
-	arg := strings.TrimSpace(strings.TrimPrefix(line, cmd))
-	if len(arg) >= 2 && strings.HasPrefix(arg, `"`) && strings.HasSuffix(arg, `"`) {
-		arg = arg[1 : len(arg)-1]
+	deps.header = session.SessionHeader{
+		ID:           newID,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		Model:        model,
+		Provider:     providerName,
+		SystemPrompt: deps.baseSysPrompt,
+		Cwd:          deps.cwd,
 	}
-	return arg
+	if deps.agentCtx != nil {
+		deps.agentCtx.SystemPrompt = deps.baseSysPrompt
+		deps.agentCtx.Messages = nil
+	}
+	deps.curLeaf = ""
+	deps.persisted = 0
+	deps.msgEntryIDs = nil
+	deps.lastBtw = nil
+	deps.lastBtwBase = 0
+	if deps.telemetry != nil {
+		deps.telemetry.Reset()
+	}
+	if deps.snap != nil {
+		deps.snap.Reset()
+	}
+	if deps.goal != nil {
+		deps.goal.Clear()
+	}
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
+	deps.hookDeps.SessionID = newID
+	if deps.dispatcher != nil {
+		if deps.reminders == nil {
+			deps.reminders = runtime.NewReminderRegistry()
+		}
+		ssCfg := runtime.RunConfig{Reminders: deps.reminders}
+		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "clear")
+		deps.reminders = ssCfg.Reminders
+	}
+	fmt.Fprintf(out, "cleared conversation — started new session %s\n", newID)
+}
+
+func runResume(out io.Writer, deps *replDeps, line string) {
+	cli.PersistTurn(out, deps)
+	if deps.store == nil {
+		fmt.Fprintln(out, "sparrow: session store unavailable")
+		return
+	}
+	arg := strings.TrimSpace(strings.TrimPrefix(line, "/resume"))
+	if arg == "" || arg == "--all" || arg == "-a" {
+		includeAll := arg == "--all" || arg == "-a"
+		items, showingAll, err := cli.ListSessionSummaries(deps.store, deps.cwd, includeAll)
+		if err != nil {
+			fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
+			return
+		}
+		if len(items) == 0 {
+			fmt.Fprintln(out, "no saved sessions yet")
+			return
+		}
+		scope := "this dir"
+		if showingAll {
+			scope = "all projects"
+		}
+		fmt.Fprintf(out, "recent sessions (%s, run /resume <n|id|query> or /resume --all):\n", scope)
+		now := time.Now()
+		deps.lastResumeIDs = make([]string, len(items))
+		for i, s := range items {
+			deps.lastResumeIDs[i] = s.ID
+			mark := " "
+			if s.ID == deps.header.ID {
+				mark = "*"
+			}
+			title := strings.TrimSpace(s.Title)
+			if title == "" {
+				title = s.ID
+			}
+			meta := make([]string, 0, 3)
+			if age := cli.FormatSessionAge(s.UpdatedAt, now); age != "" {
+				meta = append(meta, age)
+			}
+			meta = append(meta, fmt.Sprintf("%d msgs", s.MessageCount))
+			if s.Model != "" {
+				meta = append(meta, s.Model)
+			}
+			fmt.Fprintf(out, "  %s %d. %s  [%s] (%s)\n", mark, i+1, title, strings.Join(meta, " · "), s.ID)
+		}
+		return
+	}
+
+	var targetID string
+	if n, convErr := strconv.Atoi(arg); convErr == nil && len(deps.lastResumeIDs) > 0 && n >= 1 && n <= len(deps.lastResumeIDs) {
+		targetID = deps.lastResumeIDs[n-1]
+	} else {
+		if convErr == nil && len(deps.lastResumeIDs) > 0 {
+			// Check exact/prefix ID match only so an out-of-range menu number never
+			// falls through to an unrelated fuzzy title match.
+			all, listErr := deps.store.Public().List(pubsession.ListFilter{IncludeAll: true})
+			if listErr != nil {
+				fmt.Fprintf(out, "sparrow: resume failed: %v\n", listErr)
+				return
+			}
+			var idMatches []pubsession.Summary
+			for _, s := range all {
+				if s.ID == arg {
+					idMatches = []pubsession.Summary{s}
+					break
+				}
+				if strings.HasPrefix(strings.ToLower(s.ID), strings.ToLower(arg)) {
+					idMatches = append(idMatches, s)
+				}
+			}
+			if len(idMatches) == 1 {
+				targetID = idMatches[0].ID
+			} else if len(idMatches) > 1 {
+				fmt.Fprintf(out, "multiple sessions match %q:\n", arg)
+				for _, s := range idMatches {
+					title := strings.TrimSpace(s.Title)
+					if title == "" {
+						title = s.ID
+					}
+					fmt.Fprintf(out, "  %s  %s\n", s.ID, title)
+				}
+				return
+			} else {
+				fmt.Fprintf(out, "invalid selection %q — run /resume to list sessions (1..%d)\n", arg, len(deps.lastResumeIDs))
+				return
+			}
+		} else {
+			target, matches, matched, err := cli.ResolveSessionTarget(deps.store, deps.cwd, deps.header.ID, arg)
+			if err != nil {
+				fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
+				return
+			}
+			if !matched {
+				if len(matches) > 1 {
+					fmt.Fprintf(out, "multiple sessions match %q:\n", arg)
+					for _, s := range matches {
+						title := strings.TrimSpace(s.Title)
+						if title == "" {
+							title = s.ID
+						}
+						fmt.Fprintf(out, "  %s  %s\n", s.ID, title)
+					}
+					return
+				}
+				fmt.Fprintf(out, "no session matching %q\n", arg)
+				return
+			}
+			targetID = target.ID
+		}
+	}
+	if targetID == deps.header.ID {
+		fmt.Fprintf(out, "already in session %s\n", targetID)
+		return
+	}
+
+	h, msgs, ids, leaf, err := deps.store.LoadActiveBranchWithIDs(targetID, "")
+	if err != nil {
+		fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
+		return
+	}
+	deps.header = h
+	if deps.agentCtx != nil {
+		deps.agentCtx.Messages = msgs
+		if h.SystemPrompt != "" {
+			deps.agentCtx.SystemPrompt = h.SystemPrompt
+		} else {
+			deps.agentCtx.SystemPrompt = deps.baseSysPrompt
+		}
+	}
+	deps.curLeaf = leaf
+	deps.msgEntryIDs = ids
+	deps.persisted = len(msgs)
+	deps.lastBtw = nil
+	deps.lastBtwBase = 0
+	if deps.telemetry != nil {
+		deps.telemetry.Reset()
+	}
+	if deps.snap != nil {
+		deps.snap.Reset()
+	}
+	if deps.goal != nil {
+		deps.goal.Clear()
+	}
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
+	deps.hookDeps.SessionID = h.ID
+	if deps.dispatcher != nil {
+		if deps.reminders == nil {
+			deps.reminders = runtime.NewReminderRegistry()
+		}
+		ssCfg := runtime.RunConfig{Reminders: deps.reminders}
+		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "resume")
+		deps.reminders = ssCfg.Reminders
+	}
+	fmt.Fprintf(out, "resumed session %s (%d messages)\n", h.ID, len(msgs))
+	if len(msgs) > 0 {
+		replayTranscript(out, msgs)
+	}
+}
+
+func runRename(out io.Writer, deps *replDeps, line string) {
+	title := strings.TrimSpace(strings.TrimPrefix(line, "/rename"))
+	if title == "" {
+		if deps.header.Title != "" {
+			fmt.Fprintf(out, "session title: %s\nusage: /rename <title>\n", deps.header.Title)
+		} else {
+			fmt.Fprintln(out, "usage: /rename <title>")
+		}
+		return
+	}
+	if deps.store != nil && deps.store.Public() != nil {
+		if err := deps.store.Public().UpdateTitle(deps.header.ID, title); err != nil && !errors.Is(err, pubsession.ErrSessionNotFound) {
+			fmt.Fprintf(out, "sparrow: rename failed: %v\n", err)
+			return
+		}
+	}
+	deps.header.Title = title
+	fmt.Fprintf(out, "session renamed to: %s\n", title)
 }
 
 // runExport handles the /export command (US-008, #124): it persists the live
@@ -1132,6 +1390,9 @@ func runSession(out io.Writer, deps *replDeps) {
 		}
 	}
 	fmt.Fprintf(out, "session:      %s\n", deps.header.ID)
+	if deps.header.Title != "" {
+		fmt.Fprintf(out, "title:        %s\n", deps.header.Title)
+	}
 	fmt.Fprintf(out, "messages:     %d\n", len(msgs))
 	fmt.Fprintf(out, "tokens (est): %d\n", tokens)
 	model := deps.live.Model

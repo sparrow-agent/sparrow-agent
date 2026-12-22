@@ -86,7 +86,14 @@ type runSession struct {
 	hookDeps   run.HookDeps
 	// onEvent is the observer chain delivered to every run: the plugin notifier
 	// (US-017) with the SessionEnd/PreCompact hook notifier chained after it.
-	onEvent func(agentcore.AgentEvent)
+	// baseOnEvent keeps the plugin notifier alone so session switches (/clear,
+	// /resume) can rebuild the hook notifier with the new session id.
+	baseOnEvent func(agentcore.AgentEvent)
+	onEvent     func(agentcore.AgentEvent)
+
+	// baseSysPrompt retains the launch system prompt so /clear starts fresh and
+	// /resume falls back to it when a stored header has no SystemPrompt.
+	baseSysPrompt string
 
 	// curLeaf is the id of the on-disk entry the next turn descends from; persisted
 	// is the number of agentCtx.Messages already written. persist() appends only
@@ -234,6 +241,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		saved:           saved,
 		memoryRoot:      run.MemoryRootFromTools(opts.Tools),
 		memstore:        run.MemoryStoreFromTools(opts.Tools),
+		baseSysPrompt:   opts.SysPrompt,
 		startupWarnings: slashWarnings,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
@@ -248,27 +256,128 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// warning rather than failing the TUI launch.
 	s.hookDeps = run.HookDeps{SessionID: header.ID, ProjectDir: cwd, WarnLog: os.Stderr}
 	trusted := opts.Approve || (mgr != nil && mgr.IsTrusted(cwd))
-	var baseOnEvent func(agentcore.AgentEvent)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
-		baseOnEvent = n.Handle
+		s.baseOnEvent = n.Handle
 	}
 	if set, err := run.ResolveHookSet(cwd, trusted); err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: hooks disabled: %v\n", err)
-		s.onEvent = baseOnEvent
+		s.onEvent = s.baseOnEvent
 	} else if d := run.BuildDispatcher(set, s.hookDeps); d != nil {
 		s.dispatcher = d
+		s.rebindSessionHooks(sessionStartSource(opts))
+	} else {
+		s.onEvent = s.baseOnEvent
+	}
+	return s, history, nil
+}
+
+// rebindSessionHooks updates hookDeps.SessionID to the active session, drops
+// stale one-shot reminders from the prior session, fires SessionStart with
+// source ("startup", "clear", or "resume"), and rebuilds onEvent so
+// SessionEnd/PreCompact hooks observe the new session ID.
+func (s *runSession) rebindSessionHooks(source string) {
+	s.hookDeps.SessionID = s.header.ID
+	if s.reminders != nil {
+		s.reminders.DropOneShots()
+	}
+	if s.dispatcher != nil {
 		if s.reminders == nil {
 			s.reminders = runtime.NewReminderRegistry()
 		}
 		ssCfg := runtime.RunConfig{Reminders: s.reminders}
-		run.DispatchSessionStart(context.Background(), d, &ssCfg, s.hookDeps, sessionStartSource(opts))
+		run.DispatchSessionStart(context.Background(), s.dispatcher, &ssCfg, s.hookDeps, source)
 		s.reminders = ssCfg.Reminders
-		n := hooks.NewHookNotifier(d, s.hookDeps.SessionID, s.hookDeps.ProjectDir)
-		s.onEvent = chainTUIEvent(baseOnEvent, n.Handle)
-	} else {
-		s.onEvent = baseOnEvent
+		n := hooks.NewHookNotifier(s.dispatcher, s.hookDeps.SessionID, s.hookDeps.ProjectDir)
+		s.onEvent = chainTUIEvent(s.baseOnEvent, n.Handle)
+		return
 	}
-	return s, history, nil
+	s.onEvent = s.baseOnEvent
+}
+
+// clear persists any unsaved messages from the current session, starts a fresh
+// session with a unique ID, resets context/cursors/telemetry/btw state, and
+// rebinds session hooks with source "clear".
+func (s *runSession) clear() (string, error) {
+	persistErr := s.persist()
+	now := time.Now().UTC()
+	newID := cli.NextUniqueSessionID(s.store, s.header.ID, now)
+	model := s.header.Model
+	providerName := s.header.Provider
+	if s.live != nil {
+		model = s.live.Model
+		providerName = s.live.ProviderName
+	}
+	s.header = session.SessionHeader{
+		ID:           newID,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		Model:        model,
+		Provider:     providerName,
+		SystemPrompt: s.baseSysPrompt,
+		Cwd:          s.cwd,
+	}
+	if s.agentCtx != nil {
+		s.agentCtx.SystemPrompt = s.baseSysPrompt
+		s.agentCtx.Messages = nil
+	}
+	s.curLeaf = ""
+	s.persisted = 0
+	s.msgEntryIDs = nil
+	s.saved = false
+	s.compacted = false
+	s.lastBtw = nil
+	s.lastBtwBase = 0
+	if s.telemetry != nil {
+		s.telemetry.Reset()
+	}
+	if s.schedule != nil {
+		s.schedule.Reset()
+	}
+	s.rebindSessionHooks("clear")
+	return newID, persistErr
+}
+
+// resume switches the live session to targetID's active branch, resets
+// per-session transient state (telemetry, btw), and rebinds hooks with source
+// "resume".
+func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.MessageList, error) {
+	h, msgs, ids, leaf, err := s.store.LoadActiveBranchWithIDs(targetID, "")
+	if err != nil {
+		return session.SessionHeader{}, nil, err
+	}
+	s.header = h
+	if s.agentCtx != nil {
+		s.agentCtx.Messages = msgs
+		s.agentCtx.SystemPrompt = firstNonEmpty(h.SystemPrompt, s.baseSysPrompt)
+	}
+	s.curLeaf = leaf
+	s.msgEntryIDs = ids
+	s.persisted = len(msgs)
+	s.saved = true
+	s.compacted = false
+	s.lastBtw = nil
+	s.lastBtwBase = 0
+	if s.telemetry != nil {
+		s.telemetry.Reset()
+	}
+	if s.schedule != nil {
+		s.schedule.Reset()
+	}
+	s.rebindSessionHooks("resume")
+	return h, msgs, nil
+}
+
+// rename updates the current session's title. When the session is already
+// persisted on disk, it writes the title into the session header first and
+// updates the in-memory title only after persistence succeeds.
+func (s *runSession) rename(title string) error {
+	if s.saved && s.store != nil && s.store.Public() != nil {
+		if err := s.store.Public().UpdateTitle(s.header.ID, title); err != nil {
+			return err
+		}
+	}
+	s.header.Title = title
+	return nil
 }
 
 // sessionStartSource maps the resolved run options to the SessionStart source
@@ -343,6 +452,48 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		}
 	}
 	return cfg
+}
+
+// compactCmd runs a manual /compact off the tea loop and yields compactDoneMsg.
+func (s *runSession) compactCmd() tea.Cmd {
+	return func() tea.Msg {
+		summary, err := s.compact()
+		return compactDoneMsg{summary: summary, err: err}
+	}
+}
+
+// compact summarizes and compacts the active conversation context, mirroring
+// the REPL's runManualCompact.
+func (s *runSession) compact() (string, error) {
+	if err := s.persist(); err != nil {
+		return "", fmt.Errorf("session persist before compact: %w", err)
+	}
+	msgs := s.agentCtx.Messages
+	settings := s.live.CompactionSettings()
+	before := compaction.EstimateContextTokens(msgs).Tokens
+
+	stream := provider.StreamFnFromProvider(s.live.Provider)
+	model := provider.Model{Provider: s.live.ProviderName, ID: s.live.Model, ContextWindow: s.live.ContextWindow}
+	scfg := provider.StreamConfig{}
+	if s.creds != nil {
+		scfg.APIKey = s.creds.GetAPIKey(context.Background(), s.live.ProviderName)
+	}
+	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
+	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, prevIdx, prevDetails, prevSummary, scfg)
+	if err != nil {
+		return "", err
+	}
+	if res == nil {
+		return fmt.Sprintf("nothing to compact (%d tokens, %d messages)", before, len(msgs)), nil
+	}
+	now := time.Now().UnixMilli()
+	s.handleCompacted(msgs, res, now)
+	rebuilt := res.RebuildContext(msgs, now)
+	s.agentCtx.Messages = rebuilt
+	after := compaction.EstimateContextTokens(rebuilt).Tokens
+	summarized := len(msgs) - (len(rebuilt) - 1)
+	return fmt.Sprintf("compacted: %d → %d tokens, summarized %d messages, kept %d",
+		before, after, summarized, len(rebuilt)-1), nil
 }
 
 // rebuildDoneMsg reports the outcome of a manual /rebuild to the model: summary
@@ -648,6 +799,8 @@ func seedTranscript(t *transcript, history []agentcore.Message) {
 			for _, c := range msg.ToolCalls() {
 				t.addSystem("· " + c.Name)
 			}
+		case agentcore.CompactionMessage:
+			t.addSystem("(context compacted)")
 		}
 	}
 }

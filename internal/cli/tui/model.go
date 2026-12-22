@@ -136,6 +136,8 @@ type Model struct {
 	// picker is the interactive model-selection overlay opened by bare `/model`
 	// when `[[models]]` entries are configured in config.toml.
 	picker modelPicker
+	// sessionPicker is the interactive session-selection overlay opened by `/resume`.
+	sessionPicker sessionPicker
 	// defaultModel is the configured startup default model id shown as the
 	// picker's "default" marker. Ctrl+S updates it after persisting config.toml.
 	defaultModel string
@@ -262,23 +264,24 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 	}
 	theme := DefaultTheme()
 	return Model{
-		opts:         opts,
-		theme:        theme,
-		transcript:   newTranscript(theme),
-		input:        newInput(),
-		cwd:          cwd,
-		statusBar:    newStatusBar(theme, opts, cwd),
-		toolCards:    make(map[string]*toolCard),
-		slash:        slash,
-		live:         live,
-		creds:        creds,
-		menu:         newSlashMenu(theme),
-		fileMenu:     newFileMenu(theme),
-		picker:       newModelPicker(theme),
-		defaultModel: opts.DefaultModel,
-		spinner:      newSpinner(theme),
-		pastes:       make(map[int]string),
-		images:       make(map[int]string),
+		opts:          opts,
+		theme:         theme,
+		transcript:    newTranscript(theme),
+		input:         newInput(),
+		cwd:           cwd,
+		statusBar:     newStatusBar(theme, opts, cwd),
+		toolCards:     make(map[string]*toolCard),
+		slash:         slash,
+		live:          live,
+		creds:         creds,
+		menu:          newSlashMenu(theme),
+		fileMenu:      newFileMenu(theme),
+		picker:        newModelPicker(theme),
+		sessionPicker: newSessionPicker(theme),
+		defaultModel:  opts.DefaultModel,
+		spinner:       newSpinner(theme),
+		pastes:        make(map[int]string),
+		images:        make(map[int]string),
 	}
 }
 
@@ -369,7 +372,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.fileIndexLoaded = true
 			m.fileIndexAt = m.now()
 		}
-		if !m.picker.active && !m.menu.active {
+		if !m.hasModalPicker() && !m.menu.active {
 			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok && !ui.IsFilesystemPathQuery(query) {
 				if msg.err != nil && !m.fileIndexLoaded {
 					m.fileMenu.close()
@@ -394,7 +397,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				at:      m.now(),
 			}
 		}
-		if !m.picker.active && !m.menu.active {
+		if !m.hasModalPicker() && !m.menu.active {
 			if query, startCol, endCol, ok := fileTokenAtCursor(m.input.Value(), m.input.Line(), m.input.Column()); ok &&
 				!m.fileMenu.isDismissedAt(m.input.Line(), startCol) &&
 				ui.IsFilesystemPathQuery(query) {
@@ -485,7 +488,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the whole clipboard payload as one message. A multi-line paste is
 		// collapsed to a compact placeholder (expanded at submit); a single-line
 		// paste is inserted verbatim. Allowed both idle and while running.
-		if !m.picker.active {
+		if !m.hasModalPicker() {
 			return m.handlePaste(msg.Content)
 		}
 		return m, nil
@@ -493,7 +496,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ClipboardMsg:
 		// OSC52 clipboard read reply (from tea.ReadClipboard on Ctrl+V / Cmd+V).
 		// Route through the same collapse-or-insert path as bracketed paste.
-		if !m.picker.active {
+		if !m.hasModalPicker() {
 			return m.handlePaste(msg.Content)
 		}
 		return m, nil
@@ -502,7 +505,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Reply to a Ctrl+V / Cmd+V image-read attempt. With an image, drop an
 		// "[Image #N]" placeholder (expanded to an @image reference at submit); with
 		// none, fall back to a normal OSC52 text read so plain-text paste still works.
-		if !m.picker.active {
+		if !m.hasModalPicker() {
 			if msg.ok {
 				return m.handleImagePaste(msg.path)
 			}
@@ -647,6 +650,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.transcript.addSystem("(context compacted)")
 		return m, m.pumpNext()
 
+	case compactDoneMsg:
+		m.spinner.unpin()
+		m.spinner.stop()
+		m.running = false
+		m.rebuilding = false
+		if msg.err != nil {
+			m.transcript.addSystem("compaction failed: " + msg.err.Error() + " (context left unchanged)")
+		} else {
+			m.transcript.addSystem(msg.summary)
+			if m.session != nil && m.live != nil && m.live.ContextWindow > 0 {
+				tokens := compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
+				m.statusBar.SetTelemetry(telemetryEventView{
+					util:   float64(tokens) / float64(m.live.ContextWindow),
+					window: m.live.ContextWindow,
+					tokens: tokens,
+				})
+			}
+		}
+		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
+			return m.dispatchQueued()
+		}
+		if len(m.queued) > 0 && !m.quitting {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
+		}
+		m.relayout()
+		return m, nil
+
 	case rebuildDoneMsg:
 		// A manual /rebuild finished: clear the pinned "Preparing conversation
 		// context…" spinner (no run is pumping, so stop it and drop out of the
@@ -789,9 +820,60 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// While idle with the /resume session picker overlay open, arrows/Ctrl+P/N
+	// navigate, Tab/Ctrl+A toggle cwd vs all projects, typing filters live, Enter
+	// resumes, and Esc closes.
+	if !m.running && m.sessionPicker.active {
+		switch msg.String() {
+		case "up", "ctrl+p":
+			m.sessionPicker.moveUp()
+			return m, nil
+		case "down", "ctrl+n":
+			m.sessionPicker.moveDown()
+			return m, nil
+		case "tab", "ctrl+a":
+			m.toggleSessionPickerScope()
+			m.relayout()
+			return m, nil
+		case "backspace":
+			m.sessionPicker.backspaceQuery()
+			m.relayout()
+			return m, nil
+		case "ctrl+u":
+			m.sessionPicker.clearQuery()
+			m.relayout()
+			return m, nil
+		case "esc":
+			m.sessionPicker.close()
+			m.syncStatusHint()
+			if !m.quitting && !m.quitArmed && len(m.queued) > 0 {
+				return m.dispatchQueued()
+			}
+			m.relayout()
+			return m, nil
+		case "enter":
+			if _, ok := m.sessionPicker.current(); ok {
+				return m.finishSessionPickerChoice()
+			}
+			return m, nil
+		case "ctrl+c", "super+c", "ctrl+shift+c", "ctrl+shift+C", "pgup", "pgdown":
+			// Fall through to standard selection-copy, scroll, or picker-dismissal handling below.
+		case "space":
+			m.sessionPicker.appendQuery(" ")
+			m.relayout()
+			return m, nil
+		default:
+			if msg.Text != "" && msg.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModSuper) == 0 {
+				m.sessionPicker.appendQuery(msg.Text)
+				m.relayout()
+			}
+			return m, nil
+		}
+	}
+
 	// While the autocomplete popup is open (idle or running), arrow / Tab / Esc /
 	// Enter keys drive the menu instead of the transcript or textarea (FR-15).
-	if !m.picker.active && m.menu.active {
+	if !m.hasModalPicker() && m.menu.active {
 		switch msg.String() {
 		case "up":
 			m.menu.moveUp()
@@ -820,7 +902,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// While the @ file picker popup is open (idle or running), arrow / Tab /
 	// Esc / Enter drive file selection instead of submitting or cycling history.
-	if !m.picker.active && !m.menu.active && m.fileMenu.active {
+	if !m.hasModalPicker() && !m.menu.active && m.fileMenu.active {
 		switch msg.String() {
 		case "up":
 			m.fileMenu.moveUp()
@@ -913,7 +995,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// Ctrl+D quits only when idle, no overlay is active, and both the input
 		// buffer and follow-up queue are empty, avoiding accidental exit with an
 		// unsent draft, queued message, or mid-run.
-		if !m.running && !m.picker.active && len(m.queued) == 0 && m.input.Value() == "" {
+		if !m.running && !m.hasModalPicker() && len(m.queued) == 0 && m.input.Value() == "" {
 			m.shutdownRemote()
 			m.quitting = true
 			return m, tea.Quit
@@ -952,7 +1034,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// Explicit paste key: first try to pull an image off the clipboard (Claude
 		// Code-style image paste); the reply arrives as clipboardImageMsg and, when
 		// no image is present, falls back to an OSC52 text read (tea.ClipboardMsg).
-		if !m.picker.active {
+		if !m.hasModalPicker() {
 			return m, readClipboardImage
 		}
 		return m, nil
@@ -960,7 +1042,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// Cmd+V on macOS is the platform-standard paste. Most terminals turn it
 		// into a bracketed paste (tea.PasteMsg, handled in Update); this branch
 		// covers terminals that instead forward the Super modifier as a key.
-		if !m.picker.active {
+		if !m.hasModalPicker() {
 			return m, readClipboardImage
 		}
 		return m, nil
@@ -1196,6 +1278,185 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 	}
+	// /clear and /new persist any unsaved messages from the current session,
+	// start a fresh session, and reset the transcript and context indicator.
+	if line == "/clear" || line == "/new" {
+		clearIfInteractive()
+		if m.session == nil {
+			m.resetTranscriptForSession()
+			m.statusBar.ResetContext()
+			m.transcript.addSystem("(cleared transcript; no active session)")
+			m.relayout()
+			return m, nil
+		}
+		newID, persistErr := m.session.clear()
+		m.resetTranscriptForSession()
+		m.statusBar.ResetContext()
+		if persistErr != nil {
+			m.transcript.addSystem("Previous session save failed: " + persistErr.Error())
+		}
+		m.transcript.addSystem("Started new session " + newID)
+		m.relayout()
+		return m, nil
+	}
+	// /resume opens the interactive session picker (or switches directly when the
+	// argument resolves to a single session).
+	if line == "/resume" || strings.HasPrefix(line, "/resume ") {
+		clearIfInteractive()
+		if m.session == nil || m.session.store == nil {
+			m.transcript.addUser(line)
+			m.transcript.addSystem("(resume unavailable: no active session)")
+			m.relayout()
+			return m, nil
+		}
+		if err := m.session.persist(); err != nil {
+			m.transcript.addSystem("Session save failed: " + err.Error())
+		}
+		arg := strings.TrimSpace(strings.TrimPrefix(line, "/resume"))
+		if arg == "" || arg == "--all" || arg == "-a" {
+			includeAll := arg == "--all" || arg == "-a"
+			items, showingAll, err := cli.ListSessionSummaries(m.session.store, m.cwd, includeAll)
+			if err != nil {
+				m.transcript.addUser(line)
+				m.transcript.addSystem("resume failed: " + err.Error())
+				m.relayout()
+				return m, nil
+			}
+			if len(items) == 0 {
+				m.transcript.addUser(line)
+				m.transcript.addSystem("no saved sessions yet")
+				m.relayout()
+				return m, nil
+			}
+			m.sessionPicker.open(items, m.session.header.ID, m.cwd, showingAll, "")
+			m.syncStatusHint()
+			m.relayout()
+			return m, nil
+		}
+		target, matches, matched, err := cli.ResolveSessionTarget(m.session.store, m.cwd, m.session.header.ID, arg)
+		if err != nil {
+			m.transcript.addUser(line)
+			m.transcript.addSystem("resume failed: " + err.Error())
+			m.relayout()
+			return m, nil
+		}
+		if matched {
+			return m.applyResumeSession(target.ID)
+		}
+		if len(matches) > 1 {
+			items, showingAll, listErr := cli.ListSessionSummaries(m.session.store, m.cwd, true)
+			if listErr != nil {
+				m.transcript.addUser(line)
+				m.transcript.addSystem("resume failed: " + listErr.Error())
+				m.relayout()
+				return m, nil
+			}
+			m.sessionPicker.open(items, m.session.header.ID, m.cwd, showingAll, arg)
+			m.syncStatusHint()
+			m.relayout()
+			return m, nil
+		}
+		m.transcript.addUser(line)
+		m.transcript.addSystem(fmt.Sprintf("no session matching %q", arg))
+		m.relayout()
+		return m, nil
+	}
+	// /rename views or updates the active session's title.
+	if line == "/rename" || strings.HasPrefix(line, "/rename ") {
+		m.transcript.addUser(line)
+		clearIfInteractive()
+		if m.session == nil {
+			m.transcript.addSystem("(rename unavailable: no active session)")
+			m.relayout()
+			return m, nil
+		}
+		title := strings.TrimSpace(strings.TrimPrefix(line, "/rename"))
+		if title == "" {
+			if m.session.header.Title != "" {
+				m.transcript.addSystem("session title: " + m.session.header.Title + "\nusage: /rename <title>")
+			} else {
+				m.transcript.addSystem("usage: /rename <title>")
+			}
+			m.relayout()
+			return m, nil
+		}
+		if err := m.session.rename(title); err != nil {
+			m.transcript.addSystem("rename failed: " + err.Error())
+		} else {
+			m.transcript.addSystem("session renamed to: " + title)
+		}
+		m.relayout()
+		return m, nil
+	}
+	// /compact runs manual compaction off the tea loop with a pinned spinner.
+	if line == "/compact" {
+		m.transcript.addUser(line)
+		clearIfInteractive()
+		if m.session == nil {
+			m.transcript.addSystem("(compact unavailable: no active session)")
+			m.relayout()
+			return m, nil
+		}
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+		m.spinner.pin("Compacting conversation")
+		m.running = true
+		m.rebuilding = true
+		m.relayout()
+		return m, tea.Batch(m.session.compactCmd(), m.tickSpinner())
+	}
+	// /copy copies the most recent assistant reply to the clipboard.
+	if line == "/copy" {
+		m.transcript.addUser(line)
+		clearIfInteractive()
+		if m.session == nil || m.session.agentCtx == nil {
+			m.transcript.addSystem("(copy unavailable: no active session)")
+			m.relayout()
+			return m, nil
+		}
+		text := ""
+		for i := len(m.session.agentCtx.Messages) - 1; i >= 0; i-- {
+			if a, ok := m.session.agentCtx.Messages[i].(agentcore.AssistantMessage); ok {
+				if t := strings.TrimSpace(agentcore.ContentToText(a.Content)); t != "" {
+					text = t
+					break
+				}
+			}
+		}
+		if text == "" {
+			m.transcript.addSystem("nothing to copy — no assistant reply yet")
+			m.relayout()
+			return m, nil
+		}
+		cmd := m.copyToClipboard(text)
+		m.transcript.addSystem(fmt.Sprintf("copied last reply to clipboard (%d chars)", len(text)))
+		m.relayout()
+		return m, cmd
+	}
+	// /export persists the live turn and exports the session to JSONL or HTML.
+	if line == "/export" || strings.HasPrefix(line, "/export ") {
+		m.transcript.addUser(line)
+		clearIfInteractive()
+		if m.session == nil || m.session.store == nil {
+			m.transcript.addSystem("(export unavailable: no active session)")
+			m.relayout()
+			return m, nil
+		}
+		if err := m.session.persist(); err != nil {
+			m.transcript.addSystem("Session save failed: " + err.Error())
+		}
+		path := cli.PathCommandArg(line, "/export")
+		if path == "" {
+			path = m.session.header.ID + ".jsonl"
+		}
+		n, err := m.session.store.Export(m.session.header.ID, path)
+		if err != nil {
+			m.transcript.addSystem("export failed: " + err.Error())
+		} else {
+			m.transcript.addSystem(fmt.Sprintf("exported %d entries to %s", n, path))
+		}
+		m.relayout()
+		return m, nil
+	}
 	// /memory is intercepted before registry resolution (like /rebuild): it
 	// prints the persistent-memory + infinite-context report, reading the live
 	// memory store, memory root, session id, and messages that a slash Action
@@ -1401,11 +1662,109 @@ func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
 			m, cmd, _ = m.applyModelChoice(c.ID)
 		}
 	}
-	if !m.running && !m.quitting && !m.picker.active && !m.quitArmed && len(m.queued) > 0 {
+	if !m.running && !m.quitting && !m.hasModalPicker() && !m.quitArmed && len(m.queued) > 0 {
 		next, qCmd := m.dispatchQueued()
 		return next, tea.Batch(cmd, qCmd)
 	}
 	return m, cmd
+}
+
+func (m Model) hasModalPicker() bool {
+	return m.picker.active || m.sessionPicker.active
+}
+
+func (m Model) bannerOptions() Options {
+	opts := m.opts
+	if m.live != nil {
+		if m.live.Model != "" {
+			opts.Model = m.live.Model
+		}
+		if m.live.ProviderName != "" {
+			opts.ProviderName = m.live.ProviderName
+		}
+		if m.live.Protocol != "" {
+			opts.Protocol = m.live.Protocol
+		}
+		opts.ThinkingLevel = m.live.ThinkingLevel
+	}
+	return opts
+}
+
+func (m *Model) resetTranscriptForSession() {
+	m.toolCards = make(map[string]*toolCard)
+	m.lastToolCard = nil
+	m.fileIndexLoaded = false
+	m.absDirCache = nil
+	m.transcript.reset()
+	m.transcript.addBanner(renderBanner(m.theme, m.bannerOptions(), m.cwd))
+}
+
+func (m Model) applyResumeSession(targetID string) (tea.Model, tea.Cmd) {
+	if m.session == nil {
+		m.transcript.addSystem("(resume unavailable: no active session)")
+		m.relayout()
+		return m, nil
+	}
+	if targetID == m.session.header.ID {
+		m.transcript.addSystem("already in session " + targetID)
+		m.relayout()
+		return m, nil
+	}
+	h, msgs, err := m.session.resume(targetID)
+	if err != nil {
+		m.transcript.addSystem("resume failed: " + err.Error())
+		m.relayout()
+		return m, nil
+	}
+	m.resetTranscriptForSession()
+	seedTranscript(&m.transcript, msgs)
+	if m.live != nil && m.live.ContextWindow > 0 && len(msgs) > 0 {
+		tokens := compaction.EstimateContextTokens(msgs).Tokens
+		m.statusBar.SetTelemetry(telemetryEventView{
+			util:   float64(tokens) / float64(m.live.ContextWindow),
+			window: m.live.ContextWindow,
+			tokens: tokens,
+		})
+	} else {
+		m.statusBar.ResetContext()
+	}
+	label := h.ID
+	if h.Title != "" {
+		label = fmt.Sprintf("%s (%s)", h.ID, h.Title)
+	}
+	m.transcript.addSystem(fmt.Sprintf("resumed session %s (%d messages)", label, len(msgs)))
+	m.relayout()
+	return m, nil
+}
+
+func (m Model) finishSessionPickerChoice() (tea.Model, tea.Cmd) {
+	s, ok := m.sessionPicker.current()
+	m.sessionPicker.close()
+	m.syncStatusHint()
+	m.relayout()
+	var cmd tea.Cmd
+	if ok {
+		var next tea.Model
+		next, cmd = m.applyResumeSession(s.ID)
+		m = next.(Model)
+	}
+	if !m.running && !m.quitting && !m.hasModalPicker() && !m.quitArmed && len(m.queued) > 0 {
+		next, qCmd := m.dispatchQueued()
+		return next, tea.Batch(cmd, qCmd)
+	}
+	return m, cmd
+}
+
+func (m *Model) toggleSessionPickerScope() {
+	if m.session == nil || m.session.store == nil {
+		return
+	}
+	wantAll := !m.sessionPicker.showAll
+	items, showingAll, err := cli.ListSessionSummaries(m.session.store, m.cwd, wantAll)
+	if err != nil {
+		return
+	}
+	m.sessionPicker.setItems(items, showingAll)
 }
 
 // recordHistory appends an submitted input to the browse history (skipping a
@@ -1544,6 +1903,8 @@ func (m Model) effectiveStatusHint() string {
 		return copyHintText
 	case m.picker.active:
 		return modelPickerHint
+	case m.sessionPicker.active:
+		return sessionPickerHint
 	case m.input.shellMode == shellModeContext:
 		return "Shell mode (output added to context)"
 	case m.input.shellMode == shellModeLocal:
@@ -1680,6 +2041,16 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.picker.active {
 		m.picker.close()
+		if len(m.queued) > 0 {
+			m.restoreQueuedToComposer(m.queued)
+			m.queued = nil
+		}
+		m.syncStatusHint()
+		m.relayout()
+		return m, nil
+	}
+	if m.sessionPicker.active {
+		m.sessionPicker.close()
 		if len(m.queued) > 0 {
 			m.restoreQueuedToComposer(m.queued)
 			m.queued = nil
@@ -1908,10 +2279,13 @@ func (m Model) renderContent() string {
 		b.WriteString(qline)
 		b.WriteByte('\n')
 	}
-	// The autocomplete popup or model picker, when open, renders just above the
-	// input line as an overlay (contributing no rows while idle).
+	// The autocomplete popup or picker overlay, when open, renders just above the
+	// input line (contributing no rows while idle).
 	if picker := m.picker.view(width); picker != "" {
 		b.WriteString(picker)
+		b.WriteByte('\n')
+	} else if spicker := m.sessionPicker.view(width); spicker != "" {
+		b.WriteString(spicker)
 		b.WriteByte('\n')
 	} else if menu := m.menu.view(width); menu != "" {
 		b.WriteString(menu)
@@ -1996,6 +2370,9 @@ func (m *Model) relayout() {
 		return
 	}
 	overlayRows := m.picker.rows()
+	if overlayRows == 0 {
+		overlayRows = m.sessionPicker.rows()
+	}
 	if overlayRows == 0 {
 		overlayRows = m.menu.rows()
 	}

@@ -125,3 +125,9 @@ type shellDoneMsg struct {
 	res     agenttool.ShellCommandResult
 	exclude bool
 }
+
+// compactDoneMsg reports the outcome of a manual /compact run.
+type compactDoneMsg struct {
+	summary string
+	err     error
+}

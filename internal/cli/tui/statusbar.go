@@ -114,6 +114,13 @@ func (s *statusBar) RefreshContextWindow(window, tokens int) {
 	})
 }
 
+// ResetContext clears the displayed context-usage percentage and token count
+// when starting a fresh session.
+func (s *statusBar) ResetContext() {
+	s.contextPct = -1
+	s.tokens = 0
+}
+
 // SetTask records the current activity text shown at the far right / high
 // priority slot of the bar.
 func (s *statusBar) SetTask(task string) { s.task = task }

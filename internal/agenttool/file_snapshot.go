@@ -192,6 +192,20 @@ func (r *FileSnapshotRecorder) Restore(idx int) (leafID string, restored []strin
 	return leafID, restored, warnings, nil
 }
 
+// Reset drops all pending and committed restore points and resets the sequence
+// counter, ready for a fresh or resumed session. A nil recorder is a no-op.
+func (r *FileSnapshotRecorder) Reset() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending = map[string]fileSnapshot{}
+	r.order = nil
+	r.points = nil
+	r.nextSeq = 1
+}
+
 // applySnapshot restores one file to its recorded prior state: rewrite the prior
 // content, or delete the file if it did not exist before. It returns a warning
 // string when the file cannot be safely restored (too large to have retained

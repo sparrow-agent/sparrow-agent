@@ -75,6 +75,9 @@ func (s *runSession) renderSession(out io.Writer) {
 		}
 	}
 	fmt.Fprintf(out, "session:      %s\n", s.header.ID)
+	if s.header.Title != "" {
+		fmt.Fprintf(out, "title:        %s\n", s.header.Title)
+	}
 	fmt.Fprintf(out, "messages:     %d\n", len(msgs))
 	fmt.Fprintf(out, "tokens (est): %d\n", tokens)
 	model := s.live.Model

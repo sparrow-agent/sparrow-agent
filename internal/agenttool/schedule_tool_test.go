@@ -229,3 +229,25 @@ func TestScheduleConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestScheduleReset(t *testing.T) {
+	var nilSched *Schedule
+	nilSched.Reset()
+
+	s := NewSchedule()
+	at := time.Now().UTC().Add(time.Hour)
+	if _, err := s.Create("r1", &at, 0); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	s.Reset()
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("expected 0 reminders after Reset, got %d", len(got))
+	}
+	r2, err := s.Create("r2", &at, 0)
+	if err != nil {
+		t.Fatalf("Create after Reset: %v", err)
+	}
+	if r2.ID != "sched-1" {
+		t.Fatalf("expected ID sequence reset to sched-1, got %q", r2.ID)
+	}
+}

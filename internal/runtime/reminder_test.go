@@ -192,3 +192,26 @@ func TestGoalReminderOnlyWhenActive(t *testing.T) {
 		t.Fatal("completed goal should not inject a reminder")
 	}
 }
+
+func TestReminderRegistryDropOneShots(t *testing.T) {
+	var nilReg *ReminderRegistry
+	nilReg.DropOneShots()
+
+	persistent := ReminderFunc{
+		NameField: "persistent",
+		Fn:        func(context.Context, agentcore.MessageList) (string, bool) { return "keep me", true },
+	}
+	reg := NewReminderRegistry(
+		NewOneShotReminder("session-start", "drop me"),
+		persistent,
+		NewOneShotReminder("user-prompt", "drop me too"),
+	)
+	reg.DropOneShots()
+	msgs := reg.Messages(context.Background(), nil)
+	if len(msgs) != 1 {
+		t.Fatalf("expected only persistent reminder remaining, got %d", len(msgs))
+	}
+	if got := agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content); !strings.Contains(got, "keep me") {
+		t.Fatalf("unexpected remaining reminder: %q", got)
+	}
+}
