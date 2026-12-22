@@ -28,6 +28,13 @@ import (
 // token while the Markdown form is explicitly delimited by parentheses.
 var imageRefPattern = regexp.MustCompile(`!\[[^\]]*\]\(([^)]+)\)|@image:(\S+)`)
 
+// ReferencedPath describes a file or directory explicitly referenced via @path
+// in a user prompt, with Path cleaned and resolved to the target filesystem path.
+type ReferencedPath struct {
+	Path  string
+	IsDir bool
+}
+
 // BuildUserContent turns a raw prompt line into a content list. When the prompt
 // contains no image or @file references it returns a single TextContent (the
 // common case). Otherwise it returns the interleaved text and image blocks,
@@ -35,13 +42,22 @@ var imageRefPattern = regexp.MustCompile(`!\[[^\]]*\]\(([^)]+)\)|@image:(\S+)`)
 // lightweight <referenced-files> hint for referenced non-image files/dirs.
 // Relative paths are resolved against the process working directory.
 func BuildUserContent(prompt string) (agentcore.ContentList, error) {
-	return BuildUserContentInDir(prompt, "")
+	content, _, err := BuildUserContentWithRefs(prompt, "")
+	return content, err
 }
 
 // BuildUserContentInDir is like BuildUserContent, resolving relative image and
 // @path references against baseDir (or the current working directory when
 // baseDir is empty).
 func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error) {
+	content, _, err := BuildUserContentWithRefs(prompt, baseDir)
+	return content, err
+}
+
+// BuildUserContentWithRefs is like BuildUserContentInDir and also returns the
+// deduplicated resolved paths of non-image @path references so callers can grant
+// read-only tool access to explicitly referenced paths outside the workspace.
+func BuildUserContentWithRefs(prompt, baseDir string) (agentcore.ContentList, []ReferencedPath, error) {
 	locs := imageRefPattern.FindAllStringSubmatchIndex(prompt, -1)
 	seenImages := make(map[string]bool)
 	seenRefs := make(map[string]bool)
@@ -49,7 +65,7 @@ func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error
 	if len(locs) == 0 {
 		imgs, refs := resolveFileMentions(prompt, baseDir, seenImages, seenRefs)
 		if len(imgs) == 0 && len(refs) == 0 {
-			return agentcore.ContentList{agentcore.NewTextContent(prompt)}, nil
+			return agentcore.ContentList{agentcore.NewTextContent(prompt)}, nil, nil
 		}
 		text := prompt
 		if hint := formatReferencedFilesHint(refs); hint != "" {
@@ -63,7 +79,7 @@ func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error
 		for _, img := range imgs {
 			content = append(content, img)
 		}
-		return content, nil
+		return content, toReferencedPaths(refs), nil
 	}
 
 	var fileRefs []fileRef
@@ -102,7 +118,7 @@ func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error
 		resolved := resolvePromptPath(baseDir, strings.TrimSpace(path))
 		img, err := loadImageContent(resolved)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		seenImages[filepath.Clean(resolved)] = true
 		content = append(content, img)
@@ -127,10 +143,25 @@ func BuildUserContentInDir(prompt, baseDir string) (agentcore.ContentList, error
 	if len(content) == 0 {
 		content = agentcore.ContentList{agentcore.NewTextContent("")}
 	}
-	return content, nil
+	return content, toReferencedPaths(fileRefs), nil
+}
+
+func toReferencedPaths(refs []fileRef) []ReferencedPath {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]ReferencedPath, len(refs))
+	for i, ref := range refs {
+		out[i] = ReferencedPath{
+			Path:  ref.resolvedPath,
+			IsDir: ref.isDir,
+		}
+	}
+	return out
 }
 
 func resolvePromptPath(baseDir, p string) string {
+	p = expandHomePath(p)
 	if baseDir == "" || p == "" || filepath.IsAbs(p) {
 		return p
 	}

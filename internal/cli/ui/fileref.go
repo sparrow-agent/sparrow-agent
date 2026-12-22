@@ -11,8 +11,9 @@ import (
 )
 
 type fileRef struct {
-	displayPath string
-	isDir       bool
+	displayPath  string
+	resolvedPath string
+	isDir        bool
 }
 
 const trailingMentionPunct = ",.;:)]?!，。；：！？、）】」》"
@@ -109,15 +110,24 @@ func resolveFileMentions(text, baseDir string, seenImages, seenRefs map[string]b
 			continue
 		}
 		seenRefs[cleanKey] = true
+		if display == "~" || strings.HasPrefix(display, "~/") || strings.HasPrefix(display, `~\`) {
+			display = cleanKey
+		}
 		if info.IsDir() {
-			display = strings.TrimRight(display, "/")
-			if display == "" {
+			trimmed := strings.TrimRight(display, `/\`)
+			switch {
+			case trimmed != "":
+				display = trimmed
+			case strings.HasPrefix(display, "/") || strings.HasPrefix(display, `\`):
+				display = display[:1]
+			default:
 				display = "."
 			}
 		}
 		refs = append(refs, fileRef{
-			displayPath: display,
-			isDir:       info.IsDir(),
+			displayPath:  display,
+			resolvedPath: cleanKey,
+			isDir:        info.IsDir(),
 		})
 	}
 	return imgs, refs
@@ -131,6 +141,10 @@ func statMentionPath(baseDir, raw string, allowTrimPunct bool) (display string, 
 		}
 		for idx, r := range raw {
 			if idx > 0 && strings.ContainsRune(splitMentionDelimiters, r) {
+				// Skip Windows drive colon (e.g. "C:/foo/bar.txt，next").
+				if r == ':' && idx == 1 && isASCIIAlpha(raw[0]) {
+					continue
+				}
 				candidates = append(candidates, raw[:idx])
 				break
 			}
@@ -152,12 +166,15 @@ func formatReferencedFilesHint(refs []fileRef) string {
 	}
 	var b strings.Builder
 	b.WriteString("<referenced-files>\n")
-	b.WriteString("The user explicitly referenced the following workspace paths (use the `read` tool for files or `ls` for directories as needed):\n")
+	b.WriteString("The user explicitly referenced the following paths (use the `read` tool for files or `ls` for directories as needed):\n")
 	for _, ref := range refs {
 		if ref.isDir {
 			b.WriteString("- dir: ")
 			b.WriteString(ref.displayPath)
-			b.WriteString("/\n")
+			if !strings.HasSuffix(ref.displayPath, "/") && !strings.HasSuffix(ref.displayPath, `\`) {
+				b.WriteByte('/')
+			}
+			b.WriteByte('\n')
 		} else {
 			b.WriteString("- file: ")
 			b.WriteString(ref.displayPath)

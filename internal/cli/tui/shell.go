@@ -88,6 +88,7 @@ func (m Model) handleShellDone(msg shellDoneMsg) (tea.Model, tea.Cmd) {
 	m.spinner.unpin()
 	m.spinner.stop()
 	m.fileIndexLoaded = false
+	m.absDirCache = nil
 
 	if m.shellCard != nil && (msg.id == "" || m.shellCard.id == msg.id) {
 		if msg.res.ExitCode == 0 && !msg.res.Canceled && !msg.res.TimedOut && msg.res.Err == nil {

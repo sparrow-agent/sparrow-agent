@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -201,4 +202,67 @@ func TestReadToolSchemaAndMode(t *testing.T) {
 	if err := json.Unmarshal(tool.Schema(), &schema); err != nil {
 		t.Errorf("schema not valid JSON: %v", err)
 	}
+}
+
+func TestAllowReadRootsFileAndConcurrency(t *testing.T) {
+	work := t.TempDir()
+	ext := t.TempDir()
+	allowed := filepath.Join(ext, "allowed.txt")
+	sibling := filepath.Join(ext, "sibling.txt")
+	if err := os.WriteFile(allowed, []byte("allowed body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sibling, []byte("sibling secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	readTool := &ReadTool{Root: work}
+	writeTool := &WriteTool{Root: work}
+	editTool := &EditTool{Root: work}
+	AllowReadRoots([]agentcore.AgentTool{readTool, writeTool, editTool}, allowed)
+
+	// Allowed exact external file is readable.
+	res, _ := runRead(t, readTool, map[string]any{"path": allowed})
+	if !strings.Contains(resultText(res), "allowed body") {
+		t.Fatalf("expected allowed body, got %q", resultText(res))
+	}
+	// Sibling file in the same external directory stays blocked.
+	res, _ = runRead(t, readTool, map[string]any{"path": sibling})
+	if !strings.Contains(resultText(res), "outside the workspace root") {
+		t.Fatalf("sibling file must stay blocked, got %q", resultText(res))
+	}
+	// WriteTool and EditTool never gain dynamic read roots.
+	wRaw, _ := json.Marshal(map[string]any{"path": allowed, "content": "hacked"})
+	wRes, _ := writeTool.Execute(context.Background(), "w1", wRaw, nil)
+	if !strings.Contains(resultText(wRes), "outside the workspace root") {
+		t.Fatalf("WriteTool must stay blocked, got %q", resultText(wRes))
+	}
+	eRaw, _ := json.Marshal(map[string]any{"path": allowed, "old_string": "allowed", "new_string": "hacked"})
+	eRes, _ := editTool.Execute(context.Background(), "e1", eRaw, nil)
+	if !strings.Contains(resultText(eRes), "outside the workspace root") {
+		t.Fatalf("EditTool must stay blocked, got %q", resultText(eRes))
+	}
+
+	// Filesystem root must never be added.
+	rootTool := &ReadTool{Root: work}
+	AllowReadRoots([]agentcore.AgentTool{rootTool}, string(filepath.Separator))
+	res, _ = runRead(t, rootTool, map[string]any{"path": sibling})
+	if !strings.Contains(resultText(res), "outside the workspace root") {
+		t.Fatalf("filesystem root must not grant access, got %q", resultText(res))
+	}
+
+	// Concurrent AllowReadRoots + parallel ReadTool.Execute under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			AllowReadRoots([]agentcore.AgentTool{readTool}, allowed)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = runRead(t, readTool, map[string]any{"path": allowed})
+		}()
+	}
+	wg.Wait()
 }

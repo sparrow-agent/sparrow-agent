@@ -104,6 +104,14 @@ type fileIndexMsg struct {
 	err     error
 }
 
+// absDirListMsg delivers a single directory listing for absolute or ~/ @-path
+// completion.
+type absDirListMsg struct {
+	fsDir   string
+	entries []ui.FileEntry
+	err     error
+}
+
 // shellChunkMsg carries a streaming stdout/stderr chunk from a user-initiated !
 // or !! shell command.
 type shellChunkMsg struct {

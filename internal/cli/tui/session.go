@@ -400,11 +400,12 @@ func (s *runSession) rebuild() (string, error) {
 // waitForEvent Cmd so Update can pump the run's events. The context grows in
 // place (agentCtx is a pointer), so the next turn continues the conversation.
 func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
-	content, err := ui.BuildUserContentInDir(prompt, s.cwd)
+	content, refs, err := ui.BuildUserContentWithRefs(prompt, s.cwd)
 	if err != nil {
 		// A malformed image reference must not swallow the turn: fall back to the
 		// raw prompt as plain text so the run still starts.
 		content = agentcore.ContentList{agentcore.NewTextContent(prompt)}
+		refs = nil
 	}
 	// UserPromptSubmit runs before the prompt is committed to the context: a block
 	// aborts the turn (emitting a runEndMsg carrying the reason) without leaving a
@@ -417,6 +418,13 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 			return ch, waitForEvent(ch)
 		}
 		s.reminders = pc.Reminders
+	}
+	if s.reg != nil && len(refs) > 0 {
+		refPaths := make([]string, len(refs))
+		for i, ref := range refs {
+			refPaths[i] = ref.Path
+		}
+		agenttool.AllowReadRoots(s.reg.List(), refPaths...)
 	}
 	s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,

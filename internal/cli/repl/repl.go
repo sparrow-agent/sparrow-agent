@@ -629,7 +629,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
-	content, err := ui.BuildUserContentInDir(prompt, deps.cwd)
+	content, refs, err := ui.BuildUserContentWithRefs(prompt, deps.cwd)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: %v\n", err)
 		return
@@ -644,6 +644,13 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 			return
 		}
 		deps.reminders = pc.Reminders
+	}
+	if deps.reg != nil && len(refs) > 0 {
+		refPaths := make([]string, len(refs))
+		for i, ref := range refs {
+			refPaths[i] = ref.Path
+		}
+		agenttool.AllowReadRoots(deps.reg.List(), refPaths...)
 	}
 	deps.agentCtx.Messages = append(deps.agentCtx.Messages, agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
