@@ -328,9 +328,16 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, error) {
 	msgs := make([]map[string]any, 0, len(req.Context.Messages))
 	for _, m := range req.Context.Messages {
-		if enc := encodeAnthropicMessage(m); enc != nil {
-			msgs = append(msgs, enc)
+		enc := encodeAnthropicMessage(m)
+		if enc == nil {
+			continue
 		}
+		if len(msgs) > 0 && msgs[len(msgs)-1]["role"] == "user" && enc["role"] == "user" {
+			prev := msgs[len(msgs)-1]
+			prev["content"] = append(toAnthropicBlocks(prev["content"]), toAnthropicBlocks(enc["content"])...)
+			continue
+		}
+		msgs = append(msgs, enc)
 	}
 	body := map[string]any{
 		"model":    req.Model,
@@ -416,49 +423,49 @@ func toAnthropicBlocks(v any) []map[string]any {
 	}
 }
 
-// isSystemReminderMessage reports whether msg is a single-block user message
-// wrapped in <system-reminder>...</system-reminder>. Per-turn reminders are
-// ephemeral and never replayed in the next turn's history, so placing an
-// Anthropic cache breakpoint on one guarantees a cache miss.
-func isSystemReminderMessage(msg map[string]any) bool {
-	if role, _ := msg["role"].(string); role != "user" {
+// isSystemReminderBlock reports whether block is a text block wrapped in
+// <system-reminder>...</system-reminder>. Per-turn reminders are ephemeral and
+// never replayed in the next turn's history, so placing an Anthropic cache
+// breakpoint on one guarantees a cache miss.
+func isSystemReminderBlock(block map[string]any) bool {
+	if t, _ := block["type"].(string); t != "text" {
 		return false
 	}
-	blocks := toAnthropicBlocks(msg["content"])
-	if len(blocks) != 1 {
-		return false
-	}
-	if t, _ := blocks[0]["type"].(string); t != "text" {
-		return false
-	}
-	text, _ := blocks[0]["text"].(string)
+	text, _ := block["text"].(string)
 	trimmed := strings.TrimSpace(text)
 	return strings.HasPrefix(trimmed, "<system-reminder>") && strings.HasSuffix(trimmed, "</system-reminder>")
 }
 
-// applyAnthropicCacheControl marks the last persistent message's last content
-// block and the last tool with cache_control ephemeral. Trailing ephemeral
-// <system-reminder> messages are skipped so the prefix breakpoint hits on the
-// next turn. Only text/thinking/tool_use/tool_result blocks accept the marker;
-// a trailing redacted_thinking block does not, so it is left alone.
+// applyAnthropicCacheControl marks the last persistent content block (across
+// messages, skipping trailing ephemeral <system-reminder> blocks even after
+// consecutive user messages are coalesced) and the last tool with
+// cache_control ephemeral. Only text/thinking/tool_use/tool_result blocks
+// accept the marker; a trailing redacted_thinking block does not, so it is
+// left alone.
 func applyAnthropicCacheControl(msgs []map[string]any, tools []map[string]any) {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if isSystemReminderMessage(msgs[i]) {
-			continue
-		}
+	marked := false
+	for i := len(msgs) - 1; i >= 0 && !marked; i-- {
 		blocks := toAnthropicBlocks(msgs[i]["content"])
 		if len(blocks) == 0 {
 			continue
 		}
-		last := blocks[len(blocks)-1]
-		if t, _ := last["type"].(string); t == "redacted_thinking" {
+		role, _ := msgs[i]["role"].(string)
+		for j := len(blocks) - 1; j >= 0; j-- {
+			blk := blocks[j]
+			if role == "user" && isSystemReminderBlock(blk) {
+				continue
+			}
+			if t, _ := blk["type"].(string); t == "redacted_thinking" {
+				marked = true
+				break
+			}
+			if _, has := blk["cache_control"]; !has {
+				blk["cache_control"] = map[string]string{"type": "ephemeral"}
+			}
+			msgs[i]["content"] = blocks
+			marked = true
 			break
 		}
-		if _, has := last["cache_control"]; !has {
-			last["cache_control"] = map[string]string{"type": "ephemeral"}
-		}
-		msgs[i]["content"] = blocks
-		break
 	}
 	if n := len(tools); n > 0 && tools[n-1]["cache_control"] == nil {
 		tools[n-1]["cache_control"] = map[string]string{"type": "ephemeral"}
@@ -568,11 +575,15 @@ func encodeAnthropicMessage(m agentcore.Message) map[string]any {
 		}
 		return map[string]any{"role": "assistant", "content": blocks}
 	case agentcore.ToolResultMessage:
-		return map[string]any{"role": "user", "content": []map[string]any{{
+		block := map[string]any{
 			"type":        "tool_result",
 			"tool_use_id": msg.ToolCallID,
 			"content":     agentcore.ContentToText(msg.Content),
-		}}}
+		}
+		if msg.IsError {
+			block["is_error"] = true
+		}
+		return map[string]any{"role": "user", "content": []map[string]any{block}}
 	default:
 		return nil
 	}
@@ -768,8 +779,18 @@ func NewNvidiaProvider(baseURL string, models []Model) Provider {
 // name "openai", so an API key resolves from OPENAI_API_KEY (or the --api-key
 // override bound to that name). Secret values are never logged.
 func NewOpenAICompatibleProvider(baseURL string, models []Model) Provider {
+	return NewNamedOpenAICompatibleProvider("openai", baseURL, models)
+}
+
+// NewNamedOpenAICompatibleProvider builds an OpenAI-compatible provider carrying
+// an explicit provider name (defaulting to "openai" when empty) so missing-key
+// and transport errors attribute to the selected built-in provider.
+func NewNamedOpenAICompatibleProvider(name, baseURL string, models []Model) Provider {
+	if name == "" {
+		name = "openai"
+	}
 	return newOpenAICompat(openAICompatPreset{
-		name:         "openai",
+		name:         name,
 		defaultURL:   "", // no default: caller must supply the endpoint
 		requiresAuth: true,
 	}, baseURL, models)

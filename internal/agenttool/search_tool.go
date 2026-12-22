@@ -101,7 +101,115 @@ func resolveWithin(root, p string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is outside the workspace root", p)
 	}
+	// Also verify left-to-right symlink resolution (POSIX namei semantics) on
+	// the raw joined path so "linkdir/../outside" cannot bypass lexical Clean.
+	raw := p
+	if !filepath.IsAbs(p) {
+		raw = filepath.Join(absRoot, p)
+	}
+	realRoot, rerr := evalSymlinksPreserveMissing(absRoot)
+	if rerr != nil {
+		return "", fmt.Errorf("path %q is outside the workspace root", p)
+	}
+	realRaw, rerr := evalSymlinksPreserveMissing(raw)
+	if rerr != nil {
+		return "", fmt.Errorf("path %q is outside the workspace root", p)
+	}
+	realRel, rerr := filepath.Rel(realRoot, realRaw)
+	if rerr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the workspace root", p)
+	}
 	return full, nil
+}
+
+const maxSymlinkEvalDepth = 40
+
+// splitRawPath splits p on os path separators without calling filepath.Clean,
+// preserving ".." segments that follow symlinks so POSIX left-to-right
+// resolution cannot be bypassed by lexical collapsing.
+func splitRawPath(p string) []string {
+	sep := string(filepath.Separator)
+	if filepath.Separator != '/' {
+		p = strings.ReplaceAll(p, "/", sep)
+	}
+	return strings.Split(p, sep)
+}
+
+// evalSymlinksPreserveMissing resolves symlinks left-to-right (POSIX namei
+// semantics), including dangling symlinks and trailing missing components.
+func evalSymlinksPreserveMissing(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		var err error
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+	}
+	vol := filepath.VolumeName(path)
+	resolved := vol + string(filepath.Separator)
+	q := splitRawPath(path[len(vol):])
+	missingDepth := 0
+	symlinks := 0
+
+	for len(q) > 0 {
+		seg := q[0]
+		q = q[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			resolved = filepath.Dir(resolved)
+			if missingDepth > 0 {
+				missingDepth--
+			}
+			continue
+		}
+		if missingDepth > 0 {
+			missingDepth++
+			resolved = filepath.Join(resolved, seg)
+			continue
+		}
+		cand := filepath.Join(resolved, seg)
+		info, err := os.Lstat(cand)
+		if os.IsNotExist(err) {
+			missingDepth = 1
+			resolved = cand
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			symlinks++
+			if symlinks > maxSymlinkEvalDepth {
+				return "", fmt.Errorf("too many levels of symbolic links")
+			}
+			target, err := os.Readlink(cand)
+			if err != nil {
+				return "", err
+			}
+			tVol := filepath.VolumeName(target)
+			switch {
+			case filepath.IsAbs(target):
+				resolved = tVol + string(filepath.Separator)
+				target = target[len(tVol):]
+			case tVol != "":
+				// Drive-relative Windows target (e.g. "D:file"): fail closed.
+				return "", fmt.Errorf("unsupported drive-relative symlink target %q", target)
+			case len(target) > 0 && (target[0] == filepath.Separator || target[0] == '/'):
+				// Drive-rooted Windows target (e.g. `\outside\file` or `/outside/file`).
+				resolved = filepath.VolumeName(resolved) + string(filepath.Separator)
+			}
+			tSegs := splitRawPath(target)
+			next := make([]string, 0, len(tSegs)+len(q))
+			next = append(next, tSegs...)
+			next = append(next, q...)
+			q = next
+			continue
+		}
+		resolved = cand
+	}
+	return resolved, nil
 }
 
 // resolveWithinAny resolves p against the first root that contains it, trying
@@ -302,7 +410,11 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 
 	var matches []string
 	count := 0
+	scanBuf := make([]byte, 0, scanBufInit)
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err != nil {
 			return nil // skip unreadable entries
 		}
@@ -330,13 +442,18 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 				return nil
 			}
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if _, err := resolveWithin(root, path); err != nil {
+				return nil
+			}
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return nil
 		}
 		defer f.Close()
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, scanBufInit), grepScanBufMax)
+		sc.Buffer(scanBuf, grepScanBufMax)
 		lineNo := 0
 		for sc.Scan() {
 			lineNo++
@@ -422,6 +539,9 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 
 	var found []string
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err != nil {
 			return nil
 		}
