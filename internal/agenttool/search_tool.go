@@ -105,7 +105,11 @@ func resolveWithin(root, p string) (string, error) {
 	// the raw joined path so "linkdir/../outside" cannot bypass lexical Clean.
 	raw := p
 	if !filepath.IsAbs(p) {
-		raw = filepath.Join(absRoot, p)
+		if p == "" {
+			raw = absRoot
+		} else {
+			raw = strings.TrimRight(absRoot, string(filepath.Separator)) + string(filepath.Separator) + p
+		}
 	}
 	realRoot, rerr := evalSymlinksPreserveMissing(absRoot)
 	if rerr != nil {

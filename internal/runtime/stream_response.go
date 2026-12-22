@@ -101,13 +101,16 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	}
 	// 4b. Attach the session id as prompt_cache_key. A copy is used rather
 	// than mutating cfg.Extra, which callers share across runs and sessions.
+	// Tag it as auto-injected so drivers only send it to endpoints known to
+	// accept prompt_cache_key (explicit caller keys are always forwarded).
 	extra := cfg.Extra
 	if cfg.SessionID != "" && extra["prompt_cache_key"] == nil {
-		extra = make(map[string]any, len(cfg.Extra)+1)
+		extra = make(map[string]any, len(cfg.Extra)+2)
 		for k, v := range cfg.Extra {
 			extra[k] = v
 		}
 		extra["prompt_cache_key"] = cfg.SessionID
+		extra[provider.ExtraPromptCacheKeyAuto] = true
 	}
 	// 5. build the provider stream with a derived cancel so any early exit
 	// stops the producer goroutine promptly.
@@ -205,6 +208,10 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 			return msg, nil
 		}
 		return errMsg, nil
+	}
+	if final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted {
+		storePartial()
+		final = mergeErrorFinalMessage(agentCtx, final, storedPartial, ctx.Err())
 	}
 	final = tagAssistantMetadata(final, cfg)
 	finalizeMessage(agentCtx, final, &storedPartial)

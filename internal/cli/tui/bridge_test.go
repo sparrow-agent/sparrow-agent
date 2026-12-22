@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // drain collects every msg queued on ch without blocking, stopping at the first
@@ -180,5 +182,58 @@ func TestWaitForEvent(t *testing.T) {
 	got, ok := cmd().(runEndMsg)
 	if !ok || got.err == nil || got.err.Error() != "stop" {
 		t.Errorf("cmd() = %#v, want runEndMsg{err:stop}", got)
+	}
+}
+
+// TestStreamHandlerTimeFlush verifies short text deltas below
+// streamTextBatchBytes are still flushed promptly by the batch timer without
+// waiting for OnDone or OnTurnEnd.
+func TestStreamHandlerTimeFlush(t *testing.T) {
+	ch := newEventChan()
+	h := newStreamHandlerWithInterval(ch, nil, 15*time.Millisecond)
+	defer h.OnDone()
+
+	h.OnText("hi")
+
+	select {
+	case msg := <-ch:
+		delta, ok := msg.(textDeltaMsg)
+		if !ok || delta.delta != "hi" {
+			t.Fatalf("got %#v, want textDeltaMsg{delta:%q}", msg, "hi")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for time-based text flush")
+	}
+}
+
+// TestStreamHandlerFlushesBeforeNonTextMessageUpdate verifies pending text is
+// flushed immediately before StreamToolCallEvent and StreamThinkingEvent updates.
+func TestStreamHandlerFlushesBeforeNonTextMessageUpdate(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   provider.AssistantMessageEvent
+	}{
+		{name: "tool call update", ev: provider.StreamToolCallEvent{}},
+		{name: "thinking update", ev: provider.StreamThinkingEvent{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := newEventChan()
+			// Large interval ensures flush is triggered by event boundary, not timer.
+			h := newStreamHandlerWithInterval(ch, nil, time.Hour)
+			defer h.OnDone()
+
+			h.OnText("checking...")
+			h.OnEvent(agentcore.MessageUpdateEvent{AssistantMessageEvent: tc.ev})
+
+			got := drain(ch)
+			if len(got) != 1 {
+				t.Fatalf("expected 1 flushed msg, got %d: %#v", len(got), got)
+			}
+			delta, ok := got[0].(textDeltaMsg)
+			if !ok || delta.delta != "checking..." {
+				t.Fatalf("got %#v, want textDeltaMsg{delta:%q}", got[0], "checking...")
+			}
+		})
 	}
 }

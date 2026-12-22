@@ -249,3 +249,37 @@ func TestRetryAfterParsing(t *testing.T) {
 		t.Errorf("Retry-After 3 = %v, want 3s", d)
 	}
 }
+
+// TestTransportSlowConsumerReceivesStreamErrorEvent verifies that when the
+// buffer=1 stream channel is already occupied by a prior event and the decoder
+// immediately fails, pump waits for the consumer instead of dropping the
+// terminal StreamErrorEvent via TryEmit.
+func TestTransportSlowConsumerReceivesStreamErrorEvent(t *testing.T) {
+	srv := sseServer(t, "data: {\"text\":\"hi\"}\n\ndata: {\"bad\":true}\n\n")
+	defer srv.Close()
+
+	stream, err := StreamRequest(context.Background(), TransportConfig{
+		NewRequest: newReqFn(srv.URL),
+		Decoder:    &jsonDecoder{},
+	})
+	if err != nil {
+		t.Fatalf("StreamRequest: %v", err)
+	}
+
+	// Give pump time to fill the buffer=1 channel with StreamTextEvent and hit
+	// fail() on the second payload.
+	time.Sleep(20 * time.Millisecond)
+
+	var sawError bool
+	for ev := range stream.Events() {
+		if e, ok := ev.(StreamErrorEvent); ok {
+			sawError = true
+			if !strings.Contains(e.Message.ErrorMessage, "decoder rejected payload") {
+				t.Errorf("unexpected error message: %q", e.Message.ErrorMessage)
+			}
+		}
+	}
+	if !sawError {
+		t.Fatal("expected terminal StreamErrorEvent on Events() even when buffer=1 was full")
+	}
+}
