@@ -416,12 +416,36 @@ func toAnthropicBlocks(v any) []map[string]any {
 	}
 }
 
-// applyAnthropicCacheControl marks the last message's last content block and
-// the last tool with cache_control ephemeral. Only text/thinking/tool_use/
-// tool_result blocks accept the marker; a trailing redacted_thinking block
-// does not, so it is left alone.
+// isSystemReminderMessage reports whether msg is a single-block user message
+// wrapped in <system-reminder>...</system-reminder>. Per-turn reminders are
+// ephemeral and never replayed in the next turn's history, so placing an
+// Anthropic cache breakpoint on one guarantees a cache miss.
+func isSystemReminderMessage(msg map[string]any) bool {
+	if role, _ := msg["role"].(string); role != "user" {
+		return false
+	}
+	blocks := toAnthropicBlocks(msg["content"])
+	if len(blocks) != 1 {
+		return false
+	}
+	if t, _ := blocks[0]["type"].(string); t != "text" {
+		return false
+	}
+	text, _ := blocks[0]["text"].(string)
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, "<system-reminder>") && strings.HasSuffix(trimmed, "</system-reminder>")
+}
+
+// applyAnthropicCacheControl marks the last persistent message's last content
+// block and the last tool with cache_control ephemeral. Trailing ephemeral
+// <system-reminder> messages are skipped so the prefix breakpoint hits on the
+// next turn. Only text/thinking/tool_use/tool_result blocks accept the marker;
+// a trailing redacted_thinking block does not, so it is left alone.
 func applyAnthropicCacheControl(msgs []map[string]any, tools []map[string]any) {
 	for i := len(msgs) - 1; i >= 0; i-- {
+		if isSystemReminderMessage(msgs[i]) {
+			continue
+		}
 		blocks := toAnthropicBlocks(msgs[i]["content"])
 		if len(blocks) == 0 {
 			continue

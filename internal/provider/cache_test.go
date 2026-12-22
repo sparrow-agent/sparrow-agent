@@ -125,6 +125,50 @@ func TestEncodeAnthropicRequestMarksCacheBreakpoints(t *testing.T) {
 	}
 }
 
+// TestEncodeAnthropicRequestSkipsTrailingSystemReminder verifies that when an
+// ephemeral <system-reminder> message is appended at the end, the cache
+// breakpoint is placed on the last persistent message instead.
+func TestEncodeAnthropicRequestSkipsTrailingSystemReminder(t *testing.T) {
+	req := CompletionRequest{
+		Model: "claude-opus-4-8",
+		Context: LlmContext{
+			SystemPrompt: "you are helpful",
+			Messages: []agentcore.Message{
+				userMsg("persistent prompt"),
+				userMsg("<system-reminder>\nToday's date is 2026-12-22.\n</system-reminder>"),
+			},
+		},
+	}
+	body, err := encodeAnthropicRequest(req, nil)
+	if err != nil {
+		t.Fatalf("encodeAnthropicRequest: %v", err)
+	}
+	var decoded struct {
+		Messages []struct {
+			Content any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(decoded.Messages) != 2 {
+		t.Fatalf("messages len = %d, want 2", len(decoded.Messages))
+	}
+	firstBlocks, ok := decoded.Messages[0].Content.([]any)
+	if !ok || len(firstBlocks) == 0 {
+		t.Fatalf("first message content = %#v, want block slice with cache_control", decoded.Messages[0].Content)
+	}
+	firstBlk := firstBlocks[0].(map[string]any)
+	if firstBlk["cache_control"] == nil {
+		t.Errorf("persistent message must carry cache_control: %#v", firstBlk)
+	}
+	if secondBlocks, ok := decoded.Messages[1].Content.([]any); ok && len(secondBlocks) > 0 {
+		if blk, ok := secondBlocks[0].(map[string]any); ok && blk["cache_control"] != nil {
+			t.Errorf("ephemeral system-reminder must not carry cache_control: %#v", blk)
+		}
+	}
+}
+
 // TestEncodeOpenAIRequestSetsPromptCacheKey verifies Extra["prompt_cache_key"]
 // reaches the wire as prompt_cache_key; unset omits the field.
 func TestEncodeOpenAIRequestSetsPromptCacheKey(t *testing.T) {

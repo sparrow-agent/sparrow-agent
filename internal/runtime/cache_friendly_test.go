@@ -42,18 +42,20 @@ func TestLoopPassesSessionIDAsPromptCacheKey(t *testing.T) {
 }
 
 // TestTelemetrySumsCacheTokens verifies CacheRead/Write and Input tokens from
-// MessageEnd usage are summed into the summary event without double counting TurnEnd.
+// MessageEnd usage are summed into the summary event without double counting TurnEnd,
+// and that Anthropic's disjoint input_tokens includes cache read/write tokens.
 func TestTelemetrySumsCacheTokens(t *testing.T) {
 	tel := newTelemetry()
 	u1 := &agentcore.Usage{InputTokens: 100, OutputTokens: 5, CacheReadTokens: 80, CacheWriteTokens: 10}
 	u2 := &agentcore.Usage{InputTokens: 50, OutputTokens: 3, CacheReadTokens: 40}
-	tel.observe(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{ResponseID: "r1", Usage: u1}})
-	tel.observe(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{ResponseID: "r2", Usage: u2}})
+	tel.observe(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{API: "anthropic", ResponseID: "r1", Usage: u1}})
+	tel.observe(agentcore.MessageEndEvent{Message: agentcore.AssistantMessage{API: "openai", ResponseID: "r2", Usage: u2}})
 	// TurnEnd re-delivers the same final message; it must not double count.
-	tel.observe(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{ResponseID: "r2", Usage: u2}})
+	tel.observe(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{API: "openai", ResponseID: "r2", Usage: u2}})
 	sum := tel.summary()
-	if sum.InputTokens != 150 || sum.CacheReadTokens != 120 || sum.CacheWriteTokens != 10 {
-		t.Errorf("cache totals = input %d read %d write %d, want 150/120/10",
+	// Anthropic u1 contributes 100+80+10=190; OpenAI u2 contributes 50 (cached is subset).
+	if sum.InputTokens != 240 || sum.CacheReadTokens != 120 || sum.CacheWriteTokens != 10 {
+		t.Errorf("cache totals = input %d read %d write %d, want 240/120/10",
 			sum.InputTokens, sum.CacheReadTokens, sum.CacheWriteTokens)
 	}
 }
@@ -114,8 +116,8 @@ func TestLoopTelemetryCountsCacheUsagePerResponse(t *testing.T) {
 	if te == nil {
 		t.Fatal("expected a TelemetryEvent")
 	}
-	if te.InputTokens != 150 || te.CacheReadTokens != 120 || te.CacheWriteTokens != 10 {
-		t.Errorf("telemetry cache totals = input %d read %d write %d, want 150/120/10",
+	if te.InputTokens != 240 || te.CacheReadTokens != 120 || te.CacheWriteTokens != 10 {
+		t.Errorf("telemetry cache totals = input %d read %d write %d, want 240/120/10",
 			te.InputTokens, te.CacheReadTokens, te.CacheWriteTokens)
 	}
 }

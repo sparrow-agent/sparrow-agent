@@ -13,6 +13,7 @@
 package runtime
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -133,7 +134,17 @@ func (t *telemetry) countUsage(msg agentcore.AssistantMessage) {
 		}
 		t.countedUsage[key] = struct{}{}
 	}
-	t.inputTokens += u.InputTokens
+	// Anthropic's input_tokens excludes cache read/write tokens, whereas
+	// OpenAI/Responses prompt_tokens already includes cached_tokens. Mirror
+	// agent/events.go so CacheReadTokens/InputTokens stays a true hit ratio.
+	isAnthropicAPI := strings.EqualFold(msg.API, "anthropic") ||
+		(msg.API == "" && strings.EqualFold(msg.Provider, "anthropic")) ||
+		u.CacheWriteTokens > 0
+	if isAnthropicAPI {
+		t.inputTokens += u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+	} else {
+		t.inputTokens += u.InputTokens
+	}
 	t.cacheReadTokens += u.CacheReadTokens
 	t.cacheWriteTokens += u.CacheWriteTokens
 }

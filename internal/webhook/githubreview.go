@@ -329,7 +329,8 @@ func (s *Server) buildRunConfig(tools []agentcore.AgentTool, creds *provider.Cre
 	for _, t := range tools {
 		_ = reg.Register(t)
 	}
-	cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, nil, nil)
+	reminders := runtime.NewReminderRegistry(&runtime.DateReminderProvider{})
+	cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, reminders, nil)
 	window := s.ContextWindow
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, s.ProviderName, s.Model, 0)

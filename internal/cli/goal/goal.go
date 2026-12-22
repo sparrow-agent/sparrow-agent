@@ -295,7 +295,10 @@ func goalToolRegistry(base *agenttool.ToolRegistry, state *agenttool.GoalState) 
 // todo tool is present, so an autonomous run keeps both its objective and its
 // task list in view.
 func goalReminders(base *agenttool.ToolRegistry, state *agenttool.GoalState) *runtime.ReminderRegistry {
-	reg := runtime.NewReminderRegistry(&runtime.GoalReminderProvider{State: state})
+	reg := runtime.NewReminderRegistry(
+		&runtime.DateReminderProvider{},
+		&runtime.GoalReminderProvider{State: state},
+	)
 	if base != nil {
 		if t, ok := base.Get("todo"); ok {
 			if tt, ok := t.(*agenttool.TodoTool); ok && tt.Store != nil {
