@@ -483,7 +483,7 @@ func RunShellCommand(ctx context.Context, dir, explicitShell, command string, ti
 
 	shell, flag := resolveShell(explicitShell, runtime.GOOS, shellLookPath)
 	cmd := exec.CommandContext(runCtx, shell, flag, command)
-	cmd.WaitDelay = 200 * time.Millisecond
+	configureProcessGroup(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}

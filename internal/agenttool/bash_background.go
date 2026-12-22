@@ -42,6 +42,7 @@ type BashJob struct {
 
 	mu       sync.Mutex
 	buf      bytes.Buffer
+	dropped  int64
 	status   BashJobStatus
 	exitCode int
 	errMsg   string
@@ -56,11 +57,13 @@ type jobWriter struct{ job *BashJob }
 func (w jobWriter) Write(p []byte) (int, error) {
 	w.job.mu.Lock()
 	if len(p) >= bashJobMaxUnreadBytes {
+		w.job.dropped += int64(w.job.buf.Len()) + int64(len(p)-bashJobMaxUnreadBytes)
 		w.job.buf.Reset()
 		w.job.buf.Write(p[len(p)-bashJobMaxUnreadBytes:])
 	} else {
 		w.job.buf.Write(p)
 		if overflow := w.job.buf.Len() - bashJobMaxUnreadBytes; overflow > 0 {
+			w.job.dropped += int64(overflow)
 			w.job.buf.Next(overflow)
 		}
 	}
@@ -96,11 +99,18 @@ func (j *BashJob) kill() bool {
 
 // readNew returns the unread output accumulated since the last read and resets
 // the buffer, so successive bash_output calls stream without unbounded growth.
+// If unread output overflowed bashJobMaxUnreadBytes, a truncation header is
+// prepended so the caller knows older bytes were discarded.
 func (j *BashJob) readNew() string {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	out := j.buf.String()
+	dropped := j.dropped
 	j.buf.Reset()
+	j.dropped = 0
+	if dropped > 0 {
+		return fmt.Sprintf("[truncated %d bytes]\n%s", dropped, out)
+	}
 	return out
 }
 
