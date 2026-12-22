@@ -40,6 +40,7 @@ type subagentRuntimeConfig struct {
 	afterToolCall   agentcore.AfterToolCallFunc
 	overrideTools   []agentcore.AgentTool
 	hasToolOverride bool
+	parentTools     []agentcore.AgentTool
 }
 
 func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) runtime.RunConfig {
@@ -54,6 +55,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 	after := c.afterToolCall
 	hasOverride := c.hasToolOverride
 	overrideTools := append([]agentcore.AgentTool(nil), c.overrideTools...)
+	parentTools := append([]agentcore.AgentTool(nil), c.parentTools...)
 	c.mu.RUnlock()
 
 	var childTools []agentcore.AgentTool
@@ -67,6 +69,9 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 		}
 	} else {
 		childTools = ChildToolSet(cwd, policy)
+		if inherited := agenttool.CollectAllowedReadRoots(parentTools); len(inherited) > 0 {
+			agenttool.AllowReadRoots(childTools, inherited...)
+		}
 	}
 	var streamFn provider.StreamFn
 	if p != nil {
@@ -274,6 +279,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 		creds:         childCreds,
 		contextWindow: initWindow,
 		compaction:    compaction.DefaultCompactionSettings,
+		parentTools:   append([]agentcore.AgentTool(nil), tools...),
 	}
 	if !noTools {
 		sem := runtime.NewSubagentSemaphore()

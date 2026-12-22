@@ -2,9 +2,15 @@ package run
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
@@ -75,5 +81,64 @@ func TestSetSubagentRuntimeUpdatesModelProviderCredentialsAndWindow(t *testing.T
 	}
 	if got := rc.GetAPIKey(context.Background(), "google"); got != "sk-google-switched" {
 		t.Fatalf("subagent GetAPIKey = %q, want sk-google-switched", got)
+	}
+}
+
+func TestSubagentInheritsDynamicReadRoots(t *testing.T) {
+	t.Setenv("KIMI_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	workDir := t.TempDir()
+	extDir := t.TempDir()
+	extFile := filepath.Join(extDir, "allowed.txt")
+	siblingFile := filepath.Join(extDir, "sibling.txt")
+	if err := os.WriteFile(extFile, []byte("external content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingFile, []byte("sibling secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env, err := SetupEnv("k3.1-pro", "", "", "kimi-coding", "", false, true, "", nil, false, ToolPolicy{}, workDir)
+	if err != nil {
+		t.Fatalf("SetupEnv: %v", err)
+	}
+
+	execTool := func(reg *agenttool.ToolRegistry, name string, args map[string]any) string {
+		t.Helper()
+		tool, ok := reg.Get(name)
+		if !ok {
+			t.Fatalf("tool %q not registered", name)
+		}
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		res, gerr := tool.Execute(context.Background(), "c1", raw, nil)
+		if gerr != nil {
+			t.Fatalf("%s.Execute: %v", name, gerr)
+		}
+		return agentcore.ContentToText(res.Content)
+	}
+
+	// Before AllowReadRoots, child read tool blocks the external file.
+	beforeRC := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
+	if got := execTool(beforeRC.Batch.Registry, "read", map[string]any{"path": extFile}); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("child read before AllowReadRoots = %q, want boundary error", got)
+	}
+
+	// Grant dynamic read root on parent tools.
+	agenttool.AllowReadRoots(env.Tools, extFile)
+
+	// Child read tool now reads extFile, still blocks siblingFile, and child write still blocks extFile.
+	afterRC := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
+	if got := execTool(afterRC.Batch.Registry, "read", map[string]any{"path": extFile}); !strings.Contains(got, "external content") {
+		t.Fatalf("child read after AllowReadRoots = %q, want external content", got)
+	}
+	if got := execTool(afterRC.Batch.Registry, "read", map[string]any{"path": siblingFile}); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("child read sibling = %q, want boundary error", got)
+	}
+	if got := execTool(afterRC.Batch.Registry, "write", map[string]any{"path": extFile, "content": "hacked"}); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("child write = %q, want boundary error", got)
 	}
 }

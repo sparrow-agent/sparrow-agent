@@ -198,6 +198,13 @@ type ReadRootAllower interface {
 	AllowReadRoots(paths ...string)
 }
 
+// ReadRootProvider is implemented by read-only tools that retain dynamically
+// granted read roots (via AllowReadRoots) so child sub-agent tool sets can
+// inherit them without copying static ExtraRoots.
+type ReadRootProvider interface {
+	AllowedReadRoots() []string
+}
+
 // AllowReadRoots grants read-only access to the given absolute paths on every
 // tool in tools implementing ReadRootAllower. Empty paths and filesystem roots
 // (such as "/" or "C:\") are ignored.
@@ -210,6 +217,34 @@ func AllowReadRoots(tools []agentcore.AgentTool, paths ...string) {
 			a.AllowReadRoots(paths...)
 		}
 	}
+}
+
+// CollectAllowedReadRoots collects and deduplicates dynamically granted read
+// roots from every tool in tools implementing ReadRootProvider, preserving
+// first-seen order. Returns nil when no dynamic roots are set.
+func CollectAllowedReadRoots(tools []agentcore.AgentTool) []string {
+	var out []string
+	var seen map[string]struct{}
+	for _, t := range tools {
+		p, ok := t.(ReadRootProvider)
+		if !ok {
+			continue
+		}
+		for _, root := range p.AllowedReadRoots() {
+			if root == "" {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]struct{})
+			}
+			if _, dup := seen[root]; dup {
+				continue
+			}
+			seen[root] = struct{}{}
+			out = append(out, root)
+		}
+	}
+	return out
 }
 
 type extraRootSet struct {
@@ -454,6 +489,11 @@ func (t *GrepTool) AllowReadRoots(paths ...string) {
 	t.dynamicRoots.add(paths...)
 }
 
+// AllowedReadRoots implements ReadRootProvider.
+func (t *GrepTool) AllowedReadRoots() []string {
+	return t.dynamicRoots.snapshot(nil)
+}
+
 type grepToolArgs struct {
 	// Pattern is the regexp to search for (Go regexp syntax).
 	Pattern string `json:"pattern"`
@@ -604,6 +644,11 @@ func (t *FindTool) AllowReadRoots(paths ...string) {
 	t.dynamicRoots.add(paths...)
 }
 
+// AllowedReadRoots implements ReadRootProvider.
+func (t *FindTool) AllowedReadRoots() []string {
+	return t.dynamicRoots.snapshot(nil)
+}
+
 type findToolArgs struct {
 	// Glob is the base-name glob to match (e.g. "*.go").
 	Glob string `json:"glob"`
@@ -717,6 +762,11 @@ type LsTool struct {
 // AllowReadRoots implements ReadRootAllower.
 func (t *LsTool) AllowReadRoots(paths ...string) {
 	t.dynamicRoots.add(paths...)
+}
+
+// AllowedReadRoots implements ReadRootProvider.
+func (t *LsTool) AllowedReadRoots() []string {
+	return t.dynamicRoots.snapshot(nil)
 }
 
 type lsToolArgs struct {
