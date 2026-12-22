@@ -126,8 +126,9 @@ func TestEncodeAnthropicRequestMarksCacheBreakpoints(t *testing.T) {
 }
 
 // TestEncodeAnthropicRequestSkipsTrailingSystemReminder verifies that when an
-// ephemeral <system-reminder> message is appended at the end, the cache
-// breakpoint is placed on the last persistent message instead.
+// ephemeral <system-reminder> message is appended at the end (and coalesced
+// into the trailing user turn), the cache breakpoint is placed on the last
+// persistent block instead of the ephemeral reminder block.
 func TestEncodeAnthropicRequestSkipsTrailingSystemReminder(t *testing.T) {
 	req := CompletionRequest{
 		Model: "claude-opus-4-8",
@@ -145,27 +146,24 @@ func TestEncodeAnthropicRequestSkipsTrailingSystemReminder(t *testing.T) {
 	}
 	var decoded struct {
 		Messages []struct {
-			Content any `json:"content"`
+			Content []map[string]any `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(decoded.Messages) != 2 {
-		t.Fatalf("messages len = %d, want 2", len(decoded.Messages))
+	if len(decoded.Messages) != 1 {
+		t.Fatalf("messages len = %d, want 1 (coalesced user message)", len(decoded.Messages))
 	}
-	firstBlocks, ok := decoded.Messages[0].Content.([]any)
-	if !ok || len(firstBlocks) == 0 {
-		t.Fatalf("first message content = %#v, want block slice with cache_control", decoded.Messages[0].Content)
+	blocks := decoded.Messages[0].Content
+	if len(blocks) != 2 {
+		t.Fatalf("blocks len = %d, want 2 (persistent + reminder)", len(blocks))
 	}
-	firstBlk := firstBlocks[0].(map[string]any)
-	if firstBlk["cache_control"] == nil {
-		t.Errorf("persistent message must carry cache_control: %#v", firstBlk)
+	if blocks[0]["cache_control"] == nil {
+		t.Errorf("persistent block must carry cache_control: %#v", blocks[0])
 	}
-	if secondBlocks, ok := decoded.Messages[1].Content.([]any); ok && len(secondBlocks) > 0 {
-		if blk, ok := secondBlocks[0].(map[string]any); ok && blk["cache_control"] != nil {
-			t.Errorf("ephemeral system-reminder must not carry cache_control: %#v", blk)
-		}
+	if blocks[1]["cache_control"] != nil {
+		t.Errorf("ephemeral system-reminder block must not carry cache_control: %#v", blocks[1])
 	}
 }
 

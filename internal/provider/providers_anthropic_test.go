@@ -319,3 +319,65 @@ func TestEncodeAnthropicMessageToolUseInputAlwaysObject(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeAnthropicParallelToolResultsAndError(t *testing.T) {
+	req := CompletionRequest{
+		Model: "claude-opus-4-8",
+		Context: LlmContext{
+			Messages: []agentcore.Message{
+				agentcore.UserMessage{
+					RoleField: agentcore.RoleUser,
+					Content:   agentcore.ContentList{agentcore.NewTextContent("run tools")},
+				},
+				agentcore.AssistantMessage{
+					RoleField: agentcore.RoleAssistant,
+					Content: agentcore.ContentList{
+						agentcore.NewToolCallContent("c1", "read", json.RawMessage(`{"path":"a"`)),
+						agentcore.NewToolCallContent("c2", "bash", json.RawMessage(`{"command":"false"}`)),
+					},
+				},
+				agentcore.ToolResultMessage{
+					RoleField:  agentcore.RoleToolResult,
+					ToolCallID: "c1",
+					ToolName:   "read",
+					Content:    agentcore.ContentList{agentcore.NewTextContent("missing")},
+					IsError:    true,
+				},
+				agentcore.ToolResultMessage{
+					RoleField:  agentcore.RoleToolResult,
+					ToolCallID: "c2",
+					ToolName:   "bash",
+					Content:    agentcore.ContentList{agentcore.NewTextContent("ok")},
+				},
+			},
+		},
+	}
+	body, err := encodeAnthropicRequest(req, nil)
+	if err != nil {
+		t.Fatalf("encodeAnthropicRequest: %v", err)
+	}
+	var generic struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &generic); err != nil {
+		t.Fatalf("unmarshal generic: %v", err)
+	}
+	if len(generic.Messages) != 3 {
+		t.Fatalf("got %d messages, want 3 (user, assistant, coalesced tool_results): %s", len(generic.Messages), body)
+	}
+	resultBlocks := generic.Messages[2].Content.([]any)
+	if len(resultBlocks) != 2 {
+		t.Fatalf("expected 2 coalesced tool_result blocks, got %d", len(resultBlocks))
+	}
+	firstRes := resultBlocks[0].(map[string]any)
+	if firstRes["is_error"] != true {
+		t.Fatalf("first tool_result is_error = %#v, want true", firstRes["is_error"])
+	}
+	secondRes := resultBlocks[1].(map[string]any)
+	if _, hasErr := secondRes["is_error"]; hasErr {
+		t.Fatalf("second tool_result unexpectedly set is_error = %#v", secondRes["is_error"])
+	}
+}
