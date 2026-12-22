@@ -10,6 +10,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
@@ -30,6 +31,12 @@ func TestREPLClearAndNewResetSessionAndState(t *testing.T) {
 	deps.snap.Commit("leaf0", "edit")
 	deps.goal = agenttool.NewGoalState()
 	deps.goal.Start("g1", "do stuff", 0)
+	deps.schedule = agenttool.NewSchedule()
+	at := time.Now().UTC().Add(time.Hour)
+	if _, err := deps.schedule.Create("stale reminder", &at, 0); err != nil {
+		t.Fatalf("schedule.Create: %v", err)
+	}
+	deps.reminders = runtime.NewReminderRegistry(runtime.NewOneShotReminder("session-start", "old ctx"))
 
 	var out bytes.Buffer
 	if err := runREPL(strings.NewReader("/clear\n/new\n/exit\n"), &out, deps); err != nil {
@@ -58,6 +65,12 @@ func TestREPLClearAndNewResetSessionAndState(t *testing.T) {
 	}
 	if deps.telemetry.HasTelemetry() {
 		t.Fatalf("expected telemetry reset")
+	}
+	if len(deps.schedule.List()) != 0 {
+		t.Fatalf("expected schedule reset, got %d", len(deps.schedule.List()))
+	}
+	if !deps.reminders.Empty() {
+		t.Fatalf("expected stale one-shot reminder dropped on /clear")
 	}
 }
 
@@ -95,8 +108,10 @@ func TestREPLResumeListAndTargetsAndReplay(t *testing.T) {
 	var out bytes.Buffer
 	script := strings.Join([]string{
 		"/resume",
-		"/resume --all",
 		"/resume 2",
+		"/resume --all",
+		"/resume 99",
+		"/resume 1",
 		"/resume last",
 		"/resume 20261222-090003",
 		"/resume First",
@@ -112,8 +127,9 @@ func TestREPLResumeListAndTargetsAndReplay(t *testing.T) {
 		"recent sessions (this dir",
 		"recent sessions (all projects",
 		"resumed session 20261222-090001-aa01 (2 messages)",
-		"resumed session 20261222-090002-aa02 (2 messages)",
 		"resumed session 20261222-090003-bb03 (2 messages)",
+		"invalid selection \"99\"",
+		"resumed session 20261222-090002-aa02 (2 messages)",
 		"> u1",
 		"a1",
 		"> u2",

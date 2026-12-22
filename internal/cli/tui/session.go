@@ -271,11 +271,15 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	return s, history, nil
 }
 
-// rebindSessionHooks updates hookDeps.SessionID to the active session, fires
-// SessionStart with source ("startup", "clear", or "resume"), and rebuilds
-// onEvent so SessionEnd/PreCompact hooks observe the new session ID.
+// rebindSessionHooks updates hookDeps.SessionID to the active session, drops
+// stale one-shot reminders from the prior session, fires SessionStart with
+// source ("startup", "clear", or "resume"), and rebuilds onEvent so
+// SessionEnd/PreCompact hooks observe the new session ID.
 func (s *runSession) rebindSessionHooks(source string) {
 	s.hookDeps.SessionID = s.header.ID
+	if s.reminders != nil {
+		s.reminders.DropOneShots()
+	}
 	if s.dispatcher != nil {
 		if s.reminders == nil {
 			s.reminders = runtime.NewReminderRegistry()
@@ -326,6 +330,9 @@ func (s *runSession) clear() (string, error) {
 	if s.telemetry != nil {
 		s.telemetry.Reset()
 	}
+	if s.schedule != nil {
+		s.schedule.Reset()
+	}
 	s.rebindSessionHooks("clear")
 	return newID, persistErr
 }
@@ -353,18 +360,23 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if s.telemetry != nil {
 		s.telemetry.Reset()
 	}
+	if s.schedule != nil {
+		s.schedule.Reset()
+	}
 	s.rebindSessionHooks("resume")
 	return h, msgs, nil
 }
 
 // rename updates the current session's title. When the session is already
-// persisted on disk, it writes the title into the session header immediately;
-// otherwise header.Title is held until the first turn persists.
+// persisted on disk, it writes the title into the session header first and
+// updates the in-memory title only after persistence succeeds.
 func (s *runSession) rename(title string) error {
-	s.header.Title = title
 	if s.saved && s.store != nil && s.store.Public() != nil {
-		return s.store.Public().UpdateTitle(s.header.ID, title)
+		if err := s.store.Public().UpdateTitle(s.header.ID, title); err != nil {
+			return err
+		}
 	}
+	s.header.Title = title
 	return nil
 }
 

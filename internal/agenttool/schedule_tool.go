@@ -161,6 +161,18 @@ func (s *Schedule) Delete(id string) bool {
 	return false
 }
 
+// Reset drops all session-local reminders and resets the sequence counter.
+// A nil schedule is a no-op.
+func (s *Schedule) Reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reminders = nil
+	s.nextID = 0
+}
+
 // List returns a snapshot of the reminders in creation order.
 func (s *Schedule) List() []ScheduleReminder {
 	s.mu.Lock()

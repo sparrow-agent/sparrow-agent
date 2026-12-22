@@ -173,6 +173,11 @@ type replDeps struct {
 	// exit its still-running jobs are killed so background processes are not
 	// orphaned. nil when the shell tool is disabled.
 	jobs *agenttool.BashJobStore
+
+	// lastResumeIDs records the session IDs in the exact order shown by the most
+	// recent `/resume` or `/resume --all` listing so a following `/resume <n>`
+	// resolves against what the user actually saw.
+	lastResumeIDs []string
 }
 
 // replScanBufInit is the initial size of the shared input reader. A REPL user
@@ -1068,6 +1073,13 @@ func runClear(out io.Writer, deps *replDeps) {
 	if deps.goal != nil {
 		deps.goal.Clear()
 	}
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
 	deps.hookDeps.SessionID = newID
 	if deps.dispatcher != nil {
 		if deps.reminders == nil {
@@ -1104,7 +1116,9 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 		}
 		fmt.Fprintf(out, "recent sessions (%s, run /resume <n|id|query> or /resume --all):\n", scope)
 		now := time.Now()
+		deps.lastResumeIDs = make([]string, len(items))
 		for i, s := range items {
+			deps.lastResumeIDs[i] = s.ID
 			mark := " "
 			if s.ID == deps.header.ID {
 				mark = "*"
@@ -1126,32 +1140,74 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 		return
 	}
 
-	target, matches, matched, err := cli.ResolveSessionTarget(deps.store, deps.cwd, deps.header.ID, arg)
-	if err != nil {
-		fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
-		return
-	}
-	if !matched {
-		if len(matches) > 1 {
-			fmt.Fprintf(out, "multiple sessions match %q:\n", arg)
-			for _, s := range matches {
-				title := strings.TrimSpace(s.Title)
-				if title == "" {
-					title = s.ID
-				}
-				fmt.Fprintf(out, "  %s  %s\n", s.ID, title)
+	var targetID string
+	if n, convErr := strconv.Atoi(arg); convErr == nil && len(deps.lastResumeIDs) > 0 && n >= 1 && n <= len(deps.lastResumeIDs) {
+		targetID = deps.lastResumeIDs[n-1]
+	} else {
+		if convErr == nil && len(deps.lastResumeIDs) > 0 {
+			// Check exact/prefix ID match only so an out-of-range menu number never
+			// falls through to an unrelated fuzzy title match.
+			all, listErr := deps.store.Public().List(pubsession.ListFilter{IncludeAll: true})
+			if listErr != nil {
+				fmt.Fprintf(out, "sparrow: resume failed: %v\n", listErr)
+				return
 			}
-			return
+			var idMatches []pubsession.Summary
+			for _, s := range all {
+				if s.ID == arg {
+					idMatches = []pubsession.Summary{s}
+					break
+				}
+				if strings.HasPrefix(strings.ToLower(s.ID), strings.ToLower(arg)) {
+					idMatches = append(idMatches, s)
+				}
+			}
+			if len(idMatches) == 1 {
+				targetID = idMatches[0].ID
+			} else if len(idMatches) > 1 {
+				fmt.Fprintf(out, "multiple sessions match %q:\n", arg)
+				for _, s := range idMatches {
+					title := strings.TrimSpace(s.Title)
+					if title == "" {
+						title = s.ID
+					}
+					fmt.Fprintf(out, "  %s  %s\n", s.ID, title)
+				}
+				return
+			} else {
+				fmt.Fprintf(out, "invalid selection %q — run /resume to list sessions (1..%d)\n", arg, len(deps.lastResumeIDs))
+				return
+			}
+		} else {
+			target, matches, matched, err := cli.ResolveSessionTarget(deps.store, deps.cwd, deps.header.ID, arg)
+			if err != nil {
+				fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
+				return
+			}
+			if !matched {
+				if len(matches) > 1 {
+					fmt.Fprintf(out, "multiple sessions match %q:\n", arg)
+					for _, s := range matches {
+						title := strings.TrimSpace(s.Title)
+						if title == "" {
+							title = s.ID
+						}
+						fmt.Fprintf(out, "  %s  %s\n", s.ID, title)
+					}
+					return
+				}
+				fmt.Fprintf(out, "no session matching %q\n", arg)
+				return
+			}
+			targetID = target.ID
 		}
-		fmt.Fprintf(out, "no session matching %q\n", arg)
-		return
 	}
-	if target.ID == deps.header.ID {
-		fmt.Fprintf(out, "already in session %s\n", target.ID)
+	if targetID == deps.header.ID {
+		fmt.Fprintf(out, "already in session %s\n", targetID)
 		return
 	}
 
-	h, msgs, ids, leaf, err := deps.store.LoadActiveBranchWithIDs(target.ID, "")
+	h, msgs, ids, leaf, err := deps.store.LoadActiveBranchWithIDs(targetID, "")
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
 		return
@@ -1179,6 +1235,13 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 	if deps.goal != nil {
 		deps.goal.Clear()
 	}
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
 	deps.hookDeps.SessionID = h.ID
 	if deps.dispatcher != nil {
 		if deps.reminders == nil {
@@ -1204,13 +1267,13 @@ func runRename(out io.Writer, deps *replDeps, line string) {
 		}
 		return
 	}
-	deps.header.Title = title
 	if deps.store != nil && deps.store.Public() != nil {
 		if err := deps.store.Public().UpdateTitle(deps.header.ID, title); err != nil && !errors.Is(err, pubsession.ErrSessionNotFound) {
 			fmt.Fprintf(out, "sparrow: rename failed: %v\n", err)
 			return
 		}
 	}
+	deps.header.Title = title
 	fmt.Fprintf(out, "session renamed to: %s\n", title)
 }
 

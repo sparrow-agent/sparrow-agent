@@ -100,6 +100,25 @@ func (r *ReminderRegistry) Register(p ReminderProvider) {
 	r.providers = append(r.providers, p)
 }
 
+// DropOneShots removes any pending one-shot reminder providers while preserving
+// long-lived providers (such as todo, goal, and date). Used when switching
+// sessions (/clear, /resume) so unfired SessionStart or prompt reminders from
+// the previous session cannot leak into the new one.
+func (r *ReminderRegistry) DropOneShots() {
+	if r == nil || len(r.providers) == 0 {
+		return
+	}
+	kept := r.providers[:0]
+	for _, p := range r.providers {
+		if _, isOneShot := p.(*OneShotReminderProvider); isOneShot {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	clear(r.providers[len(kept):])
+	r.providers = kept
+}
+
 // Empty reports whether the registry has no providers (so callers can skip the
 // injection wiring entirely).
 func (r *ReminderRegistry) Empty() bool { return r == nil || len(r.providers) == 0 }
