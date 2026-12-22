@@ -278,10 +278,18 @@ func TestSessionPersistenceLifecycleAndReset(t *testing.T) {
 	reqs := srv.Requests()
 	lastReq := reqs[len(reqs)-1]
 	// OpenAI chat/completions includes the system message at index 0.
-	if len(lastReq.Messages) != 4 {
-		t.Fatalf("resumed request messages = %d, want 4 (system, u1, a1, u2)", len(lastReq.Messages))
+	// Filter out ephemeral <system-reminder> messages (e.g. DateReminderProvider).
+	msgs := lastReq.Messages[:0]
+	for _, m := range lastReq.Messages {
+		if m.Role == "user" && strings.Contains(contentAsString(m.Content), "<system-reminder>") {
+			continue
+		}
+		msgs = append(msgs, m)
 	}
-	if got := contentAsString(lastReq.Messages[1].Content); !strings.Contains(got, "turn-one question") {
+	if len(msgs) != 4 {
+		t.Fatalf("resumed request messages = %d, want 4 (system, u1, a1, u2)", len(msgs))
+	}
+	if got := contentAsString(msgs[1].Content); !strings.Contains(got, "turn-one question") {
 		t.Errorf("first user message in resumed request = %q, want turn-one question", got)
 	}
 
@@ -314,8 +322,15 @@ func TestSessionPersistenceLifecycleAndReset(t *testing.T) {
 	}
 	reqs = srv.Requests()
 	afterResetReq := reqs[len(reqs)-1]
-	if len(afterResetReq.Messages) != 2 {
-		t.Fatalf("after Reset request messages = %d, want 2 (system + fresh prompt)", len(afterResetReq.Messages))
+	afterResetMsgs := afterResetReq.Messages[:0]
+	for _, m := range afterResetReq.Messages {
+		if m.Role == "user" && strings.Contains(contentAsString(m.Content), "<system-reminder>") {
+			continue
+		}
+		afterResetMsgs = append(afterResetMsgs, m)
+	}
+	if len(afterResetMsgs) != 2 {
+		t.Fatalf("after Reset request messages = %d, want 2 (system + fresh prompt)", len(afterResetMsgs))
 	}
 
 	trAfterReset, err := store.Get("life-001")
