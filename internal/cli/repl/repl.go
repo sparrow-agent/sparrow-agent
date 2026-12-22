@@ -54,7 +54,7 @@ type replDeps struct {
 	agentCtx      *agentcore.AgentContext
 	baseSysPrompt string
 	live          *cli.LiveConfig
-	reg      *agenttool.ToolRegistry
+	reg           *agenttool.ToolRegistry
 	// reminders holds the per-turn system-reminder providers (US-002). It is nil
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.

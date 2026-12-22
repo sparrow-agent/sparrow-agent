@@ -264,24 +264,24 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 	}
 	theme := DefaultTheme()
 	return Model{
-		opts:         opts,
-		theme:        theme,
-		transcript:   newTranscript(theme),
-		input:        newInput(),
-		cwd:          cwd,
-		statusBar:    newStatusBar(theme, opts, cwd),
-		toolCards:    make(map[string]*toolCard),
-		slash:        slash,
-		live:         live,
-		creds:        creds,
+		opts:          opts,
+		theme:         theme,
+		transcript:    newTranscript(theme),
+		input:         newInput(),
+		cwd:           cwd,
+		statusBar:     newStatusBar(theme, opts, cwd),
+		toolCards:     make(map[string]*toolCard),
+		slash:         slash,
+		live:          live,
+		creds:         creds,
 		menu:          newSlashMenu(theme),
 		fileMenu:      newFileMenu(theme),
 		picker:        newModelPicker(theme),
 		sessionPicker: newSessionPicker(theme),
 		defaultModel:  opts.DefaultModel,
-		spinner:      newSpinner(theme),
-		pastes:       make(map[int]string),
-		images:       make(map[int]string),
+		spinner:       newSpinner(theme),
+		pastes:        make(map[int]string),
+		images:        make(map[int]string),
 	}
 }
 
