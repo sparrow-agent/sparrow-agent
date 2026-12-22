@@ -151,7 +151,7 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 // as an item starts a new run, opens the model picker, or triggers exit.
 func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
-	for len(m.queued) > 0 && !m.running && !m.quitting && !m.picker.active {
+	for len(m.queued) > 0 && !m.running && !m.quitting && !m.hasModalPicker() {
 		item := m.queued[0]
 		m.queued = m.queued[1:]
 		var next tea.Model = m
@@ -202,7 +202,7 @@ func (m Model) queuedPreviewLines(width int) []string {
 	if len(m.queued) == 0 || width <= 0 {
 		return nil
 	}
-	canRecall := m.input.Value() == "" && !m.menu.active && !m.fileMenu.active && !m.picker.active && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
+	canRecall := m.input.Value() == "" && !m.menu.active && !m.fileMenu.active && !m.hasModalPicker() && !(m.running && m.subagents.active() > 0 && m.subagents.hasSelection())
 	hint := "(queued)"
 	if canRecall {
 		hint = "(↑ edit)"
@@ -224,6 +224,8 @@ func (m Model) queuedPreviewLines(width int) []string {
 		}
 	case m.picker.active:
 		hint = "(runs after model selection)"
+	case m.sessionPicker.active:
+		hint = "(runs after session selection)"
 	case m.running:
 		switch {
 		case m.menu.active:

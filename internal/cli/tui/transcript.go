@@ -117,6 +117,16 @@ func newTranscript(theme Theme) transcript {
 	}
 }
 
+// reset clears all transcript blocks and resets streaming/scroll state for a
+// fresh or resumed session.
+func (t *transcript) reset() {
+	t.blocks = nil
+	t.activeAssistant = -1
+	t.follow = true
+	t.vp.GotoTop()
+	t.reflow()
+}
+
 // setSize resizes the transcript's viewport and re-flows the blocks to the new
 // width. A non-positive dimension is clamped to zero so the viewport never sees
 // a negative extent. width is the total space available; reflow decides whether

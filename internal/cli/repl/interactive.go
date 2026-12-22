@@ -241,9 +241,10 @@ func Run(opts Options) error {
 
 	return runREPL(os.Stdin, os.Stdout, replDeps{
 		store:       store,
-		header:      header,
-		agentCtx:    agentCtx,
-		live:        live,
+		header:        header,
+		agentCtx:      agentCtx,
+		baseSysPrompt: opts.SysPrompt,
+		live:          live,
 		reg:         reg,
 		reminders:   run.TodoReminders(opts.Tools),
 		schedule:    agenttool.ScheduleFromTools(opts.Tools),

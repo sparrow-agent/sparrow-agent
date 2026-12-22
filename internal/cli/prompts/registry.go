@@ -633,33 +633,41 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			return b.String()
 		},
 	})
-	// /exit, /quit, /compact, /fork, /clone, /tree, /export, /import, /copy,
-	// /session and /status are intercepted by the REPL loop before slash resolution
-	// (they must return from the loop, run an agent stream, or read/swap the active
-	// session/leaf — none of which an Action closure can do). They are registered
-	// here only so /help lists them; their Action is never actually reached.
-	for _, c := range []struct{ name, desc string }{
-		{"exit", "exit the REPL"},
-		{"quit", "exit the REPL"},
-		{"compact", "summarize and compact the conversation context now"},
-		{"fork", "branch from a historical message into a new session: /fork [n]"},
-		{"clone", "duplicate the current session into an independent branch"},
-		{"tree", "show the session branch tree; switch active branch: /tree [n]"},
-		{"rewind", "roll files and the conversation back to before an earlier turn: /rewind [n]"},
-		{"export", "export the session to a file: /export [path.jsonl|path.html]"},
-		{"import", "import a JSONL export as a new session: /import <path.jsonl>"},
-		{"copy", "copy the most recent assistant reply to the clipboard"},
-		{"session", "show session stats: messages, tokens, model, compactions"},
-		{"status", "show session status: runtime config, context, telemetry, credentials, environment"},
-		{"goal", "run autonomously toward a goal: /goal [--tokens N] <objective> | pause | resume | clear"},
-		{"btw", "ask a quick side question without touching the main conversation: /btw <question> (bare /btw reopens the last one)"},
-		{"dream", "consolidate memory now (dedupe, merge, prune, distill); /dream --dry-run previews without writing"},
-		{"remote-control", "mirror this session to a phone/browser on your LAN: /remote-control [stop|status]"},
+	// /exit, /quit, /clear, /new, /resume, /rename, /compact, /rebuild, /fork,
+	// /clone, /tree, /export, /import, /copy, /session, /memory and /status are
+	// intercepted by the REPL/TUI loops before slash resolution (they must return
+	// from the loop, run an agent stream, or read/swap the active session/leaf —
+	// none of which an Action closure can do). They are registered here only so
+	// /help and autocomplete list them; their Action is never actually reached.
+	for _, c := range []struct{ name, hint, desc string }{
+		{"exit", "", "exit the REPL"},
+		{"quit", "", "exit the REPL"},
+		{"clear", "", "clear conversation and start a new session"},
+		{"new", "", "alias of /clear: start a new session"},
+		{"resume", "[id|n|query|--all]", "resume a previous session"},
+		{"rename", "<title>", "rename the current session title"},
+		{"compact", "", "summarize and compact the conversation context now"},
+		{"rebuild", "", "rebuild conversation context from checkpoint or compaction"},
+		{"fork", "", "branch from a historical message into a new session: /fork [n]"},
+		{"clone", "", "duplicate the current session into an independent branch"},
+		{"tree", "", "show the session branch tree; switch active branch: /tree [n]"},
+		{"rewind", "", "roll files and the conversation back to before an earlier turn: /rewind [n]"},
+		{"export", "", "export the session to a file: /export [path.jsonl|path.html]"},
+		{"import", "", "import a JSONL export as a new session: /import <path.jsonl>"},
+		{"copy", "", "copy the most recent assistant reply to the clipboard"},
+		{"session", "", "show session stats: messages, tokens, model, compactions"},
+		{"memory", "", "show persistent memory and infinite-context status"},
+		{"status", "", "show session status: runtime config, context, telemetry, credentials, environment"},
+		{"goal", "", "run autonomously toward a goal: /goal [--tokens N] <objective> | pause | resume | clear"},
+		{"btw", "", "ask a quick side question without touching the main conversation: /btw <question> (bare /btw reopens the last one)"},
+		{"dream", "", "consolidate memory now (dedupe, merge, prune, distill); /dream --dry-run previews without writing"},
+		{"remote-control", "", "mirror this session to a phone/browser on your LAN: /remote-control [stop|status]"},
 	} {
 		reg.AddBuiltin(runtime.SlashCommand{
-			Name:        c.name,
-			Description: c.desc,
-			Action:      func(string) string { return "" },
+			Name:         c.name,
+			ArgumentHint: c.hint,
+			Description:  c.desc,
+			Action:       func(string) string { return "" },
 		})
 	}
 }
