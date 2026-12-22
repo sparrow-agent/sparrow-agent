@@ -199,6 +199,9 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 	emit := func(events []StreamEvent) bool {
 		for _, ev := range events {
 			if err := stream.Emit(watchCtx, ev); err != nil {
+				if kind := ev.EventKind(); kind == StreamEventDone || kind == StreamEventError {
+					stream.TryEmit(ev)
+				}
 				return false
 			}
 		}
@@ -206,14 +209,17 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 	}
 
 	fail := func(msg string, err error) {
-		stream.TryEmit(StreamErrorEvent{
+		ev := StreamErrorEvent{
 			Message: agentcore.AssistantMessage{
 				RoleField:    agentcore.RoleAssistant,
 				StopReason:   agentcore.StopReasonError,
 				ErrorMessage: msg,
 			},
 			Err: err,
-		})
+		}
+		if emitErr := stream.Emit(watchCtx, ev); emitErr != nil {
+			stream.TryEmit(ev)
+		}
 	}
 
 	flush := func() bool {

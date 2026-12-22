@@ -208,3 +208,64 @@ func TestStreamResponseAbortedStreamKeepsLastPartial(t *testing.T) {
 		t.Fatalf("last context message = %+v, want aborted partial", agentCtx.Messages[0])
 	}
 }
+
+func TestStreamResponseFallbackResultErrorKeepsPartial(t *testing.T) {
+	partial := agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant,
+		Content:   agentcore.ContentList{agentcore.NewTextContent("partial text")},
+	}
+	cases := []struct {
+		name       string
+		cancelCtx  bool
+		wantReason string
+	}{
+		{name: "error result preserves partial", cancelCtx: false, wantReason: agentcore.StopReasonError},
+		{name: "cancelled ctx normalizes to aborted", cancelCtx: true, wantReason: agentcore.StopReasonAborted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := LoopConfig{
+				Model: "fake",
+				Stream: func(sCtx context.Context, _ string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+					s := provider.NewAssistantMessageEventStream(1)
+					go func() {
+						_ = s.Emit(sCtx, provider.StreamStartEvent{Partial: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}})
+						_ = s.Emit(sCtx, provider.StreamTextEvent{Partial: partial})
+						if tc.cancelCtx {
+							cancel()
+						}
+						// Simulate a dropped StreamErrorEvent on Events() where Result
+						// still carries an empty StopReasonError message.
+						s.SetResult(agentcore.AssistantMessage{
+							RoleField:    agentcore.RoleAssistant,
+							StopReason:   agentcore.StopReasonError,
+							ErrorMessage: "dropped error event",
+						})
+						s.Close()
+					}()
+					return s, nil
+				},
+			}
+			agentCtx := &agentcore.AgentContext{}
+			msg, err := streamAssistantResponse(ctx, agentCtx, cfg, func(context.Context, agentcore.AgentEvent) error { return nil })
+			if err != nil {
+				t.Fatalf("streamAssistantResponse: %v", err)
+			}
+			if msg.StopReason != tc.wantReason {
+				t.Fatalf("stop reason = %q, want %q", msg.StopReason, tc.wantReason)
+			}
+			if agentcore.ContentToText(msg.Content) != "partial text" {
+				t.Fatalf("msg content = %q, want %q", agentcore.ContentToText(msg.Content), "partial text")
+			}
+			if len(agentCtx.Messages) != 1 {
+				t.Fatalf("context messages = %d, want 1", len(agentCtx.Messages))
+			}
+			last, ok := agentCtx.Messages[0].(agentcore.AssistantMessage)
+			if !ok || agentcore.ContentToText(last.Content) != "partial text" {
+				t.Fatalf("last context message = %+v, want partial text", agentCtx.Messages[0])
+			}
+		})
+	}
+}

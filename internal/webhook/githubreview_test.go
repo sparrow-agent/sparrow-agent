@@ -5,6 +5,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -348,4 +349,85 @@ func TestServerBuildRunConfigAppliesContextWindowAndCompaction(t *testing.T) {
 		t.Errorf("explicit (window, maxContext) = (%d, %d), want (500000, 300000)",
 			cfgExplicit.ContextWindow, cfgExplicit.Compaction.MaxContext)
 	}
+}
+
+type failingStreamProvider struct{ errMsg string }
+
+func (p *failingStreamProvider) Name() string { return "failing" }
+func (p *failingStreamProvider) Models() []provider.Model {
+	return []provider.Model{{Provider: "failing", ID: "failing"}}
+}
+func (p *failingStreamProvider) StreamCompletion(ctx context.Context, _ provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	s := provider.NewAssistantMessageEventStream(1)
+	go func() {
+		_ = s.Emit(ctx, provider.StreamStartEvent{Partial: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant}})
+		_ = s.Emit(ctx, provider.StreamErrorEvent{Message: agentcore.AssistantMessage{
+			RoleField:    agentcore.RoleAssistant,
+			StopReason:   agentcore.StopReasonError,
+			ErrorMessage: p.errMsg,
+		}})
+		s.Close()
+	}()
+	return s, nil
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestDefaultRunnerReportsErrorStopReason verifies that a terminal
+// AssistantMessage with StopReasonError/Aborted is surfaced as a returned error
+// from DefaultRunner and logged to ErrOut by handleGitHub.
+func TestDefaultRunnerReportsErrorStopReason(t *testing.T) {
+	srv, _ := newTestServer(t)
+	srv.Provider = &failingStreamProvider{errMsg: "upstream 401"}
+	srv.Model = "failing"
+	srv.ProviderName = "failing"
+	errLog := &syncBuffer{}
+	srv.ErrOut = errLog
+	srv.Runner = srv.DefaultRunner()
+
+	req := ReviewRequest{Repo: "sparrow-agent/sparrow-agent", PRNumber: 42, PRTitle: "Add scheduler", Prompt: ReviewPrompt(ReviewRequest{Repo: "sparrow-agent/sparrow-agent", PRNumber: 42, PRTitle: "Add scheduler"})}
+	if err := srv.createReviewSession(&req); err != nil {
+		t.Fatalf("createReviewSession: %v", err)
+	}
+	err := srv.Runner(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "upstream 401") {
+		t.Fatalf("DefaultRunner err = %v, want error containing %q", err, "upstream 401")
+	}
+
+	_, entries, err := srv.Store.LoadEntries(req.SessionID)
+	if err != nil {
+		t.Fatalf("LoadEntries: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("session entries = %d, want 2 (prompt + error assistant msg)", len(entries))
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, signedRequest(t, srv.Secret, testPayload, "d-err-1", "pull_request"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleGitHub status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(errLog.String(), "upstream 401") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected ErrOut to contain %q, got %q", "upstream 401", errLog.String())
 }

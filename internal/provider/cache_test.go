@@ -221,3 +221,141 @@ func TestResponsesMapResponseReadsCachedTokens(t *testing.T) {
 		t.Errorf("usage = %+v, want input=100 output=7 cacheRead=72", msg.Usage)
 	}
 }
+
+// TestSupportsPromptCacheKeyAndAutoFlag verifies auto-injected session keys
+// are sent only to OpenAI / Azure OpenAI endpoints, while explicit caller keys
+// are still forwarded everywhere.
+func TestSupportsPromptCacheKeyAndAutoFlag(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		baseURL  string
+		want     bool
+	}{
+		{"openai official", "openai", "https://api.openai.com/v1", true},
+		{"openai subdomain", "openai", "https://us.api.openai.com/v1", true},
+		{"azure openai", "azure-openai-responses", "https://myres.openai.azure.com/openai/v1", true},
+		{"azure cognitiveservices", "azure-openai-responses", "https://myres.cognitiveservices.azure.com/openai/v1", true},
+		{"openai empty url", "openai", "", true},
+		{"azure empty url", "azure-openai-responses", "", true},
+		{"google gemini compat", "google", "https://generativelanguage.googleapis.com/v1beta", false},
+		{"groq", "groq", "https://api.groq.com/openai/v1", false},
+		{"mistral", "mistral", "https://api.mistral.ai", false},
+		{"deepseek", "deepseek", "https://api.deepseek.com", false},
+		{"custom openai-compat url", "openai", "https://vllm.local/v1", false},
+		{"invalid url", "openai", "://bad url", false},
+	}
+	for _, tc := range cases {
+		if got := supportsPromptCacheKey(tc.provider, tc.baseURL); got != tc.want {
+			t.Errorf("%s: supportsPromptCacheKey(%q, %q) = %v, want %v", tc.name, tc.provider, tc.baseURL, got, tc.want)
+		}
+	}
+
+	autoReq := CompletionRequest{
+		Model: "gemini-2.5-pro",
+		Config: StreamConfig{Extra: map[string]any{
+			"prompt_cache_key":      "sess-auto",
+			ExtraPromptCacheKeyAuto: true,
+		}},
+	}
+	body, err := encodeOpenAIRequestFor(autoReq, supportsPromptCacheKey("google", "https://generativelanguage.googleapis.com/v1beta"))
+	if err != nil {
+		t.Fatalf("encodeOpenAIRequestFor: %v", err)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(body, &m)
+	if _, ok := m["prompt_cache_key"]; ok {
+		t.Errorf("auto prompt_cache_key must be omitted for google: %s", body)
+	}
+
+	params := buildResponsesParamsFor(autoReq, supportsPromptCacheKey("deepseek", "https://api.deepseek.com"))
+	if params.PromptCacheKey.Value != "" {
+		t.Errorf("auto PromptCacheKey must be omitted for deepseek, got %q", params.PromptCacheKey.Value)
+	}
+
+	// OpenAI endpoint keeps auto-injected key.
+	body, _ = encodeOpenAIRequestFor(autoReq, supportsPromptCacheKey("openai", "https://api.openai.com/v1"))
+	m = nil
+	_ = json.Unmarshal(body, &m)
+	if m["prompt_cache_key"] != "sess-auto" {
+		t.Errorf("auto prompt_cache_key for openai = %v, want sess-auto", m["prompt_cache_key"])
+	}
+
+	// Explicit caller key (no ExtraPromptCacheKeyAuto) is forwarded even on non-OpenAI endpoints.
+	explicitReq := CompletionRequest{
+		Model:  "custom-model",
+		Config: StreamConfig{Extra: map[string]any{"prompt_cache_key": "explicit-1"}},
+	}
+	body, _ = encodeOpenAIRequestFor(explicitReq, supportsPromptCacheKey("groq", "https://api.groq.com/openai/v1"))
+	m = nil
+	_ = json.Unmarshal(body, &m)
+	if m["prompt_cache_key"] != "explicit-1" {
+		t.Errorf("explicit prompt_cache_key = %v, want explicit-1", m["prompt_cache_key"])
+	}
+}
+
+// TestEncodeAnthropicRequestSkipsThinkingBlocks verifies cache_control is not
+// placed directly on trailing thinking or redacted_thinking blocks and instead
+// walks back to the nearest cacheable block.
+func TestEncodeAnthropicRequestSkipsThinkingBlocks(t *testing.T) {
+	cases := []struct {
+		name      string
+		assistant agentcore.AssistantMessage
+	}{
+		{
+			name: "thinking block",
+			assistant: agentcore.AssistantMessage{
+				RoleField: agentcore.RoleAssistant,
+				Content: agentcore.ContentList{
+					agentcore.ThinkingContent{Thinking: "reasoning", ThinkingSignature: "sig"},
+				},
+			},
+		},
+		{
+			name: "redacted_thinking block",
+			assistant: agentcore.AssistantMessage{
+				RoleField: agentcore.RoleAssistant,
+				Content: agentcore.ContentList{
+					agentcore.ThinkingContent{Redacted: true, ThinkingSignature: "opaque"},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := CompletionRequest{
+				Model: "claude-opus-4-8",
+				Context: LlmContext{
+					Messages: []agentcore.Message{
+						userMsg("first turn"),
+						tc.assistant,
+					},
+				},
+			}
+			body, err := encodeAnthropicRequest(req, nil)
+			if err != nil {
+				t.Fatalf("encodeAnthropicRequest: %v", err)
+			}
+			var decoded struct {
+				Messages []struct {
+					Role    string           `json:"role"`
+					Content []map[string]any `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &decoded); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(decoded.Messages) != 2 {
+				t.Fatalf("messages len = %d, want 2", len(decoded.Messages))
+			}
+			assistantBlock := decoded.Messages[1].Content[0]
+			if assistantBlock["cache_control"] != nil {
+				t.Errorf("thinking/redacted_thinking block must not carry cache_control: %#v", assistantBlock)
+			}
+			userBlock := decoded.Messages[0].Content[0]
+			if userBlock["cache_control"] == nil {
+				t.Errorf("preceding user block should carry cache_control: %#v", userBlock)
+			}
+		})
+	}
+}

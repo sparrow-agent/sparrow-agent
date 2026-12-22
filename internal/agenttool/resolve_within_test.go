@@ -119,3 +119,42 @@ func TestWriteToolCannotEscapeThroughSymlink(t *testing.T) {
 		t.Errorf("escape landed: file exists outside the workspace")
 	}
 }
+
+// TestResolveWithinRejectsSymlinkDotDotTraversal verifies both relative and
+// raw absolute "linkdir/../outside.txt" paths are rejected under POSIX
+// left-to-right symlink resolution instead of being folded by filepath.Join.
+func TestResolveWithinRejectsSymlinkDotDotTraversal(t *testing.T) {
+	target, _ := symlinkFixture(t)
+	outsideParent := filepath.Dir(target)
+	outsideSub := filepath.Join(outsideParent, "extsub")
+	if err := os.Mkdir(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideParent, "outside.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkdir := filepath.Join(target, "linkdir")
+	if err := os.Symlink(outsideSub, linkdir); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	sub := filepath.Join(target, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	relEscape := "linkdir" + string(filepath.Separator) + ".." + string(filepath.Separator) + "outside.txt"
+	absEscape := strings.TrimRight(target, string(filepath.Separator)) + string(filepath.Separator) + relEscape
+	for name, p := range map[string]string{
+		"relative symlink dotdot": relEscape,
+		"absolute symlink dotdot": absEscape,
+	} {
+		if _, err := resolveWithin(target, p); err == nil {
+			t.Errorf("%s: resolveWithin(%q) = nil, want outside-the-root error", name, p)
+		}
+	}
+
+	// Normal non-symlink relative traversal that stays inside the root still passes.
+	if _, err := resolveWithin(target, "sub"+string(filepath.Separator)+".."+string(filepath.Separator)+"a.txt"); err != nil {
+		t.Errorf("valid internal dotdot rejected: %v", err)
+	}
+}

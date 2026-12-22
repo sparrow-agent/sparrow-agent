@@ -386,11 +386,27 @@ func (s *Server) DefaultRunner() Runner {
 		}
 		cfg := s.buildRunConfig(agentCtx.Tools, creds)
 		stream := runtime.StartRun(ctx, agentCtx, cfg)
-		if _, err := runtime.DrainStream(ctx, stream, runtime.StreamHandler{}); err != nil {
+		final, err := runtime.DrainStream(ctx, stream, runtime.StreamHandler{})
+		if err != nil {
 			return err
 		}
 		if len(agentCtx.Messages) > len(msgs) {
-			return s.Store.Append(req.SessionID, s.clock().UTC(), agentCtx.Messages[len(msgs):])
+			if err := s.Store.Append(req.SessionID, s.clock().UTC(), agentCtx.Messages[len(msgs):]); err != nil {
+				return err
+			}
+		}
+		if final == nil && len(agentCtx.Messages) > len(msgs) {
+			final = agentcore.LastAssistantOf(agentCtx.Messages[len(msgs):])
+		}
+		if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
+			detail := final.ErrorMessage
+			if detail == "" {
+				detail = agentcore.ContentToText(final.Content)
+			}
+			if detail == "" {
+				detail = string(final.StopReason)
+			}
+			return fmt.Errorf("review run stopped (%s): %s", final.StopReason, detail)
 		}
 		return nil
 	}

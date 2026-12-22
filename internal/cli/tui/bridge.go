@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
@@ -31,10 +34,14 @@ import (
 // while still bounding memory (blocking, never dropping, past the cap).
 const eventChanCap = 64
 
-// streamTextBatchBytes bounds the time a burst of tiny provider deltas spends
-// waiting for the next Bubble Tea update. A non-text event or turn end flushes
-// the batch earlier, preserving event order around tools and lifecycle changes.
+// streamTextBatchBytes flushes a burst of provider text deltas once this many
+// bytes accumulate, capping Bubble Tea update frequency on fast streams.
 const streamTextBatchBytes = 256
+
+// streamTextBatchInterval bounds the time a short or slow text delta waits in
+// the batch buffer before being delivered to the TUI. A non-text event or turn
+// end flushes the batch earlier, preserving event order.
+const streamTextBatchInterval = 30 * time.Millisecond
 
 // newEventChan allocates the buffered channel the bridge pumps run events
 // through.
@@ -48,33 +55,86 @@ func newEventChan() chan tea.Msg {
 // out of pump so the callback→msg conversion can be unit-tested without a real
 // provider run (see bridge_test.go).
 func newStreamHandler(ch chan tea.Msg, extra func(agentcore.AgentEvent)) runtime.StreamHandler {
-	var pendingText strings.Builder
+	return newStreamHandlerWithInterval(ch, extra, streamTextBatchInterval)
+}
 
-	flushText := func() {
+// newStreamHandlerWithInterval is the testable constructor for newStreamHandler
+// with a configurable time-based text flush interval (<=0 disables timer flush).
+func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEvent), flushInterval time.Duration) runtime.StreamHandler {
+	var (
+		mu          sync.Mutex
+		pendingText strings.Builder
+		flushTimer  *time.Timer
+		timerGen    uint64
+		closed      bool
+	)
+
+	flushLocked := func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+			flushTimer = nil
+		}
+		timerGen++
 		if pendingText.Len() == 0 {
 			return
 		}
-		ch <- textDeltaMsg{delta: pendingText.String()}
+		delta := pendingText.String()
 		pendingText.Reset()
+		ch <- textDeltaMsg{delta: delta}
+	}
+
+	flushText := func() {
+		mu.Lock()
+		flushLocked()
+		mu.Unlock()
 	}
 
 	return runtime.StreamHandler{
 		OnText: func(delta string) {
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				return
+			}
 			pendingText.WriteString(delta)
 			if pendingText.Len() >= streamTextBatchBytes {
-				flushText()
+				flushLocked()
+				mu.Unlock()
+				return
 			}
+			if flushTimer == nil && flushInterval > 0 {
+				gen := timerGen
+				flushTimer = time.AfterFunc(flushInterval, func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if closed || gen != timerGen {
+						return
+					}
+					flushLocked()
+				})
+			}
+			mu.Unlock()
 		},
 		OnTurnEnd: func(msg agentcore.AssistantMessage, results []agentcore.ToolResultMessage) {
 			flushText()
 			ch <- turnEndMsg{msg: msg, results: results}
 		},
-		OnDone: flushText,
+		OnDone: func() {
+			mu.Lock()
+			closed = true
+			flushLocked()
+			mu.Unlock()
+		},
 		OnEvent: func(ev agentcore.AgentEvent) {
-			// DrainStream invokes OnEvent before OnText for message updates, so
-			// keep those events adjacent to the text callback. Every other event
-			// marks an ordering boundary and must see preceding text first.
-			if _, ok := ev.(agentcore.MessageUpdateEvent); !ok {
+			// DrainStream invokes OnEvent before OnText for text updates, so
+			// keep only StreamTextEvent adjacent to the text callback. Any
+			// other event (including StreamToolCallEvent/StreamThinkingEvent)
+			// marks an ordering boundary and must flush pending text first.
+			isTextUpdate := false
+			if muEv, ok := ev.(agentcore.MessageUpdateEvent); ok {
+				_, isTextUpdate = muEv.AssistantMessageEvent.(provider.StreamTextEvent)
+			}
+			if !isTextUpdate {
 				flushText()
 			}
 			// Deliver observer events (plugin notifier, SessionEnd/PreCompact hook)

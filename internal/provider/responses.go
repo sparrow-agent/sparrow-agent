@@ -84,7 +84,7 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 	opts = append(opts, d.clientOpts...)
 	client := openai.NewClient(opts...)
 
-	params := buildResponsesParams(req)
+	params := buildResponsesParamsFor(req, supportsPromptCacheKey(d.name, d.baseURL))
 
 	stream := NewAssistantMessageEventStream(1)
 	go d.pump(ctx, stream, &client, params)
@@ -304,6 +304,10 @@ func appendToolCalls(content agentcore.ContentList, calls []agentcore.ToolCallCo
 // function_call_output items, and text (plus any images) as a role-tagged
 // message.
 func buildResponsesParams(req CompletionRequest) responses.ResponseNewParams {
+	return buildResponsesParamsFor(req, true)
+}
+
+func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) responses.ResponseNewParams {
 	params := responses.ResponseNewParams{
 		Model: shared.ResponsesModel(req.Model),
 	}
@@ -318,7 +322,7 @@ func buildResponsesParams(req CompletionRequest) responses.ResponseNewParams {
 	if tools := buildResponsesTools(req.Context.Tools); len(tools) > 0 {
 		params.Tools = tools
 	}
-	if key := promptCacheKeyFor(req); key != "" {
+	if key := promptCacheKeyFor(req, allowAutoCacheKey); key != "" {
 		// Responses shares the Chat prompt_cache_key semantics: requests with
 		// the same key and prefix hit the same cache node.
 		params.PromptCacheKey = openai.String(key)

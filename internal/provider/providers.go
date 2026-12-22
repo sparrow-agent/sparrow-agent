@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -85,7 +86,7 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 	if err := checkImageSupport(d.name, req.Model, d.models, req.Context.Messages); err != nil {
 		return nil, err
 	}
-	body, err := encodeOpenAIRequest(req)
+	body, err := encodeOpenAIRequestFor(req, supportsPromptCacheKey(d.name, d.baseURL))
 	if err != nil {
 		return nil, fmt.Errorf("%s: build request body: %w", d.name, err)
 	}
@@ -153,6 +154,14 @@ type openAIFunction struct {
 // encodeOpenAIRequest serializes a CompletionRequest into an OpenAI Chat
 // Completions JSON body with streaming enabled and usage requested.
 func encodeOpenAIRequest(req CompletionRequest) ([]byte, error) {
+	return encodeOpenAIRequestFor(req, true)
+}
+
+// encodeOpenAIRequestFor serializes a CompletionRequest into an OpenAI Chat
+// Completions JSON body. allowAutoCacheKey controls whether an auto-injected
+// session prompt_cache_key is emitted on the wire; explicit caller-supplied
+// keys are always forwarded.
+func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]byte, error) {
 	msgs := make([]openAIMessage, 0, len(req.Context.Messages)+1)
 	if sp := req.Context.SystemPrompt; sp != "" {
 		msgs = append(msgs, openAIMessage{Role: "system", Content: sp})
@@ -176,7 +185,7 @@ func encodeOpenAIRequest(req CompletionRequest) ([]byte, error) {
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body.Tools = tools
 	}
-	if key := promptCacheKeyFor(req); key != "" {
+	if key := promptCacheKeyFor(req, allowAutoCacheKey); key != "" {
 		body.PromptCacheKey = key
 	}
 	return json.Marshal(body)
@@ -451,18 +460,45 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 	return json.Marshal(body)
 }
 
-// promptCacheKeyFor returns the caller-supplied prompt_cache_key from the
-// request's Extra map, else "". The runtime sets it to the session ID so every
-// turn of one session hashes to the same cache node; other callers can leave
-// it unset and the key is omitted from the wire.
-func promptCacheKeyFor(req CompletionRequest) string {
+// ExtraPromptCacheKeyAuto marks a prompt_cache_key that was auto-injected
+// from a session ID rather than explicitly supplied by the caller. Drivers
+// only emit auto-injected keys for endpoints known to accept them.
+const ExtraPromptCacheKeyAuto = "_sparrow_prompt_cache_key_auto"
+
+// supportsPromptCacheKey reports whether the target provider/endpoint is known
+// to accept OpenAI's prompt_cache_key field. Strict OpenAI-compatible gateways
+// (Gemini, Groq, Mistral, etc.) reject unknown fields with HTTP 400/422.
+func supportsPromptCacheKey(providerName, baseURL string) bool {
+	if baseURL != "" {
+		u, err := url.Parse(baseURL)
+		if err != nil {
+			return false
+		}
+		host := strings.ToLower(u.Hostname())
+		return host == "api.openai.com" ||
+			strings.HasSuffix(host, ".openai.com") ||
+			strings.HasSuffix(host, ".openai.azure.com") ||
+			strings.HasSuffix(host, ".cognitiveservices.azure.com")
+	}
+	return strings.EqualFold(providerName, "openai") ||
+		strings.EqualFold(providerName, "azure-openai-responses")
+}
+
+// promptCacheKeyFor returns the prompt_cache_key from the request's Extra map,
+// else "". Auto-injected keys (marked with ExtraPromptCacheKeyAuto) are
+// omitted when allowAuto is false; explicit caller keys are always forwarded.
+func promptCacheKeyFor(req CompletionRequest, allowAuto bool) string {
 	if req.Config.Extra == nil {
 		return ""
 	}
-	if k, ok := req.Config.Extra["prompt_cache_key"].(string); ok {
-		return k
+	k, ok := req.Config.Extra["prompt_cache_key"].(string)
+	if !ok || k == "" {
+		return ""
 	}
-	return ""
+	if auto, _ := req.Config.Extra[ExtraPromptCacheKeyAuto].(bool); auto && !allowAuto {
+		return ""
+	}
+	return k
 }
 
 // anthropicSystem shapes the system prompt as a one-block array with
@@ -510,9 +546,9 @@ func isSystemReminderBlock(block map[string]any) bool {
 // applyAnthropicCacheControl marks the last persistent content block (across
 // messages, skipping trailing ephemeral <system-reminder> blocks even after
 // consecutive user messages are coalesced) and the last tool with
-// cache_control ephemeral. Only text/thinking/tool_use/tool_result blocks
-// accept the marker; a trailing redacted_thinking block does not, so it is
-// left alone.
+// cache_control ephemeral. Anthropic rejects cache_control directly on
+// thinking and redacted_thinking blocks, so those are skipped while searching
+// backward for the nearest cacheable block.
 func applyAnthropicCacheControl(msgs []anthropicMessage, tools []anthropicTool) {
 	marked := false
 	for i := len(msgs) - 1; i >= 0 && !marked; i-- {
@@ -525,9 +561,8 @@ func applyAnthropicCacheControl(msgs []anthropicMessage, tools []anthropicTool) 
 			if msgs[i].Role == "user" && isSystemReminderBlock(blk) {
 				continue
 			}
-			if t, _ := blk["type"].(string); t == "redacted_thinking" {
-				marked = true
-				break
+			if t, _ := blk["type"].(string); t == "thinking" || t == "redacted_thinking" {
+				continue
 			}
 			if _, has := blk["cache_control"]; !has {
 				blk["cache_control"] = map[string]string{"type": "ephemeral"}
