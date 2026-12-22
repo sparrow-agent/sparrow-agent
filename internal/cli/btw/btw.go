@@ -188,10 +188,17 @@ func printBtwHeader(out io.Writer) {
 // (session defaults overlaid with btw.json, #282), never from host.Live(), so a
 // /btw override cannot leak into the main session.
 func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, side *agentcore.AgentContext, settings BtwRunSettings, question string) {
-	content, err := ui.BuildUserContent(question)
+	content, refs, err := ui.BuildUserContentWithRefs(question, host.Cwd())
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: %v\n", err)
 		return
+	}
+	if host.Registry() != nil && len(refs) > 0 {
+		refPaths := make([]string, len(refs))
+		for i, ref := range refs {
+			refPaths[i] = ref.Path
+		}
+		agenttool.AllowReadRoots(host.Registry().List(), refPaths...)
 	}
 	side.Messages = append(side.Messages, agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,

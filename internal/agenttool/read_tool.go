@@ -59,6 +59,11 @@ func (t *ReadTool) AllowReadRoots(paths ...string) {
 	t.dynamicRoots.add(paths...)
 }
 
+// AllowedReadRoots implements ReadRootProvider.
+func (t *ReadTool) AllowedReadRoots() []string {
+	return t.dynamicRoots.snapshot(nil)
+}
+
 // readToolArgs is the decoded argument shape for ReadTool.
 type readToolArgs struct {
 	// Path is the file to read, relative to Root (or absolute within Root).

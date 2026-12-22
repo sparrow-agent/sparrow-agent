@@ -8,10 +8,14 @@ package repl
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/btw"
 )
 
@@ -167,5 +171,72 @@ func TestNewSideContextIsolated(t *testing.T) {
 	side.Messages = append(side.Messages, agentcore.UserMessage{RoleField: agentcore.RoleUser})
 	if len(main.Messages) != 1 {
 		t.Fatalf("appending to the side thread must not grow the main context, got %d", len(main.Messages))
+	}
+}
+
+func TestBtwMentionsResolveAgainstCwdAndAllowExternalRead(t *testing.T) {
+	workspace := t.TempDir()
+	extDir := t.TempDir()
+	relFile := filepath.Join(workspace, "rel.txt")
+	extFile := filepath.Join(extDir, "ext.txt")
+	siblingFile := filepath.Join(extDir, "sibling.txt")
+	for p, body := range map[string]string{
+		relFile:     "rel content",
+		extFile:     "ext content",
+		siblingFile: "sibling secret",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deps, _ := newTestDeps(t, &replProvider{reply: "ok"})
+	deps.cwd = workspace
+	readTool := &agenttool.ReadTool{Root: workspace}
+	writeTool := &agenttool.WriteTool{Root: workspace}
+	if err := deps.reg.Register(readTool); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.reg.Register(writeTool); err != nil {
+		t.Fatal(err)
+	}
+
+	side := btw.NewSideContext(deps.agentCtx)
+	settings := btw.ResolveBtwSettings(&bytes.Buffer{}, &deps)
+	btw.AskSide(func(context.CancelFunc) {}, &bytes.Buffer{}, &deps, side, settings, "inspect @rel.txt and @"+extFile)
+
+	if len(side.Messages) == 0 {
+		t.Fatal("expected user message in side context")
+	}
+	userMsg, ok := side.Messages[0].(agentcore.UserMessage)
+	if !ok {
+		t.Fatalf("side.Messages[0] = %T, want UserMessage", side.Messages[0])
+	}
+	txt := agentcore.ContentToText(userMsg.Content)
+	if !strings.Contains(txt, "<referenced-files>") || !strings.Contains(txt, "- file: rel.txt\n") || !strings.Contains(txt, "- file: "+extFile+"\n") {
+		t.Fatalf("expected <referenced-files> with rel.txt and %s, got %q", extFile, txt)
+	}
+
+	execRead := func(p string) string {
+		raw, _ := json.Marshal(map[string]any{"path": p})
+		res, err := readTool.Execute(context.Background(), "r1", raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return agentcore.ContentToText(res.Content)
+	}
+	if got := execRead(extFile); !strings.Contains(got, "ext content") {
+		t.Fatalf("ReadTool on extFile = %q, want ext content", got)
+	}
+	if got := execRead(siblingFile); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("ReadTool on siblingFile = %q, want boundary error", got)
+	}
+	wRaw, _ := json.Marshal(map[string]any{"path": extFile, "content": "hacked"})
+	wRes, err := writeTool.Execute(context.Background(), "w1", wRaw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := agentcore.ContentToText(wRes.Content); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("WriteTool on extFile = %q, want boundary error", got)
 	}
 }

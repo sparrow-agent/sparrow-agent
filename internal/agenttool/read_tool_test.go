@@ -266,3 +266,46 @@ func TestAllowReadRootsFileAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCollectAllowedReadRoots(t *testing.T) {
+	work := t.TempDir()
+	staticExtra := t.TempDir()
+	dyn1 := t.TempDir()
+	dyn2 := t.TempDir()
+
+	readTool := &ReadTool{Root: work, ExtraRoots: []string{staticExtra}}
+	grepTool := &GrepTool{Root: work}
+	findTool := &FindTool{Root: work}
+	lsTool := &LsTool{Root: work}
+	writeTool := &WriteTool{Root: work}
+	tools := []agentcore.AgentTool{readTool, grepTool, findTool, lsTool, writeTool}
+
+	if got := CollectAllowedReadRoots(tools); got != nil {
+		t.Fatalf("expected nil before AllowReadRoots (must exclude static ExtraRoots), got %v", got)
+	}
+
+	AllowReadRoots(tools, dyn1, dyn2)
+	// Add a duplicate to confirm deduplication preserves order.
+	readTool.AllowReadRoots(dyn1)
+
+	got := CollectAllowedReadRoots(tools)
+	want := []string{filepath.Clean(dyn1), filepath.Clean(dyn2)}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("CollectAllowedReadRoots = %v, want %v", got, want)
+	}
+
+	// Concurrent AllowReadRoots + CollectAllowedReadRoots under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			AllowReadRoots(tools, dyn1, dyn2)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = CollectAllowedReadRoots(tools)
+		}()
+	}
+	wg.Wait()
+}
