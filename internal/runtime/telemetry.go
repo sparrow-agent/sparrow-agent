@@ -13,6 +13,7 @@
 package runtime
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,16 @@ type telemetry struct {
 	// toolTimings aggregates finished tool durations by tool name.
 	toolTimings map[string]agentcore.ToolTiming
 
+	// cacheReadTokens / cacheWriteTokens / inputTokens sum Usage across the
+	// run's assistant messages so the summary can report cache-hit rates.
+	cacheReadTokens  int
+	cacheWriteTokens int
+	inputTokens      int
+	// countedUsage dedupes by (API, ResponseID) so a re-delivered MessageEnd
+	// for the same response (e.g. a partial and a final copy both carrying
+	// Usage) cannot double count. Entries with no ResponseID are not deduped.
+	countedUsage map[string]struct{}
+
 	// contextTokens / contextWindow capture the most recent context accounting so
 	// the summary can report the latest utilization ratio. contextWindow == 0
 	// means the window is unknown (utilization is then reported as 0).
@@ -50,9 +61,10 @@ type telemetry struct {
 // newTelemetry constructs an empty accumulator using the wall clock.
 func newTelemetry() *telemetry {
 	return &telemetry{
-		toolStarts:  make(map[string]time.Time),
-		toolTimings: make(map[string]agentcore.ToolTiming),
-		now:         time.Now,
+		toolStarts:   make(map[string]time.Time),
+		toolTimings:  make(map[string]agentcore.ToolTiming),
+		countedUsage: make(map[string]struct{}),
+		now:          time.Now,
 	}
 }
 
@@ -83,6 +95,13 @@ func (t *telemetry) observe(ev agentcore.AgentEvent) {
 		agg.Count++
 		agg.TotalMs += elapsed
 		t.toolTimings[e.ToolName] = agg
+	case agentcore.MessageEndEvent:
+		// Early tool-loop turns emit message_end but NOT turn_end (turn_end is
+		// per outer turn), so usage must be collected here to cover every LLM
+		// call. TurnEnd re-offers the final message; the key dedupes it.
+		if a, ok := e.Message.(agentcore.AssistantMessage); ok {
+			t.countUsage(a)
+		}
 	case agentcore.TurnEndEvent:
 		if e.Message.StopReason == agentcore.StopReasonLength {
 			t.truncationCount++
@@ -94,6 +113,40 @@ func (t *telemetry) observe(ev agentcore.AgentEvent) {
 			t.compactionCount++
 		}
 	}
+}
+
+// countUsage folds one assistant message's Usage into the run totals. The
+// streaming path emits MessageEnd with the final message, then TurnEnd with
+// the same message, so MessageEnd is the per-call accounting point and
+// TurnEnd is ignored for tokens: counting both would double every turn.
+// A message with a ResponseID is counted once per (API, ResponseID) in case
+// a provider or loop re-delivers a MessageEnd for one response.
+// Caller holds t.mu.
+func (t *telemetry) countUsage(msg agentcore.AssistantMessage) {
+	u := msg.Usage
+	if u == nil {
+		return
+	}
+	if msg.ResponseID != "" {
+		key := msg.API + "\x00" + msg.ResponseID
+		if _, seen := t.countedUsage[key]; seen {
+			return
+		}
+		t.countedUsage[key] = struct{}{}
+	}
+	// Anthropic's input_tokens excludes cache read/write tokens, whereas
+	// OpenAI/Responses prompt_tokens already includes cached_tokens. Mirror
+	// agent/events.go so CacheReadTokens/InputTokens stays a true hit ratio.
+	isAnthropicAPI := strings.EqualFold(msg.API, "anthropic") ||
+		(msg.API == "" && strings.EqualFold(msg.Provider, "anthropic")) ||
+		u.CacheWriteTokens > 0
+	if isAnthropicAPI {
+		t.inputTokens += u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+	} else {
+		t.inputTokens += u.InputTokens
+	}
+	t.cacheReadTokens += u.CacheReadTokens
+	t.cacheWriteTokens += u.CacheWriteTokens
 }
 
 // recordContext captures the latest context-token usage and window so the
@@ -133,5 +186,8 @@ func (t *telemetry) summary() agentcore.TelemetryEvent {
 		ContextUtilization: utilization,
 		ContextTokens:      t.contextTokens,
 		ContextWindow:      t.contextWindow,
+		CacheReadTokens:    t.cacheReadTokens,
+		CacheWriteTokens:   t.cacheWriteTokens,
+		InputTokens:        t.inputTokens,
 	}
 }

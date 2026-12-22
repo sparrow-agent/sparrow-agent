@@ -84,6 +84,8 @@ type openaiChunk struct {
 		PromptTokensDetails *struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		// PromptCacheHitTokens is DeepSeek's equivalent field, absent on OpenAI.
+		PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
 	} `json:"usage"`
 	// Some gateways surface an error object inline on the stream.
 	Error *struct {
@@ -130,6 +132,9 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 		d.outputTokens = chunk.Usage.CompletionTokens
 		if chunk.Usage.PromptTokensDetails != nil {
 			d.cacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+		}
+		if d.cacheReadTokens == 0 {
+			d.cacheReadTokens = chunk.Usage.PromptCacheHitTokens
 		}
 	}
 

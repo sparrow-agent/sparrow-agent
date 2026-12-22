@@ -346,7 +346,8 @@ func TestApprovalScopesSessionIsolationAndAbort(t *testing.T) {
 
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher, _ := w.(http.Flusher)
-			last := req.Messages[len(req.Messages)-1]
+			msgs := stripSystemReminders(req.Messages)
+			last := msgs[len(msgs)-1]
 			if last.Role == "user" {
 				writeSSE(w, flusher, map[string]any{
 					"id":    "c1",

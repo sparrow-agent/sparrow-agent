@@ -37,6 +37,20 @@ type openaiRequest struct {
 	Messages []openaiMessage `json:"messages"`
 }
 
+// stripSystemReminders filters out ephemeral <system-reminder> user messages
+// (e.g. DateReminderProvider) so tests can assert against the conversation
+// messages directly.
+func stripSystemReminders(msgs []openaiMessage) []openaiMessage {
+	out := make([]openaiMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role == "user" && strings.Contains(contentAsString(m.Content), "<system-reminder>") {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // validateOpenAIToolPairs enforces the strict LLM wire contract: every
 // assistant message with tool_calls must be immediately followed by tool
 // messages covering every tool_call id.
@@ -447,14 +461,16 @@ func TestSteerAndFollowUpSemantics(t *testing.T) {
 	if err := validateOpenAIToolPairs(req2.Messages); err != nil {
 		t.Fatalf("req2 invalid tool pairs: %v", err)
 	}
-	last2 := req2.Messages[len(req2.Messages)-1]
+	msgs2 := stripSystemReminders(req2.Messages)
+	last2 := msgs2[len(msgs2)-1]
 	if last2.Role != "user" || !strings.Contains(contentAsString(last2.Content), "pivot to plan B") {
 		t.Fatalf("req2 last message = %+v, want steer user message", last2)
 	}
 
 	// Request 3 must end with the FollowUp message.
 	req3 := reqs[2]
-	last3 := req3.Messages[len(req3.Messages)-1]
+	msgs3 := stripSystemReminders(req3.Messages)
+	last3 := msgs3[len(msgs3)-1]
 	if last3.Role != "user" || !strings.Contains(contentAsString(last3.Content), "and summarize this image") {
 		t.Fatalf("req3 last message = %+v, want follow-up user message", last3)
 	}

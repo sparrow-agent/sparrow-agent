@@ -60,6 +60,10 @@ type LoopConfig struct {
 
 	// Extra is forwarded to StreamConfig.Extra.
 	Extra map[string]any
+	// SessionID, when set, is attached to the forwarded Extra copy as
+	// prompt_cache_key (unless Extra already has one) so every turn of one
+	// session hashes to the same prompt-cache node on OpenAI / Responses.
+	SessionID string
 }
 
 // streamAssistantResponse runs one assistant turn: it builds the request from
@@ -95,11 +99,21 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 			key = dyn
 		}
 	}
+	// 4b. Attach the session id as prompt_cache_key. A copy is used rather
+	// than mutating cfg.Extra, which callers share across runs and sessions.
+	extra := cfg.Extra
+	if cfg.SessionID != "" && extra["prompt_cache_key"] == nil {
+		extra = make(map[string]any, len(cfg.Extra)+1)
+		for k, v := range cfg.Extra {
+			extra[k] = v
+		}
+		extra["prompt_cache_key"] = cfg.SessionID
+	}
 	// 5. build the provider stream.
 	stream, err := cfg.Stream(ctx, cfg.Model, llm, provider.StreamConfig{
 		APIKey:        key,
 		ThinkingLevel: cfg.ThinkingLevel,
-		Extra:         cfg.Extra,
+		Extra:         extra,
 	})
 	if err != nil {
 		// Early "cannot build stream" failure: synthesize a terminal message so
