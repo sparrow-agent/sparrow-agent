@@ -13,6 +13,7 @@
 model = "claude-opus-4-8"
 
 # Reasoning effort level: off | minimal | low | medium | high | xhigh | max
+# Precedence: --thinking-level > [[models]].thinking_level > thinking_level > default (medium).
 # thinking_level = "medium"
 
 # Fallback context window size for unknown/custom models (integer or K/M suffix,
@@ -123,4 +124,5 @@ no_skills = false
 # base_url = "https://my-gateway.example.com/v1"
 # protocol = "openai"        # openai | openai/resp_api | anthropic
 # credential = "my-gateway-main" # optional ~/.sparrow/.credentials.yaml reference
+# thinking_level = "high"    # optional per-model reasoning effort override
 # context_window = "1M"      # optional context window override (int or K/M suffix)

@@ -282,15 +282,71 @@ context_window = "1M"
 
 func TestNormalizeModels_PreservesAndTrimsContextWindow(t *testing.T) {
 	in := []ModelConfig{
-		{ID: "a", ContextWindow: IntOrString{Set: true, Str: " 200K "}},
-		{ID: "b", ContextWindow: IntOrString{Set: true, Str: "   "}},
+		{ID: "a", ThinkingLevel: " high ", ContextWindow: IntOrString{Set: true, Str: " 200K "}},
+		{ID: "b", ThinkingLevel: "   ", ContextWindow: IntOrString{Set: true, Str: "   "}},
 	}
 	got := NormalizeModels(in)
+	if got[0].ThinkingLevel != "high" {
+		t.Errorf("got[0].ThinkingLevel = %q, want high", got[0].ThinkingLevel)
+	}
+	if got[1].ThinkingLevel != "" {
+		t.Errorf("got[1].ThinkingLevel = %q, want empty", got[1].ThinkingLevel)
+	}
 	if got[0].ContextWindow.Str != "200K" || !got[0].ContextWindow.Set {
 		t.Errorf("got[0].ContextWindow = %+v, want trimmed 200K", got[0].ContextWindow)
 	}
 	if got[1].ContextWindow.Set || got[1].ContextWindow.Str != "" {
 		t.Errorf("got[1].ContextWindow = %+v, want zeroed", got[1].ContextWindow)
+	}
+}
+
+func TestParseThinkingLevel(t *testing.T) {
+	for _, valid := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", " high "} {
+		got, err := ParseThinkingLevel(valid)
+		if err != nil {
+			t.Errorf("ParseThinkingLevel(%q) unexpected error: %v", valid, err)
+		}
+		if got != strings.TrimSpace(valid) {
+			t.Errorf("ParseThinkingLevel(%q) = %q, want %q", valid, got, strings.TrimSpace(valid))
+		}
+	}
+	for _, empty := range []string{"", "   "} {
+		if got, err := ParseThinkingLevel(empty); err != nil || got != "" {
+			t.Errorf("ParseThinkingLevel(%q) = (%q, %v), want (\"\", nil)", empty, got, err)
+		}
+	}
+	for _, bad := range []string{"ultra", "HIGH"} {
+		if _, err := ParseThinkingLevel(bad); err == nil {
+			t.Errorf("ParseThinkingLevel(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestLoadFileConfig_PerModelThinkingLevel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := `
+thinking_level = "low"
+
+[[models]]
+id = "k3.2-flash"
+label = "K3.2 Flash"
+provider = "kimi-coding"
+thinking_level = "high"
+context_window = "500K"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFileConfig(path)
+	if err != nil {
+		t.Fatalf("LoadFileConfig: %v", err)
+	}
+	if cfg.ThinkingLevel != "low" {
+		t.Fatalf("top-level ThinkingLevel = %q, want low", cfg.ThinkingLevel)
+	}
+	norm := NormalizeModels(cfg.Models)
+	if len(norm) != 1 || norm[0].ThinkingLevel != "high" {
+		t.Fatalf("norm = %+v, want ThinkingLevel=high", norm)
 	}
 }
 
