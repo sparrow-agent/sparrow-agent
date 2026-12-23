@@ -229,6 +229,12 @@ func (e *Env) SetSubagentRuntime(model, providerName string, prov provider.Provi
 // anchor of the system prompt (the SDK's per-session working directory); an
 // empty value keeps the process working directory.
 func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, workingDir string) (Env, error) {
+	return SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, workingDir, nil)
+}
+
+// SetupEnvWithDisabledPlugins is like SetupEnv but skips any plugin whose
+// filename or full path appears in disabledPlugins.
+func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, workingDir string, disabledPlugins []string) (Env, error) {
 	cwd := workingDir
 	if cwd == "" {
 		cwd, _ = os.Getwd()
@@ -303,7 +309,7 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 	// disabling tools (--no-tools) skips plugin discovery entirely.
 	var mgr *plugin.Manager
 	if !noTools {
-		if m, err := plugin.Discover(PluginsDir(), os.Stderr, os.Stderr); err == nil {
+		if m, err := plugin.DiscoverFiltered(PluginsDir(), disabledPlugins, os.Stderr, os.Stderr); err == nil {
 			tools = append(tools, m.Tools()...)
 			mgr = m
 		} else {

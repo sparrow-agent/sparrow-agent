@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -27,6 +29,12 @@ type Manager struct {
 // error — it yields an empty Manager. pluginStderr, when non-nil, receives every
 // plugin's stderr.
 func Discover(dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
+	return DiscoverFiltered(dir, nil, warnLog, pluginStderr)
+}
+
+// DiscoverFiltered discovers and loads plugins under dir while skipping any
+// plugin whose filename or cleaned full path appears in disabled.
+func DiscoverFiltered(dir string, disabled []string, warnLog, pluginStderr io.Writer) (*Manager, error) {
 	m := &Manager{}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -39,14 +47,17 @@ func Discover(dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || !isExecutable(info.Mode()) {
-			continue
-		}
 		path := filepath.Join(dir, e.Name())
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+			continue
+		}
+		if !IsExecutable(e.Name(), info.Mode()) {
+			continue
+		}
+		if IsPluginDisabled(e.Name(), path, disabled) {
+			continue
+		}
 		p, err := Load(path, nil, pluginStderr)
 		if err != nil {
 			if warnLog != nil {
@@ -59,9 +70,44 @@ func Discover(dir string, warnLog, pluginStderr io.Writer) (*Manager, error) {
 	return m, nil
 }
 
-// isExecutable reports whether the file mode has any execute bit set.
-func isExecutable(mode os.FileMode) bool {
+// IsExecutable reports whether a regular file should be treated as an
+// executable plugin on the current platform.
+func IsExecutable(name string, mode os.FileMode) bool {
+	if runtime.GOOS == "windows" {
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".exe", ".bat", ".cmd", ".com", ".ps1":
+			return true
+		default:
+			return false
+		}
+	}
 	return mode&0o111 != 0
+}
+
+// IsPluginDisabled reports whether a plugin identified by name or fullPath is
+// listed in disabled.
+func IsPluginDisabled(name, fullPath string, disabled []string) bool {
+	if len(disabled) == 0 {
+		return false
+	}
+	cleanName := strings.TrimSpace(name)
+	cleanFull := ""
+	if strings.TrimSpace(fullPath) != "" {
+		cleanFull = filepath.Clean(fullPath)
+	}
+	for _, entry := range disabled {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == cleanName {
+			return true
+		}
+		if cleanFull != "" && filepath.Clean(trimmed) == cleanFull {
+			return true
+		}
+	}
+	return false
 }
 
 // Tools returns the aggregated tools of every loaded plugin, in load order.

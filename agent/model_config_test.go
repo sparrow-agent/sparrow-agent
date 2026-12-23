@@ -11,7 +11,9 @@ import (
 	"image/png"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -679,5 +681,88 @@ func TestWithModelConfig_PartialOverlayPreservesGatewayAndResumePolicy(t *testin
 	defer sessRaw.Close()
 	if sessRaw.runCfg.ContextWindow != 111_000 {
 		t.Fatalf("raw model ID lookup ContextWindow = %d, want 111000", sessRaw.runCfg.ContextWindow)
+	}
+}
+
+func TestWithConfig_DisabledPluginsSkipped(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("SPARROW_SKILLS_DIR", t.TempDir())
+
+	src := `package main
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+)
+func main() {
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var r struct {
+			ID     *json.RawMessage ` + "`json:\"id\"`" + `
+			Method string           ` + "`json:\"method\"`" + `
+		}
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
+		}
+		if r.Method == "initialize" && r.ID != nil {
+			fmt.Printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"name\":\"demo\",\"tools\":[{\"name\":\"demo_tool\",\"description\":\"demo\",\"schema\":{\"type\":\"object\"}}]}}\n", string(*r.ID))
+			_ = os.Stdout.Sync()
+		}
+		if r.Method == "shutdown" {
+			return
+		}
+	}
+}
+`
+	srcFile := filepath.Join(t.TempDir(), "demo.go")
+	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pluginName := "demo-plugin"
+	if runtime.GOOS == "windows" {
+		pluginName += ".exe"
+	}
+	pluginPath := filepath.Join(pluginsDir, pluginName)
+	cmd := exec.Command("go", "build", "-o", pluginPath, srcFile)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build demo plugin: %v\n%s", err, out)
+	}
+
+	// Enabled: plugin tool is registered.
+	enabledSess, err := New(WithModel("openrouter/free"))
+	if err != nil {
+		t.Fatalf("New enabled: %v", err)
+	}
+	foundEnabled := false
+	for _, n := range enabledSess.ToolNames() {
+		if n == "demo_tool" {
+			foundEnabled = true
+		}
+	}
+	_ = enabledSess.Close()
+	if !foundEnabled {
+		t.Fatalf("expected demo_tool when plugin is enabled, tools=%v", enabledSess.ToolNames())
+	}
+
+	// Disabled via config.DisabledPlugins: plugin tool is skipped.
+	cfg := config.Config{
+		Model:           "openrouter/free",
+		DisabledPlugins: []string{pluginName},
+	}
+	disabledSess, err := New(WithConfig(cfg, nil))
+	if err != nil {
+		t.Fatalf("New disabled: %v", err)
+	}
+	defer disabledSess.Close()
+	for _, n := range disabledSess.ToolNames() {
+		if n == "demo_tool" {
+			t.Fatalf("expected demo_tool to be skipped when plugin is disabled, tools=%v", disabledSess.ToolNames())
+		}
 	}
 }

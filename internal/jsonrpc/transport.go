@@ -248,6 +248,15 @@ func (c *Client) closedErr() error {
 // Close closes the child's stdin (signalling graceful shutdown), waits briefly
 // for the process to exit, and kills it if it does not. It is idempotent.
 func (c *Client) Close() error {
+	return c.CloseWithGrace(closeGrace)
+}
+
+// CloseWithGrace closes the child's stdin, waits up to grace for it to exit
+// cleanly, and kills it if it does not. It is idempotent.
+func (c *Client) CloseWithGrace(grace time.Duration) error {
+	if grace < 0 {
+		grace = 0
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -269,17 +278,19 @@ func (c *Client) Close() error {
 	waitErr := make(chan error, 1)
 	go func() { waitErr <- c.cmd.Wait() }()
 
-	grace := time.NewTimer(closeGrace)
-	defer grace.Stop()
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
 
-	select {
-	case <-waitErr:
-		<-c.done
-		return nil
-	case <-c.done:
-		// reader saw EOF; give Wait a brief moment, then force kill.
-	case <-grace.C:
-		// child hasn't exited within the grace period; force it.
+		select {
+		case <-waitErr:
+			<-c.done
+			return nil
+		case <-c.done:
+			// reader saw EOF; give Wait a brief moment, then force kill.
+		case <-timer.C:
+			// child hasn't exited within the grace period; force it.
+		}
 	}
 
 	select {

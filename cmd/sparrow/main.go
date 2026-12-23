@@ -175,6 +175,7 @@ type cliOptions struct {
 	// but can never widen the boundary.
 	allowedTools          []string
 	disallowedTools       []string
+	disabledPlugins       []string
 	models                []config.ModelConfig
 	defaultModel          string
 	defaultBaseURL        string
@@ -407,6 +408,9 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	if len(cfg.Prompts) > 0 {
 		opts.configPrompts = cfg.Prompts
 	}
+	if len(cfg.DisabledPlugins) > 0 {
+		opts.disabledPlugins = append([]string(nil), cfg.DisabledPlugins...)
+	}
 	// The [memory]/[checkpoint]/[compaction] tables have no CLI flags, so they
 	// are resolved (with defaults) and overlaid unconditionally — an absent set
 	// of tables yields the default-safe MemorySettings.
@@ -613,7 +617,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "sparrow: no prompt (use -p \"...\" or positional args)")
 			return 2
 		}
-		env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "")
+		env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
 		if err != nil {
 			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
@@ -737,7 +741,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 2
 	}
 
-	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "")
+	env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
@@ -819,7 +823,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "sparrow: --github-review requires a webhook secret in $%s\n", opts.githubWebhookSecretEnv)
 		return 2
 	}
-	env, err := run.SetupEnv(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "")
+	env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
