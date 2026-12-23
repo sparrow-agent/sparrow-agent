@@ -414,6 +414,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		modelArg = c.model
 		aliasArg = ""
 	}
+	if (c.providerSet && c.provider != "" && !strings.EqualFold(strings.TrimSpace(c.provider), strings.TrimSpace(res.ActiveProvider))) ||
+		strings.TrimSpace(c.protocol) != "" {
+		aliasArg = ""
+	}
 	if modelArg == "" {
 		modelArg = "openrouter/free"
 	}
@@ -755,7 +759,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	s.runCfg.OnCompacted = s.handleCompacted
 
 	modelOverridden := (c.modelSet && c.model != "" && (model != res.ActiveModel || modelAlias != res.ActiveModelAlias)) ||
-		(c.providerSet && c.provider != "" && env.ProviderName != res.ActiveProvider)
+		(c.providerSet && c.provider != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias)) ||
+		(strings.TrimSpace(c.protocol) != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias))
 	thinkingOverridden := c.thinkingSet && string(thinking) != res.ActiveThinkingLevel
 	if modelOverridden || thinkingOverridden {
 		now := time.Now().UTC()
