@@ -135,3 +135,30 @@ func TestManagerCommandsAggregatesInLoadOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestDiscoverFilteredSkipsDisabled verifies DisabledPlugins skips matching
+// plugins by filename or full path without launching them.
+func TestDiscoverFilteredSkipsDisabled(t *testing.T) {
+	dir := t.TempDir()
+	a := buildTestPlugin(t, "a-echo", echoPluginSrc)
+	b := buildTestPlugin(t, "b-echo", echoPluginSrc)
+	aName := filepath.Base(a)
+	bName := filepath.Base(b)
+	aDst := filepath.Join(dir, aName)
+	bDst := filepath.Join(dir, bName)
+	if err := os.Rename(a, aDst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(b, bDst); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := DiscoverFiltered(dir, []string{aName, bDst}, nil, os.Stderr)
+	if err != nil {
+		t.Fatalf("DiscoverFiltered: %v", err)
+	}
+	defer m.Close()
+	if len(m.Plugins()) != 0 {
+		t.Fatalf("expected all disabled plugins to be skipped, got %d", len(m.Plugins()))
+	}
+}

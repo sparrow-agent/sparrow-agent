@@ -10,8 +10,11 @@
 package runtime
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,6 +53,9 @@ type SkillFrontmatter struct {
 const (
 	maxSkillNameLength        = 64
 	maxSkillDescriptionLength = 1024
+	// maxSkillFrontmatterBytes caps YAML frontmatter size during streaming parse
+	// so adversarial or unterminated files cannot exhaust memory.
+	maxSkillFrontmatterBytes = 64 * 1024
 )
 
 // skillNamePattern matches a valid skill name per the Agent Skills spec:
@@ -205,14 +211,145 @@ func ParseSkill(path string, content []byte) (*Skill, error) {
 	return sk, nil
 }
 
-// parseSkill is the structured core of ParseSkill: hard parse failures are
-// returned as err (with a nil skill), while spec violations come back as
-// non-fatal SkillWarnings alongside the parsed skill.
-func parseSkill(path string, content []byte) (*Skill, []SkillWarning, error) {
-	fm, body, err := splitFrontmatter(content)
+// ParseSkillFrontmatter streams only the leading YAML frontmatter block from r
+// and stops immediately after the closing "---" fence, leaving Body empty.
+// Frontmatter is hard-limited to 64 KiB; exceeding the limit or omitting the
+// opening/closing fences returns an error. Non-fatal spec violations (invalid
+// name, description > 1024 chars) are returned as SkillWarnings alongside the
+// parsed Skill.
+func ParseSkillFrontmatter(path string, r io.Reader) (*Skill, []SkillWarning, error) {
+	br := bufio.NewReaderSize(r, 4096)
+	fm, err := readFrontmatterStream(br)
 	if err != nil {
 		return nil, nil, err
 	}
+	return buildSkillFromFrontmatter(path, fm, "")
+}
+
+// ReadSkillBody skips the leading YAML frontmatter block in r and returns the
+// trimmed markdown body. Frontmatter is still bounded by 64 KiB.
+func ReadSkillBody(r io.Reader) (string, error) {
+	br := bufio.NewReaderSize(r, 4096)
+	if _, err := readFrontmatterStream(br); err != nil {
+		return "", err
+	}
+	body, err := io.ReadAll(br)
+	if err != nil {
+		return "", fmt.Errorf("read skill body: %w", err)
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+// LoadBody returns the skill's markdown body. If Body is already populated in
+// memory (e.g. from ParseSkill or tests), it is returned as-is; otherwise the
+// body is lazily read from Path without mutating s.Body so concurrent calls are
+// race-free.
+func (s *Skill) LoadBody() (string, error) {
+	if s == nil {
+		return "", errors.New("nil skill")
+	}
+	if s.Body != "" {
+		return s.Body, nil
+	}
+	if s.Path == "" {
+		return "", nil
+	}
+	f, err := os.Open(s.Path)
+	if err != nil {
+		return "", fmt.Errorf("open skill %s: %w", s.Path, err)
+	}
+	defer f.Close()
+	body, err := ReadSkillBody(f)
+	if err != nil {
+		return "", fmt.Errorf("skill %s: %w", s.Path, err)
+	}
+	return body, nil
+}
+
+// readLineBounded reads a single line (including trailing '\n' if present) from
+// br without buffering more than maxBytes. It sets tooLong if the line exceeds
+// maxBytes before reaching '\n' or EOF.
+func readLineBounded(br *bufio.Reader, maxBytes int) (line []byte, eof, tooLong bool, err error) {
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if rerr == bufio.ErrBufferFull {
+			if len(line)+len(frag) > maxBytes {
+				return nil, false, true, nil
+			}
+			line = append(line, frag...)
+			continue
+		}
+		if len(line)+len(frag) > maxBytes {
+			return nil, rerr == io.EOF, true, nil
+		}
+		line = append(line, frag...)
+		if rerr == io.EOF {
+			return line, true, false, nil
+		}
+		if rerr != nil {
+			return nil, false, false, rerr
+		}
+		return line, false, false, nil
+	}
+}
+
+// readFrontmatterStream reads and returns the raw YAML bytes between the
+// opening and closing "---" fences, stopping immediately after the closing
+// fence so the body stays unread.
+func readFrontmatterStream(br *bufio.Reader) ([]byte, error) {
+	firstLine := true
+	for {
+		raw, eof, tooLong, err := readLineBounded(br, maxSkillFrontmatterBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read skill frontmatter: %w", err)
+		}
+		if tooLong {
+			return nil, errors.New("frontmatter exceeds 64 KiB limit")
+		}
+		if firstLine {
+			raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+			firstLine = false
+		}
+		trimmed := bytes.TrimRight(raw, "\r\n")
+		if len(trimmed) == 0 {
+			if eof {
+				return nil, fmt.Errorf("missing YAML frontmatter (file must start with '---')")
+			}
+			continue
+		}
+		if !bytes.Equal(trimmed, []byte("---")) {
+			return nil, fmt.Errorf("missing YAML frontmatter (file must start with '---')")
+		}
+		break
+	}
+
+	var fm bytes.Buffer
+	for {
+		remaining := maxSkillFrontmatterBytes - fm.Len()
+		// Allow up to 5 extra bytes for a closing "---\r\n" fence line when
+		// frontmatter is right at the 64 KiB boundary.
+		raw, eof, tooLong, err := readLineBounded(br, remaining+5)
+		if err != nil {
+			return nil, fmt.Errorf("read skill frontmatter: %w", err)
+		}
+		if tooLong {
+			return nil, errors.New("frontmatter exceeds 64 KiB limit")
+		}
+		trimmed := bytes.TrimRight(raw, "\r\n")
+		if bytes.Equal(trimmed, []byte("---")) {
+			return fm.Bytes(), nil
+		}
+		if fm.Len()+len(raw) > maxSkillFrontmatterBytes {
+			return nil, errors.New("frontmatter exceeds 64 KiB limit")
+		}
+		fm.Write(raw)
+		if eof {
+			return nil, fmt.Errorf("unterminated YAML frontmatter (missing closing '---')")
+		}
+	}
+}
+
+func buildSkillFromFrontmatter(path string, fm []byte, body string) (*Skill, []SkillWarning, error) {
 	var meta SkillFrontmatter
 	if err := yaml.Unmarshal(fm, &meta); err != nil {
 		return nil, nil, fmt.Errorf("parse frontmatter: %w", err)
@@ -231,7 +368,18 @@ func parseSkill(path string, content []byte) (*Skill, []SkillWarning, error) {
 	if err := validateSkillDescription(meta.Description); err != nil {
 		warns = append(warns, SkillWarning{Path: path, Reason: err.Error()})
 	}
-	return &Skill{Frontmatter: meta, Body: strings.TrimSpace(string(body)), Path: path}, warns, nil
+	return &Skill{Frontmatter: meta, Body: body, Path: path}, warns, nil
+}
+
+// parseSkill is the structured core of ParseSkill: hard parse failures are
+// returned as err (with a nil skill), while spec violations come back as
+// non-fatal SkillWarnings alongside the parsed skill.
+func parseSkill(path string, content []byte) (*Skill, []SkillWarning, error) {
+	fm, body, err := splitFrontmatter(content)
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildSkillFromFrontmatter(path, fm, strings.TrimSpace(string(body)))
 }
 
 // splitFrontmatter separates a leading "---"-delimited YAML block from the rest
@@ -298,10 +446,15 @@ func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 		}
 		return nil, []SkillWarning{{Path: dir, Reason: fmt.Sprintf("read skills dir: %v", err)}}
 	}
-	var skills []*Skill
+	type loadedSkill struct {
+		skill  *Skill
+		nested bool
+	}
+	byName := make(map[string]loadedSkill)
 	var warnings []SkillWarning
 	for _, e := range entries {
 		var path string
+		var nested bool
 		switch {
 		case e.IsDir():
 			// Nested layout: <dir>/<name>/SKILL.md.
@@ -310,24 +463,48 @@ func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 				continue
 			}
 			path = candidate
+			nested = true
 		case strings.EqualFold(filepath.Ext(e.Name()), ".md"):
 			path = filepath.Join(dir, e.Name())
 		default:
 			continue
 		}
-		content, readErr := os.ReadFile(path)
-		if readErr != nil {
-			warnings = append(warnings, SkillWarning{Path: path, Reason: fmt.Sprintf("read skill file: %v", readErr)})
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			warnings = append(warnings, SkillWarning{Path: path, Reason: fmt.Sprintf("read skill file: %v", openErr)})
 			continue
 		}
-		skill, warns, parseErr := parseSkill(path, content)
+		skill, warns, parseErr := ParseSkillFrontmatter(path, f)
+		_ = f.Close()
 		if parseErr != nil {
 			// Hard parse failures return a nil skill, so record and skip it.
 			warnings = append(warnings, SkillWarning{Path: path, Reason: parseErr.Error()})
 			continue
 		}
 		warnings = append(warnings, warns...)
-		skills = append(skills, skill)
+		name := skill.Frontmatter.Name
+		if prev, dup := byName[name]; dup {
+			// Nested <name>/SKILL.md wins over flat <name>.md; otherwise first
+			// alphabetically wins for determinism.
+			if nested && !prev.nested {
+				warnings = append(warnings, SkillWarning{
+					Path:   prev.skill.Path,
+					Reason: fmt.Sprintf("skill %q shadowed by %s", name, skill.Path),
+				})
+				byName[name] = loadedSkill{skill: skill, nested: nested}
+			} else {
+				warnings = append(warnings, SkillWarning{
+					Path:   skill.Path,
+					Reason: fmt.Sprintf("skill %q shadowed by %s", name, prev.skill.Path),
+				})
+			}
+			continue
+		}
+		byName[name] = loadedSkill{skill: skill, nested: nested}
+	}
+	skills := make([]*Skill, 0, len(byName))
+	for _, ls := range byName {
+		skills = append(skills, ls.skill)
 	}
 	sort.Slice(skills, func(i, j int) bool {
 		return skills[i].Frontmatter.Name < skills[j].Frontmatter.Name
@@ -342,10 +519,16 @@ func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 // the caller can wire a matching registry.
 func (s *Skill) SubAgentSpec(tools []agentcore.AgentTool, newRunConfig func(tools []agentcore.AgentTool) RunConfig) SubAgentSpec {
 	resolved := filterToolsByName(tools, s.Frontmatter.AllowedTools)
+	body := s.Body
+	if body == "" && s.Path != "" {
+		if loaded, err := s.LoadBody(); err == nil {
+			body = loaded
+		}
+	}
 	return SubAgentSpec{
 		Name:         s.Frontmatter.Name,
 		Description:  s.Frontmatter.Description,
-		SystemPrompt: s.Body,
+		SystemPrompt: body,
 		Tools:        resolved,
 		NewRunConfig: func() RunConfig { return newRunConfig(resolved) },
 	}
@@ -362,12 +545,15 @@ func (s *Skill) SkillTool(tools []agentcore.AgentTool, newRunConfig func(tools [
 // in the current conversation. It is a prompt command (not an action): the
 // expanded text is fed to the agent loop as the next user turn.
 func (s *Skill) SlashCommand() SlashCommand {
-	body := s.Body
 	return SlashCommand{
 		Name:        s.Frontmatter.Name,
 		Description: s.Frontmatter.Description,
 		Source:      SourceUser,
 		Expand: func(args string) string {
+			body := s.Body
+			if loaded, err := s.LoadBody(); err == nil {
+				body = loaded
+			}
 			if strings.Contains(body, "$ARGUMENTS") {
 				return strings.ReplaceAll(body, "$ARGUMENTS", args)
 			}

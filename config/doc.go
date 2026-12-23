@@ -37,4 +37,15 @@
 // [ScaleImage] uses only the Go standard library (no CGO) to downscale and
 // compress JPEG/PNG images to satisfy [ImageInputLimits] on outbound in-memory
 // copies without modifying persisted session logs.
+//
+// # Extensions Management
+//
+// [ListSkills] discovers project, user, and embedded built-in skills by
+// streaming only YAML frontmatter (64 KiB cap) without loading bodies into
+// memory; [LoadSkillBody] loads a skill's body on demand (including read-only
+// "builtin://" paths). [ListTemplates], [LoadTemplateBody], and [ExpandTemplate]
+// expose prompt-template discovery across priority tiers and expansion.
+// [ListPlugins] performs zero-subprocess static scanning while respecting
+// [Config.DisabledPlugins]; [ProbePlugin] executes a single plugin under a
+// scrubbed environment and bounded timeout to inspect its manifest.
 package config

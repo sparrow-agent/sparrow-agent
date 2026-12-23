@@ -218,10 +218,14 @@ func New(opts ...Option) (*Session, error) {
 	// leaves the machine's shared state untouched unless WithSkills/WithMemory
 	// were passed. It also validates the tool policy against the real tool set,
 	// so an unknown tool name is reported as an error.
-	env, err := run.SetupEnv(
+	var disabledPlugins []string
+	if c.appCfg != nil {
+		disabledPlugins = c.appCfg.DisabledPlugins
+	}
+	env, err := run.SetupEnvWithDisabledPlugins(
 		c.model, c.baseURL, c.protocol, c.provider, c.apiKey,
 		c.noTools, !c.skills, c.systemPrompt, c.appendSystemPrompt, c.memory, policy,
-		workingDir,
+		workingDir, disabledPlugins,
 	)
 	if err != nil {
 		return nil, err
@@ -528,10 +532,14 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		sysPromptArg = c.appCfg.SystemPrompt
 	}
 
-	env, err := run.SetupEnv(
+	var disabledPlugins []string
+	if c.appCfg != nil {
+		disabledPlugins = c.appCfg.DisabledPlugins
+	}
+	env, err := run.SetupEnvWithDisabledPlugins(
 		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
 		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
-		targetDir,
+		targetDir, disabledPlugins,
 	)
 	if err != nil {
 		return nil, err
