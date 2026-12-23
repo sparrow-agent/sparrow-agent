@@ -574,8 +574,10 @@ func (s *Store) AppendBranchWithIDs(header SessionHeader, parentLeafID string, m
 	}
 
 	if !isNew {
+		hasModelMeta := header.Model != "" || header.Provider != "" || header.ModelAlias != ""
 		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
-			(header.Provider != "" && header.Provider != existingTr.Header.Provider)
+			(header.Provider != "" && header.Provider != existingTr.Header.Provider) ||
+			(hasModelMeta && header.ModelAlias != existingTr.Header.ModelAlias)
 		if modelChanged || (len(messages) == 0 && now.After(existingTr.Header.UpdatedAt)) {
 			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
 				if header.Model != "" {
@@ -583,6 +585,9 @@ func (s *Store) AppendBranchWithIDs(header SessionHeader, parentLeafID string, m
 				}
 				if header.Provider != "" {
 					h.Provider = header.Provider
+				}
+				if hasModelMeta {
+					h.ModelAlias = header.ModelAlias
 				}
 				if now.After(h.UpdatedAt) {
 					h.UpdatedAt = now
@@ -642,8 +647,10 @@ func (s *Store) AppendCompaction(header SessionHeader, parentLeafID, firstKeptEn
 	}
 
 	if !isNew {
+		hasModelMeta := header.Model != "" || header.Provider != "" || header.ModelAlias != ""
 		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
-			(header.Provider != "" && header.Provider != existingTr.Header.Provider)
+			(header.Provider != "" && header.Provider != existingTr.Header.Provider) ||
+			(hasModelMeta && header.ModelAlias != existingTr.Header.ModelAlias)
 		if modelChanged {
 			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
 				if header.Model != "" {
@@ -651,6 +658,9 @@ func (s *Store) AppendCompaction(header SessionHeader, parentLeafID, firstKeptEn
 				}
 				if header.Provider != "" {
 					h.Provider = header.Provider
+				}
+				if hasModelMeta {
+					h.ModelAlias = header.ModelAlias
 				}
 				return nil
 			}); err != nil {

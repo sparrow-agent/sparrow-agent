@@ -684,8 +684,7 @@ func (s *runSession) persist() error {
 	// without going through handleCompacted: re-save linearly and reset cursors.
 	if s.compacted || s.persisted > len(s.agentCtx.Messages) {
 		s.header.UpdatedAt = time.Now().UTC()
-		s.header.Model = s.live.Model
-		s.header.Provider = s.live.ProviderName
+		cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
 		if err := s.store.Save(s.header, s.agentCtx.Messages); err != nil {
 			return err
 		}
@@ -705,8 +704,7 @@ func (s *runSession) persist() error {
 		return nil
 	}
 	s.header.UpdatedAt = time.Now().UTC()
-	s.header.Model = s.live.Model
-	s.header.Provider = s.live.ProviderName
+	cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
 	ids, leaf, err := s.store.AppendBranchWithIDs(s.header, s.curLeaf, tail)
 	if err != nil {
 		return err
@@ -735,8 +733,7 @@ func (s *runSession) handleCompacted(preMsgs agentcore.MessageList, res *compact
 	}
 	s.header.UpdatedAt = time.UnixMilli(now).UTC()
 	if s.live != nil {
-		s.header.Model = s.live.Model
-		s.header.Provider = s.live.ProviderName
+		cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
 	}
 
 	if s.persisted < len(preMsgs) {

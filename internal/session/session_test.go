@@ -1209,3 +1209,101 @@ func TestLoadActiveBranchWithIDsReflectsActiveModelAndThinking(t *testing.T) {
 		t.Errorf("early branch header = %+v, want claude-opus-4-8/anthropic/low", hEarly)
 	}
 }
+
+func TestStoreModelAliasImportAndHeaderSync(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+	userMsg := func(text string) agentcore.Message {
+		return agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content:   agentcore.ContentList{agentcore.NewTextContent(text)},
+		}
+	}
+
+	orig := SessionHeader{
+		ID:         "alias-rt",
+		Model:      "claude-fable-5-2",
+		ModelAlias: "anthropic",
+		Provider:   "anthropic",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := s.Save(orig, agentcore.MessageList{userMsg("hi")}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Export + Import preserves ModelAlias on the new session header.
+	exportPath := filepath.Join(t.TempDir(), "alias-rt.jsonl")
+	if _, err := s.Export("alias-rt", exportPath); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	imported, _, err := s.Import(exportPath, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	if imported.Model != "claude-fable-5-2" || imported.ModelAlias != "anthropic" {
+		t.Fatalf("imported header = (model=%q, alias=%q), want (claude-fable-5-2, anthropic)", imported.Model, imported.ModelAlias)
+	}
+
+	// AppendBranchWithIDs with empty model metadata preserves existing ModelAlias.
+	_, leaf, err := s.AppendBranchWithIDs(SessionHeader{ID: "alias-rt"}, "", agentcore.MessageList{userMsg("empty-meta")})
+	if err != nil {
+		t.Fatalf("AppendBranchWithIDs empty meta: %v", err)
+	}
+	tr, err := s.Public().Get("alias-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Header.ModelAlias != "anthropic" {
+		t.Fatalf("empty meta should preserve ModelAlias, got %q", tr.Header.ModelAlias)
+	}
+
+	// AppendCompaction with cleared ModelAlias (while Model is set) clears header ModelAlias.
+	clearHdr := orig
+	clearHdr.ModelAlias = ""
+	if _, err := s.AppendCompaction(clearHdr, leaf, "", "summary", 100, nil, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("AppendCompaction clear alias: %v", err)
+	}
+	tr, err = s.Public().Get("alias-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Header.ModelAlias != "" {
+		t.Fatalf("AppendCompaction should clear ModelAlias, got %q", tr.Header.ModelAlias)
+	}
+
+	// AppendBranchWithIDs with new alias updates header ModelAlias, and model switch clears it.
+	aliasHdr := orig
+	aliasHdr.Model = "custom-m"
+	aliasHdr.Provider = "minimax-cn"
+	aliasHdr.ModelAlias = "minimax-cn/custom-m"
+	if _, leaf, err = s.AppendBranchWithIDs(aliasHdr, leaf, agentcore.MessageList{userMsg("alias-switch")}); err != nil {
+		t.Fatalf("AppendBranchWithIDs alias: %v", err)
+	}
+	tr, err = s.Public().Get("alias-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Header.Model != "custom-m" || tr.Header.Provider != "minimax-cn" || tr.Header.ModelAlias != "minimax-cn/custom-m" {
+		t.Fatalf("after alias switch header = (%q, %q, %q)", tr.Header.Provider, tr.Header.Model, tr.Header.ModelAlias)
+	}
+
+	switchHdr := orig
+	switchHdr.Model = "gpt-5.4"
+	switchHdr.Provider = "openai"
+	switchHdr.ModelAlias = ""
+	if _, _, err = s.AppendBranchWithIDs(switchHdr, leaf, agentcore.MessageList{userMsg("canon-switch")}); err != nil {
+		t.Fatalf("AppendBranchWithIDs canon: %v", err)
+	}
+	tr, err = s.Public().Get("alias-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Header.Model != "gpt-5.4" || tr.Header.Provider != "openai" || tr.Header.ModelAlias != "" {
+		t.Fatalf("after canon switch header = (%q, %q, %q)", tr.Header.Provider, tr.Header.Model, tr.Header.ModelAlias)
+	}
+}

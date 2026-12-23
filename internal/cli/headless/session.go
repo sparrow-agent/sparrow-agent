@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
@@ -196,8 +197,7 @@ func (hs *headlessSession) persist(agentCtx *agentcore.AgentContext) error {
 	if len(tail) > 0 {
 		// Refresh the header with the model/provider the run actually used so a
 		// resumed session's metadata is not written back stale (matching the REPL).
-		hs.header.Model = hs.model
-		hs.header.Provider = hs.provider
+		cli.SyncHeaderModel(&hs.header, hs.model, hs.provider)
 		hs.header.UpdatedAt = time.Now().UTC()
 		ids, leaf, err := hs.store.AppendBranchWithIDs(hs.header, hs.curLeaf, tail)
 		if err != nil {
@@ -253,8 +253,7 @@ func (hs *headlessSession) persistCompactionLocked(preMsgs agentcore.MessageList
 			hs.msgEntryIDs = loadedIDs
 		}
 	}
-	hs.header.Model = hs.model
-	hs.header.Provider = hs.provider
+	cli.SyncHeaderModel(&hs.header, hs.model, hs.provider)
 	hs.header.UpdatedAt = time.UnixMilli(now).UTC()
 
 	if hs.persisted < len(preMsgs) {

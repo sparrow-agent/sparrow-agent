@@ -12,7 +12,19 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
+
+// SyncHeaderModel updates h's Model and Provider to match an active CLI/TUI/
+// headless run, clearing ModelAlias whenever the model or provider changed so
+// a stale SDK alias cannot leak back on a subsequent agent.Resume.
+func SyncHeaderModel(h *session.SessionHeader, model, provider string) {
+	if h.Model != model || h.Provider != provider {
+		h.ModelAlias = ""
+	}
+	h.Model = model
+	h.Provider = provider
+}
 
 // PersistTurn appends the messages produced since the last persist as a new
 // branch descending from the host's current leaf, advancing the leaf and the
@@ -82,8 +94,7 @@ func CompactionHook(out io.Writer, h Host) func(preMsgs agentcore.MessageList, r
 		header := h.Header()
 		header.UpdatedAt = time.UnixMilli(now).UTC()
 		if live := h.Live(); live != nil {
-			header.Model = live.Model
-			header.Provider = live.ProviderName
+			SyncHeaderModel(&header, live.Model, live.ProviderName)
 		}
 
 		curLeaf := h.CurLeaf()
