@@ -642,6 +642,9 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		live.ThinkingLevel = v
 		live.DefaultThinkingLevel = v
 		live.ThinkingLevelOverride = ""
+		if live.OnModelSwitch != nil {
+			live.OnModelSwitch(live, creds)
+		}
 		return fmt.Sprintf("think level set to %s (applies to the next turn)", v)
 	}
 	reg.AddBuiltin(runtime.SlashCommand{
