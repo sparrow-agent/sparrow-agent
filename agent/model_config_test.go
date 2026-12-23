@@ -1,0 +1,352 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/session"
+)
+
+func f64(v float64) *float64 { return &v }
+
+func makeTestJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rng := rand.New(rand.NewSource(7))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(rng.Intn(256)),
+				G: uint8(rng.Intn(256)),
+				B: uint8(rng.Intn(256)),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rng := rand.New(rand.NewSource(11))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(rng.Intn(256)),
+				G: uint8(rng.Intn(256)),
+				B: uint8(rng.Intn(256)),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestWithModelConfigAndCompactionPrecedence(t *testing.T) {
+	appCfg := config.Config{
+		Model:         "gpt-6.3-astra",
+		Provider:      "openai",
+		ThinkingLevel: "off",
+		Compaction:    config.CompactionSettings{MaxContext: config.StringVal("50%")},
+		Checkpoint:    config.CheckpointSettings{Reserved: config.IntVal(4096)},
+	}
+	entry := config.ModelEntry{
+		ID:            "gpt-6.3-astra",
+		Provider:      "openai",
+		ContextWindow: config.IntVal(100_000),
+		SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+			"off":  {Temperature: f64(0.0), TopP: f64(0.8)},
+			"high": {Temperature: f64(0.3)},
+		},
+		Compaction: &config.CompactionBudget{
+			MaxContext: config.IntVal(60_000),
+			Reserved:   config.StringVal("10%"),
+		},
+		ImageLimits: &config.ImageInputLimits{MaxWidthPx: 200},
+	}
+
+	sess, err := New(
+		WithConfig(appCfg, nil),
+		WithModelConfig(entry),
+		WithAPIKey("sk-test"),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sess.Close()
+
+	if sess.runCfg.ContextWindow != 100_000 {
+		t.Errorf("ContextWindow = %d, want 100000", sess.runCfg.ContextWindow)
+	}
+	if sess.runCfg.Compaction.MaxContext != 60_000 || sess.runCfg.Compaction.ReserveTokens != 10_000 {
+		t.Errorf("Compaction = %+v, want MaxContext=60000 ReserveTokens=10000", sess.runCfg.Compaction)
+	}
+	if sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.0 {
+		t.Errorf("Temperature = %v, want 0.0", sess.runCfg.Temperature)
+	}
+	if sess.runCfg.TopP == nil || *sess.runCfg.TopP != 0.8 {
+		t.Errorf("TopP = %v, want 0.8", sess.runCfg.TopP)
+	}
+
+	// Explicit WithContextWindow overrides entry.ContextWindow while entry.Compaction
+	// still overrides global [compaction]/[checkpoint].
+	sess2, err := New(
+		WithConfig(appCfg, nil),
+		WithModelConfig(entry),
+		WithContextWindow(200_000),
+		WithAPIKey("sk-test"),
+	)
+	if err != nil {
+		t.Fatalf("New with explicit context window: %v", err)
+	}
+	defer sess2.Close()
+	if sess2.runCfg.ContextWindow != 200_000 || sess2.runCfg.Compaction.ReserveTokens != 20_000 {
+		t.Errorf("sess2 window/reserve = (%d, %d), want (200000, 20000)", sess2.runCfg.ContextWindow, sess2.runCfg.Compaction.ReserveTokens)
+	}
+}
+
+func TestWithConfig_SetModelAndSetThinkingLevelHotSwitch(t *testing.T) {
+	appCfg := config.Config{
+		ThinkingLevel: "off",
+		Compaction:    config.CompactionSettings{MaxContext: config.IntVal(50_000)},
+		Models: []config.ModelEntry{
+			{
+				ID:            "gpt-6.3-astra",
+				Provider:      "openai",
+				ContextWindow: config.IntVal(120_000),
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"off":  {Temperature: f64(0.1), TopP: f64(0.9)},
+					"high": {Temperature: f64(0.4)},
+				},
+				ImageLimits: &config.ImageInputLimits{MaxWidthPx: 300},
+			},
+			{
+				ID:            "claude-sonnet-5-5",
+				Provider:      "anthropic",
+				ThinkingLevel: "low",
+				ContextWindow: config.IntVal(200_000),
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"low":    {Temperature: f64(0.6), TopP: f64(0.7)},
+					"medium": {Temperature: f64(0.5)},
+				},
+				Compaction: &config.CompactionBudget{
+					MaxContext: config.IntVal(80_000),
+					Reserved:   config.IntVal(8_000),
+				},
+				ImageLimits: &config.ImageInputLimits{MaxWidthPx: 640},
+			},
+		},
+	}
+
+	cat := config.NewCatalog(appCfg.Models)
+	sess, err := New(WithConfig(appCfg, cat), WithAPIKey("sk-test"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sess.Close()
+
+	if sess.Model() != "gpt-6.3-astra" || sess.runCfg.ContextWindow != 120_000 || sess.runCfg.Compaction.MaxContext != 50_000 {
+		t.Fatalf("initial state mismatch: model=%s window=%d comp=%+v", sess.Model(), sess.runCfg.ContextWindow, sess.runCfg.Compaction)
+	}
+	if sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.1 {
+		t.Fatalf("initial temp = %v, want 0.1", sess.runCfg.Temperature)
+	}
+
+	// Switch to claude-sonnet-5-5: updates ThinkingLevel, ContextWindow, Compaction, SamplingParams, ImageLimits.
+	if err := sess.SetModel("claude-sonnet-5-5"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if sess.ThinkingLevel() != "low" || sess.runCfg.ContextWindow != 200_000 {
+		t.Fatalf("after switch: thinking=%s window=%d", sess.ThinkingLevel(), sess.runCfg.ContextWindow)
+	}
+	if sess.runCfg.Compaction.MaxContext != 80_000 || sess.runCfg.Compaction.ReserveTokens != 8_000 {
+		t.Fatalf("after switch compaction = %+v", sess.runCfg.Compaction)
+	}
+	if sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.6 || sess.runCfg.TopP == nil || *sess.runCfg.TopP != 0.7 {
+		t.Fatalf("after switch sampling = (%v, %v), want (0.6, 0.7)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+	if sess.activeImageLimits == nil || sess.activeImageLimits.MaxWidthPx != 640 {
+		t.Fatalf("after switch imageLimits = %+v, want MaxWidthPx=640", sess.activeImageLimits)
+	}
+
+	// Explicit SetThinkingLevel updates baseline and re-resolves sampling params.
+	if err := sess.SetThinkingLevel("medium"); err != nil {
+		t.Fatalf("SetThinkingLevel: %v", err)
+	}
+	if sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.5 || sess.runCfg.TopP != nil {
+		t.Fatalf("after SetThinkingLevel(medium) sampling = (%v, %v), want (0.5, nil)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+
+	// Switching back to model without explicit ThinkingLevel keeps session baseline "medium".
+	if err := sess.SetModel("gpt-6.3-astra"); err != nil {
+		t.Fatalf("SetModel back: %v", err)
+	}
+	if sess.ThinkingLevel() != "medium" {
+		t.Fatalf("expected baseline thinking=medium, got %s", sess.ThinkingLevel())
+	}
+}
+
+func TestImageLimits_ScalesOutboundWithoutMutatingJSONL(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origJPEG := makeTestJPEG(t, 400, 200)
+	origJPEG64 := base64.StdEncoding.EncodeToString(origJPEG)
+	origPNG := makeTestPNG(t, 300, 200)
+	origPNG64 := base64.StdEncoding.EncodeToString(origPNG)
+
+	var seenImages []agentcore.ImageContent
+	entry := config.ModelEntry{
+		ID:          "gpt-6.3-astra",
+		Provider:    "openai",
+		ImageLimits: &config.ImageInputLimits{MaxWidthPx: 150, MaxBytes: 15_000},
+	}
+
+	sess, err := New(
+		WithModel("gpt-6.3-astra"),
+		WithModelConfig(entry),
+		WithSessionStore(store),
+		WithSessionID("img-test"),
+		WithAPIKey("sk-test"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	sess.runCfg.Stream = func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		seenImages = nil
+		for _, m := range llm.Messages {
+			if um, ok := m.(agentcore.UserMessage); ok {
+				for _, b := range um.Content {
+					if img, ok := b.(agentcore.ImageContent); ok {
+						seenImages = append(seenImages, img)
+					}
+				}
+			}
+		}
+		s := provider.NewAssistantMessageEventStream(0)
+		go func() {
+			_ = s.Emit(ctx, provider.StreamDoneEvent{Message: agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				Content:    agentcore.ContentList{agentcore.NewTextContent("ok")},
+				StopReason: agentcore.StopReasonEndTurn,
+			}})
+			s.Close()
+		}()
+		return s, nil
+	}
+
+	_, err = sess.StreamContent(context.Background(), []ContentPart{
+		TextPart("check these"),
+		ImagePart(origJPEG64, "image/jpeg"),
+		ImagePart(origPNG64, "image/png"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("StreamContent: %v", err)
+	}
+	if len(seenImages) != 2 {
+		t.Fatalf("seenImages = %d, want 2", len(seenImages))
+	}
+	for i, img := range seenImages {
+		raw, dErr := base64.StdEncoding.DecodeString(img.Data)
+		if dErr != nil {
+			t.Fatalf("decode seen[%d]: %v", i, dErr)
+		}
+		if len(raw) > 15_000 {
+			t.Errorf("seen[%d] len = %d > MaxBytes 15000", i, len(raw))
+		}
+		cfg, _, cErr := image.DecodeConfig(bytes.NewReader(raw))
+		if cErr != nil {
+			t.Fatalf("decode config seen[%d]: %v", i, cErr)
+		}
+		if cfg.Width > 150 {
+			t.Errorf("seen[%d] width = %d > MaxWidthPx 150", i, cfg.Width)
+		}
+	}
+
+	// Verify persisted JSONL contains exact original unmodified base64 strings.
+	jsonlBytes, err := os.ReadFile(filepath.Join(dir, "img-test.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonl := string(jsonlBytes)
+	if !strings.Contains(jsonl, origJPEG64) || !strings.Contains(jsonl, origPNG64) {
+		t.Fatal("persisted JSONL image bytes were mutated!")
+	}
+}
+
+func TestImageLimits_OversizedGIFReturnsError(t *testing.T) {
+	var gbuf bytes.Buffer
+	gimg := image.NewPaletted(image.Rect(0, 0, 200, 200), color.Palette{color.Black, color.White})
+	if err := gif.Encode(&gbuf, gimg, nil); err != nil {
+		t.Fatal(err)
+	}
+	g64 := base64.StdEncoding.EncodeToString(gbuf.Bytes())
+
+	providerCalled := false
+	sess, err := New(
+		WithModel("gpt-6.3-astra"),
+		WithModelConfig(config.ModelEntry{
+			ID:          "gpt-6.3-astra",
+			Provider:    "openai",
+			ImageLimits: &config.ImageInputLimits{MaxWidthPx: 100},
+		}),
+		WithAPIKey("sk-test"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sess.runCfg.Stream = func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		providerCalled = true
+		return nil, nil
+	}
+
+	var settledErr string
+	_, err = sess.StreamContent(context.Background(), []ContentPart{
+		ImagePart(g64, "image/gif"),
+	}, func(ev Event) {
+		if se, ok := ev.(AgentSettledEvent); ok {
+			settledErr = se.Error
+		}
+	})
+	if err == nil && settledErr == "" {
+		t.Fatal("expected error for oversized GIF")
+	}
+	if err != nil && !strings.Contains(err.Error(), "exceed") {
+		t.Fatalf("unexpected error for oversized GIF: %v", err)
+	}
+	if err == nil && !strings.Contains(settledErr, "exceed") {
+		t.Fatalf("unexpected settled error for oversized GIF: %q", settledErr)
+	}
+	if providerCalled {
+		t.Fatal("provider must not be called when GIF exceeds ImageLimits")
+	}
+}

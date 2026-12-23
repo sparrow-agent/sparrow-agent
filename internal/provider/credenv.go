@@ -15,14 +15,21 @@
 package provider
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/kballard/go-shellquote"
 	"gopkg.in/yaml.v3"
 )
+
+const credentialCommandTimeout = 5 * time.Second
 
 // credentialNameSuffixes are the name shapes that almost always carry a secret.
 // Matching is case-insensitive against the variable name.
@@ -135,9 +142,66 @@ func CredentialFilePath() string {
 	return filepath.Join(home, ".sparrow", ".credentials.yaml")
 }
 
-// ResolveCredentialReference loads the named-credential file and returns the
-// secret stored under name. Config files should carry the name only; the
-// literal secret exists here alone.
+// ResolveCredentialValue resolves a raw credential entry stored under name:
+//   - "env:VAR_NAME" reads VAR_NAME from getenv (defaults to os.Getenv);
+//   - "!command args..." executes the command directly (no shell via
+//     go-shellquote) with a 5-second timeout and ScrubEnv(os.Environ(), nil),
+//     trimming stdout and never echoing stdout on error;
+//   - any other non-empty string is treated as a literal secret.
+//
+// source is one of "env", "command", or "file".
+func ResolveCredentialValue(ctx context.Context, name, raw string, getenv func(string) string) (value string, source string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", "", fmt.Errorf("credential %q value is empty", name)
+	}
+	switch {
+	case strings.HasPrefix(raw, "env:"):
+		varName := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
+		if varName == "" {
+			return "", "env", fmt.Errorf("credential %q: empty env var name", name)
+		}
+		val := getenv(varName)
+		if val == "" {
+			return "", "env", fmt.Errorf("credential %q: environment variable %q is unset or empty", name, varName)
+		}
+		return val, "env", nil
+
+	case strings.HasPrefix(raw, "!"):
+		cmdStr := strings.TrimSpace(strings.TrimPrefix(raw, "!"))
+		argv, splitErr := shellquote.Split(cmdStr)
+		if splitErr != nil || len(argv) == 0 {
+			return "", "command", fmt.Errorf("credential %q: invalid command reference", name)
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, credentialCommandTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
+		cmd.Env = ScrubEnv(os.Environ(), nil)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return "", "command", fmt.Errorf("credential %q command failed: %w", name, runErr)
+		}
+		secret := strings.TrimSpace(stdout.String())
+		if secret == "" {
+			return "", "command", fmt.Errorf("credential %q command produced empty output", name)
+		}
+		return secret, "command", nil
+
+	default:
+		return raw, "file", nil
+	}
+}
+
+// ResolveCredentialReference loads the named-credential file and resolves the
+// entry stored under name (supporting literal secrets, "env:VAR", and
+// "!command args..."). Config files should carry the name only.
 func ResolveCredentialReference(path, name string) (string, error) {
 	if strings.TrimSpace(name) == "" {
 		return "", fmt.Errorf("empty credential reference")
@@ -146,9 +210,10 @@ func ResolveCredentialReference(path, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	key, ok := creds[name]
-	if !ok || key == "" {
+	raw, ok := creds[name]
+	if !ok || strings.TrimSpace(raw) == "" {
 		return "", fmt.Errorf("credential %q not found in %s", name, path)
 	}
-	return key, nil
+	val, _, err := ResolveCredentialValue(context.Background(), name, raw, os.Getenv)
+	return val, err
 }

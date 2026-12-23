@@ -108,6 +108,11 @@ type LlmContext struct {
 type StreamConfig struct {
 	APIKey        string
 	ThinkingLevel agentcore.ThinkingLevel
+	// Temperature and TopP optionally override sampling parameters when
+	// reasoning/thinking is disabled. Drivers omit them while reasoning/thinking
+	// is active to avoid HTTP 400 unsupported-parameter errors.
+	Temperature *float64
+	TopP        *float64
 	// Extra holds provider-specific options; opaque to the loop.
 	Extra map[string]any
 }

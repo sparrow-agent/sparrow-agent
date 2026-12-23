@@ -134,6 +134,34 @@ func TestStreamResponseDynamicAPIKey(t *testing.T) {
 	}
 }
 
+func TestStreamResponseForwardsSamplingParams(t *testing.T) {
+	temp := 0.0
+	topP := 0.9
+	var gotTemp, gotTopP *float64
+	cfg := LoopConfig{
+		Model:       "fake",
+		Temperature: &temp,
+		TopP:        &topP,
+		Stream: func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			gotTemp = sc.Temperature
+			gotTopP = sc.TopP
+			s := provider.NewAssistantMessageEventStream(0)
+			go func() {
+				_ = s.Emit(ctx, provider.StreamDoneEvent{Message: agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn}})
+				s.Close()
+			}()
+			return s, nil
+		},
+	}
+	runStream(t, &agentcore.AgentContext{}, cfg)
+	if gotTemp == nil || *gotTemp != 0.0 {
+		t.Errorf("Temperature = %v, want 0.0", gotTemp)
+	}
+	if gotTopP == nil || *gotTopP != 0.9 {
+		t.Errorf("TopP = %v, want 0.9", gotTopP)
+	}
+}
+
 func TestStreamResponseTransformAndConvertOrder(t *testing.T) {
 	var order []string
 	cfg := LoopConfig{

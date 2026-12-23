@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
-	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -88,19 +88,40 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		effectiveAPIKey = cfg.apiKey
 	}
 
+	var catalogHint *config.ModelEntry
+	if s.catalog != nil && !cfg.providerSet && !cfg.baseURLSet {
+		if e, ok := s.catalog.Lookup("", model); ok {
+			catalogHint = &e
+		}
+	}
+	resolveProv := cfg.provider
+	resolveProvSet := cfg.providerSet
+	if catalogHint != nil {
+		if !resolveProvSet && strings.TrimSpace(catalogHint.Provider) != "" {
+			resolveProv = strings.TrimSpace(catalogHint.Provider)
+			resolveProvSet = true
+		}
+		if strings.TrimSpace(catalogHint.BaseURL) != "" {
+			effectiveBaseURL = strings.TrimSpace(catalogHint.BaseURL)
+			if strings.TrimSpace(catalogHint.Protocol) != "" {
+				effectiveProtocol = strings.TrimSpace(catalogHint.Protocol)
+			}
+		}
+	}
+
 	var (
 		nextProv     provider.Provider
 		nextProvName string
 		pErr         error
 	)
 	switch {
-	case cfg.baseURLSet && effectiveBaseURL != "":
-		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
-	case cfg.providerSet && cfg.provider != "":
-		if _, ok := provider.LookupProviderSpec(cfg.provider); ok {
-			nextProv, nextProvName, pErr = provider.ResolveNamedProvider(cfg.provider, model, effectiveBaseURL, effectiveProtocol, os.Getenv)
+	case (cfg.baseURLSet || (catalogHint != nil && strings.TrimSpace(catalogHint.BaseURL) != "")) && effectiveBaseURL != "":
+		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, resolveProv, os.Getenv)
+	case resolveProvSet && resolveProv != "":
+		if _, ok := provider.LookupProviderSpec(resolveProv); ok {
+			nextProv, nextProvName, pErr = provider.ResolveNamedProvider(resolveProv, model, effectiveBaseURL, effectiveProtocol, os.Getenv)
 		} else {
-			nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, cfg.provider, os.Getenv)
+			nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, resolveProv, os.Getenv)
 		}
 	case effectiveBaseURL != "":
 		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, "", os.Getenv)
@@ -112,34 +133,73 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 
 	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
-	nextWindow := s.contextWindow
-	if !s.contextWindowSet {
-		nextWindow = cli.ResolveContextWindow(0, 0, nextProvName, resolvedModel, 0)
+	nextEntry := resolveActiveModelEntry(nil, s.catalog, nextProvName, resolvedModel)
+	if nextEntry == nil && catalogHint != nil {
+		nextEntry = cloneModelEntry(*catalogHint)
 	}
 
-	// Idempotent no-op when model, provider, endpoint, and API key are unchanged.
-	if resolvedModel == s.model && nextProvName == s.env.ProviderName && !cfg.apiKeySet && !cfg.baseURLSet {
+	prevThinking := s.runCfg.ThinkingLevel
+	nextThinking := prevThinking
+	if s.catalog != nil || nextEntry != nil {
+		switch {
+		case s.thinkingOverride != "":
+			nextThinking = s.thinkingOverride
+		case nextEntry != nil && strings.TrimSpace(nextEntry.ThinkingLevel) != "":
+			tl, tErr := run.ResolveThinkingLevel(strings.TrimSpace(nextEntry.ThinkingLevel))
+			if tErr != nil {
+				return tErr
+			}
+			nextThinking = tl
+		case s.defaultThinking != "":
+			nextThinking = s.defaultThinking
+		}
+	}
+	resolved := resolveEffectiveModelSettings(nextEntry, s.appCfg, nextProvName, resolvedModel, nextThinking, s.contextWindow, s.contextWindowSet)
+
+	// Idempotent no-op when model, provider, endpoint, API key, and thinking are unchanged.
+	if resolvedModel == s.model && nextProvName == s.env.ProviderName && nextThinking == prevThinking && !cfg.apiKeySet && !cfg.baseURLSet {
 		return nil
 	}
 
 	s.persistMu.Lock()
 	if s.store != nil {
-		entry := session.Entry{
-			ID:        session.NewEntryID(),
-			ParentID:  s.leafID,
-			Timestamp: time.Now().UTC(),
-			Type:      session.EntryTypeModelChange,
-			ModelChange: &session.ModelChangeData{
-				Provider: nextProvName,
-				Model:    resolvedModel,
-			},
+		now := time.Now().UTC()
+		parent := s.leafID
+		var toAppend []session.Entry
+		if resolvedModel != s.model || nextProvName != s.env.ProviderName || cfg.baseURLSet {
+			mcID := session.NewEntryID()
+			toAppend = append(toAppend, session.Entry{
+				ID:        mcID,
+				ParentID:  parent,
+				Timestamp: now,
+				Type:      session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{
+					Provider: nextProvName,
+					Model:    resolvedModel,
+				},
+			})
+			parent = mcID
 		}
-		appended, aErr := s.store.Append(s.id, entry)
-		if aErr != nil {
-			s.persistMu.Unlock()
-			return aErr
+		if nextThinking != prevThinking {
+			tcID := session.NewEntryID()
+			toAppend = append(toAppend, session.Entry{
+				ID:        tcID,
+				ParentID:  parent,
+				Timestamp: now,
+				Type:      session.EntryTypeThinkingLevelChange,
+				ThinkingLevelChange: &session.ThinkingLevelChangeData{
+					Level: string(nextThinking),
+				},
+			})
 		}
-		s.leafID = appended[len(appended)-1].ID
+		if len(toAppend) > 0 {
+			appended, aErr := s.store.Append(s.id, toAppend...)
+			if aErr != nil {
+				s.persistMu.Unlock()
+				return aErr
+			}
+			s.leafID = appended[len(appended)-1].ID
+		}
 	}
 
 	if cfg.baseURLSet {
@@ -158,10 +218,16 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	s.env.Provider = nextProv
 	s.env.ProviderName = nextProvName
 	s.model = resolvedModel
+	s.activeModelEntry = nextEntry
+	s.activeImageLimits = resolved.imageLimits
 	s.runCfg.Provider = nextProvName
 	s.runCfg.Model = resolvedModel
+	s.runCfg.ThinkingLevel = nextThinking
 	s.runCfg.Stream = provider.StreamFnFromProvider(nextProv)
-	s.runCfg.ContextWindow = nextWindow
+	s.runCfg.ContextWindow = resolved.contextWindow
+	s.runCfg.Compaction = resolved.compaction
+	s.runCfg.Temperature = resolved.temperature
+	s.runCfg.TopP = resolved.topP
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
 	s.persistMu.Unlock()
 	return nil
@@ -182,11 +248,14 @@ func (s *Session) SetThinkingLevel(level string) error {
 	if err != nil {
 		return err
 	}
-	if resolved == s.runCfg.ThinkingLevel {
-		return nil
-	}
 
 	s.persistMu.Lock()
+	s.defaultThinking = resolved
+	s.thinkingOverride = ""
+	if resolved == s.runCfg.ThinkingLevel {
+		s.persistMu.Unlock()
+		return nil
+	}
 	if s.store != nil {
 		entry := session.Entry{
 			ID:        session.NewEntryID(),
@@ -205,6 +274,15 @@ func (s *Session) SetThinkingLevel(level string) error {
 		s.leafID = appended[len(appended)-1].ID
 	}
 	s.runCfg.ThinkingLevel = resolved
+	if s.activeModelEntry != nil {
+		if sp, ok := s.activeModelEntry.ResolveSamplingParams(string(resolved)); ok {
+			s.runCfg.Temperature = cloneFloatPtr(sp.Temperature)
+			s.runCfg.TopP = cloneFloatPtr(sp.TopP)
+		} else {
+			s.runCfg.Temperature = nil
+			s.runCfg.TopP = nil
+		}
+	}
 	s.persistMu.Unlock()
 	return nil
 }

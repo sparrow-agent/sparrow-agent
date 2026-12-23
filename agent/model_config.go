@@ -1,0 +1,348 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strings"
+
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+)
+
+type resolvedModelSettings struct {
+	contextWindow int
+	compaction    compaction.CompactionSettings
+	temperature   *float64
+	topP          *float64
+	imageLimits   *config.ImageInputLimits
+}
+
+func cloneModelEntry(e config.ModelEntry) *config.ModelEntry {
+	cp := e
+	if e.Tags != nil {
+		cp.Tags = append([]string(nil), e.Tags...)
+	}
+	if e.SamplingParamsByThinkingLevel != nil {
+		cp.SamplingParamsByThinkingLevel = make(map[string]config.SamplingParams, len(e.SamplingParamsByThinkingLevel))
+		for k, sp := range e.SamplingParamsByThinkingLevel {
+			cp.SamplingParamsByThinkingLevel[k] = config.SamplingParams{
+				Temperature: cloneFloatPtr(sp.Temperature),
+				TopP:        cloneFloatPtr(sp.TopP),
+			}
+		}
+	}
+	if e.Compaction != nil {
+		c := *e.Compaction
+		cp.Compaction = &c
+	}
+	if e.ImageLimits != nil {
+		l := *e.ImageLimits
+		cp.ImageLimits = &l
+	}
+	return &cp
+}
+
+func cloneAppConfig(cfg config.Config) *config.Config {
+	cp := cfg
+	if cfg.AllowedTools != nil {
+		cp.AllowedTools = append([]string(nil), cfg.AllowedTools...)
+	}
+	if cfg.DisallowedTools != nil {
+		cp.DisallowedTools = append([]string(nil), cfg.DisallowedTools...)
+	}
+	if cfg.Prompts != nil {
+		cp.Prompts = append([]string(nil), cfg.Prompts...)
+	}
+	if cfg.DisabledPlugins != nil {
+		cp.DisabledPlugins = append([]string(nil), cfg.DisabledPlugins...)
+	}
+	if cfg.Models != nil {
+		cp.Models = make([]config.ModelEntry, len(cfg.Models))
+		for i, m := range cfg.Models {
+			cp.Models[i] = *cloneModelEntry(m)
+		}
+	}
+	return &cp
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneImageLimits(l *config.ImageInputLimits) *config.ImageInputLimits {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	return &cp
+}
+
+func hasActiveImageLimits(l *config.ImageInputLimits) bool {
+	return l != nil && (l.MaxWidthPx > 0 || l.MaxHeightPx > 0 || l.MaxBytes > 0)
+}
+
+func applyConfigDefaults(c *sessionConfig) {
+	if c.appCfg != nil {
+		if !c.modelSet {
+			if defModel := c.appCfg.DefaultModelID(); defModel != "" {
+				c.model = defModel
+			}
+		}
+		if !c.providerSet && c.provider == "" && strings.TrimSpace(c.appCfg.Provider) != "" {
+			c.provider = strings.TrimSpace(c.appCfg.Provider)
+		}
+		if c.baseURL == "" && strings.TrimSpace(c.appCfg.BaseURL) != "" {
+			c.baseURL = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if c.protocol == "" && strings.TrimSpace(c.appCfg.Protocol) != "" {
+			c.protocol = strings.TrimSpace(c.appCfg.Protocol)
+		}
+		if c.apiKey == "" && strings.TrimSpace(c.appCfg.APIKey) != "" {
+			c.apiKey = c.appCfg.APIKey
+		}
+		if !c.thinkingSet && strings.TrimSpace(c.appCfg.ThinkingLevel) != "" {
+			c.thinking = strings.TrimSpace(c.appCfg.ThinkingLevel)
+		}
+		if !c.systemPromptSet && c.appCfg.SystemPrompt != "" {
+			c.systemPrompt = c.appCfg.SystemPrompt
+			c.systemPromptSet = true
+		}
+		if !c.noTools && c.appCfg.NoTools {
+			c.noTools = true
+		}
+		if len(c.allowedTools) == 0 && len(c.appCfg.AllowedTools) > 0 {
+			c.allowedTools = append([]string(nil), c.appCfg.AllowedTools...)
+		}
+		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {
+			c.disallowedTools = append([]string(nil), c.appCfg.DisallowedTools...)
+		}
+	}
+
+	// Determine the initial model entry for routing/thinking defaults.
+	entry := c.modelEntry
+	if entry == nil && c.catalog != nil {
+		if looked, ok := c.catalog.Lookup(c.provider, c.model); ok {
+			entry = &looked
+		}
+	}
+	if entry == nil {
+		return
+	}
+	if !c.modelSet && strings.TrimSpace(entry.ID) != "" && c.appCfg == nil {
+		c.model = strings.TrimSpace(entry.ID)
+	}
+	if !c.providerSet && c.provider == "" && strings.TrimSpace(entry.Provider) != "" {
+		c.provider = strings.TrimSpace(entry.Provider)
+	}
+	if c.baseURL == "" && strings.TrimSpace(entry.BaseURL) != "" {
+		c.baseURL = strings.TrimSpace(entry.BaseURL)
+	}
+	if c.protocol == "" && strings.TrimSpace(entry.Protocol) != "" {
+		c.protocol = strings.TrimSpace(entry.Protocol)
+	}
+	if !c.thinkingSet && strings.TrimSpace(entry.ThinkingLevel) != "" {
+		c.thinking = strings.TrimSpace(entry.ThinkingLevel)
+	}
+}
+
+func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalog, provName, model string) *config.ModelEntry {
+	var looked *config.ModelEntry
+	if catalog != nil {
+		if e, ok := catalog.Lookup(provName, model); ok {
+			looked = &e
+		} else if e, ok := catalog.Lookup("", model); ok {
+			looked = &e
+		}
+	}
+	if explicit != nil {
+		if strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model) || looked == nil {
+			return cloneModelEntry(*explicit)
+		}
+	}
+	if looked != nil {
+		return cloneModelEntry(*looked)
+	}
+	return nil
+}
+
+func resolveEffectiveModelSettings(
+	entry *config.ModelEntry,
+	appCfg *config.Config,
+	provName, model string,
+	thinking agentcore.ThinkingLevel,
+	explicitWindow int,
+	explicitWindowSet bool,
+) resolvedModelSettings {
+	entryWindow := 0
+	if entry != nil {
+		if w, err := entry.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
+			entryWindow = w
+		}
+	}
+	defaultWindow := 0
+	if appCfg != nil {
+		if w, err := appCfg.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
+			defaultWindow = w
+		}
+	}
+
+	window := explicitWindow
+	if !explicitWindowSet {
+		window = cli.ResolveContextWindow(0, entryWindow, provName, model, defaultWindow)
+	}
+
+	// CompactionBudget precedence:
+	//   [[models]].compaction > global [compaction]/[checkpoint] > built-in default
+	comp := compaction.DefaultCompactionSettings
+	if appCfg != nil {
+		if mc, err := config.ResolveTokenBudget("compaction.max_context", appCfg.Compaction.MaxContext); err == nil && mc.IsSet() {
+			if tok := mc.Resolve(window); tok > 0 {
+				comp.MaxContext = tok
+			}
+		}
+		if rv, err := config.ResolveTokenBudget("checkpoint.reserved", appCfg.Checkpoint.Reserved); err == nil && rv.IsSet() {
+			if tok := rv.Resolve(window); tok > 0 {
+				comp.ReserveTokens = tok
+			}
+		}
+	}
+	if entry != nil && entry.Compaction != nil {
+		if mc, err := config.ResolveTokenBudget("model.compaction.max_context", entry.Compaction.MaxContext); err == nil && mc.IsSet() {
+			if tok := mc.Resolve(window); tok > 0 {
+				comp.MaxContext = tok
+			}
+		}
+		if rv, err := config.ResolveTokenBudget("model.compaction.reserved", entry.Compaction.Reserved); err == nil && rv.IsSet() {
+			if tok := rv.Resolve(window); tok > 0 {
+				comp.ReserveTokens = tok
+			}
+		}
+	}
+
+	var temp, topP *float64
+	var imgLimits *config.ImageInputLimits
+	if entry != nil {
+		if sp, ok := entry.ResolveSamplingParams(string(thinking)); ok {
+			temp = cloneFloatPtr(sp.Temperature)
+			topP = cloneFloatPtr(sp.TopP)
+		}
+		imgLimits = cloneImageLimits(entry.ImageLimits)
+	}
+
+	return resolvedModelSettings{
+		contextWindow: window,
+		compaction:    comp,
+		temperature:   temp,
+		topP:          topP,
+		imageLimits:   imgLimits,
+	}
+}
+
+// wrapStreamWithImageLimits returns a StreamFn that enforces limits on outbound
+// in-memory copies of message images without mutating agentCtx.Messages or
+// persisted JSONL history. Zero/nil limits return base directly (zero cost).
+func wrapStreamWithImageLimits(base provider.StreamFn, limits *config.ImageInputLimits) provider.StreamFn {
+	if base == nil || !hasActiveImageLimits(limits) {
+		return base
+	}
+	lim := *limits
+	return func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		scaledMsgs, err := scaleOutboundMessages(llm.Messages, lim)
+		if err != nil {
+			return nil, err
+		}
+		llm.Messages = scaledMsgs
+		return base(ctx, model, llm, cfg)
+	}
+}
+
+func scaleOutboundMessages(msgs agentcore.MessageList, lim config.ImageInputLimits) (agentcore.MessageList, error) {
+	if len(msgs) == 0 {
+		return msgs, nil
+	}
+	var out agentcore.MessageList
+	for i, m := range msgs {
+		var (
+			nextMsg agentcore.Message
+			changed bool
+			err     error
+		)
+		switch msg := m.(type) {
+		case agentcore.UserMessage:
+			var content agentcore.ContentList
+			content, changed, err = scaleContentList(msg.Content, lim)
+			if changed {
+				cp := msg
+				cp.Content = content
+				nextMsg = cp
+			}
+		case agentcore.ToolResultMessage:
+			var content agentcore.ContentList
+			content, changed, err = scaleContentList(msg.Content, lim)
+			if changed {
+				cp := msg
+				cp.Content = content
+				nextMsg = cp
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			if out == nil {
+				out = make(agentcore.MessageList, len(msgs))
+				copy(out, msgs)
+			}
+			out[i] = nextMsg
+		}
+	}
+	if out == nil {
+		return msgs, nil
+	}
+	return out, nil
+}
+
+func scaleContentList(content agentcore.ContentList, lim config.ImageInputLimits) (agentcore.ContentList, bool, error) {
+	if len(content) == 0 {
+		return content, false, nil
+	}
+	var out agentcore.ContentList
+	for i, block := range content {
+		img, ok := block.(agentcore.ImageContent)
+		if !ok {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(img.Data)
+		if err != nil {
+			return nil, false, fmt.Errorf("image scale: invalid base64 image data: %w", err)
+		}
+		scaled, outMIME, err := config.ScaleImage(raw, img.MimeType, lim)
+		if err != nil {
+			return nil, false, err
+		}
+		if bytes.Equal(scaled, raw) && outMIME == img.MimeType {
+			continue
+		}
+		if out == nil {
+			out = make(agentcore.ContentList, len(content))
+			copy(out, content)
+		}
+		cp := img
+		cp.Data = base64.StdEncoding.EncodeToString(scaled)
+		cp.MimeType = outMIME
+		out[i] = cp
+	}
+	if out == nil {
+		return content, false, nil
+	}
+	return out, true, nil
+}
