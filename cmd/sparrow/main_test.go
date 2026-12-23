@@ -408,7 +408,7 @@ func TestApplyFileConfig_MemoryOverride(t *testing.T) {
 	enabled := false
 	cfg := config.FileConfig{
 		Memory:     config.MemoryConfig{Enabled: &enabled},
-		Compaction: config.CompactionConfig{MaxContext: "50%"},
+		Compaction: config.CompactionConfig{MaxContext: config.IntOrString{Set: true, Str: "50%"}},
 	}
 	applyFileConfig(&opts, cfg, changedSet())
 	if opts.memory.Memory.Enabled {
@@ -640,7 +640,7 @@ func TestParseCLIContextWindowAndResolution(t *testing.T) {
 func TestWarnInvalidContextConfig(t *testing.T) {
 	cfg := config.FileConfig{
 		ContextWindow: config.IntOrString{Set: true, Str: "50%"},
-		Compaction:    config.CompactionConfig{MaxContext: "bogus"},
+		Compaction:    config.CompactionConfig{MaxContext: config.IntOrString{Set: true, Str: "bogus"}},
 		Models: []config.ModelConfig{
 			{ID: "bad-model", ContextWindow: config.IntOrString{Set: true, IsInt: true, Int: -1}},
 			{ID: "bad-think", ThinkingLevel: "ultra"},

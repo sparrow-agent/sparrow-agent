@@ -227,7 +227,7 @@ func TestResolveMemorySettings_Defaults(t *testing.T) {
 
 // An invalid max_context must not fail the overlay — it drops to unset.
 func TestResolveMemorySettings_InvalidMaxContextIgnored(t *testing.T) {
-	ms := FileConfig{Compaction: CompactionConfig{MaxContext: "garbage"}}.ResolveMemorySettings()
+	ms := FileConfig{Compaction: CompactionConfig{MaxContext: IntOrString{Set: true, Str: "garbage"}}}.ResolveMemorySettings()
 	if ms.MaxContext.IsSet() {
 		t.Errorf("invalid max_context should resolve to unset, got set")
 	}

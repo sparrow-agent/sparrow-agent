@@ -1,0 +1,859 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+)
+
+// Built-in defaults for the [memory] table.
+const (
+	DefaultMemoryEnabled           = true
+	DefaultMemoryReconcileOnSearch = true
+	DefaultMemorySearchScoreFloor  = 0.15
+	DefaultMemoryCCIndex           = false
+)
+
+// DefaultCheckpointThresholds returns the built-in compaction trigger ladder
+// as percentage strings.
+func DefaultCheckpointThresholds() []string {
+	return []string{"40%", "60%", "80%"}
+}
+
+// IntOrString accepts either a TOML/JSON integer (e.g. 200000) or string
+// (e.g. "200K", "1M", "10%") so existing config.toml files remain valid.
+type IntOrString struct {
+	Set   bool
+	IsInt bool
+	Int   int
+	Str   string
+}
+
+// IntVal constructs an IntOrString holding an integer value.
+func IntVal(n int) IntOrString {
+	return IntOrString{Set: true, IsInt: true, Int: n}
+}
+
+// StringVal constructs an IntOrString holding a string value.
+func StringVal(s string) IntOrString {
+	return IntOrString{Set: true, IsInt: false, Str: s}
+}
+
+// IsZero reports whether v is unset. Used by encoding/json omitzero.
+func (v IntOrString) IsZero() bool { return !v.Set }
+
+// String formats v as an integer or string representation ("" when unset).
+func (v IntOrString) String() string {
+	if !v.Set {
+		return ""
+	}
+	if v.IsInt {
+		return strconv.Itoa(v.Int)
+	}
+	return v.Str
+}
+
+// UnmarshalTOML decodes a TOML integer, integral float, or string into v.
+func (v *IntOrString) UnmarshalTOML(data any) error {
+	v.Set = true
+	switch t := data.(type) {
+	case int64:
+		v.IsInt, v.Int, v.Str = true, int(t), ""
+	case int:
+		v.IsInt, v.Int, v.Str = true, t, ""
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || math.Trunc(t) != t {
+			return fmt.Errorf("unsupported float value %v (want integer or string)", t)
+		}
+		v.IsInt, v.Int, v.Str = true, int(t), ""
+	case string:
+		v.IsInt, v.Int, v.Str = false, 0, t
+	default:
+		return fmt.Errorf("unsupported type %T (want int or string)", data)
+	}
+	return nil
+}
+
+// MarshalTOML encodes v as a bare TOML integer or basic string.
+func (v IntOrString) MarshalTOML() ([]byte, error) {
+	if !v.Set {
+		return []byte(`""`), nil
+	}
+	if v.IsInt {
+		return []byte(strconv.Itoa(v.Int)), nil
+	}
+	return []byte(tomlBasicString(v.Str)), nil
+}
+
+// MarshalJSON encodes v as null (when unset), a JSON number, or a JSON string.
+func (v IntOrString) MarshalJSON() ([]byte, error) {
+	if !v.Set {
+		return []byte("null"), nil
+	}
+	if v.IsInt {
+		return json.Marshal(v.Int)
+	}
+	return json.Marshal(v.Str)
+}
+
+// UnmarshalJSON decodes null, a JSON string, or a JSON integral number into v.
+func (v *IntOrString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*v = IntOrString{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*v = IntOrString{Set: true, IsInt: false, Str: s}
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil {
+		return fmt.Errorf("unsupported JSON value %s (want integer or string)", string(trimmed))
+	}
+	if dec.More() {
+		return fmt.Errorf("unexpected trailing data in IntOrString")
+	}
+	if i, err := num.Int64(); err == nil {
+		if i > math.MaxInt || i < math.MinInt {
+			return fmt.Errorf("integer value %s out of range", num.String())
+		}
+		*v = IntOrString{Set: true, IsInt: true, Int: int(i)}
+		return nil
+	}
+	f, err := num.Float64()
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return fmt.Errorf("unsupported JSON number %s (want integer or string)", num.String())
+	}
+	if f > float64(math.MaxInt) || f < float64(math.MinInt) {
+		return fmt.Errorf("integer value %s out of range", num.String())
+	}
+	*v = IntOrString{Set: true, IsInt: true, Int: int(f)}
+	return nil
+}
+
+// ResolveContextWindow decodes an integer or K/M-suffixed positive token count
+// (0 when unset or empty). Percentages are rejected because a context window is
+// an absolute capacity.
+func (v IntOrString) ResolveContextWindow() (int, error) {
+	if !v.Set {
+		return 0, nil
+	}
+	if v.IsInt {
+		if v.Int <= 0 {
+			return 0, fmt.Errorf("context_window: must be positive (%d)", v.Int)
+		}
+		if int64(v.Int) > math.MaxInt32 {
+			return 0, fmt.Errorf("context_window: value out of range (%d)", v.Int)
+		}
+		return v.Int, nil
+	}
+	return ParseContextWindow(v.Str)
+}
+
+// ParseThinkingLevel validates a configured reasoning-effort level
+// (off|minimal|low|medium|high|xhigh|max). Empty/whitespace input returns
+// ("", nil) so callers can treat an absent field as "use default".
+func ParseThinkingLevel(s string) (string, error) {
+	v := strings.TrimSpace(s)
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		return v, nil
+	default:
+		return "", fmt.Errorf("thinking_level: invalid level %q (want off|minimal|low|medium|high|xhigh|max)", v)
+	}
+}
+
+// ParseContextWindow parses an integer ("200000") or K/M-suffixed ("200K",
+// "1M", case-insensitive, fractions like "1.5M" allowed) context-window size.
+// An empty string returns (0, nil). Percentages ("50%") are rejected because a
+// context window defines the model's total capacity rather than a fraction.
+func ParseContextWindow(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "%") {
+		return 0, fmt.Errorf("context_window: percentage %q is not supported; use an integer or K/M suffix", s)
+	}
+	return parseTokenCount("context_window", s)
+}
+
+// parseTokenCount parses a positive integer or K/M-suffixed token count
+// (e.g. "200000", "200K", "1.5M", case-insensitive). Rejects NaN, Inf,
+// non-positive values, fractional counts without a K/M suffix, and values
+// exceeding math.MaxInt32.
+func parseTokenCount(field, s string) (int, error) {
+	mult := 1.0
+	body := s
+	switch s[len(s)-1] {
+	case 'k', 'K':
+		mult, body = 1_000, s[:len(s)-1]
+	case 'm', 'M':
+		mult, body = 1_000_000, s[:len(s)-1]
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(body), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, fmt.Errorf("%s: invalid token count %q", field, s)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("%s: must be positive %q", field, s)
+	}
+	if mult == 1.0 && math.Trunc(n) != n {
+		return 0, fmt.Errorf("%s: fractional token count without K/M suffix %q", field, s)
+	}
+	scaled := n * mult
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt32) {
+		return 0, fmt.Errorf("%s: value out of range %q", field, s)
+	}
+	tokens := int(scaled + 0.5)
+	if tokens <= 0 {
+		return 0, fmt.Errorf("%s: must be positive %q", field, s)
+	}
+	return tokens, nil
+}
+
+// ParseThresholdFraction parses a percentage string like "80%" into a fraction
+// in (0,1]. Values outside that range (<=0, >100%) or lacking a % suffix are
+// rejected with ok=false so callers fall back to a default.
+func ParseThresholdFraction(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasSuffix(s, "%") {
+		return 0, false
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	f := n / 100
+	if f <= 0 || f > 1 {
+		return 0, false
+	}
+	return f, true
+}
+
+// GenericBaseURLEnvVar derives the generic base-url override env var name for a
+// provider: uppercased with hyphens rewritten to underscores, suffixed with
+// _BASE_URL (e.g. "zai-coding-cn" -> "ZAI_CODING_CN_BASE_URL").
+func GenericBaseURLEnvVar(providerName string) string {
+	return provider.GenericBaseURLEnvVar(providerName)
+}
+
+// MemorySettings is the [memory] TOML table. Pointer fields distinguish an
+// absent key (nil -> default) from an explicit false/0.
+type MemorySettings struct {
+	Enabled           *bool    `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	ReconcileOnSearch *bool    `toml:"reconcile_on_search,omitempty" json:"reconcileOnSearch,omitempty"`
+	SearchScoreFloor  *float64 `toml:"search_score_floor,omitempty" json:"searchScoreFloor,omitempty"`
+	CCIndex           bool     `toml:"cc_index,omitempty" json:"ccIndex,omitempty"`
+}
+
+// ResolvedMemory is MemorySettings with defaults applied and SearchScoreFloor
+// clamped to [0,1].
+type ResolvedMemory struct {
+	Enabled           bool
+	ReconcileOnSearch bool
+	SearchScoreFloor  float64
+	CCIndex           bool
+}
+
+// Resolve applies [memory] defaults and clamps SearchScoreFloor to [0,1].
+func (m MemorySettings) Resolve() ResolvedMemory {
+	r := ResolvedMemory{
+		Enabled:           DefaultMemoryEnabled,
+		ReconcileOnSearch: DefaultMemoryReconcileOnSearch,
+		SearchScoreFloor:  DefaultMemorySearchScoreFloor,
+		CCIndex:           m.CCIndex,
+	}
+	if m.Enabled != nil {
+		r.Enabled = *m.Enabled
+	}
+	if m.ReconcileOnSearch != nil {
+		r.ReconcileOnSearch = *m.ReconcileOnSearch
+	}
+	if m.SearchScoreFloor != nil {
+		f := *m.SearchScoreFloor
+		switch {
+		case f < 0:
+			f = 0
+		case f > 1:
+			f = 1
+		}
+		r.SearchScoreFloor = f
+	}
+	return r
+}
+
+// CheckpointSettings is the [checkpoint] TOML table.
+type CheckpointSettings struct {
+	Thresholds []string       `toml:"thresholds,omitempty" json:"thresholds,omitempty"`
+	Reserved   IntOrString    `toml:"reserved,omitempty" json:"reserved,omitzero"`
+	PushCaps   map[string]int `toml:"push_caps,omitempty" json:"pushCaps,omitempty"`
+}
+
+// ResolveThresholds parses configured threshold percentage strings into
+// fractions in (0,1], skipping invalid entries and falling back to defaults
+// when empty or all invalid.
+func (c CheckpointSettings) ResolveThresholds() []float64 {
+	src := c.Thresholds
+	if len(src) == 0 {
+		src = DefaultCheckpointThresholds()
+	}
+	out := parseThresholds(src)
+	if len(out) == 0 {
+		out = parseThresholds(DefaultCheckpointThresholds())
+	}
+	return out
+}
+
+func parseThresholds(ss []string) []float64 {
+	var out []float64
+	for _, s := range ss {
+		if f, ok := ParseThresholdFraction(s); ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// CompactionSettings is the [compaction] TOML table.
+type CompactionSettings struct {
+	MaxContext IntOrString `toml:"max_context,omitempty" json:"maxContext,omitzero"`
+}
+
+// ResolveMaxContext parses MaxContext as a positive token count, K/M suffix, or
+// percentage in (0%,100%]. An unset or empty value returns a zero MaxContext.
+func (c CompactionSettings) ResolveMaxContext() (MaxContext, error) {
+	return ResolveTokenBudget("max_context", c.MaxContext)
+}
+
+// MaxContext is a parsed token budget: either an absolute token count or a
+// fraction of the provider window. The zero value is unset and Resolve returns 0.
+type MaxContext struct {
+	set      bool
+	fraction float64 // >0 for a "N%" form
+	tokens   int     // absolute token count when fraction == 0
+}
+
+// IsSet reports whether the budget was configured.
+func (m MaxContext) IsSet() bool { return m.set }
+
+// Resolve returns the token budget for the given provider window (unclamped).
+func (m MaxContext) Resolve(window int) int {
+	if !m.set {
+		return 0
+	}
+	if m.fraction > 0 {
+		return int(float64(window)*m.fraction + 0.5)
+	}
+	return m.tokens
+}
+
+// ResolveTokenBudget decodes an IntOrString representing a positive token
+// budget (plain integer, K/M-suffixed string, or percentage in (0%,100%]).
+// An unset or empty value yields a zero MaxContext with nil error.
+func ResolveTokenBudget(field string, v IntOrString) (MaxContext, error) {
+	if !v.Set {
+		return MaxContext{}, nil
+	}
+	if v.IsInt {
+		if v.Int <= 0 {
+			return MaxContext{}, fmt.Errorf("%s: must be positive (%d)", field, v.Int)
+		}
+		if int64(v.Int) > math.MaxInt32 {
+			return MaxContext{}, fmt.Errorf("%s: value out of range (%d)", field, v.Int)
+		}
+		return MaxContext{set: true, tokens: v.Int}, nil
+	}
+	return parseTokenBudgetString(field, v.Str)
+}
+
+// ParseMaxContext parses an accepted max_context string form: plain token count,
+// K/M-suffixed count, or percentage of the provider window ("50%").
+func ParseMaxContext(s string) (MaxContext, error) {
+	return parseTokenBudgetString("max_context", s)
+}
+
+func parseTokenBudgetString(field, s string) (MaxContext, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return MaxContext{}, nil
+	}
+	if strings.HasSuffix(s, "%") {
+		n, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return MaxContext{}, fmt.Errorf("%s: invalid percent %q", field, s)
+		}
+		f := n / 100
+		if f <= 0 || f > 1 {
+			return MaxContext{}, fmt.Errorf("%s: percent out of range %q (want (0%%,100%%])", field, s)
+		}
+		return MaxContext{set: true, fraction: f}, nil
+	}
+	tokens, err := parseTokenCount(field, s)
+	if err != nil {
+		return MaxContext{}, err
+	}
+	return MaxContext{set: true, tokens: tokens}, nil
+}
+
+// DreamSettings is the [dream] TOML table for /dream memory consolidation.
+type DreamSettings struct {
+	Enabled        *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	IntervalDays   int   `toml:"interval_days,omitempty" json:"intervalDays,omitempty"`
+	RecentSessions int   `toml:"recent_sessions,omitempty" json:"recentSessions,omitempty"`
+}
+
+// ResolvedMemorySettings bundles the resolved [memory]/[checkpoint]/[compaction]
+// settings with defaults applied and string forms pre-parsed.
+type ResolvedMemorySettings struct {
+	Memory               ResolvedMemory
+	CheckpointThresholds []float64
+	CheckpointReserved   IntOrString
+	CheckpointPushCaps   map[string]int
+	MaxContext           MaxContext
+}
+
+// SamplingParams holds per-thinking-level generation overrides.
+type SamplingParams struct {
+	Temperature *float64 `toml:"temperature,omitempty" json:"temperature,omitempty"`
+	TopP        *float64 `toml:"top_p,omitempty" json:"topP,omitempty"`
+}
+
+// CompactionBudget overrides compaction trigger/reserve settings for one model.
+type CompactionBudget struct {
+	MaxContext IntOrString `toml:"max_context,omitempty" json:"maxContext,omitzero"`
+	Reserved   IntOrString `toml:"reserved,omitempty" json:"reserved,omitzero"`
+}
+
+// ImageInputLimits bounds image payload size/dimensions sent to one model.
+type ImageInputLimits struct {
+	MaxWidthPx  int `toml:"max_width_px,omitempty" json:"maxWidthPx,omitempty"`
+	MaxHeightPx int `toml:"max_height_px,omitempty" json:"maxHeightPx,omitempty"`
+	MaxBytes    int `toml:"max_bytes,omitempty" json:"maxBytes,omitempty"`
+}
+
+// ModelEntry is one selectable model in the catalog or config.toml [[models]].
+type ModelEntry struct {
+	ID            string      `toml:"id" json:"id"`
+	Label         string      `toml:"label,omitempty" json:"label,omitempty"`
+	Badge         string      `toml:"badge,omitempty" json:"badge,omitempty"`
+	Tags          []string    `toml:"tags,omitempty" json:"tags,omitempty"`
+	Rank          int         `toml:"rank,omitempty" json:"rank,omitempty"`
+	Provider      string      `toml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL       string      `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	Protocol      string      `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Credential    string      `toml:"credential,omitempty" json:"credential,omitempty"`
+	ThinkingLevel string      `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	ContextWindow IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+
+	SamplingParamsByThinkingLevel map[string]SamplingParams `toml:"sampling_params_by_thinking_level,omitempty" json:"samplingParamsByThinkingLevel,omitempty"`
+	Compaction                    *CompactionBudget         `toml:"compaction,omitempty" json:"compaction,omitempty"`
+	ImageLimits                   *ImageInputLimits         `toml:"image_limits,omitempty" json:"imageLimits,omitempty"`
+}
+
+// DisplayLabel returns Label (trimmed) when set, falling back to ID.
+func (m ModelEntry) DisplayLabel() string {
+	if lbl := strings.TrimSpace(m.Label); lbl != "" {
+		return lbl
+	}
+	return m.ID
+}
+
+// ResolveSamplingParams looks up sampling overrides for the given thinking
+// level (case-insensitive, trimmed).
+func (m ModelEntry) ResolveSamplingParams(thinkingLevel string) (SamplingParams, bool) {
+	if len(m.SamplingParamsByThinkingLevel) == 0 {
+		return SamplingParams{}, false
+	}
+	target := strings.ToLower(strings.TrimSpace(thinkingLevel))
+	if target == "" {
+		return SamplingParams{}, false
+	}
+	if p, ok := m.SamplingParamsByThinkingLevel[target]; ok {
+		return p, true
+	}
+	for k, p := range m.SamplingParamsByThinkingLevel {
+		if strings.ToLower(strings.TrimSpace(k)) == target {
+			return p, true
+		}
+	}
+	return SamplingParams{}, false
+}
+
+// Config is the public representation of config.toml. All TOML tags match
+// existing snake_case keys for 100% CLI compatibility. APIKey is excluded from
+// JSON serialization.
+type Config struct {
+	Model           string       `toml:"model,omitempty" json:"model,omitempty"`
+	BaseURL         string       `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	APIKey          string       `toml:"api_key,omitempty" json:"-"`
+	Credential      string       `toml:"credential,omitempty" json:"credential,omitempty"`
+	Protocol        string       `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Provider        string       `toml:"provider,omitempty" json:"provider,omitempty"`
+	ThinkingLevel   string       `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	OutputFormat    string       `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
+	ContextWindow   IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	NoTools         bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
+	NoSkills        bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
+	Approve         bool         `toml:"approve,omitempty" json:"approve,omitempty"`
+	SystemPrompt    string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	AllowedTools    []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
+	DisallowedTools []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
+	Prompts         []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
+	DisabledPlugins []string     `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
+	Models          []ModelEntry `toml:"models,omitempty" json:"models,omitempty"`
+
+	Memory     MemorySettings     `toml:"memory,omitempty" json:"memory,omitempty"`
+	Checkpoint CheckpointSettings `toml:"checkpoint,omitempty" json:"checkpoint,omitempty"`
+	Compaction CompactionSettings `toml:"compaction,omitempty" json:"compaction,omitempty"`
+	Dream      DreamSettings      `toml:"dream,omitempty" json:"dream,omitempty"`
+}
+
+// DefaultModelID returns the startup default model id implied by the config:
+// the explicit top-level `model` value when set, otherwise the first [[models]]
+// entry with a non-empty ID. Returns "" when neither is set.
+func (c Config) DefaultModelID() string {
+	if m := strings.TrimSpace(c.Model); m != "" {
+		return m
+	}
+	for _, entry := range c.Models {
+		if id := strings.TrimSpace(entry.ID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// ResolveMemorySettings resolves the [memory]/[checkpoint]/[compaction] tables
+// into ResolvedMemorySettings with defaults applied. It never fails: an
+// unparseable compaction.max_context is dropped to unset.
+func (c Config) ResolveMemorySettings() ResolvedMemorySettings {
+	mc, _ := c.Compaction.ResolveMaxContext()
+	return ResolvedMemorySettings{
+		Memory:               c.Memory.Resolve(),
+		CheckpointThresholds: c.Checkpoint.ResolveThresholds(),
+		CheckpointReserved:   c.Checkpoint.Reserved,
+		CheckpointPushCaps:   c.Checkpoint.PushCaps,
+		MaxContext:           mc,
+	}
+}
+
+// DiagnosticSeverity classifies a config validation finding.
+type DiagnosticSeverity string
+
+const (
+	// SeverityWarning marks a non-fatal configuration issue.
+	SeverityWarning DiagnosticSeverity = "warning"
+	// SeverityError marks a fatal configuration issue that rejects writes.
+	SeverityError DiagnosticSeverity = "error"
+)
+
+// Diagnostic reports a non-fatal or fatal config issue without silently
+// dropping user intent.
+type Diagnostic struct {
+	Severity DiagnosticSeverity `json:"severity"`
+	Field    string             `json:"field,omitempty"`
+	Message  string             `json:"message"`
+}
+
+// LoadResult holds the decoded config, TOML/validation diagnostics, and
+// resolved file path.
+type LoadResult struct {
+	Config      Config       `json:"config"`
+	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+	Path        string       `json:"path,omitempty"`
+}
+
+var validModelBadges = map[string]bool{
+	"preset": true,
+	"local":  true,
+	"draft":  true,
+	"custom": true,
+}
+
+// Validate checks cfg for fatal errors and non-fatal warnings. It produces
+// deterministic output independent of map iteration order.
+func Validate(cfg Config) []Diagnostic {
+	var diags []Diagnostic
+	addErr := func(field, msg string) {
+		diags = append(diags, Diagnostic{Severity: SeverityError, Field: field, Message: msg})
+	}
+	addWarn := func(field, msg string) {
+		diags = append(diags, Diagnostic{Severity: SeverityWarning, Field: field, Message: msg})
+	}
+
+	// Top-level enums & values.
+	if _, err := ParseThinkingLevel(cfg.ThinkingLevel); err != nil {
+		addErr("thinking_level", err.Error())
+	}
+	if p := strings.TrimSpace(cfg.Protocol); p != "" {
+		if _, err := provider.NormalizeProtocol(p); err != nil {
+			addErr("protocol", err.Error())
+		}
+	}
+	if f := strings.TrimSpace(cfg.OutputFormat); f != "" && f != "text" && f != "stream-json" {
+		addErr("output_format", fmt.Sprintf("output_format: invalid value %q (want text|stream-json)", f))
+	}
+	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
+		addErr("context_window", err.Error())
+	}
+	if cfg.Checkpoint.Reserved.Set {
+		if _, err := ResolveTokenBudget("checkpoint.reserved", cfg.Checkpoint.Reserved); err != nil {
+			addErr("checkpoint.reserved", err.Error())
+		}
+	}
+	if cfg.Compaction.MaxContext.Set {
+		if _, err := ResolveTokenBudget("compaction.max_context", cfg.Compaction.MaxContext); err != nil {
+			addErr("compaction.max_context", err.Error())
+		}
+	}
+
+	// Plaintext api_key warning.
+	if strings.TrimSpace(cfg.APIKey) != "" {
+		addWarn("api_key", "plaintext api_key in config.toml; prefer credential reference in .credentials.yaml or environment variable")
+	}
+
+	// allowed_tools / disallowed_tools case-insensitive intersection.
+	if len(cfg.AllowedTools) > 0 && len(cfg.DisallowedTools) > 0 {
+		allowed := make(map[string]string, len(cfg.AllowedTools))
+		for _, t := range cfg.AllowedTools {
+			k := strings.ToLower(strings.TrimSpace(t))
+			if k != "" {
+				allowed[k] = strings.TrimSpace(t)
+			}
+		}
+		var overlaps []string
+		seenOverlap := make(map[string]bool)
+		for _, t := range cfg.DisallowedTools {
+			k := strings.ToLower(strings.TrimSpace(t))
+			if k != "" && allowed[k] != "" && !seenOverlap[k] {
+				seenOverlap[k] = true
+				overlaps = append(overlaps, k)
+			}
+		}
+		sort.Strings(overlaps)
+		for _, name := range overlaps {
+			addWarn("allowed_tools", fmt.Sprintf("tool %q appears in both allowed_tools and disallowed_tools (disallowed_tools takes precedence)", name))
+		}
+	}
+
+	// Per-model validation.
+	seenModels := make(map[string]int, len(cfg.Models))
+	for i, m := range cfg.Models {
+		prefix := fmt.Sprintf("models[%d]", i)
+		id := strings.TrimSpace(m.ID)
+		prov := strings.ToLower(strings.TrimSpace(m.Provider))
+		if id == "" {
+			addWarn(prefix+".id", "model id is empty")
+		} else {
+			key := prov + "\x00" + id
+			if first, dup := seenModels[key]; dup {
+				addWarn(prefix+".id", fmt.Sprintf("duplicate model entry (provider=%q, id=%q), already declared at models[%d]", strings.TrimSpace(m.Provider), id, first))
+			} else {
+				seenModels[key] = i
+			}
+		}
+		if b := strings.TrimSpace(m.Badge); b != "" && !validModelBadges[strings.ToLower(b)] {
+			addWarn(prefix+".badge", fmt.Sprintf("unknown badge %q (want preset|local|draft|custom)", b))
+		}
+		if p := strings.TrimSpace(m.Protocol); p != "" {
+			if _, err := provider.NormalizeProtocol(p); err != nil {
+				addErr(prefix+".protocol", err.Error())
+			}
+		}
+		if _, err := ParseThinkingLevel(m.ThinkingLevel); err != nil {
+			addErr(prefix+".thinking_level", err.Error())
+		}
+		if _, err := m.ContextWindow.ResolveContextWindow(); err != nil {
+			addErr(prefix+".context_window", err.Error())
+		}
+		if len(m.SamplingParamsByThinkingLevel) > 0 {
+			levels := make([]string, 0, len(m.SamplingParamsByThinkingLevel))
+			for lvl := range m.SamplingParamsByThinkingLevel {
+				levels = append(levels, lvl)
+			}
+			sort.Strings(levels)
+			for _, lvl := range levels {
+				sp := m.SamplingParamsByThinkingLevel[lvl]
+				spField := fmt.Sprintf("%s.sampling_params_by_thinking_level.%s", prefix, lvl)
+				if _, err := ParseThinkingLevel(strings.ToLower(lvl)); err != nil {
+					addErr(spField, fmt.Sprintf("invalid thinking level key %q (want off|minimal|low|medium|high|xhigh|max)", lvl))
+				}
+				if sp.Temperature != nil {
+					t := *sp.Temperature
+					if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+						addErr(spField+".temperature", fmt.Sprintf("temperature %v out of range [0, 2]", t))
+					}
+				}
+				if sp.TopP != nil {
+					p := *sp.TopP
+					if math.IsNaN(p) || math.IsInf(p, 0) || p <= 0 || p > 1 {
+						addErr(spField+".top_p", fmt.Sprintf("top_p %v out of range (0, 1]", p))
+					}
+				}
+			}
+		}
+		if m.Compaction != nil {
+			if m.Compaction.MaxContext.Set {
+				if _, err := ResolveTokenBudget(prefix+".compaction.max_context", m.Compaction.MaxContext); err != nil {
+					addErr(prefix+".compaction.max_context", err.Error())
+				}
+			}
+			if m.Compaction.Reserved.Set {
+				if _, err := ResolveTokenBudget(prefix+".compaction.reserved", m.Compaction.Reserved); err != nil {
+					addErr(prefix+".compaction.reserved", err.Error())
+				}
+			}
+		}
+		if m.ImageLimits != nil {
+			if m.ImageLimits.MaxWidthPx < 0 {
+				addErr(prefix+".image_limits.max_width_px", fmt.Sprintf("max_width_px must be non-negative (%d)", m.ImageLimits.MaxWidthPx))
+			}
+			if m.ImageLimits.MaxHeightPx < 0 {
+				addErr(prefix+".image_limits.max_height_px", fmt.Sprintf("max_height_px must be non-negative (%d)", m.ImageLimits.MaxHeightPx))
+			}
+			if m.ImageLimits.MaxBytes < 0 {
+				addErr(prefix+".image_limits.max_bytes", fmt.Sprintf("max_bytes must be non-negative (%d)", m.ImageLimits.MaxBytes))
+			}
+		}
+	}
+	return diags
+}
+
+func hasErrorDiagnostic(diags []Diagnostic) (Diagnostic, bool) {
+	for _, d := range diags {
+		if d.Severity == SeverityError {
+			return d, true
+		}
+	}
+	return Diagnostic{}, false
+}
+
+// cloneConfig performs a deep copy of Config so callers cannot mutate Store or
+// Catalog internal state.
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	if cfg.AllowedTools != nil {
+		out.AllowedTools = append([]string(nil), cfg.AllowedTools...)
+	}
+	if cfg.DisallowedTools != nil {
+		out.DisallowedTools = append([]string(nil), cfg.DisallowedTools...)
+	}
+	if cfg.Prompts != nil {
+		out.Prompts = append([]string(nil), cfg.Prompts...)
+	}
+	if cfg.DisabledPlugins != nil {
+		out.DisabledPlugins = append([]string(nil), cfg.DisabledPlugins...)
+	}
+	if cfg.Models != nil {
+		out.Models = make([]ModelEntry, len(cfg.Models))
+		for i, m := range cfg.Models {
+			out.Models[i] = cloneModelEntry(m)
+		}
+	}
+	if cfg.Memory.Enabled != nil {
+		v := *cfg.Memory.Enabled
+		out.Memory.Enabled = &v
+	}
+	if cfg.Memory.ReconcileOnSearch != nil {
+		v := *cfg.Memory.ReconcileOnSearch
+		out.Memory.ReconcileOnSearch = &v
+	}
+	if cfg.Memory.SearchScoreFloor != nil {
+		v := *cfg.Memory.SearchScoreFloor
+		out.Memory.SearchScoreFloor = &v
+	}
+	if cfg.Checkpoint.Thresholds != nil {
+		out.Checkpoint.Thresholds = append([]string(nil), cfg.Checkpoint.Thresholds...)
+	}
+	if cfg.Checkpoint.PushCaps != nil {
+		out.Checkpoint.PushCaps = make(map[string]int, len(cfg.Checkpoint.PushCaps))
+		for k, v := range cfg.Checkpoint.PushCaps {
+			out.Checkpoint.PushCaps[k] = v
+		}
+	}
+	if cfg.Dream.Enabled != nil {
+		v := *cfg.Dream.Enabled
+		out.Dream.Enabled = &v
+	}
+	return out
+}
+
+func cloneModelEntry(m ModelEntry) ModelEntry {
+	out := m
+	if m.Tags != nil {
+		out.Tags = append([]string(nil), m.Tags...)
+	}
+	if m.SamplingParamsByThinkingLevel != nil {
+		out.SamplingParamsByThinkingLevel = make(map[string]SamplingParams, len(m.SamplingParamsByThinkingLevel))
+		for k, sp := range m.SamplingParamsByThinkingLevel {
+			cp := SamplingParams{}
+			if sp.Temperature != nil {
+				v := *sp.Temperature
+				cp.Temperature = &v
+			}
+			if sp.TopP != nil {
+				v := *sp.TopP
+				cp.TopP = &v
+			}
+			out.SamplingParamsByThinkingLevel[k] = cp
+		}
+	}
+	if m.Compaction != nil {
+		cp := *m.Compaction
+		out.Compaction = &cp
+	}
+	if m.ImageLimits != nil {
+		cp := *m.ImageLimits
+		out.ImageLimits = &cp
+	}
+	return out
+}
+
+// tomlBasicString quotes s as a TOML basic string ("...").
+func tomlBasicString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
