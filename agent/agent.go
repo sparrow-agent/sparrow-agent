@@ -1065,13 +1065,13 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 func (s *Session) wireSubagentHooks() {
 	s.env.SetSubagentWorkingDir(s.env.Cwd)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
-	s.env.SetSubagentUsageHook(func(_ context.Context, toolCallID, description string, u runtime.SubAgentUsage, runErr error) {
+	s.env.SetSubagentUsageHook(func(runCtx context.Context, toolCallID, description string, u runtime.SubAgentUsage, runErr error) {
 		if u.IsZero() {
 			return
 		}
 		status := "completed"
 		if runErr != nil {
-			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || strings.Contains(strings.ToLower(runErr.Error()), "aborted") {
+			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || (runCtx != nil && runCtx.Err() != nil) || strings.Contains(strings.ToLower(runErr.Error()), "aborted") {
 				status = "aborted"
 			} else {
 				status = "error"

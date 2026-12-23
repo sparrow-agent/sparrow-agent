@@ -631,6 +631,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				return
 			}
 			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings())
+			env.SetSubagentThinkingLevel(live.ThinkingLevel)
 		}
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
@@ -644,6 +645,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 2
 		}
+		env.SetSubagentThinkingLevel(thinking)
 		if shouldUseTUI(opts, isTTY) {
 			// Refresh the cached latest-release check off the hot path so the banner
 			// can show an upgrade hint on this or the next launch without blocking

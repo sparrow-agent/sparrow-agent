@@ -83,6 +83,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 2
 	}
+	env.SetSubagentThinkingLevel(thinking)
 
 	// Resolve the API key by provider name from the environment (never logged).
 	// An explicit --api-key overrides env/config for the resolved provider.

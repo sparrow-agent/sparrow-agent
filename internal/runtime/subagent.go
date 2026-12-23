@@ -466,8 +466,16 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 			text = agentcore.ContentToText(final.Content)
 		}
 		if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
+			stopReason := final.StopReason
+			if ctx.Err() != nil {
+				stopReason = agentcore.StopReasonAborted
+			}
 			msg := subAgentErrorText(text, final)
-			runErr = fmt.Errorf("sub-agent %q failed (%s): %s", t.spec.Name, final.StopReason, msg)
+			if ctx.Err() != nil {
+				runErr = fmt.Errorf("sub-agent %q failed (%s): %s: %w", t.spec.Name, stopReason, msg, ctx.Err())
+			} else {
+				runErr = fmt.Errorf("sub-agent %q failed (%s): %s", t.spec.Name, stopReason, msg)
+			}
 		} else if ctx.Err() != nil {
 			runErr = fmt.Errorf("sub-agent %q: %w", t.spec.Name, ctx.Err())
 		}
@@ -624,8 +632,15 @@ func RunSubAgentOnceWithUsage(ctx context.Context, systemPrompt, prompt string, 
 		text = agentcore.ContentToText(final.Content)
 	}
 	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
+		stopReason := final.StopReason
+		if ctx.Err() != nil {
+			stopReason = agentcore.StopReasonAborted
+		}
 		text = subAgentErrorText(text, final)
-		return text, usage, fmt.Errorf("sub-agent failed (%s): %s", final.StopReason, text)
+		if ctx.Err() != nil {
+			return text, usage, fmt.Errorf("sub-agent failed (%s): %s: %w", stopReason, text, ctx.Err())
+		}
+		return text, usage, fmt.Errorf("sub-agent failed (%s): %s", stopReason, text)
 	}
 	if ctx.Err() != nil {
 		return text, usage, ctx.Err()
