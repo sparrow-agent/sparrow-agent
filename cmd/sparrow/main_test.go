@@ -701,3 +701,57 @@ func TestPerModelThinkingLevelPrecedence(t *testing.T) {
 		t.Errorf("invalid-think model = (%q, default=%q), want (low, low)", o4.thinkingLevel, o4.defaultThinkingLevel)
 	}
 }
+
+func TestResolveInteractiveThinking(t *testing.T) {
+	// Isolate from real ~/.sparrow/config.json and ./.sparrow/config.json.
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("SPARROW_THINKING_LEVEL", "")
+	wd := t.TempDir()
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wd); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWd) }()
+
+	// Shadowed invalid top-level thinking_level warns and falls back (CLI override).
+	o1 := cliOptions{thinkingLevel: "xhigh", thinkingLevelOverride: "xhigh", defaultThinkingLevel: "bogus"}
+	th, def, ov, err := resolveInteractiveThinking(&o1)
+	if err != nil {
+		t.Fatalf("shadowed CLI override unexpected error: %v", err)
+	}
+	if th != "xhigh" || def != "medium" || ov != "xhigh" {
+		t.Errorf("o1 = (%q, %q, %q), want (xhigh, medium, xhigh)", th, def, ov)
+	}
+	if len(o1.startupWarnings) != 1 || !strings.Contains(o1.startupWarnings[0], "ignoring top-level thinking_level") {
+		t.Errorf("o1 warnings = %v, want ignoring top-level thinking_level", o1.startupWarnings)
+	}
+
+	// Shadowed invalid top-level thinking_level warns and falls back ([[models]].thinking_level).
+	o2 := cliOptions{thinkingLevel: "high", defaultThinkingLevel: "bogus"}
+	th, def, ov, err = resolveInteractiveThinking(&o2)
+	if err != nil {
+		t.Fatalf("shadowed model entry unexpected error: %v", err)
+	}
+	if th != "high" || def != "medium" || ov != "" {
+		t.Errorf("o2 = (%q, %q, %q), want (high, medium, \"\")", th, def, ov)
+	}
+	if len(o2.startupWarnings) != 1 {
+		t.Errorf("o2 warnings = %v, want 1 warning", o2.startupWarnings)
+	}
+
+	// Malformed project config.json layer must still hard-fail even with --thinking-level.
+	if err := os.MkdirAll(filepath.Join(wd, ".sparrow"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wd, ".sparrow", "config.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o3 := cliOptions{thinkingLevel: "xhigh", thinkingLevelOverride: "xhigh", defaultThinkingLevel: "bogus"}
+	if _, _, _, err := resolveInteractiveThinking(&o3); err == nil {
+		t.Fatal("malformed .sparrow/config.json was swallowed; expected error")
+	}
+}

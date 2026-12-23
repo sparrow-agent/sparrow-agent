@@ -633,27 +633,11 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		if env.Memory != nil {
 			defer env.Memory.Close()
 		}
-		thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
+		thinking, defaultThinking, thinkingOverride, err := resolveInteractiveThinking(&opts)
 		if err != nil {
 			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return 2
-		}
-		defaultThinking, err := run.ResolveThinkingLevel(opts.defaultThinkingLevel)
-		if err != nil {
-			if opts.thinkingLevelOverride == "" {
-				writeStartupWarnings(errOut, opts.startupWarnings)
-				fmt.Fprintf(errOut, "sparrow: %v\n", err)
-				return 2
-			}
-			// Keep an explicit CLI --thinking-level override usable even if the
-			// shadowed top-level config thinking_level is malformed.
-			opts.startupWarnings = append(opts.startupWarnings, fmt.Sprintf("%v (ignoring top-level thinking_level)", err))
-			defaultThinking = ""
-		}
-		var thinkingOverride agentcore.ThinkingLevel
-		if opts.thinkingLevelOverride != "" {
-			thinkingOverride = thinking
 		}
 		if shouldUseTUI(opts, isTTY) {
 			// Refresh the cached latest-release check off the hot path so the banner
@@ -778,6 +762,31 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		ContextWindow: contextWindow,
 		MaxContext:    opts.memory.MaxContext,
 	}, out, errOut)
+}
+
+// resolveInteractiveThinking resolves the active, fallback default, and CLI
+// override thinking levels for interactive startup. A malformed top-level
+// config.toml thinking_level is warned and ignored only when shadowed by an
+// explicit --thinking-level flag or valid [[models]].thinking_level; layer
+// file errors from run.ResolveThinkingLevel are never swallowed.
+func resolveInteractiveThinking(opts *cliOptions) (thinking, defaultThinking, thinkingOverride agentcore.ThinkingLevel, err error) {
+	thinking, err = run.ResolveThinkingLevel(opts.thinkingLevel)
+	if err != nil {
+		return "", "", "", err
+	}
+	defaultArg := opts.defaultThinkingLevel
+	if _, parseErr := config.ParseThinkingLevel(defaultArg); parseErr != nil {
+		opts.startupWarnings = append(opts.startupWarnings, fmt.Sprintf("%v (ignoring top-level thinking_level)", parseErr))
+		defaultArg = ""
+	}
+	defaultThinking, err = run.ResolveThinkingLevel(defaultArg)
+	if err != nil {
+		return "", "", "", err
+	}
+	if opts.thinkingLevelOverride != "" {
+		thinkingOverride = thinking
+	}
+	return thinking, defaultThinking, thinkingOverride, nil
 }
 
 // setupExitCode maps a run.SetupEnv failure to a process exit code. A bad tool
