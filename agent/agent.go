@@ -399,7 +399,41 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 	}
 
+	baseURLArg := c.baseURL
+	protocolArg := c.protocol
+	apiKeyArg := c.apiKey
+	if apiKeyArg == "" && c.appCfg != nil && strings.TrimSpace(c.appCfg.APIKey) != "" {
+		apiKeyArg = c.appCfg.APIKey
+	}
+	lookupProv := providerArg
+	if lookupProv == "" && res.ActiveProvider != "" {
+		lookupProv = res.ActiveProvider
+	}
+	resumeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, lookupProv, modelArg)
+	if resumeEntry != nil {
+		if !c.providerSet && providerArg == "" && strings.TrimSpace(resumeEntry.Provider) != "" {
+			providerArg = strings.TrimSpace(resumeEntry.Provider)
+		}
+		if baseURLArg == "" && strings.TrimSpace(resumeEntry.BaseURL) != "" {
+			baseURLArg = strings.TrimSpace(resumeEntry.BaseURL)
+		}
+		if protocolArg == "" && strings.TrimSpace(resumeEntry.Protocol) != "" {
+			protocolArg = strings.TrimSpace(resumeEntry.Protocol)
+		}
+	}
+	if c.appCfg != nil {
+		if baseURLArg == "" && strings.TrimSpace(c.appCfg.BaseURL) != "" {
+			baseURLArg = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if protocolArg == "" && strings.TrimSpace(c.appCfg.Protocol) != "" {
+			protocolArg = strings.TrimSpace(c.appCfg.Protocol)
+		}
+	}
+
 	thinkingArg := res.ActiveThinkingLevel
+	if thinkingArg == "" && !c.thinkingSet && resumeEntry != nil && strings.TrimSpace(resumeEntry.ThinkingLevel) != "" {
+		thinkingArg = strings.TrimSpace(resumeEntry.ThinkingLevel)
+	}
 	if c.thinkingSet {
 		thinkingArg = c.thinking
 	}
@@ -437,7 +471,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	env, err := run.SetupEnv(
-		modelArg, c.baseURL, c.protocol, providerArg, c.apiKey,
+		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
 		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
 		targetDir,
 	)
@@ -534,12 +568,15 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	creds := provider.NewCredentialStore(nil)
-	if c.apiKey != "" {
-		creds.SetOverride(env.ProviderName, c.apiKey)
+	if apiKeyArg != "" {
+		creds.SetOverride(env.ProviderName, apiKeyArg)
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, modelArg)
 	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
+	if activeEntry == nil {
+		activeEntry = resumeEntry
+	}
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
@@ -593,9 +630,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseThinking:      thinking,
 		baseWindow:        contextWindow,
 		creds:             creds,
-		baseURL:           c.baseURL,
-		protocol:          c.protocol,
-		apiKey:            c.apiKey,
+		baseURL:           baseURLArg,
+		protocol:          protocolArg,
+		apiKey:            apiKeyArg,
 		contextWindow:     c.contextWindow,
 		contextWindowSet:  c.contextWindowSet,
 		appCfg:            c.appCfg,
@@ -820,9 +857,26 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 		effectiveModel = targetModel
 	}
 
+	branchEntry := resolveActiveModelEntry(nil, s.catalog, targetProvider, effectiveModel)
+	branchBaseURL := s.baseURL
+	branchProtocol := s.protocol
+	hasCustomBranchEndpoint := false
+	if branchEntry != nil && strings.TrimSpace(branchEntry.BaseURL) != "" {
+		branchBaseURL = strings.TrimSpace(branchEntry.BaseURL)
+		if strings.TrimSpace(branchEntry.Protocol) != "" {
+			branchProtocol = strings.TrimSpace(branchEntry.Protocol)
+		}
+		hasCustomBranchEndpoint = true
+	}
+
+	leavingCustomEndpoint := s.activeModelEntry != nil && strings.TrimSpace(s.activeModelEntry.BaseURL) != "" &&
+		!hasCustomBranchEndpoint && effectiveModel != s.model
 	resolveModelWithProvider := false
-	if targetProvider != "" && targetProvider != s.env.ProviderName {
-		if s.baseProv != nil && targetProvider == s.baseProvName {
+	needProviderRebuild := (targetProvider != "" && targetProvider != s.env.ProviderName) ||
+		(hasCustomBranchEndpoint && (effectiveModel != s.model || branchBaseURL != s.baseURL || branchProtocol != s.protocol)) ||
+		leavingCustomEndpoint
+	if needProviderRebuild {
+		if !hasCustomBranchEndpoint && s.baseProv != nil && targetProvider == s.baseProvName {
 			nextProv = s.baseProv
 			nextProvName = s.baseProvName
 		} else {
@@ -831,10 +885,18 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 				pName string
 				pErr  error
 			)
-			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
-				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
+			namedBaseURL, namedProtocol := "", ""
+			if hasCustomBranchEndpoint {
+				namedBaseURL, namedProtocol = branchBaseURL, branchProtocol
+			}
+			if targetProvider != "" {
+				if _, ok := provider.LookupProviderSpec(targetProvider); ok {
+					p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, namedBaseURL, namedProtocol, os.Getenv)
+				} else {
+					p, pName, pErr = provider.ResolveProvider(effectiveModel, branchBaseURL, branchProtocol, targetProvider, os.Getenv)
+				}
 			} else {
-				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, branchBaseURL, branchProtocol, "", os.Getenv)
 			}
 			if pErr != nil {
 				return branchConfigPlan{}, pErr
@@ -876,7 +938,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	if !plan.configChanged {
 		return
 	}
-	if plan.nextProv != nil && plan.nextProvName != s.env.ProviderName {
+	if plan.nextProv != nil && (plan.nextProvName != s.env.ProviderName || plan.nextProv != s.env.Provider) {
 		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)
 		}

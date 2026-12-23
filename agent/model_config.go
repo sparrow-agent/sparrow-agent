@@ -132,6 +132,8 @@ func applyConfigDefaults(c *sessionConfig) {
 	if entry == nil && c.catalog != nil {
 		if looked, ok := c.catalog.Lookup(c.provider, c.model); ok {
 			entry = &looked
+		} else if looked, ok := c.catalog.Lookup("", c.model); ok {
+			entry = &looked
 		}
 	}
 	if entry == nil {
@@ -140,8 +142,15 @@ func applyConfigDefaults(c *sessionConfig) {
 	if !c.modelSet && strings.TrimSpace(entry.ID) != "" && c.appCfg == nil {
 		c.model = strings.TrimSpace(entry.ID)
 	}
-	if !c.providerSet && c.provider == "" && strings.TrimSpace(entry.Provider) != "" {
-		c.provider = strings.TrimSpace(entry.Provider)
+	if !c.providerSet {
+		if strings.TrimSpace(entry.Provider) != "" {
+			c.provider = strings.TrimSpace(entry.Provider)
+		} else if strings.TrimSpace(entry.BaseURL) != "" {
+			// An entry with an explicit base_url and no provider owns its own
+			// endpoint routing rather than inheriting a conflicting top-level
+			// provider name.
+			c.provider = ""
+		}
 	}
 	if c.baseURL == "" && strings.TrimSpace(entry.BaseURL) != "" {
 		c.baseURL = strings.TrimSpace(entry.BaseURL)

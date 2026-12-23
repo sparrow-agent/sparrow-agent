@@ -350,3 +350,81 @@ func TestImageLimits_OversizedGIFReturnsError(t *testing.T) {
 		t.Fatal("provider must not be called when GIF exceeds ImageLimits")
 	}
 }
+
+func TestWithConfig_CustomEndpointInNewResumeAndSwitchLeaf(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level provider is "openai", while custom model omits Provider but sets
+	// BaseURL, Protocol, and ThinkingLevel. applyConfigDefaults must still match it.
+	appCfg := config.Config{
+		Model:    "custom-gw-model",
+		Provider: "openai",
+		APIKey:   "sk-cfg-key",
+		Models: []config.ModelEntry{
+			{
+				ID:            "custom-gw-model",
+				BaseURL:       "https://gw-one.example/v1",
+				Protocol:      "anthropic",
+				ThinkingLevel: "low",
+				ContextWindow: config.IntVal(150_000),
+			},
+			{
+				ID:            "other-gw-model",
+				Provider:      "openai",
+				BaseURL:       "https://gw-two.example/v1",
+				Protocol:      "openai",
+				ThinkingLevel: "high",
+				ContextWindow: config.IntVal(200_000),
+			},
+		},
+	}
+	cat := config.NewCatalog(appCfg.Models)
+
+	sess, err := New(WithConfig(appCfg, cat), WithSessionStore(store), WithSessionID("resume-gw"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if sess.baseURL != "https://gw-one.example/v1" || sess.protocol != "anthropic" || sess.ThinkingLevel() != "low" {
+		t.Fatalf("New routing/thinking = (%q, %q, %q), want (https://gw-one.example/v1, anthropic, low)",
+			sess.baseURL, sess.protocol, sess.ThinkingLevel())
+	}
+	rootLeaf := sess.LeafID()
+
+	// Switch to second custom endpoint model so a model_change entry is persisted.
+	if err := sess.SetModel("other-gw-model"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume must restore the custom endpoint and API key from WithConfig.
+	resumed, err := Resume(context.Background(), store, "resume-gw", WithConfig(appCfg, cat))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	defer resumed.Close()
+	if resumed.baseURL != "https://gw-two.example/v1" || resumed.protocol != "openai" || resumed.apiKey != "sk-cfg-key" {
+		t.Fatalf("Resume routing/key = (%q, %q, %q), want (https://gw-two.example/v1, openai, sk-cfg-key)",
+			resumed.baseURL, resumed.protocol, resumed.apiKey)
+	}
+	if resumed.runCfg.ContextWindow != 200_000 {
+		t.Fatalf("Resume ContextWindow = %d, want 200000", resumed.runCfg.ContextWindow)
+	}
+
+	// SwitchLeaf back to root (custom-gw-model) must rebuild provider with gw-one endpoint.
+	prevProv := resumed.env.Provider
+	if err := resumed.SwitchLeaf(context.Background(), rootLeaf); err != nil {
+		t.Fatalf("SwitchLeaf(root): %v", err)
+	}
+	if resumed.env.Provider == prevProv {
+		t.Fatal("SwitchLeaf to model with different custom BaseURL must rebuild Provider")
+	}
+	if resumed.Model() != "custom-gw-model" || resumed.runCfg.ContextWindow != 150_000 {
+		t.Fatalf("after SwitchLeaf(root): model=%s window=%d", resumed.Model(), resumed.runCfg.ContextWindow)
+	}
+}
