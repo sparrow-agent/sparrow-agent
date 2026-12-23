@@ -4,22 +4,9 @@
 // store bound to one session, plus the delivery seam that turns due reminders
 // into follow-up user turns.
 //
-// Semantics (mirroring dsh, scoped to sparrow's session model):
-//
-//   - Session-local. The store lives in memory for one run assembly; nothing
-//     is persisted and a session's end drops every reminder.
-//   - Two kinds. One-shot (an absolute `at` instant) and fixed-rate repeating
-//     (`every_seconds` >= 300); the two are mutually exclusive.
-//   - Strict time parsing. `at` must be a strict RFC 3339 date-time with Z or
-//     a numeric offset, or be built from {date, time, time_zone} with
-//     time_zone being "UTC" or an IANA Area/Location ("Local" is rejected).
-//     DST spring-forward gaps are rejected; fall-back overlaps choose the
-//     first instant (Go's time.Date semantics). Stored targets are normalized
-//     to UTC.
-//   - Delivery. When the run is otherwise idle (the outer loop is about to
-//     settle), each due reminder is queued as one normal user turn via the
-//     GetFollowUpMessages seam and marked delivered. A repeating reminder's
-//     next fire is its last delivery (or creation) plus the interval.
+// It delegates storage, due-ness calculation, and strict time parsing to the
+// public github.com/sparrow-agent/sparrow-agent/schedule package while keeping
+// the existing tool names, JSON schemas, and reminder view methods compatible.
 package agenttool
 
 import (
@@ -29,17 +16,14 @@ import (
 	"strings"
 	"sync"
 	"time"
-	// Embedded IANA tz database: goreleaser ships windows binaries where the
-	// system zone database does not exist, and schedule_create's time_zone
-	// parsing needs real zone rules (DST gaps/overlaps) on every platform.
-	_ "time/tzdata"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/schedule"
 )
 
 // minScheduleIntervalSeconds is the floor for a fixed-rate interval, matching
 // dsh's schedule overlay: fine-grained timers belong to cron, not the agent.
-const minScheduleIntervalSeconds = 300
+const minScheduleIntervalSeconds = int(schedule.MinIntervalSeconds)
 
 // ScheduleReminder is one session-local reminder. Exactly one of the one-shot
 // (At) and repeating (Interval) shapes is set.
@@ -52,6 +36,19 @@ type ScheduleReminder struct {
 	CreatedAt time.Time     `json:"createdAt"`                 // UTC
 	LastFired time.Time     `json:"lastFired,omitempty"`       // UTC; zero = never
 	Delivered bool          `json:"delivered"`                 // one-shot only
+}
+
+func reminderFromJob(j schedule.Job) ScheduleReminder {
+	return ScheduleReminder{
+		ID:        j.ID,
+		Prompt:    j.Prompt,
+		OneShot:   j.Kind == schedule.KindOneShot,
+		At:        j.At,
+		Interval:  j.IntervalDuration(),
+		CreatedAt: j.CreatedAt,
+		LastFired: j.LastFired,
+		Delivered: j.Delivered,
+	}
 }
 
 // Status computes the reminder's delivery status for schedule_list: scheduled
@@ -86,24 +83,35 @@ func (r ScheduleReminder) NextFire() time.Time {
 	return base.Add(r.Interval)
 }
 
-// Schedule is the in-memory store of session-local reminders. It is safe for
-// concurrent use: the executor may run schedule_* tool calls in a parallel
-// batch while the loop goroutine consults delivery.
+// Schedule is the in-memory store of session-local reminders backed by
+// schedule.MemoryStore. It is safe for concurrent use: the executor may run
+// schedule_* tool calls in a parallel batch while the loop goroutine consults
+// delivery.
 type Schedule struct {
 	// Now is the clock consulted for due-ness and creation stamps. It is a
 	// field rather than a hidden func so tests can pin it (mirrors
 	// TokenSource.Now); nil falls back to the wall clock.
 	Now func() time.Time
 
-	mu        sync.Mutex
-	nextID    int
-	reminders []*ScheduleReminder
+	storeOnce sync.Once
+	store     *schedule.MemoryStore
 }
 
 // NewSchedule builds an empty scheduler using the wall clock. Tests inject a
 // fixed clock through the Now field.
 func NewSchedule() *Schedule {
-	return &Schedule{Now: time.Now}
+	s := &Schedule{Now: time.Now}
+	s.ensureStore()
+	return s
+}
+
+func (s *Schedule) ensureStore() *schedule.MemoryStore {
+	s.storeOnce.Do(func() {
+		st := schedule.NewMemoryStore()
+		st.Now = func() time.Time { return s.clock() }
+		s.store = st
+	})
+	return s.store
 }
 
 // clock returns the current instant from the injected or wall clock.
@@ -126,39 +134,30 @@ func (s *Schedule) Create(prompt string, at *time.Time, interval time.Duration) 
 	if at == nil && interval == 0 {
 		return nil, fmt.Errorf("one of at or every_seconds is required")
 	}
-	if interval != 0 && interval < minScheduleIntervalSeconds*time.Second {
+	if interval != 0 && interval < time.Duration(minScheduleIntervalSeconds)*time.Second {
 		return nil, fmt.Errorf("every_seconds must be >= %d", minScheduleIntervalSeconds)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
-	r := &ScheduleReminder{
-		ID:        fmt.Sprintf("sched-%d", s.nextID),
-		Prompt:    prompt,
-		CreatedAt: s.clock().UTC(),
-	}
+	in := schedule.CreateJobInput{Prompt: prompt}
 	if at != nil {
-		r.OneShot = true
-		r.At = at.UTC()
+		t := at.UTC()
+		in.Kind = schedule.KindOneShot
+		in.At = &t
 	} else {
-		r.Interval = interval
+		in.Kind = schedule.KindInterval
+		in.IntervalSeconds = int64(interval / time.Second)
 	}
-	s.reminders = append(s.reminders, r)
-	return r, nil
+	j, err := s.ensureStore().Create(in)
+	if err != nil {
+		return nil, err
+	}
+	r := reminderFromJob(*j)
+	return &r, nil
 }
 
 // Delete removes the reminder with the given id, reporting whether it existed.
 func (s *Schedule) Delete(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, r := range s.reminders {
-		if r.ID == id {
-			s.reminders = append(s.reminders[:i], s.reminders[i+1:]...)
-			return true
-		}
-	}
-	return false
+	return s.ensureStore().Delete(id)
 }
 
 // Reset drops all session-local reminders and resets the sequence counter.
@@ -167,19 +166,15 @@ func (s *Schedule) Reset() {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reminders = nil
-	s.nextID = 0
+	s.ensureStore().Reset()
 }
 
 // List returns a snapshot of the reminders in creation order.
 func (s *Schedule) List() []ScheduleReminder {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]ScheduleReminder, len(s.reminders))
-	for i, r := range s.reminders {
-		out[i] = *r
+	jobs := s.ensureStore().List()
+	out := make([]ScheduleReminder, len(jobs))
+	for i, j := range jobs {
+		out[i] = reminderFromJob(j)
 	}
 	return out
 }
@@ -189,37 +184,18 @@ func (s *Schedule) List() []ScheduleReminder {
 // user turn (in creation order) and marked delivered. A nil result means
 // nothing is due, so the run ends as usual.
 func (s *Schedule) FollowUpMessages(_ context.Context, _ *agentcore.AgentContext) []agentcore.AgentMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.clock()
-	var msgs []agentcore.AgentMessage
-	for _, r := range s.reminders {
-		if !s.dueLocked(r, now) {
-			continue
-		}
-		if r.OneShot {
-			r.Delivered = true
-		} else {
-			r.LastFired = now
-		}
-		msgs = append(msgs, agentcore.UserMessage{
+	due := s.ensureStore().DrainDue(s.clock().UTC(), false)
+	if len(due) == 0 {
+		return nil
+	}
+	msgs := make([]agentcore.AgentMessage, len(due))
+	for i, j := range due {
+		msgs[i] = agentcore.UserMessage{
 			RoleField: agentcore.RoleUser,
-			Content:   agentcore.ContentList{agentcore.NewTextContent(r.Prompt)},
-		})
+			Content:   agentcore.ContentList{agentcore.NewTextContent(j.Prompt)},
+		}
 	}
 	return msgs
-}
-
-// dueLocked reports whether r should be delivered at now. Caller holds mu.
-func (s *Schedule) dueLocked(r *ScheduleReminder, now time.Time) bool {
-	if r.OneShot {
-		return !r.Delivered && !r.At.After(now)
-	}
-	base := r.LastFired
-	if base.IsZero() {
-		base = r.CreatedAt
-	}
-	return !now.Before(base.Add(r.Interval))
 }
 
 // textResult builds a success AgentToolResult carrying a single text block.
@@ -380,10 +356,8 @@ func (r ScheduleReminder) describeCadence() string {
 }
 
 // parseScheduleTarget validates and normalizes the create arguments into
-// exactly one schedule shape. at-only callers get a *time.Time; repeating
-// callers get a duration. The date/time/time_zone triple is parsed with
-// strict layouts against a UTC-or-IANA zone, DST spring-forward gaps are
-// rejected, and the result is normalized to UTC.
+// exactly one schedule shape, delegating time parsing to the public schedule
+// package.
 func parseScheduleTarget(at, date, timeStr, zone string, everySeconds int) (*time.Time, time.Duration, error) {
 	hasAt := strings.TrimSpace(at) != ""
 	hasTriple := date != "" || timeStr != "" || zone != ""
@@ -409,52 +383,16 @@ func parseScheduleTarget(at, date, timeStr, zone string, everySeconds int) (*tim
 	}
 
 	if hasAt {
-		t, err := time.Parse(time.RFC3339, at)
+		t, err := schedule.ParseRFC3339(at)
 		if err != nil {
-			return nil, 0, fmt.Errorf("at must be strict RFC 3339 with Z or a numeric offset: %v", err)
+			return nil, 0, err
 		}
 		return &t, 0, nil
 	}
 
-	t, err := parseZonedWallClock(date, timeStr, zone)
+	t, err := schedule.ParseTargetTime(date, timeStr, zone)
 	if err != nil {
 		return nil, 0, err
 	}
 	return &t, 0, nil
-}
-
-// parseZonedWallClock builds an instant from a YYYY-MM-DD date and HH:MM:SS
-// wall time in UTC or an IANA zone. A wall time inside a DST spring-forward
-// gap is rejected (the zone never observes it); a fall-back overlap resolves
-// to the first instant, matching Go's time.Date semantics.
-func parseZonedWallClock(date, timeStr, zone string) (time.Time, error) {
-	if zone == "Local" {
-		return time.Time{}, fmt.Errorf("time_zone must be UTC or an IANA Area/Location, not Local")
-	}
-	loc, err := time.LoadLocation(zone)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("time_zone must be UTC or an IANA Area/Location: %v", err)
-	}
-	day, err := time.Parse("2006-01-02", date)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("date must be YYYY-MM-DD: %v", err)
-	}
-	clock, err := time.Parse("15:04:05", timeStr)
-	if err != nil {
-		if clock2, err2 := time.Parse("15:04", timeStr); err2 == nil {
-			clock = clock2
-		} else {
-			return time.Time{}, fmt.Errorf("time must be HH:MM:SS: %v", err)
-		}
-	}
-	y, m, d := day.Date()
-	hh, mm, ss := clock.Clock()
-	want := fmt.Sprintf("%04d-%02d-%02d %02d:%02d:%02d", y, int(m), d, hh, mm, ss)
-	built := time.Date(y, m, d, hh, mm, ss, 0, loc)
-	// time.Date normalizes nonexistent gap times forward by their zone offset;
-	// round-tripping the wall clock detects the shift.
-	if built.In(loc).Format("2006-01-02 15:04:05") != want {
-		return time.Time{}, fmt.Errorf("%s %s does not exist in %s (DST gap)", date, timeStr, zone)
-	}
-	return built.UTC(), nil
 }
