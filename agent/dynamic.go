@@ -136,6 +136,9 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 
 	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
 	nextEntry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, resolvedModel)
+	if nextEntry == nil && model != resolvedModel {
+		nextEntry = resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, model)
+	}
 	if nextEntry == nil && routingHint != nil {
 		nextEntry = cloneModelEntry(*routingHint)
 	}

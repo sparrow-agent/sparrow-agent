@@ -140,29 +140,33 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 	// Built-in presets and discovered entries must never override top-level
 	// gateway BaseURL/Provider defaults.
 	entry := resolveRoutingEntry(c.modelEntry, c.appCfg, c.catalog, c.provider, c.model)
-	if entry == nil {
-		return
+	if entry != nil {
+		if !c.modelSet && strings.TrimSpace(entry.ID) != "" && c.appCfg == nil {
+			c.model = strings.TrimSpace(entry.ID)
+		}
+		// Apply the single source of truth for per-entry routing:
+		//   - explicit entry.Provider uses only entry.BaseURL/entry.Protocol (never
+		//     inherits conflicting top-level gateway defaults);
+		//   - explicit entry.BaseURL/entry.Protocol overrides top-level defaults;
+		//   - built-in IDs with no explicit endpoint keep built-in routing.
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*entry, defaultBaseURL, defaultProtocol, os.Getenv)
+		if !c.providerSet {
+			c.provider = entryProv
+		}
+		if !c.baseURLSet {
+			c.baseURL = entryBaseURL
+		}
+		if !c.protocolSet {
+			c.protocol = entryProtocol
+		}
+		if !c.thinkingSet && strings.TrimSpace(entry.ThinkingLevel) != "" {
+			c.thinking = strings.TrimSpace(entry.ThinkingLevel)
+		}
 	}
-	if !c.modelSet && strings.TrimSpace(entry.ID) != "" && c.appCfg == nil {
-		c.model = strings.TrimSpace(entry.ID)
-	}
-	// Apply the single source of truth for per-entry routing:
-	//   - explicit entry.Provider uses only entry.BaseURL/entry.Protocol (never
-	//     inherits conflicting top-level gateway defaults);
-	//   - explicit entry.BaseURL/entry.Protocol overrides top-level defaults;
-	//   - built-in IDs with no explicit endpoint keep built-in routing.
-	entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*entry, defaultBaseURL, defaultProtocol, os.Getenv)
-	if !c.providerSet {
-		c.provider = entryProv
-	}
-	if !c.baseURLSet {
-		c.baseURL = entryBaseURL
-	}
-	if !c.protocolSet {
-		c.protocol = entryProtocol
-	}
-	if !c.thinkingSet && strings.TrimSpace(entry.ThinkingLevel) != "" {
-		c.thinking = strings.TrimSpace(entry.ThinkingLevel)
+	if !c.thinkingSet && c.modelEntry != nil &&
+		(strings.TrimSpace(c.modelEntry.ID) == "" || strings.TrimSpace(c.modelEntry.ID) == strings.TrimSpace(c.model)) &&
+		strings.TrimSpace(c.modelEntry.ThinkingLevel) != "" {
+		c.thinking = strings.TrimSpace(c.modelEntry.ThinkingLevel)
 	}
 }
 
@@ -176,53 +180,123 @@ func lookupCatalogEntry(catalog *config.Catalog, provName, model string) (config
 	return catalog.Lookup("", model)
 }
 
-// resolveRoutingEntry returns a ModelEntry eligible to override routing
-// (Provider/BaseURL/Protocol): an explicit WithModelConfig entry, a
-// user-declared appCfg.Models entry, or a catalog entry that explicitly carries
-// a custom BaseURL/Protocol. Built-in presets and discovered entries return nil
-// so they never clobber a user's top-level gateway configuration.
-func resolveRoutingEntry(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, model string) *config.ModelEntry {
-	if explicit != nil && (strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model)) {
-		return cloneModelEntry(*explicit)
+func mergeModelEntryOverlay(high, low config.ModelEntry) *config.ModelEntry {
+	out := cloneModelEntry(high)
+	highProv := strings.TrimSpace(high.Provider)
+	lowProv := strings.TrimSpace(low.Provider)
+	if highProv == "" {
+		out.Provider = low.Provider
+		if strings.TrimSpace(out.BaseURL) == "" {
+			out.BaseURL = low.BaseURL
+		}
+		if strings.TrimSpace(out.Protocol) == "" {
+			out.Protocol = low.Protocol
+		}
+	} else if strings.EqualFold(highProv, lowProv) {
+		if strings.TrimSpace(out.BaseURL) == "" {
+			out.BaseURL = low.BaseURL
+		}
+		if strings.TrimSpace(out.Protocol) == "" {
+			out.Protocol = low.Protocol
+		}
 	}
+	if strings.TrimSpace(out.Label) == "" {
+		out.Label = low.Label
+	}
+	if strings.TrimSpace(out.Badge) == "" {
+		out.Badge = low.Badge
+	}
+	if len(out.Tags) == 0 && len(low.Tags) > 0 {
+		out.Tags = append([]string(nil), low.Tags...)
+	}
+	if out.Rank == 0 && low.Rank != 0 {
+		out.Rank = low.Rank
+	}
+	if strings.TrimSpace(out.Credential) == "" {
+		out.Credential = low.Credential
+	}
+	if strings.TrimSpace(out.ThinkingLevel) == "" {
+		out.ThinkingLevel = low.ThinkingLevel
+	}
+	if !out.ContextWindow.Set && low.ContextWindow.Set {
+		out.ContextWindow = low.ContextWindow
+	}
+	if len(out.SamplingParamsByThinkingLevel) == 0 && len(low.SamplingParamsByThinkingLevel) > 0 {
+		out.SamplingParamsByThinkingLevel = cloneModelEntry(low).SamplingParamsByThinkingLevel
+	}
+	if out.Compaction == nil && low.Compaction != nil {
+		c := *low.Compaction
+		out.Compaction = &c
+	}
+	if out.ImageLimits == nil && low.ImageLimits != nil {
+		l := *low.ImageLimits
+		out.ImageLimits = &l
+	}
+	return out
+}
+
+// resolveRoutingEntry returns a ModelEntry eligible to override routing
+// (Provider/BaseURL/Protocol): merges explicit WithModelConfig fields over any
+// matching user-declared appCfg.Models entry (or custom-endpoint catalog entry).
+// When explicit carries no routing fields and no base routing entry exists, it
+// returns nil so top-level gateway defaults are preserved; built-in presets and
+// discovered entries never clobber a user's top-level gateway configuration.
+func resolveRoutingEntry(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, model string) *config.ModelEntry {
+	var base *config.ModelEntry
 	if appCfg != nil && len(appCfg.Models) > 0 {
 		targetID := strings.TrimSpace(model)
 		targetProv := strings.ToLower(strings.TrimSpace(provName))
 		if targetProv != "" {
 			for _, m := range appCfg.Models {
 				if strings.TrimSpace(m.ID) == targetID && strings.ToLower(strings.TrimSpace(m.Provider)) == targetProv {
-					return cloneModelEntry(m)
+					base = cloneModelEntry(m)
+					break
 				}
 			}
 		}
-		for _, m := range appCfg.Models {
-			if strings.TrimSpace(m.ID) == targetID {
-				return cloneModelEntry(m)
+		if base == nil {
+			for _, m := range appCfg.Models {
+				if strings.TrimSpace(m.ID) == targetID {
+					base = cloneModelEntry(m)
+					break
+				}
 			}
 		}
 	}
-	if catalog != nil {
+	if base == nil && catalog != nil {
 		if e, ok := lookupCatalogEntry(catalog, provName, model); ok &&
 			(strings.TrimSpace(e.BaseURL) != "" || strings.TrimSpace(e.Protocol) != "") {
-			return cloneModelEntry(e)
+			base = cloneModelEntry(e)
 		}
 	}
-	return nil
+
+	if explicit != nil && (strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model)) {
+		explicitHasRouting := strings.TrimSpace(explicit.Provider) != "" ||
+			strings.TrimSpace(explicit.BaseURL) != "" ||
+			strings.TrimSpace(explicit.Protocol) != ""
+		if base != nil {
+			return mergeModelEntryOverlay(*explicit, *base)
+		}
+		if explicitHasRouting {
+			return cloneModelEntry(*explicit)
+		}
+		return nil
+	}
+	return base
 }
 
 func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalog, provName, model string) *config.ModelEntry {
 	var looked *config.ModelEntry
 	if catalog != nil {
-		if e, ok := catalog.Lookup(provName, model); ok {
-			looked = &e
-		} else if e, ok := catalog.Lookup("", model); ok {
+		if e, ok := lookupCatalogEntry(catalog, provName, model); ok {
 			looked = &e
 		}
 	}
-	if explicit != nil {
-		if strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model) {
-			return cloneModelEntry(*explicit)
+	if explicit != nil && (strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model)) {
+		if looked != nil {
+			return mergeModelEntryOverlay(*explicit, *looked)
 		}
+		return cloneModelEntry(*explicit)
 	}
 	if looked != nil {
 		return cloneModelEntry(*looked)

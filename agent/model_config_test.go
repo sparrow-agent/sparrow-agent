@@ -582,3 +582,102 @@ func TestWithConfig_BuiltinPresetDoesNotOverrideTopLevelGateway(t *testing.T) {
 		t.Fatalf("SwitchLeaf preset through gateway = (%q, %q), want (https://my-corp-gw.example/v1, openai)", resumed.baseURL, resumed.protocol)
 	}
 }
+
+func TestWithModelConfig_PartialOverlayPreservesGatewayAndResumePolicy(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appCfg := config.Config{
+		Model:           "corp-model",
+		BaseURL:         "https://top-gw.example/v1",
+		Protocol:        "openai",
+		APIKey:          "sk-corp",
+		DisallowedTools: []string{"bash"},
+		Models: []config.ModelEntry{
+			{
+				ID:       "corp-model",
+				BaseURL:  "https://model-gw.example/v1",
+				Protocol: "anthropic",
+			},
+		},
+	}
+	// Explicit WithModelConfig carries only ContextWindow/SamplingParams/ImageLimits
+	// (no Provider/BaseURL/Protocol): must merge with appCfg.Models routing rather
+	// than shadowing it.
+	overlay := config.ModelEntry{
+		ID:            "corp-model",
+		ContextWindow: config.IntVal(140_000),
+		SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+			"off": {Temperature: f64(0.2)},
+		},
+		ImageLimits: &config.ImageInputLimits{MaxWidthPx: 512},
+	}
+
+	sess, err := New(
+		WithConfig(appCfg, nil),
+		WithModelConfig(overlay),
+		WithThinkingLevel("off"),
+		WithSessionStore(store),
+		WithSessionID("merge-overlay"),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if sess.baseURL != "https://model-gw.example/v1" || sess.protocol != "anthropic" {
+		t.Fatalf("New merged routing = (%q, %q), want (https://model-gw.example/v1, anthropic)", sess.baseURL, sess.protocol)
+	}
+	if sess.runCfg.ContextWindow != 140_000 || sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.2 {
+		t.Fatalf("New overlay not applied: window=%d temp=%v", sess.runCfg.ContextWindow, sess.runCfg.Temperature)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume must preserve merged gateway routing AND enforce appCfg.DisallowedTools.
+	resumed, err := Resume(context.Background(), store, "merge-overlay", WithConfig(appCfg, nil), WithModelConfig(overlay))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	defer resumed.Close()
+	if resumed.baseURL != "https://model-gw.example/v1" || resumed.protocol != "anthropic" {
+		t.Fatalf("Resume merged routing = (%q, %q), want (https://model-gw.example/v1, anthropic)", resumed.baseURL, resumed.protocol)
+	}
+	for _, name := range resumed.ToolNames() {
+		if strings.EqualFold(name, "bash") {
+			t.Fatalf("Resume should enforce appCfg.DisallowedTools (bash present in %v)", resumed.ToolNames())
+		}
+	}
+
+	// Explicit WithModelConfig without routing and WITHOUT matching appCfg.Models
+	// must NOT clobber top-level gateway BaseURL/Protocol.
+	topOverlay := config.ModelEntry{
+		ID:            "glm-5.4",
+		ContextWindow: config.IntVal(90_000),
+	}
+	sessTop, err := New(WithConfig(appCfg, nil), WithModel("glm-5.4"), WithModelConfig(topOverlay))
+	if err != nil {
+		t.Fatalf("New topOverlay: %v", err)
+	}
+	defer sessTop.Close()
+	if sessTop.baseURL != "https://top-gw.example/v1" || sessTop.protocol != "openai" || sessTop.runCfg.ContextWindow != 90_000 {
+		t.Fatalf("topOverlay = (%q, %q, %d), want (https://top-gw.example/v1, openai, 90000)",
+			sessTop.baseURL, sessTop.protocol, sessTop.runCfg.ContextWindow)
+	}
+
+	// Raw model ID lookup in New when ResolvedModelID normalizes bare provider name.
+	rawEntry := config.ModelEntry{
+		ID:            "anthropic",
+		ContextWindow: config.IntVal(111_000),
+	}
+	sessRaw, err := New(WithModel("anthropic"), WithModelConfig(rawEntry), WithAPIKey("sk-ant"))
+	if err != nil {
+		t.Fatalf("New raw ID: %v", err)
+	}
+	defer sessRaw.Close()
+	if sessRaw.runCfg.ContextWindow != 111_000 {
+		t.Fatalf("raw model ID lookup ContextWindow = %d, want 111000", sessRaw.runCfg.ContextWindow)
+	}
+}

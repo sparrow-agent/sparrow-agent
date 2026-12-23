@@ -279,6 +279,9 @@ func New(opts ...Option) (*Session, error) {
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, c.model)
 	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
+	if activeEntry == nil && c.model != model {
+		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, c.model)
+	}
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
@@ -432,8 +435,22 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	baseURLArg := c.baseURL
 	protocolArg := c.protocol
 	apiKeyArg := c.apiKey
-	if apiKeyArg == "" && c.appCfg != nil && strings.TrimSpace(c.appCfg.APIKey) != "" {
-		apiKeyArg = c.appCfg.APIKey
+	if c.appCfg != nil {
+		if apiKeyArg == "" && strings.TrimSpace(c.appCfg.APIKey) != "" {
+			apiKeyArg = c.appCfg.APIKey
+		}
+		if !c.providerSet && providerArg == "" && strings.TrimSpace(c.appCfg.Provider) != "" {
+			providerArg = strings.TrimSpace(c.appCfg.Provider)
+		}
+		if !c.noTools && c.appCfg.NoTools {
+			c.noTools = true
+		}
+		if len(c.allowedTools) == 0 && len(c.appCfg.AllowedTools) > 0 {
+			c.allowedTools = append([]string(nil), c.appCfg.AllowedTools...)
+		}
+		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {
+			c.disallowedTools = append([]string(nil), c.appCfg.DisallowedTools...)
+		}
 	}
 	lookupProv := providerArg
 	if lookupProv == "" && res.ActiveProvider != "" {
@@ -466,8 +483,12 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	thinkingArg := res.ActiveThinkingLevel
-	if thinkingArg == "" && !c.thinkingSet && resumeEntry != nil && strings.TrimSpace(resumeEntry.ThinkingLevel) != "" {
-		thinkingArg = strings.TrimSpace(resumeEntry.ThinkingLevel)
+	if thinkingArg == "" && !c.thinkingSet {
+		if resumeEntry != nil && strings.TrimSpace(resumeEntry.ThinkingLevel) != "" {
+			thinkingArg = strings.TrimSpace(resumeEntry.ThinkingLevel)
+		} else if c.appCfg != nil && strings.TrimSpace(c.appCfg.ThinkingLevel) != "" {
+			thinkingArg = strings.TrimSpace(c.appCfg.ThinkingLevel)
+		}
 	}
 	if c.thinkingSet {
 		thinkingArg = c.thinking
@@ -503,6 +524,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		preserveSavedPrompt = true
 	case transcript.Header.SystemPrompt != "":
 		sysPromptArg = stripEnvironmentSection(transcript.Header.SystemPrompt)
+	case c.appCfg != nil && c.appCfg.SystemPrompt != "":
+		sysPromptArg = c.appCfg.SystemPrompt
 	}
 
 	env, err := run.SetupEnv(
@@ -609,6 +632,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, modelArg)
 	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
+	if activeEntry == nil && modelArg != model {
+		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, modelArg)
+	}
 	if activeEntry == nil {
 		activeEntry = resumeEntry
 	}
