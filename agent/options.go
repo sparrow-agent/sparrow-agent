@@ -14,7 +14,9 @@ type sessionConfig struct {
 	model              string
 	modelSet           bool
 	baseURL            string
+	baseURLSet         bool
 	protocol           string
+	protocolSet        bool
 	provider           string
 	providerSet        bool
 	apiKey             string
@@ -69,13 +71,19 @@ func WithModel(model string) Option {
 // [WithProtocol] to say whether that endpoint speaks the OpenAI or Anthropic
 // wire format.
 func WithBaseURL(baseURL string) Option {
-	return func(c *sessionConfig) { c.baseURL = baseURL }
+	return func(c *sessionConfig) {
+		c.baseURL = baseURL
+		c.baseURLSet = true
+	}
 }
 
 // WithProtocol selects the wire protocol for a custom endpoint: "openai" or
 // "anthropic". It is only consulted when [WithBaseURL] is set.
 func WithProtocol(protocol string) Option {
-	return func(c *sessionConfig) { c.protocol = protocol }
+	return func(c *sessionConfig) {
+		c.protocol = protocol
+		c.protocolSet = true
+	}
 }
 
 // WithProvider selects a named provider from your sparrow configuration instead of

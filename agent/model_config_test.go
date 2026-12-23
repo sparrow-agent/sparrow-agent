@@ -446,3 +446,86 @@ func TestWithConfig_CustomEndpointInNewResumeAndSwitchLeaf(t *testing.T) {
 		t.Fatalf("expected nil when explicit ID mismatches model, got %+v", got)
 	}
 }
+
+func TestWithConfig_EntryRoutingOverridesTopLevelAndExplicitModelPersists(t *testing.T) {
+	// Top-level BaseURL/Protocol set to an OpenAI gateway.
+	// - custom-override specifies its own BaseURL/Protocol (must win over top-level).
+	// - claude-sonnet-5-5 specifies Provider="anthropic" without BaseURL/Protocol
+	//   (must NOT inherit top-level OpenAI gateway/protocol).
+	appCfg := config.Config{
+		Model:    "custom-override",
+		BaseURL:  "https://top.example/v1",
+		Protocol: "openai",
+		APIKey:   "sk-top",
+		Models: []config.ModelEntry{
+			{
+				ID:            "custom-override",
+				BaseURL:       "https://entry.example/v1",
+				Protocol:      "anthropic",
+				ContextWindow: config.IntVal(160_000),
+			},
+			{
+				ID:       "claude-sonnet-5-5",
+				Provider: "anthropic",
+			},
+		},
+	}
+
+	sess, err := New(WithConfig(appCfg, nil))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sess.Close()
+	if sess.baseURL != "https://entry.example/v1" || sess.protocol != "anthropic" {
+		t.Fatalf("New endpoint = (%q, %q), want (https://entry.example/v1, anthropic)", sess.baseURL, sess.protocol)
+	}
+
+	// Switching to explicit Provider="anthropic" must clear top-level OpenAI BaseURL/Protocol.
+	if err := sess.SetModel("claude-sonnet-5-5"); err != nil {
+		t.Fatalf("SetModel(claude-sonnet-5-5): %v", err)
+	}
+	if sess.baseURL != "" || sess.protocol != "" || sess.env.ProviderName != "anthropic" {
+		t.Fatalf("after SetModel(claude-sonnet-5-5): prov=%q baseURL=%q protocol=%q",
+			sess.env.ProviderName, sess.baseURL, sess.protocol)
+	}
+
+	// Switching back to custom-override must restore entry BaseURL/Protocol.
+	if err := sess.SetModel("custom-override"); err != nil {
+		t.Fatalf("SetModel(custom-override): %v", err)
+	}
+	if sess.baseURL != "https://entry.example/v1" || sess.protocol != "anthropic" {
+		t.Fatalf("after switch back: endpoint=(%q, %q), want (https://entry.example/v1, anthropic)", sess.baseURL, sess.protocol)
+	}
+
+	// Reset (in-memory, no store) must preserve the session's initial custom endpoint.
+	sess.Reset()
+	if sess.baseURL != "https://entry.example/v1" || sess.protocol != "anthropic" {
+		t.Fatalf("after Reset: endpoint=(%q, %q), want (https://entry.example/v1, anthropic)", sess.baseURL, sess.protocol)
+	}
+
+	// Explicit WithModelConfig entry must survive switching away and back.
+	explicit := config.ModelEntry{
+		ID:            "explicit-gw",
+		BaseURL:       "https://explicit.example/v1",
+		Protocol:      "openai",
+		ContextWindow: config.IntVal(77_000),
+		ImageLimits:   &config.ImageInputLimits{MaxWidthPx: 256},
+	}
+	sessExp, err := New(WithModel("explicit-gw"), WithModelConfig(explicit), WithAPIKey("sk-exp"))
+	if err != nil {
+		t.Fatalf("New explicit: %v", err)
+	}
+	defer sessExp.Close()
+	if err := sessExp.SetModel("claude-sonnet-5-5"); err != nil {
+		t.Fatalf("SetModel away: %v", err)
+	}
+	if err := sessExp.SetModel("explicit-gw"); err != nil {
+		t.Fatalf("SetModel back to explicit-gw: %v", err)
+	}
+	if sessExp.baseURL != "https://explicit.example/v1" || sessExp.runCfg.ContextWindow != 77_000 {
+		t.Fatalf("after return to explicit-gw: baseURL=%q window=%d", sessExp.baseURL, sessExp.runCfg.ContextWindow)
+	}
+	if sessExp.activeImageLimits == nil || sessExp.activeImageLimits.MaxWidthPx != 256 {
+		t.Fatalf("after return to explicit-gw: imageLimits=%+v, want MaxWidthPx=256", sessExp.activeImageLimits)
+	}
+}

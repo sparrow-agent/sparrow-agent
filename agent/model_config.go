@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
@@ -20,6 +21,13 @@ type resolvedModelSettings struct {
 	temperature   *float64
 	topP          *float64
 	imageLimits   *config.ImageInputLimits
+}
+
+func cloneModelEntryPtr(e *config.ModelEntry) *config.ModelEntry {
+	if e == nil {
+		return nil
+	}
+	return cloneModelEntry(*e)
 }
 
 func cloneModelEntry(e config.ModelEntry) *config.ModelEntry {
@@ -90,7 +98,7 @@ func hasActiveImageLimits(l *config.ImageInputLimits) bool {
 	return l != nil && (l.MaxWidthPx > 0 || l.MaxHeightPx > 0 || l.MaxBytes > 0)
 }
 
-func applyConfigDefaults(c *sessionConfig) {
+func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol string) {
 	if c.appCfg != nil {
 		if !c.modelSet {
 			if defModel := c.appCfg.DefaultModelID(); defModel != "" {
@@ -100,10 +108,10 @@ func applyConfigDefaults(c *sessionConfig) {
 		if !c.providerSet && c.provider == "" && strings.TrimSpace(c.appCfg.Provider) != "" {
 			c.provider = strings.TrimSpace(c.appCfg.Provider)
 		}
-		if c.baseURL == "" && strings.TrimSpace(c.appCfg.BaseURL) != "" {
+		if !c.baseURLSet && strings.TrimSpace(c.appCfg.BaseURL) != "" {
 			c.baseURL = strings.TrimSpace(c.appCfg.BaseURL)
 		}
-		if c.protocol == "" && strings.TrimSpace(c.appCfg.Protocol) != "" {
+		if !c.protocolSet && strings.TrimSpace(c.appCfg.Protocol) != "" {
 			c.protocol = strings.TrimSpace(c.appCfg.Protocol)
 		}
 		if c.apiKey == "" && strings.TrimSpace(c.appCfg.APIKey) != "" {
@@ -142,21 +150,20 @@ func applyConfigDefaults(c *sessionConfig) {
 	if !c.modelSet && strings.TrimSpace(entry.ID) != "" && c.appCfg == nil {
 		c.model = strings.TrimSpace(entry.ID)
 	}
+	// Apply the single source of truth for per-entry routing:
+	//   - explicit entry.Provider uses only entry.BaseURL/entry.Protocol (never
+	//     inherits conflicting top-level gateway defaults);
+	//   - explicit entry.BaseURL/entry.Protocol overrides top-level defaults;
+	//   - built-in IDs with no explicit endpoint keep built-in routing.
+	entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*entry, defaultBaseURL, defaultProtocol, os.Getenv)
 	if !c.providerSet {
-		if strings.TrimSpace(entry.Provider) != "" {
-			c.provider = strings.TrimSpace(entry.Provider)
-		} else if strings.TrimSpace(entry.BaseURL) != "" {
-			// An entry with an explicit base_url and no provider owns its own
-			// endpoint routing rather than inheriting a conflicting top-level
-			// provider name.
-			c.provider = ""
-		}
+		c.provider = entryProv
 	}
-	if c.baseURL == "" && strings.TrimSpace(entry.BaseURL) != "" {
-		c.baseURL = strings.TrimSpace(entry.BaseURL)
+	if !c.baseURLSet {
+		c.baseURL = entryBaseURL
 	}
-	if c.protocol == "" && strings.TrimSpace(entry.Protocol) != "" {
-		c.protocol = strings.TrimSpace(entry.Protocol)
+	if !c.protocolSet {
+		c.protocol = entryProtocol
 	}
 	if !c.thinkingSet && strings.TrimSpace(entry.ThinkingLevel) != "" {
 		c.thinking = strings.TrimSpace(entry.ThinkingLevel)

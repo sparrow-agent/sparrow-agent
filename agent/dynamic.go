@@ -11,6 +11,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -89,23 +90,24 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 
 	var catalogHint *config.ModelEntry
-	if s.catalog != nil && !cfg.providerSet && !cfg.baseURLSet {
-		if e, ok := s.catalog.Lookup("", model); ok {
-			catalogHint = &e
+	if !cfg.baseURLSet {
+		lookupProv := ""
+		if cfg.providerSet {
+			lookupProv = cfg.provider
 		}
+		catalogHint = resolveActiveModelEntry(s.explicitModelEntry, s.catalog, lookupProv, model)
 	}
 	resolveProv := cfg.provider
 	resolveProvSet := cfg.providerSet
 	if catalogHint != nil {
-		if !resolveProvSet && strings.TrimSpace(catalogHint.Provider) != "" {
-			resolveProv = strings.TrimSpace(catalogHint.Provider)
-			resolveProvSet = true
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*catalogHint, s.defaultBaseURL, s.defaultProtocol, os.Getenv)
+		if !resolveProvSet {
+			resolveProv = entryProv
+			resolveProvSet = entryProv != ""
 		}
-		if strings.TrimSpace(catalogHint.BaseURL) != "" {
-			effectiveBaseURL = strings.TrimSpace(catalogHint.BaseURL)
-			if strings.TrimSpace(catalogHint.Protocol) != "" {
-				effectiveProtocol = strings.TrimSpace(catalogHint.Protocol)
-			}
+		if !cfg.baseURLSet {
+			effectiveBaseURL = entryBaseURL
+			effectiveProtocol = entryProtocol
 		}
 	}
 
@@ -133,7 +135,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 
 	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
-	nextEntry := resolveActiveModelEntry(nil, s.catalog, nextProvName, resolvedModel)
+	nextEntry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, resolvedModel)
 	if nextEntry == nil && catalogHint != nil {
 		nextEntry = cloneModelEntry(*catalogHint)
 	}
