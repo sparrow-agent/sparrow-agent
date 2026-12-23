@@ -529,3 +529,56 @@ func TestWithConfig_EntryRoutingOverridesTopLevelAndExplicitModelPersists(t *tes
 		t.Fatalf("after return to explicit-gw: imageLimits=%+v, want MaxWidthPx=256", sessExp.activeImageLimits)
 	}
 }
+
+func TestWithConfig_BuiltinPresetDoesNotOverrideTopLevelGateway(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level gateway configured, and user selects built-in preset IDs (glm-5.4,
+	// claude-sonnet-5-5) that are NOT declared in cfg.Models. Catalog hits the
+	// built-in preset, but routing must preserve the top-level gateway!
+	appCfg := config.Config{
+		Model:    "glm-5.4",
+		BaseURL:  "https://my-corp-gw.example/v1",
+		Protocol: "openai",
+		APIKey:   "sk-corp",
+	}
+
+	sess, err := New(WithConfig(appCfg, nil), WithSessionStore(store), WithSessionID("corp-gw"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if sess.baseURL != "https://my-corp-gw.example/v1" || sess.protocol != "openai" {
+		t.Fatalf("New preset through gateway = (%q, %q), want (https://my-corp-gw.example/v1, openai)", sess.baseURL, sess.protocol)
+	}
+	rootLeaf := sess.LeafID()
+
+	// Switching to another built-in preset not in cfg.Models must keep the top-level gateway.
+	if err := sess.SetModel("claude-sonnet-5-5"); err != nil {
+		t.Fatalf("SetModel(claude-sonnet-5-5): %v", err)
+	}
+	if sess.baseURL != "https://my-corp-gw.example/v1" || sess.protocol != "openai" {
+		t.Fatalf("SetModel preset through gateway = (%q, %q), want (https://my-corp-gw.example/v1, openai)", sess.baseURL, sess.protocol)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := Resume(context.Background(), store, "corp-gw", WithConfig(appCfg, nil))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	defer resumed.Close()
+	if resumed.baseURL != "https://my-corp-gw.example/v1" || resumed.protocol != "openai" {
+		t.Fatalf("Resume preset through gateway = (%q, %q), want (https://my-corp-gw.example/v1, openai)", resumed.baseURL, resumed.protocol)
+	}
+	if err := resumed.SwitchLeaf(context.Background(), rootLeaf); err != nil {
+		t.Fatalf("SwitchLeaf(root): %v", err)
+	}
+	if resumed.baseURL != "https://my-corp-gw.example/v1" || resumed.protocol != "openai" {
+		t.Fatalf("SwitchLeaf preset through gateway = (%q, %q), want (https://my-corp-gw.example/v1, openai)", resumed.baseURL, resumed.protocol)
+	}
+}

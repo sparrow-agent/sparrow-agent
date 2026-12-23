@@ -89,18 +89,18 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		effectiveAPIKey = cfg.apiKey
 	}
 
-	var catalogHint *config.ModelEntry
+	var routingHint *config.ModelEntry
 	if !cfg.baseURLSet {
 		lookupProv := ""
 		if cfg.providerSet {
 			lookupProv = cfg.provider
 		}
-		catalogHint = resolveActiveModelEntry(s.explicitModelEntry, s.catalog, lookupProv, model)
+		routingHint = resolveRoutingEntry(s.explicitModelEntry, s.appCfg, s.catalog, lookupProv, model)
 	}
 	resolveProv := cfg.provider
 	resolveProvSet := cfg.providerSet
-	if catalogHint != nil {
-		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*catalogHint, s.defaultBaseURL, s.defaultProtocol, os.Getenv)
+	if routingHint != nil {
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*routingHint, s.defaultBaseURL, s.defaultProtocol, os.Getenv)
 		if !resolveProvSet {
 			resolveProv = entryProv
 			resolveProvSet = entryProv != ""
@@ -117,7 +117,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		pErr         error
 	)
 	switch {
-	case (cfg.baseURLSet || (catalogHint != nil && strings.TrimSpace(catalogHint.BaseURL) != "")) && effectiveBaseURL != "":
+	case (cfg.baseURLSet || (routingHint != nil && strings.TrimSpace(routingHint.BaseURL) != "")) && effectiveBaseURL != "":
 		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, resolveProv, os.Getenv)
 	case resolveProvSet && resolveProv != "":
 		if _, ok := provider.LookupProviderSpec(resolveProv); ok {
@@ -136,8 +136,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 
 	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
 	nextEntry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, resolvedModel)
-	if nextEntry == nil && catalogHint != nil {
-		nextEntry = cloneModelEntry(*catalogHint)
+	if nextEntry == nil && routingHint != nil {
+		nextEntry = cloneModelEntry(*routingHint)
 	}
 
 	prevThinking := s.runCfg.ThinkingLevel

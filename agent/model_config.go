@@ -135,15 +135,11 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 		}
 	}
 
-	// Determine the initial model entry for routing/thinking defaults.
-	entry := c.modelEntry
-	if entry == nil && c.catalog != nil {
-		if looked, ok := c.catalog.Lookup(c.provider, c.model); ok {
-			entry = &looked
-		} else if looked, ok := c.catalog.Lookup("", c.model); ok {
-			entry = &looked
-		}
-	}
+	// Determine the initial routing entry ONLY from explicit WithModelConfig,
+	// user-declared appCfg.Models, or catalog entries with custom endpoints.
+	// Built-in presets and discovered entries must never override top-level
+	// gateway BaseURL/Provider defaults.
+	entry := resolveRoutingEntry(c.modelEntry, c.appCfg, c.catalog, c.provider, c.model)
 	if entry == nil {
 		return
 	}
@@ -168,6 +164,50 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 	if !c.thinkingSet && strings.TrimSpace(entry.ThinkingLevel) != "" {
 		c.thinking = strings.TrimSpace(entry.ThinkingLevel)
 	}
+}
+
+func lookupCatalogEntry(catalog *config.Catalog, provName, model string) (config.ModelEntry, bool) {
+	if catalog == nil {
+		return config.ModelEntry{}, false
+	}
+	if e, ok := catalog.Lookup(provName, model); ok {
+		return e, true
+	}
+	return catalog.Lookup("", model)
+}
+
+// resolveRoutingEntry returns a ModelEntry eligible to override routing
+// (Provider/BaseURL/Protocol): an explicit WithModelConfig entry, a
+// user-declared appCfg.Models entry, or a catalog entry that explicitly carries
+// a custom BaseURL/Protocol. Built-in presets and discovered entries return nil
+// so they never clobber a user's top-level gateway configuration.
+func resolveRoutingEntry(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, model string) *config.ModelEntry {
+	if explicit != nil && (strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model)) {
+		return cloneModelEntry(*explicit)
+	}
+	if appCfg != nil && len(appCfg.Models) > 0 {
+		targetID := strings.TrimSpace(model)
+		targetProv := strings.ToLower(strings.TrimSpace(provName))
+		if targetProv != "" {
+			for _, m := range appCfg.Models {
+				if strings.TrimSpace(m.ID) == targetID && strings.ToLower(strings.TrimSpace(m.Provider)) == targetProv {
+					return cloneModelEntry(m)
+				}
+			}
+		}
+		for _, m := range appCfg.Models {
+			if strings.TrimSpace(m.ID) == targetID {
+				return cloneModelEntry(m)
+			}
+		}
+	}
+	if catalog != nil {
+		if e, ok := lookupCatalogEntry(catalog, provName, model); ok &&
+			(strings.TrimSpace(e.BaseURL) != "" || strings.TrimSpace(e.Protocol) != "") {
+			return cloneModelEntry(e)
+		}
+	}
+	return nil
 }
 
 func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalog, provName, model string) *config.ModelEntry {

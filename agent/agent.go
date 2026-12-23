@@ -439,9 +439,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if lookupProv == "" && res.ActiveProvider != "" {
 		lookupProv = res.ActiveProvider
 	}
+	resumeRouting := resolveRoutingEntry(c.modelEntry, c.appCfg, c.catalog, lookupProv, modelArg)
 	resumeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, lookupProv, modelArg)
-	if resumeEntry != nil {
-		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*resumeEntry, defaultBaseURL, defaultProtocol, os.Getenv)
+	if resumeRouting != nil {
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*resumeRouting, defaultBaseURL, defaultProtocol, os.Getenv)
 		if !c.providerSet {
 			if entryProv != "" {
 				providerArg = entryProv
@@ -898,7 +899,7 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 		effectiveModel = targetModel
 	}
 
-	branchEntry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, targetProvider, effectiveModel)
+	branchEntry := resolveRoutingEntry(s.explicitModelEntry, s.appCfg, s.catalog, targetProvider, effectiveModel)
 	nextBaseURL := s.defaultBaseURL
 	nextProtocol := s.defaultProtocol
 	hasCustomBranchEndpoint := false
