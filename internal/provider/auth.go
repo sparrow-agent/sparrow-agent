@@ -75,7 +75,7 @@ func envAPIKeyWithSource(provider string, env func(string) string) (val, varName
 		}
 	}
 	// Generic fallback for unknown providers or when no registered var is set.
-	generic := strings.ToUpper(provider) + "_API_KEY"
+	generic := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(provider), "-", "_")) + "_API_KEY"
 	if v := env(generic); v != "" {
 		return v, generic
 	}
@@ -423,22 +423,58 @@ func (c *CredentialStore) inspectCredential(ctx context.Context, providerName st
 
 // InspectNamedCredential inspects a named credential reference inside
 // .credentials.yaml (such as a [[models]] entry's `credential` field) and
-// returns non-secret readiness + masked suffix metadata.
+// returns non-secret readiness + masked suffix metadata without executing any
+// !command reference.
 func InspectNamedCredential(path, name string) CredentialInfo {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return CredentialInfo{}
 	}
-	key, err := ResolveCredentialReference(path, name)
+	creds, err := LoadCredentialFile(path)
 	if err != nil {
 		return CredentialInfo{
 			Set:    false,
 			Source: fmt.Sprintf("config credential %q (missing)", name),
 		}
 	}
-	return CredentialInfo{
-		Set:       true,
-		Source:    fmt.Sprintf("config credential %q", name),
-		MaskedKey: MaskAPIKey(key),
+	raw, ok := creds[name]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return CredentialInfo{
+			Set:    false,
+			Source: fmt.Sprintf("config credential %q (missing)", name),
+		}
+	}
+	switch {
+	case strings.HasPrefix(raw, "env:"):
+		varName := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
+		if varName == "" {
+			return CredentialInfo{
+				Set:    false,
+				Source: fmt.Sprintf("config credential %q (empty env ref)", name),
+			}
+		}
+		if val := os.Getenv(varName); val != "" {
+			return CredentialInfo{
+				Set:       true,
+				Source:    fmt.Sprintf("config credential %q (env %s)", name, varName),
+				MaskedKey: MaskAPIKey(val),
+			}
+		}
+		return CredentialInfo{
+			Set:    false,
+			Source: fmt.Sprintf("config credential %q (env %s unset)", name, varName),
+		}
+	case strings.HasPrefix(raw, "!"):
+		cmdStr := strings.TrimSpace(strings.TrimPrefix(raw, "!"))
+		return CredentialInfo{
+			Set:    cmdStr != "",
+			Source: fmt.Sprintf("config credential %q (command)", name),
+		}
+	default:
+		return CredentialInfo{
+			Set:       true,
+			Source:    fmt.Sprintf("config credential %q", name),
+			MaskedKey: MaskAPIKey(raw),
+		}
 	}
 }

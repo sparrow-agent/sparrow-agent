@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -333,5 +334,32 @@ func TestInspectCredentialAndNamedCredential(t *testing.T) {
 	namedMissing := InspectNamedCredential(credFile, "nope")
 	if namedMissing.Set || namedMissing.MaskedKey != "" {
 		t.Fatalf("missing named info = %+v", namedMissing)
+	}
+
+	// Hyphenated custom provider normalizes to underscores in generic env lookup.
+	t.Setenv("CUSTOM_GW_API_KEY", "sk-custom-gw-7777")
+	gwInfo := (*CredentialStore)(nil).InspectCredential(context.Background(), "custom-gw", os.Getenv)
+	if !gwInfo.Set || gwInfo.Source != "env CUSTOM_GW_API_KEY" || gwInfo.MaskedKey != "••••7777" {
+		t.Fatalf("custom-gw info = %+v", gwInfo)
+	}
+
+	// InspectNamedCredential must never execute !command and should inspect env:.
+	marker := filepath.Join(t.TempDir(), "must-not-run")
+	t.Setenv("SPARROW_INSPECT_ENV", "sk-inspected-9999")
+	refFile := filepath.Join(t.TempDir(), ".credentials.yaml")
+	content := "env-entry: env:SPARROW_INSPECT_ENV\ncmd-entry: \"!touch " + marker + "\"\n"
+	if err := os.WriteFile(refFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envNamed := InspectNamedCredential(refFile, "env-entry")
+	if !envNamed.Set || envNamed.MaskedKey != "••••9999" || !strings.Contains(envNamed.Source, "SPARROW_INSPECT_ENV") {
+		t.Fatalf("envNamed = %+v", envNamed)
+	}
+	cmdNamed := InspectNamedCredential(refFile, "cmd-entry")
+	if !cmdNamed.Set || cmdNamed.MaskedKey != "" || !strings.Contains(cmdNamed.Source, "command") {
+		t.Fatalf("cmdNamed = %+v", cmdNamed)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("InspectNamedCredential must never execute !command")
 	}
 }

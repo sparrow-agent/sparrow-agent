@@ -5,14 +5,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/kballard/go-shellquote"
 	"gopkg.in/yaml.v3"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -29,8 +26,6 @@ const (
 	SourceCommand   CredentialSource = "command"
 	SourceNotNeeded CredentialSource = "not_needed"
 )
-
-const credentialCommandTimeout = 5 * time.Second
 
 // CredentialStatus is a redacted summary safe for UI display and logging.
 // It NEVER contains the plaintext secret value.
@@ -317,18 +312,22 @@ func (m *CredentialManager) ProviderStatuses(cfg Config) []ProviderCredentialSta
 		}
 		if credRef != "" && m != nil {
 			st := m.Status(credRef)
-			row.Configured = st.Configured
-			row.Source = st.Source
-			row.MaskedKey = st.MaskedKey
 			row.Warning = st.Warning
-			if st.Configured || st.Source == SourceCommand || st.Warning != "" {
+			if st.Configured || st.Source == SourceCommand {
+				row.Configured = st.Configured
+				row.Source = st.Source
+				row.MaskedKey = st.MaskedKey
 				out = append(out, row)
 				continue
 			}
 		}
 
 		// 3. Environment variables.
-		if val, _ := lookupProviderEnvWithVar(prov, m.env); val != "" {
+		var envFn func(string) string
+		if m != nil {
+			envFn = m.env
+		}
+		if val, _ := lookupProviderEnvWithVar(prov, envFn); val != "" {
 			row.Configured = true
 			row.Source = SourceEnv
 			row.MaskedKey = provider.MaskAPIKey(val)
@@ -380,41 +379,16 @@ func (m *CredentialManager) Resolve(ctx context.Context, name string) (string, C
 		return "", SourceNone, fmt.Errorf("credential %q not found", name)
 	}
 
-	switch {
-	case strings.HasPrefix(raw, "env:"):
-		varName := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
-		if varName == "" {
-			return "", SourceEnv, fmt.Errorf("credential %q: empty env var name", name)
-		}
-		val := m.env(varName)
-		if val == "" {
-			return "", SourceEnv, fmt.Errorf("credential %q: environment variable %q is unset or empty", name, varName)
-		}
-		return val, SourceEnv, nil
-
-	case strings.HasPrefix(raw, "!"):
-		cmdStr := strings.TrimSpace(strings.TrimPrefix(raw, "!"))
-		argv, err := shellquote.Split(cmdStr)
-		if err != nil || len(argv) == 0 {
-			return "", SourceCommand, fmt.Errorf("credential %q: invalid command reference", name)
-		}
-		cmdCtx, cancel := context.WithTimeout(ctx, credentialCommandTimeout)
-		defer cancel()
-		cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return "", SourceCommand, fmt.Errorf("credential %q command failed: %w", name, err)
-		}
-		secret := strings.TrimSpace(stdout.String())
-		if secret == "" {
-			return "", SourceCommand, fmt.Errorf("credential %q command produced empty output", name)
-		}
-		return secret, SourceCommand, nil
-
+	val, src, err := provider.ResolveCredentialValue(ctx, name, raw, m.env)
+	switch src {
+	case "env":
+		return val, SourceEnv, err
+	case "command":
+		return val, SourceCommand, err
+	case "file":
+		return val, SourceFile, err
 	default:
-		return raw, SourceFile, nil
+		return val, SourceNone, err
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -50,17 +51,28 @@ type Session struct {
 	agentCtx *agentcore.AgentContext
 	model    string
 
-	baseProv         provider.Provider
-	baseProvName     string
-	baseModel        string
-	baseThinking     agentcore.ThinkingLevel
-	baseWindow       int
-	creds            *provider.CredentialStore
-	baseURL          string
-	protocol         string
-	apiKey           string
-	contextWindow    int
-	contextWindowSet bool
+	baseProv           provider.Provider
+	baseProvName       string
+	baseEndpointURL    string
+	baseEndpointProto  string
+	baseModel          string
+	baseThinking       agentcore.ThinkingLevel
+	baseWindow         int
+	creds              *provider.CredentialStore
+	defaultBaseURL     string
+	defaultProtocol    string
+	baseURL            string
+	protocol           string
+	apiKey             string
+	contextWindow      int
+	contextWindowSet   bool
+	appCfg             *config.Config
+	catalog            *config.Catalog
+	explicitModelEntry *config.ModelEntry
+	activeModelEntry   *config.ModelEntry
+	activeImageLimits  *config.ImageInputLimits
+	thinkingOverride   agentcore.ThinkingLevel
+	defaultThinking    agentcore.ThinkingLevel
 
 	stateMu       sync.Mutex
 	state         sessionState
@@ -149,10 +161,21 @@ func buildAllToolsPool(envAll, active []agentcore.AgentTool, denied []string) []
 // See the package documentation for the default tool, skill, and memory
 // behavior — in particular, that tools are enabled and auto-executed by default.
 func New(opts ...Option) (*Session, error) {
-	c := config{model: "openrouter/free"}
+	c := sessionConfig{model: "openrouter/free"}
 	for _, o := range opts {
 		o(&c)
 	}
+	defaultBaseURL := strings.TrimSpace(c.baseURL)
+	defaultProtocol := strings.TrimSpace(c.protocol)
+	if c.appCfg != nil {
+		if defaultBaseURL == "" {
+			defaultBaseURL = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if defaultProtocol == "" {
+			defaultProtocol = strings.TrimSpace(c.appCfg.Protocol)
+		}
+	}
+	applyConfigDefaults(&c, defaultBaseURL, defaultProtocol)
 	if c.contextWindowSet && c.contextWindow < 0 {
 		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
 	}
@@ -162,6 +185,18 @@ func New(opts ...Option) (*Session, error) {
 	thinking, err := run.ResolveThinkingLevel(c.thinking)
 	if err != nil {
 		return nil, err
+	}
+	var thinkingOverride agentcore.ThinkingLevel
+	if c.thinkingSet {
+		thinkingOverride = thinking
+	}
+	defaultThinkingRaw := ""
+	if c.appCfg != nil {
+		defaultThinkingRaw = c.appCfg.ThinkingLevel
+	}
+	defaultThinking, err := run.ResolveThinkingLevel(defaultThinkingRaw)
+	if err != nil {
+		defaultThinking = thinking
 	}
 
 	// One ToolPolicy value carries both lists so they cannot be swapped; deny
@@ -243,17 +278,21 @@ func New(opts ...Option) (*Session, error) {
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, c.model)
-	contextWindow := c.contextWindow
-	if !c.contextWindowSet {
-		contextWindow = cli.ResolveContextWindow(0, 0, env.ProviderName, model, 0)
+	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
+	if activeEntry == nil && c.model != model {
+		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, c.model)
 	}
-	env.SetSubagentContext(contextWindow, compaction.DefaultCompactionSettings)
+	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
+	contextWindow := resolved.contextWindow
+	env.SetSubagentContext(contextWindow, resolved.compaction)
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
 	)
 	runCfg.ContextWindow = contextWindow
-	runCfg.Compaction = compaction.DefaultCompactionSettings
+	runCfg.Compaction = resolved.compaction
+	runCfg.Temperature = resolved.temperature
+	runCfg.TopP = resolved.topP
 
 	s := &Session{
 		env:    env,
@@ -262,25 +301,36 @@ func New(opts ...Option) (*Session, error) {
 			SystemPrompt: env.SysPrompt,
 			Tools:        env.Tools,
 		},
-		model:            model,
-		baseProv:         env.Provider,
-		baseProvName:     env.ProviderName,
-		baseModel:        model,
-		baseThinking:     thinking,
-		baseWindow:       contextWindow,
-		creds:            creds,
-		baseURL:          c.baseURL,
-		protocol:         c.protocol,
-		apiKey:           c.apiKey,
-		contextWindow:    c.contextWindow,
-		contextWindowSet: c.contextWindowSet,
-		store:            c.sessionStore,
-		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
-		trustMgr:         c.trustMgr,
-		approvalHandler:  c.approvalHandler,
-		approvalTools:    approvalTools,
-		allTools:         allPool,
-		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
+		model:              model,
+		baseProv:           env.Provider,
+		baseProvName:       env.ProviderName,
+		baseEndpointURL:    c.baseURL,
+		baseEndpointProto:  c.protocol,
+		baseModel:          model,
+		baseThinking:       thinking,
+		baseWindow:         contextWindow,
+		creds:              creds,
+		defaultBaseURL:     defaultBaseURL,
+		defaultProtocol:    defaultProtocol,
+		baseURL:            c.baseURL,
+		protocol:           c.protocol,
+		apiKey:             c.apiKey,
+		contextWindow:      c.contextWindow,
+		contextWindowSet:   c.contextWindowSet,
+		appCfg:             c.appCfg,
+		catalog:            c.catalog,
+		explicitModelEntry: cloneModelEntryPtr(c.modelEntry),
+		activeModelEntry:   activeEntry,
+		activeImageLimits:  resolved.imageLimits,
+		thinkingOverride:   thinkingOverride,
+		defaultThinking:    defaultThinking,
+		store:              c.sessionStore,
+		hooks:              append(append([]Hooks(nil), extHooks...), c.hooks...),
+		trustMgr:           c.trustMgr,
+		approvalHandler:    c.approvalHandler,
+		approvalTools:      approvalTools,
+		allTools:           allPool,
+		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 	}
 	s.installHooksAndApproval()
 	if s.store != nil {
@@ -326,7 +376,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		return nil, fmt.Errorf("%w: empty session id", session.ErrInvalidSessionID)
 	}
 
-	var c config
+	var c sessionConfig
 	for _, o := range opts {
 		o(&c)
 	}
@@ -372,7 +422,74 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 	}
 
+	defaultBaseURL := strings.TrimSpace(c.baseURL)
+	defaultProtocol := strings.TrimSpace(c.protocol)
+	if c.appCfg != nil {
+		if defaultBaseURL == "" {
+			defaultBaseURL = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if defaultProtocol == "" {
+			defaultProtocol = strings.TrimSpace(c.appCfg.Protocol)
+		}
+	}
+	baseURLArg := c.baseURL
+	protocolArg := c.protocol
+	apiKeyArg := c.apiKey
+	if c.appCfg != nil {
+		if apiKeyArg == "" && strings.TrimSpace(c.appCfg.APIKey) != "" {
+			apiKeyArg = c.appCfg.APIKey
+		}
+		if !c.providerSet && providerArg == "" && strings.TrimSpace(c.appCfg.Provider) != "" {
+			providerArg = strings.TrimSpace(c.appCfg.Provider)
+		}
+		if !c.noTools && c.appCfg.NoTools {
+			c.noTools = true
+		}
+		if len(c.allowedTools) == 0 && len(c.appCfg.AllowedTools) > 0 {
+			c.allowedTools = append([]string(nil), c.appCfg.AllowedTools...)
+		}
+		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {
+			c.disallowedTools = append([]string(nil), c.appCfg.DisallowedTools...)
+		}
+	}
+	lookupProv := providerArg
+	if lookupProv == "" && res.ActiveProvider != "" {
+		lookupProv = res.ActiveProvider
+	}
+	resumeRouting := resolveRoutingEntry(c.modelEntry, c.appCfg, c.catalog, lookupProv, modelArg)
+	resumeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, lookupProv, modelArg)
+	if resumeRouting != nil {
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*resumeRouting, defaultBaseURL, defaultProtocol, os.Getenv)
+		if !c.providerSet {
+			if entryProv != "" {
+				providerArg = entryProv
+			} else if entryBaseURL != "" || entryProtocol != "" {
+				providerArg = ""
+			}
+		}
+		if !c.baseURLSet {
+			baseURLArg = entryBaseURL
+		}
+		if !c.protocolSet {
+			protocolArg = entryProtocol
+		}
+	} else {
+		if !c.baseURLSet && baseURLArg == "" {
+			baseURLArg = defaultBaseURL
+		}
+		if !c.protocolSet && protocolArg == "" {
+			protocolArg = defaultProtocol
+		}
+	}
+
 	thinkingArg := res.ActiveThinkingLevel
+	if thinkingArg == "" && !c.thinkingSet {
+		if resumeEntry != nil && strings.TrimSpace(resumeEntry.ThinkingLevel) != "" {
+			thinkingArg = strings.TrimSpace(resumeEntry.ThinkingLevel)
+		} else if c.appCfg != nil && strings.TrimSpace(c.appCfg.ThinkingLevel) != "" {
+			thinkingArg = strings.TrimSpace(c.appCfg.ThinkingLevel)
+		}
+	}
 	if c.thinkingSet {
 		thinkingArg = c.thinking
 	}
@@ -407,10 +524,12 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		preserveSavedPrompt = true
 	case transcript.Header.SystemPrompt != "":
 		sysPromptArg = stripEnvironmentSection(transcript.Header.SystemPrompt)
+	case c.appCfg != nil && c.appCfg.SystemPrompt != "":
+		sysPromptArg = c.appCfg.SystemPrompt
 	}
 
 	env, err := run.SetupEnv(
-		modelArg, c.baseURL, c.protocol, providerArg, c.apiKey,
+		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
 		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
 		targetDir,
 	)
@@ -507,23 +626,43 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	creds := provider.NewCredentialStore(nil)
-	if c.apiKey != "" {
-		creds.SetOverride(env.ProviderName, c.apiKey)
+	if apiKeyArg != "" {
+		creds.SetOverride(env.ProviderName, apiKeyArg)
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, modelArg)
-	contextWindow := c.contextWindow
-	if !c.contextWindowSet {
-		contextWindow = cli.ResolveContextWindow(0, 0, env.ProviderName, model, 0)
+	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
+	if activeEntry == nil && modelArg != model {
+		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, modelArg)
 	}
-	env.SetSubagentContext(contextWindow, compaction.DefaultCompactionSettings)
+	if activeEntry == nil {
+		activeEntry = resumeEntry
+	}
+	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
+	contextWindow := resolved.contextWindow
+	env.SetSubagentContext(contextWindow, resolved.compaction)
+
+	var thinkingOverride agentcore.ThinkingLevel
+	if c.thinkingSet {
+		thinkingOverride = thinking
+	}
+	defaultThinkingRaw := ""
+	if c.appCfg != nil {
+		defaultThinkingRaw = c.appCfg.ThinkingLevel
+	}
+	defaultThinking, dtErr := run.ResolveThinkingLevel(defaultThinkingRaw)
+	if dtErr != nil {
+		defaultThinking = thinking
+	}
 
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
 	)
 	runCfg.ContextWindow = contextWindow
-	runCfg.Compaction = compaction.DefaultCompactionSettings
+	runCfg.Compaction = resolved.compaction
+	runCfg.Temperature = resolved.temperature
+	runCfg.TopP = resolved.topP
 	runCfg.SessionID = effectiveID
 
 	agentSysPrompt := env.SysPrompt
@@ -545,28 +684,39 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			Messages:     msgs,
 			Tools:        env.Tools,
 		},
-		model:            model,
-		baseProv:         env.Provider,
-		baseProvName:     env.ProviderName,
-		baseModel:        model,
-		baseThinking:     thinking,
-		baseWindow:       contextWindow,
-		creds:            creds,
-		baseURL:          c.baseURL,
-		protocol:         c.protocol,
-		apiKey:           c.apiKey,
-		contextWindow:    c.contextWindow,
-		contextWindowSet: c.contextWindowSet,
-		store:            store,
-		id:               effectiveID,
-		leafID:           effectiveLeafID,
-		msgEntryIDs:      entryIDs,
-		hooks:            append(append([]Hooks(nil), extHooks...), c.hooks...),
-		trustMgr:         c.trustMgr,
-		approvalHandler:  c.approvalHandler,
-		approvalTools:    approvalTools,
-		allTools:         allPool,
-		baseTools:        append([]agentcore.AgentTool(nil), env.Tools...),
+		model:              model,
+		baseProv:           env.Provider,
+		baseProvName:       env.ProviderName,
+		baseEndpointURL:    baseURLArg,
+		baseEndpointProto:  protocolArg,
+		baseModel:          model,
+		baseThinking:       thinking,
+		baseWindow:         contextWindow,
+		creds:              creds,
+		defaultBaseURL:     defaultBaseURL,
+		defaultProtocol:    defaultProtocol,
+		baseURL:            baseURLArg,
+		protocol:           protocolArg,
+		apiKey:             apiKeyArg,
+		contextWindow:      c.contextWindow,
+		contextWindowSet:   c.contextWindowSet,
+		appCfg:             c.appCfg,
+		catalog:            c.catalog,
+		explicitModelEntry: cloneModelEntryPtr(c.modelEntry),
+		activeModelEntry:   activeEntry,
+		activeImageLimits:  resolved.imageLimits,
+		thinkingOverride:   thinkingOverride,
+		defaultThinking:    defaultThinking,
+		store:              store,
+		id:                 effectiveID,
+		leafID:             effectiveLeafID,
+		msgEntryIDs:        entryIDs,
+		hooks:              append(append([]Hooks(nil), extHooks...), c.hooks...),
+		trustMgr:           c.trustMgr,
+		approvalHandler:    c.approvalHandler,
+		approvalTools:      approvalTools,
+		allTools:           allPool,
+		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 	}
 	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
 	if c.noTools || len(c.allowedTools) > 0 {
@@ -626,7 +776,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	return s, nil
 }
 
-func planResumeCwd(id string, c config, recordedCwd string) (string, bool, error) {
+func planResumeCwd(id string, c sessionConfig, recordedCwd string) (string, bool, error) {
 	if recordedCwd == "" {
 		targetDir, err := resolveWorkingDir(c.workingDir)
 		return targetDir, false, err
@@ -753,6 +903,8 @@ func (s *Session) LeafID() string {
 type branchConfigPlan struct {
 	nextProv         provider.Provider
 	nextProvName     string
+	nextBaseURL      string
+	nextProtocol     string
 	nextModel        string
 	nextWindow       int
 	resolvedThinking agentcore.ThinkingLevel
@@ -773,9 +925,31 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 		effectiveModel = targetModel
 	}
 
+	branchEntry := resolveRoutingEntry(s.explicitModelEntry, s.appCfg, s.catalog, targetProvider, effectiveModel)
+	nextBaseURL := s.defaultBaseURL
+	nextProtocol := s.defaultProtocol
+	hasCustomBranchEndpoint := false
+	resolveProv := targetProvider
+	if branchEntry != nil {
+		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*branchEntry, s.defaultBaseURL, s.defaultProtocol, os.Getenv)
+		nextBaseURL = entryBaseURL
+		nextProtocol = entryProtocol
+		if entryProv != "" && resolveProv == "" {
+			resolveProv = entryProv
+		}
+		if strings.TrimSpace(branchEntry.BaseURL) != "" {
+			hasCustomBranchEndpoint = true
+		}
+	}
+
+	leavingCustomEndpoint := s.activeModelEntry != nil && strings.TrimSpace(s.activeModelEntry.BaseURL) != "" &&
+		!hasCustomBranchEndpoint && effectiveModel != s.model
 	resolveModelWithProvider := false
-	if targetProvider != "" && targetProvider != s.env.ProviderName {
-		if s.baseProv != nil && targetProvider == s.baseProvName {
+	needProviderRebuild := (resolveProv != "" && resolveProv != s.env.ProviderName) ||
+		nextBaseURL != s.baseURL || nextProtocol != s.protocol || leavingCustomEndpoint
+	if needProviderRebuild {
+		if s.baseProv != nil && resolveProv == s.baseProvName &&
+			nextBaseURL == s.baseEndpointURL && nextProtocol == s.baseEndpointProto {
 			nextProv = s.baseProv
 			nextProvName = s.baseProvName
 		} else {
@@ -784,10 +958,19 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 				pName string
 				pErr  error
 			)
-			if _, ok := provider.LookupProviderSpec(targetProvider); ok {
-				p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, "", "", os.Getenv)
+			if resolveProv != "" {
+				if _, ok := provider.LookupProviderSpec(resolveProv); ok {
+					namedBaseURL, namedProtocol := nextBaseURL, nextProtocol
+					if branchEntry == nil && resolveProv != s.baseProvName {
+						namedBaseURL, namedProtocol = "", ""
+					}
+					p, pName, pErr = provider.ResolveNamedProvider(resolveProv, effectiveModel, namedBaseURL, namedProtocol, os.Getenv)
+					nextBaseURL, nextProtocol = namedBaseURL, namedProtocol
+				} else {
+					p, pName, pErr = provider.ResolveProvider(effectiveModel, nextBaseURL, nextProtocol, resolveProv, os.Getenv)
+				}
 			} else {
-				p, pName, pErr = provider.ResolveProvider(effectiveModel, s.baseURL, s.protocol, "", os.Getenv)
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, nextBaseURL, nextProtocol, "", os.Getenv)
 			}
 			if pErr != nil {
 				return branchConfigPlan{}, pErr
@@ -803,7 +986,7 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	if resolveModelWithProvider {
 		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
 	}
-	if nextModel != s.model || nextProvName != s.env.ProviderName {
+	if nextModel != s.model || nextProvName != s.env.ProviderName || nextBaseURL != s.baseURL || nextProtocol != s.protocol {
 		configChanged = true
 	}
 
@@ -818,6 +1001,8 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	return branchConfigPlan{
 		nextProv:         nextProv,
 		nextProvName:     nextProvName,
+		nextBaseURL:      nextBaseURL,
+		nextProtocol:     nextProtocol,
 		nextModel:        nextModel,
 		nextWindow:       nextWindow,
 		resolvedThinking: resolvedThinking,
@@ -829,7 +1014,9 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	if !plan.configChanged {
 		return
 	}
-	if plan.nextProv != nil && plan.nextProvName != s.env.ProviderName {
+	s.baseURL = plan.nextBaseURL
+	s.protocol = plan.nextProtocol
+	if plan.nextProv != nil && (plan.nextProvName != s.env.ProviderName || plan.nextProv != s.env.Provider) {
 		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)
 		}
@@ -847,6 +1034,19 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	}
 	if plan.resolvedThinking != s.runCfg.ThinkingLevel {
 		s.runCfg.ThinkingLevel = plan.resolvedThinking
+	}
+	if s.catalog != nil || s.activeModelEntry != nil || s.explicitModelEntry != nil {
+		entry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, s.env.ProviderName, s.model)
+		if entry == nil && s.activeModelEntry != nil && strings.TrimSpace(s.activeModelEntry.ID) == strings.TrimSpace(s.model) {
+			entry = cloneModelEntry(*s.activeModelEntry)
+		}
+		resolved := resolveEffectiveModelSettings(entry, s.appCfg, s.env.ProviderName, s.model, s.runCfg.ThinkingLevel, s.contextWindow, s.contextWindowSet)
+		s.activeModelEntry = entry
+		s.activeImageLimits = resolved.imageLimits
+		s.runCfg.ContextWindow = resolved.contextWindow
+		s.runCfg.Compaction = resolved.compaction
+		s.runCfg.Temperature = resolved.temperature
+		s.runCfg.TopP = resolved.topP
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
 }
@@ -1223,9 +1423,11 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	}
 	activeProvider := s.env.ProviderName
 	activeModel := s.model
+	activeImageLimits := cloneImageLimits(s.activeImageLimits)
 	s.persistMu.Unlock()
 
 	runCfg := s.runCfg
+	runCfg.Stream = wrapStreamWithImageLimits(runCfg.Stream, activeImageLimits)
 	baseTransformLLM := s.runCfg.TransformLLMContext
 	runCfg.TransformLLMContext = func(c context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList) {
 		// Clean Model Switching: strip thinking blocks from messages produced
@@ -1469,11 +1671,16 @@ func (s *Session) Reset() {
 		s.applyBranchConfig(branchConfigPlan{
 			nextProv:         s.baseProv,
 			nextProvName:     s.baseProvName,
+			nextBaseURL:      s.baseEndpointURL,
+			nextProtocol:     s.baseEndpointProto,
 			nextModel:        s.baseModel,
 			nextWindow:       s.baseWindow,
 			resolvedThinking: s.baseThinking,
 			configChanged: s.model != s.baseModel ||
 				s.env.ProviderName != s.baseProvName ||
+				s.env.Provider != s.baseProv ||
+				s.baseURL != s.baseEndpointURL ||
+				s.protocol != s.baseEndpointProto ||
 				s.runCfg.ThinkingLevel != s.baseThinking ||
 				s.runCfg.ContextWindow != s.baseWindow,
 		})

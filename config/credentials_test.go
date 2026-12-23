@@ -164,3 +164,46 @@ func TestCredentialManager_ProviderStatusesPrecedence(t *testing.T) {
 		t.Errorf("ollama status = %+v", r)
 	}
 }
+
+func TestCredentialManager_CommandEnvScrubbedAndWarningFallback(t *testing.T) {
+	// !command must not inherit *_API_KEY, *_TOKEN, or SPARROW_* env vars.
+	t.Setenv("OPENAI_API_KEY", "leak-openai")
+	t.Setenv("MY_SECRET_TOKEN", "leak-token")
+	t.Setenv("SPARROW_INTERNAL", "leak-internal")
+	cm := NewMemoryCredentialManager()
+	if err := cm.Set("envcheck", `!sh -c 'echo "${OPENAI_API_KEY:-none}|${MY_SECRET_TOKEN:-none}|${SPARROW_INTERNAL:-none}"'`); err != nil {
+		t.Fatal(err)
+	}
+	val, src, err := cm.Resolve(context.Background(), "envcheck")
+	if err != nil || src != SourceCommand || val != "none|none|none" {
+		t.Fatalf("Resolve(envcheck) = (%q, %s, %v), want none|none|none", val, src, err)
+	}
+
+	// Loose file permissions + missing named credential must still fall back to
+	// env var while preserving Warning.
+	credPath := filepath.Join(t.TempDir(), ".credentials.yaml")
+	if err := os.WriteFile(credPath, []byte("other: sk-other-1234\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileCM := NewCredentialManager(credPath)
+	t.Setenv("DEEPSEEK_API_KEY", "ds-env-5678")
+	rows := fileCM.ProviderStatuses(Config{
+		Models: []ModelEntry{{ID: "ds", Provider: "deepseek", Credential: "missing-ref"}},
+	})
+	var ds ProviderCredentialStatus
+	for _, r := range rows {
+		if r.Provider == "deepseek" {
+			ds = r
+			break
+		}
+	}
+	if !ds.Configured || ds.Source != SourceEnv || ds.MaskedKey != "••••5678" || ds.Warning == "" {
+		t.Fatalf("deepseek status = %+v, want env fallback with Warning preserved", ds)
+	}
+
+	// Nil receiver safety.
+	var nilCM *CredentialManager
+	if nilRows := nilCM.ProviderStatuses(Config{}); len(nilRows) == 0 {
+		t.Fatal("expected built-in provider rows from nil CredentialManager")
+	}
+}

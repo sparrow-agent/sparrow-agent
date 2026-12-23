@@ -114,3 +114,32 @@ func TestCredentialFileRoundTrip(t *testing.T) {
 		t.Error("empty reference name succeeded, want error")
 	}
 }
+
+func TestResolveCredentialReference_EnvAndCommandScrubbed(t *testing.T) {
+	t.Setenv("SPARROW_CRED_TEST_KEY", "sk-from-env-42")
+	t.Setenv("OPENAI_API_KEY", "should-be-scrubbed")
+	t.Setenv("SPARROW_SECRET", "should-be-scrubbed")
+
+	path := filepath.Join(t.TempDir(), ".credentials.yaml")
+	body := strings.Join([]string{
+		"env-ref: env:SPARROW_CRED_TEST_KEY",
+		`cmd-ref: "!sh -c 'echo ${OPENAI_API_KEY:-clean}-${SPARROW_SECRET:-clean}'"`,
+		`fail-ref: "!sh -c 'echo LEAK_STDOUT && exit 1'"`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gotEnv, err := ResolveCredentialReference(path, "env-ref")
+	if err != nil || gotEnv != "sk-from-env-42" {
+		t.Fatalf("env-ref = (%q, %v), want sk-from-env-42", gotEnv, err)
+	}
+	gotCmd, err := ResolveCredentialReference(path, "cmd-ref")
+	if err != nil || gotCmd != "clean-clean" {
+		t.Fatalf("cmd-ref = (%q, %v), want clean-clean", gotCmd, err)
+	}
+	if _, err := ResolveCredentialReference(path, "fail-ref"); err == nil || strings.Contains(err.Error(), "LEAK_STDOUT") {
+		t.Fatalf("fail-ref err = %v, want error without stdout echo", err)
+	}
+}

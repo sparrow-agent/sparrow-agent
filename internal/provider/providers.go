@@ -114,6 +114,8 @@ type openAIRequestBody struct {
 	Stream          bool                `json:"stream"`
 	StreamOptions   openAIStreamOptions `json:"stream_options"`
 	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
+	Temperature     *float64            `json:"temperature,omitempty"`
+	TopP            *float64            `json:"top_p,omitempty"`
 	Tools           []openAITool        `json:"tools,omitempty"`
 	PromptCacheKey  string              `json:"prompt_cache_key,omitempty"`
 }
@@ -181,6 +183,12 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 	// leaves them at their default and effectively disables extended reasoning.
 	if effort := openAIReasoningEffort(req.Config.ThinkingLevel); effort != "" {
 		body.ReasoningEffort = effort
+	} else {
+		// Reasoning models reject explicit temperature/top_p alongside
+		// reasoning_effort (HTTP 400). Only emit sampling overrides when
+		// reasoning is off/unset.
+		body.Temperature = req.Config.Temperature
+		body.TopP = req.Config.TopP
 	}
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body.Tools = tools
@@ -375,13 +383,15 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 }
 
 type anthropicRequestBody struct {
-	Model     string             `json:"model"`
-	Messages  []anthropicMessage `json:"messages"`
-	Stream    bool               `json:"stream"`
-	System    []map[string]any   `json:"system,omitempty"`
-	MaxTokens int                `json:"max_tokens"`
-	Thinking  *anthropicThinking `json:"thinking,omitempty"`
-	Tools     []anthropicTool    `json:"tools,omitempty"`
+	Model       string             `json:"model"`
+	Messages    []anthropicMessage `json:"messages"`
+	Stream      bool               `json:"stream"`
+	System      []map[string]any   `json:"system,omitempty"`
+	MaxTokens   int                `json:"max_tokens"`
+	Thinking    *anthropicThinking `json:"thinking,omitempty"`
+	Temperature *float64           `json:"temperature,omitempty"`
+	TopP        *float64           `json:"top_p,omitempty"`
+	Tools       []anthropicTool    `json:"tools,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -447,6 +457,12 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 			maxTok = minTok
 		}
 		body.Thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
+	} else {
+		// Anthropic rejects temperature != 1 and restricted top_p when extended
+		// thinking is enabled (HTTP 400). Only emit sampling overrides when
+		// thinking is off/unset.
+		body.Temperature = req.Config.Temperature
+		body.TopP = req.Config.TopP
 	}
 	body.MaxTokens = maxTok
 	if tools := encodeAnthropicTools(req.Context.Tools); len(tools) > 0 {

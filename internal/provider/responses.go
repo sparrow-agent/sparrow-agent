@@ -318,6 +318,15 @@ func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) resp
 		// Requesting a summary makes the API return the model's reasoning so sparrow
 		// can render it as a thinking block, matching the chat driver.
 		params.Reasoning = shared.ReasoningParam{Effort: effort, Summary: shared.ReasoningSummaryAuto}
+	} else {
+		// Reasoning models reject explicit temperature/top_p when reasoning.effort
+		// is active (HTTP 400). Only emit sampling overrides when reasoning is off/unset.
+		if req.Config.Temperature != nil {
+			params.Temperature = openai.Float(*req.Config.Temperature)
+		}
+		if req.Config.TopP != nil {
+			params.TopP = openai.Float(*req.Config.TopP)
+		}
 	}
 	if tools := buildResponsesTools(req.Context.Tools); len(tools) > 0 {
 		params.Tools = tools

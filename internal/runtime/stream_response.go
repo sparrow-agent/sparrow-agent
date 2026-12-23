@@ -22,6 +22,10 @@ type LoopConfig struct {
 	APIKey string
 	// ThinkingLevel is the reasoning effort for requests.
 	ThinkingLevel agentcore.ThinkingLevel
+	// Temperature and TopP optionally override sampling parameters when
+	// reasoning/thinking is disabled.
+	Temperature *float64
+	TopP        *float64
 	// Stream produces the provider stream. Required (defaults are wired by
 	// callers/tests, e.g. a fake provider).
 	Stream provider.StreamFn
@@ -119,6 +123,8 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	stream, err := cfg.Stream(streamCtx, cfg.Model, llm, provider.StreamConfig{
 		APIKey:        key,
 		ThinkingLevel: cfg.ThinkingLevel,
+		Temperature:   cfg.Temperature,
+		TopP:          cfg.TopP,
 		Extra:         extra,
 	})
 	if err != nil {
