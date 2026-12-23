@@ -523,6 +523,8 @@ func (s *Skill) SubAgentSpec(tools []agentcore.AgentTool, newRunConfig func(tool
 	if body == "" && s.Path != "" {
 		if loaded, err := s.LoadBody(); err == nil {
 			body = loaded
+		} else {
+			fmt.Fprintf(os.Stderr, "sparrow: skill %q load body failed: %v\n", s.Frontmatter.Name, err)
 		}
 	}
 	return SubAgentSpec{
@@ -553,6 +555,8 @@ func (s *Skill) SlashCommand() SlashCommand {
 			body := s.Body
 			if loaded, err := s.LoadBody(); err == nil {
 				body = loaded
+			} else {
+				fmt.Fprintf(os.Stderr, "sparrow: skill %q load body failed: %v\n", s.Frontmatter.Name, err)
 			}
 			if strings.Contains(body, "$ARGUMENTS") {
 				return strings.ReplaceAll(body, "$ARGUMENTS", args)

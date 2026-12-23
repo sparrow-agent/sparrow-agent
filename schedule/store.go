@@ -103,11 +103,7 @@ func validateAndNormalizeJob(j *Job, now time.Time, isCreate bool) error {
 		j.Cron = ""
 		j.TimeZone = ""
 		if isCreate || j.NextFireAt.IsZero() {
-			base := j.LastFired
-			if base.IsZero() {
-				base = now
-			}
-			j.NextFireAt = base.Add(j.IntervalDuration()).UTC()
+			j.NextFireAt = now.Add(j.IntervalDuration()).UTC()
 		}
 	case KindCron:
 		if strings.TrimSpace(j.Cron) == "" {

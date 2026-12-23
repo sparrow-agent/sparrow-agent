@@ -30,7 +30,10 @@ type TemplateListResult struct {
 
 // ListTemplatesOptions configures prompt-template discovery.
 type ListTemplatesOptions struct {
-	WorkingDir    string   // scans <WorkingDir>/.sparrow/prompts when set
+	// WorkingDir enables read-only scanning of <WorkingDir>/.sparrow/prompts.
+	// Callers enforcing project trust policies should check trust before passing
+	// WorkingDir.
+	WorkingDir    string
 	PackageDirs   []string // package-tier template files or directories
 	SettingsPaths []string // settings-tier paths from config.toml `prompts`
 }
