@@ -97,9 +97,9 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			SystemPrompt: "you are a subprocess child",
 		})
 		var got SubAgentRunParams
-		sub.processCall = func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+		sub.processCall = func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 			got = params
-			return "process result: 99", nil
+			return SubAgentRunResult{Text: "process result: 99"}, nil
 		}
 		res, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"find it"}`), nil)
 		if err != nil {
@@ -121,8 +121,8 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Isolation: SubAgentIsolationProcess,
 			Process:   SubAgentProcessConfig{Model: "faux"},
 		})
-		sub.processCall = func(context.Context, SubAgentProcessConfig, SubAgentRunParams) (string, error) {
-			return "", errors.New("subprocess exited: signal: killed")
+		sub.processCall = func(context.Context, SubAgentProcessConfig, SubAgentRunParams) (SubAgentRunResult, error) {
+			return SubAgentRunResult{}, errors.New("subprocess exited: signal: killed")
 		}
 		_, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"x"}`), nil)
 		if err == nil {
@@ -152,15 +152,63 @@ func TestSubAgentProcessModeFake(t *testing.T) {
 			Tools:     []agentcore.AgentTool{nameOnlyTool("read"), nameOnlyTool("grep")},
 		})
 		var got SubAgentRunParams
-		sub.processCall = func(_ context.Context, _ SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+		sub.processCall = func(_ context.Context, _ SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 			got = params
-			return "ok", nil
+			return SubAgentRunResult{Text: "ok"}, nil
 		}
 		if _, err := sub.Execute(context.Background(), "id", json.RawMessage(`{"prompt":"x"}`), nil); err != nil {
 			t.Fatalf("Execute err = %v", err)
 		}
 		if len(got.Tools) != 2 || got.Tools[0] != "read" || got.Tools[1] != "grep" {
 			t.Errorf("forwarded tool names = %v, want [read grep]", got.Tools)
+		}
+	})
+
+	t.Run("forwards workingDir and reports usage", func(t *testing.T) {
+		var gotParams SubAgentRunParams
+		var gotCfg SubAgentProcessConfig
+		var reported SubAgentUsage
+		var reportedID, reportedDesc string
+		var reportedErr error
+		wantUsage := SubAgentUsage{
+			Provider:         "faux",
+			Model:            "faux-m",
+			InputTokens:      120,
+			OutputTokens:     45,
+			CacheReadTokens:  30,
+			CacheWriteTokens: 10,
+			EstimatedCostUSD: 0.015,
+			Turns:            2,
+		}
+		sub := NewSubAgentTool(SubAgentSpec{
+			Name:           "proc",
+			Isolation:      SubAgentIsolationProcess,
+			WorkingDir:     "/fallback/dir",
+			WorkingDirFunc: func() string { return "/dynamic/dir" },
+			Process: SubAgentProcessConfig{
+				Model: "faux-m",
+				Dir:   "/process/dir",
+			},
+			OnUsage: func(_ context.Context, id, desc string, u SubAgentUsage, err error) {
+				reportedID, reportedDesc, reported, reportedErr = id, desc, u, err
+			},
+		})
+		sub.processCall = func(_ context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
+			gotCfg = cfg
+			gotParams = params
+			return SubAgentRunResult{Text: "done", Usage: &wantUsage}, nil
+		}
+		if _, err := sub.Execute(context.Background(), "call-1", json.RawMessage(`{"description":"run proc","prompt":"x"}`), nil); err != nil {
+			t.Fatalf("Execute err = %v", err)
+		}
+		if gotParams.WorkingDir != "/dynamic/dir" || gotCfg.Dir != "/dynamic/dir" {
+			t.Fatalf("WorkingDir = (params=%q cfg=%q), want /dynamic/dir", gotParams.WorkingDir, gotCfg.Dir)
+		}
+		if reportedID != "call-1" || reportedDesc != "run proc" || reportedErr != nil {
+			t.Fatalf("OnUsage meta = (%q, %q, %v)", reportedID, reportedDesc, reportedErr)
+		}
+		if reported != wantUsage {
+			t.Fatalf("OnUsage usage = %+v, want %+v", reported, wantUsage)
 		}
 	})
 }
@@ -232,14 +280,29 @@ func TestSubAgentProcessDefaultCall(t *testing.T) {
 	cfg := SubAgentProcessConfig{Command: bin}
 
 	t.Run("happy round-trip", func(t *testing.T) {
-		text, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{
-			Prompt: "hello", Model: "faux", SystemPrompt: "sys",
+		res, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{
+			Prompt: "hello", Model: "faux", SystemPrompt: "sys", WorkingDir: t.TempDir(),
 		})
 		if err != nil {
 			t.Fatalf("defaultProcessCall err = %v", err)
 		}
-		if text != "echo: hello" {
-			t.Errorf("text = %q, want 'echo: hello'", text)
+		if !strings.HasPrefix(res.Text, "echo: hello@") {
+			t.Errorf("text = %q, want prefix 'echo: hello@'", res.Text)
+		}
+		if res.Usage == nil || res.Usage.InputTokens != 12 || res.Usage.OutputTokens != 7 || res.Usage.Turns != 2 {
+			t.Errorf("usage = %+v, want input=12 output=7 turns=2", res.Usage)
+		}
+	})
+
+	t.Run("error with partial usage in Error.Data", func(t *testing.T) {
+		res, err := defaultProcessCall(context.Background(), cfg, SubAgentRunParams{
+			Prompt: "ERR_USAGE", Model: "faux",
+		})
+		if err == nil {
+			t.Fatal("expected error for ERR_USAGE subprocess, got nil")
+		}
+		if res.Usage == nil || res.Usage.InputTokens != 5 || res.Usage.OutputTokens != 3 {
+			t.Fatalf("partial usage = %+v, want input=5 output=3", res.Usage)
 		}
 	})
 
@@ -289,7 +352,8 @@ import (
 )
 
 type params struct {
-	Prompt string ` + "`json:\"prompt\"`" + `
+	Prompt     string ` + "`json:\"prompt\"`" + `
+	WorkingDir string ` + "`json:\"workingDir,omitempty\"`" + `
 }
 
 type request struct {
@@ -316,7 +380,34 @@ func main() {
 			// the parent's JSON-RPC reader sees EOF and fails the call.
 			os.Exit(1)
 		}
-		result, _ := json.Marshal(map[string]string{"text": "echo: " + r.Params.Prompt})
+		if r.Params.Prompt == "ERR_USAGE" {
+			data, _ := json.Marshal(map[string]any{
+				"usage": map[string]any{
+					"inputTokens":  5,
+					"outputTokens": 3,
+					"turns":        1,
+				},
+			})
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      r.ID,
+				"error": map[string]any{
+					"code":    -32000,
+					"message": "failed after partial tokens",
+					"data":    json.RawMessage(data),
+				},
+			}
+			_ = enc.Encode(resp)
+			continue
+		}
+		result, _ := json.Marshal(map[string]any{
+			"text": "echo: " + r.Params.Prompt + "@" + r.Params.WorkingDir,
+			"usage": map[string]any{
+				"inputTokens":  12,
+				"outputTokens": 7,
+				"turns":        2,
+			},
+		})
 		resp := map[string]any{
 			"jsonrpc": "2.0",
 			"id":      r.ID,

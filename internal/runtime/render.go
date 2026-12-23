@@ -86,6 +86,9 @@ func DrainStream(ctx context.Context, stream *LoopEventStream, h StreamHandler) 
 	if resErr != nil {
 		return lastTurn, resErr
 	}
+	if lastTurn != nil && (lastTurn.StopReason == agentcore.StopReasonError || lastTurn.StopReason == agentcore.StopReasonAborted) {
+		return lastTurn, nil
+	}
 	if final := agentcore.LastAssistantOf(msgs); final != nil {
 		return final, nil
 	}

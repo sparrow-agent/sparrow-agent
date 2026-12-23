@@ -79,9 +79,11 @@
 // bash is not sandboxed — Dir is merely the command's starting directory, so
 // shell commands can touch anything the host process can. Confining bash
 // requires an OS-level sandbox (container, seatbelt, etc.), not this option.
-// Also note that task sub-agents inherit the root for tool access, but their
-// system prompt is a fixed sub-agent instruction: they do not receive the
-// session's Environment block or AGENTS.md content.
+// Task sub-agents inherit the session's latest effective working directory
+// (including after [Resume] with [session.MissingCwdContinue] or
+// [session.MissingCwdFork]), anchoring their Environment block, AGENTS.md
+// discovery, and tool root to it, and report aggregated token/cost usage back
+// to the parent session as [UsageEvent] records with source "subagent".
 //
 // # Persistent sessions and tree branching
 //

@@ -7,7 +7,7 @@
 //
 // It reuses internal/jsonrpc's message types (Request/Response/ID/Version) for
 // (de)serialization so the wire format matches the client exactly; the agent
-// execution itself is runtime.RunSubAgentOnce.
+// execution itself is runtime.RunSubAgentOnceWithUsage.
 package headless
 
 import (
@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
@@ -25,6 +26,11 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/jsonrpc"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+)
+
+var (
+	resolveSubAgentProvider = provider.ResolveProvider
+	resolveSubAgentModelID  = provider.ResolvedModelID
 )
 
 // RunSubAgentRPC is the `sparrow --subagent-rpc` entry point. It reads
@@ -50,7 +56,7 @@ func RunSubAgentRPC(ctx context.Context, in io.Reader, out, errOut io.Writer) in
 			// jsonrpc client drops responses with a null id (it cannot correlate
 			// them), so this is only observable on the child's stderr; in
 			// practice the parent always sends well-formed requests.
-			writeSubAgentError(enc, nil, -32700, "parse error: "+err.Error())
+			writeSubAgentError(enc, nil, -32700, "parse error: "+err.Error(), nil)
 			continue
 		}
 		handleSubAgentRequest(ctx, enc, &req)
@@ -71,18 +77,43 @@ func RunSubAgentRPC(ctx context.Context, in io.Reader, out, errOut io.Writer) in
 // as tool errors; only a successful run yields a result with the child's text.
 func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.Request) {
 	if req.Method != runtime.SubAgentRPCMethod {
-		writeSubAgentError(enc, req.ID, -32601, "method not found: "+req.Method)
+		writeSubAgentError(enc, req.ID, -32601, "method not found: "+req.Method, nil)
 		return
 	}
 	var params runtime.SubAgentRunParams
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			writeSubAgentError(enc, req.ID, -32602, "invalid params: "+err.Error())
+			writeSubAgentError(enc, req.ID, -32602, "invalid params: "+err.Error(), nil)
 			return
 		}
 	}
 	if params.Prompt == "" || params.Model == "" {
-		writeSubAgentError(enc, req.ID, -32602, "invalid params: prompt and model are required")
+		writeSubAgentError(enc, req.ID, -32602, "invalid params: prompt and model are required", nil)
+		return
+	}
+	cwd := ""
+	if params.WorkingDir != "" {
+		abs, err := filepath.Abs(params.WorkingDir)
+		if err != nil {
+			writeSubAgentError(enc, req.ID, -32602, "invalid params: workingDir: "+err.Error(), nil)
+			return
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			writeSubAgentError(enc, req.ID, -32602, "invalid params: workingDir: "+err.Error(), nil)
+			return
+		}
+		if !info.IsDir() {
+			writeSubAgentError(enc, req.ID, -32602, fmt.Sprintf("invalid params: workingDir %q is not a directory", params.WorkingDir), nil)
+			return
+		}
+		cwd = filepath.Clean(abs)
+	} else {
+		cwd, _ = os.Getwd()
+	}
+	sysPrompt, err := runtime.BuildSubAgentSystemPrompt(params.SystemPrompt, cwd)
+	if err != nil {
+		writeSubAgentError(enc, req.ID, -32603, "build system prompt: "+err.Error(), nil)
 		return
 	}
 	// Resolve the provider the same way the CLI does, so the subprocess targets
@@ -90,13 +121,12 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	// the inherited environment (the parent's env vars). Bare provider names and
 	// "<provider>/<model>" shorthands preserve provider identity before
 	// normalizing the wire model id.
-	prov, providerName, err := provider.ResolveProvider(params.Model, params.BaseURL, params.Protocol, "", os.Getenv)
+	prov, providerName, err := resolveSubAgentProvider(params.Model, params.BaseURL, params.Protocol, "", os.Getenv)
 	if err != nil {
-		writeSubAgentError(enc, req.ID, -32603, "resolve provider: "+err.Error())
+		writeSubAgentError(enc, req.ID, -32603, "resolve provider: "+err.Error(), nil)
 		return
 	}
-	model := provider.ResolvedModelID(prov, providerName, params.Model)
-	cwd, _ := os.Getwd()
+	model := resolveSubAgentModelID(prov, providerName, params.Model)
 	tools := filterBuiltinTools(run.BuiltinTools(cwd, false), params.Tools)
 	reg := run.ToolRegistry(tools)
 	creds := provider.NewCredentialStore(nil) // env-resolved
@@ -119,25 +149,33 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	} else {
 		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: os.Stderr})
 	}
-	text, err := runtime.RunSubAgentOnce(ctx, params.SystemPrompt, params.Prompt, tools, runCfg)
+	text, usage, err := runtime.RunSubAgentOnceWithUsage(ctx, sysPrompt, params.Prompt, tools, runCfg)
 	if err != nil {
 		// A failed child run is an RPC error so the parent's defaultProcessCall
 		// returns a Go error and executeProcess marks the tool result IsError,
-		// matching goroutine mode's "failed run -> tool error" behavior.
-		writeSubAgentError(enc, req.ID, -32000, err.Error())
+		// matching goroutine mode's "failed run -> tool error" behavior. Attach
+		// any consumed usage in Error.Data so the parent can still record it.
+		var data json.RawMessage
+		if !usage.IsZero() {
+			data, _ = json.Marshal(struct {
+				Usage *runtime.SubAgentUsage `json:"usage,omitempty"`
+			}{Usage: &usage})
+		}
+		writeSubAgentError(enc, req.ID, -32000, err.Error(), data)
 		return
 	}
-	result, _ := json.Marshal(runtime.SubAgentRunResult{Text: text})
+	result, _ := json.Marshal(runtime.SubAgentRunResult{Text: text, Usage: &usage})
 	_ = enc.Encode(jsonrpc.Response{JSONRPC: jsonrpc.Version, ID: req.ID, Result: result})
 }
 
 // writeSubAgentError writes a JSON-RPC error response with the given id (which
-// may be nil for a parse error on an unidentifiable request) and code/message.
-func writeSubAgentError(enc *json.Encoder, id *jsonrpc.ID, code int, msg string) {
+// may be nil for a parse error on an unidentifiable request), code/message, and
+// optional data payload.
+func writeSubAgentError(enc *json.Encoder, id *jsonrpc.ID, code int, msg string, data json.RawMessage) {
 	_ = enc.Encode(jsonrpc.Response{
 		JSONRPC: jsonrpc.Version,
 		ID:      id,
-		Error:   &jsonrpc.Error{Code: code, Message: msg},
+		Error:   &jsonrpc.Error{Code: code, Message: msg, Data: data},
 	})
 }
 

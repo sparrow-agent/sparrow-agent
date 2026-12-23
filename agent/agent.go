@@ -337,6 +337,7 @@ func New(opts ...Option) (*Session, error) {
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 	}
 	s.installHooksAndApproval()
+	s.wireSubagentHooks()
 	if s.store != nil {
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
@@ -738,6 +739,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		s.restoreToolsByNamesLocked(res.ActiveTools)
 	}
 	s.installHooksAndApproval()
+	s.wireSubagentHooks()
 	s.runCfg.OnCompacted = s.handleCompacted
 
 	modelOverridden := (c.modelSet && c.model != "" && model != res.ActiveModel) ||
@@ -1057,6 +1059,49 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		s.runCfg.TopP = resolved.topP
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
+}
+
+func (s *Session) wireSubagentHooks() {
+	s.env.SetSubagentWorkingDir(s.env.Cwd)
+	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
+	s.env.SetSubagentUsageHook(func(runCtx context.Context, toolCallID, description string, u runtime.SubAgentUsage, runErr error) {
+		if u.IsZero() {
+			return
+		}
+		status := "completed"
+		if runErr != nil {
+			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || (runCtx != nil && runCtx.Err() != nil) || strings.Contains(strings.ToLower(runErr.Error()), "aborted") {
+				status = "aborted"
+			} else {
+				status = "error"
+			}
+		}
+		if err := s.AppendUsage(UsageRecord{
+			Source:           "subagent",
+			Provider:         u.Provider,
+			Model:            u.Model,
+			InputTokens:      u.InputTokens,
+			OutputTokens:     u.OutputTokens,
+			CacheReadTokens:  u.CacheReadTokens,
+			CacheWriteTokens: u.CacheWriteTokens,
+			EstimatedCostUSD: u.EstimatedCostUSD,
+			Metadata: map[string]any{
+				"toolCallId":  toolCallID,
+				"description": description,
+				"turns":       u.Turns,
+				"status":      status,
+				"workingDir":  s.WorkingDir(),
+			},
+		}); err != nil && !errors.Is(err, ErrSessionClosed) {
+			s.emitEvent(ErrorEvent{
+				TurnID:      s.currentTurnID(),
+				Code:        "subagent_usage_persist_failed",
+				Message:     err.Error(),
+				Recoverable: true,
+			})
+		}
+	})
 }
 
 // SwitchLeaf moves the active conversation branch to entryID (empty string

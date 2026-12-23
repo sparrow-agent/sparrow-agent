@@ -13,6 +13,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
 func TestSetupEnvAndSetSubagentContextConcurrency(t *testing.T) {
@@ -140,5 +141,65 @@ func TestSubagentInheritsDynamicReadRoots(t *testing.T) {
 	}
 	if got := execTool(afterRC.Batch.Registry, "write", map[string]any{"path": extFile, "content": "hacked"}); !strings.Contains(got, "outside the workspace root") {
 		t.Fatalf("child write = %q, want boundary error", got)
+	}
+}
+
+func TestSetSubagentWorkingDirThinkingAndUsageHookConcurrency(t *testing.T) {
+	t.Setenv("KIMI_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	oldFile := filepath.Join(oldDir, "old.txt")
+	newFile := filepath.Join(newDir, "new.txt")
+	if err := os.WriteFile(oldFile, []byte("old-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFile, []byte("new-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env, err := SetupEnv("k3.1-pro", "", "", "kimi-coding", "", false, true, "", nil, false, ToolPolicy{}, oldDir)
+	if err != nil {
+		t.Fatalf("SetupEnv: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			env.SetSubagentWorkingDir(newDir)
+			env.SetSubagentThinkingLevel(agentcore.ThinkingHigh)
+			env.SetSubagentUsageHook(func(context.Context, string, string, runtime.SubAgentUsage, error) {})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = env.subagentCtx.buildRunConfig(oldDir, ToolPolicy{})
+		}()
+	}
+	wg.Wait()
+
+	rc := env.subagentCtx.buildRunConfig(oldDir, ToolPolicy{})
+	if rc.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("ThinkingLevel = %q, want high", rc.ThinkingLevel)
+	}
+	readTool, ok := rc.Batch.Registry.Get("read")
+	if !ok {
+		t.Fatal("read tool missing")
+	}
+	read := func(path string) string {
+		raw, _ := json.Marshal(map[string]any{"path": path})
+		res, rerr := readTool.Execute(context.Background(), "c", raw, nil)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", path, rerr)
+		}
+		return agentcore.ContentToText(res.Content)
+	}
+	if got := read(newFile); !strings.Contains(got, "new-content") {
+		t.Fatalf("child read newFile = %q, want new-content", got)
+	}
+	if got := read(oldFile); !strings.Contains(got, "outside the workspace root") {
+		t.Fatalf("child read oldFile = %q, want boundary error", got)
 	}
 }

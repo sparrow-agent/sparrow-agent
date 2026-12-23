@@ -195,8 +195,9 @@ func WithMemory() Option {
 //
 // The confinement applies to the file tools only: bash is not sandboxed (Dir
 // is just its starting directory), so it can reach anything the host process
-// can. Task sub-agents inherit the root for tool access, but not the
-// session's Environment block or AGENTS.md context.
+// can. Task sub-agents inherit the session's latest effective working directory
+// for their Environment block, AGENTS.md discovery, and tool roots, and report
+// aggregated token/cost usage back to the parent session.
 func WithWorkingDir(dir string) Option {
 	return func(c *sessionConfig) {
 		c.workingDir = dir

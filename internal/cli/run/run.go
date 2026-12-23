@@ -30,6 +30,9 @@ import (
 
 type subagentRuntimeConfig struct {
 	mu              sync.RWMutex
+	workingDir      string
+	thinkingLevel   agentcore.ThinkingLevel
+	onUsage         func(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error)
 	model           string
 	providerName    string
 	provider        provider.Provider
@@ -43,8 +46,25 @@ type subagentRuntimeConfig struct {
 	parentTools     []agentcore.AgentTool
 }
 
-func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) runtime.RunConfig {
+func (c *subagentRuntimeConfig) getWorkingDir() string {
 	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.workingDir
+}
+
+func (c *subagentRuntimeConfig) reportUsage(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error) {
+	c.mu.RLock()
+	fn := c.onUsage
+	c.mu.RUnlock()
+	if fn != nil {
+		fn(ctx, toolCallID, description, usage, runErr)
+	}
+}
+
+func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPolicy) runtime.RunConfig {
+	c.mu.RLock()
+	wd := c.workingDir
+	tl := c.thinkingLevel
 	m := c.model
 	pn := c.providerName
 	p := c.provider
@@ -58,6 +78,11 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 	parentTools := append([]agentcore.AgentTool(nil), c.parentTools...)
 	c.mu.RUnlock()
 
+	effectiveCwd := wd
+	if effectiveCwd == "" {
+		effectiveCwd = fallbackCwd
+	}
+
 	var childTools []agentcore.AgentTool
 	if hasOverride {
 		childTools = make([]agentcore.AgentTool, 0, len(overrideTools))
@@ -68,7 +93,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 			childTools = append(childTools, t)
 		}
 	} else {
-		childTools = ChildToolSet(cwd, policy)
+		childTools = ChildToolSet(effectiveCwd, policy)
 		if inherited := agenttool.CollectAllowedReadRoots(parentTools); len(inherited) > 0 {
 			agenttool.AllowReadRoots(childTools, inherited...)
 		}
@@ -85,6 +110,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(cwd string, policy ToolPolicy) ru
 		LoopConfig: runtime.LoopConfig{
 			Model:         m,
 			Provider:      pn,
+			ThinkingLevel: tl,
 			Stream:        streamFn,
 			GetAPIKey:     getAPIKey,
 			ContextWindow: cw,
@@ -187,6 +213,40 @@ func (e *Env) SetSubagentTools(tools []agentcore.AgentTool) {
 	e.subagentCtx.mu.Unlock()
 }
 
+// SetSubagentWorkingDir updates the working directory anchored into child
+// sub-agents' Environment block, AGENTS.md discovery, and default tool root.
+// Safe for concurrent use.
+func (e *Env) SetSubagentWorkingDir(dir string) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.workingDir = dir
+	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentThinkingLevel updates the reasoning-effort level forwarded to
+// child sub-agents spawned via the `task` tool. Safe for concurrent use.
+func (e *Env) SetSubagentThinkingLevel(level agentcore.ThinkingLevel) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.thinkingLevel = level
+	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentUsageHook registers the callback invoked once when a child
+// sub-agent spawned via the `task` tool settles. Safe for concurrent use.
+func (e *Env) SetSubagentUsageHook(fn func(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error)) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.onUsage = fn
+	e.subagentCtx.mu.Unlock()
+}
+
 // SetSubagentRuntime updates the model, provider, credentials, ContextWindow,
 // and Compaction settings used by child sub-agents spawned via the `task` tool.
 // Empty model/providerName or nil prov/creds leave the existing values intact.
@@ -279,6 +339,7 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 	childCreds := provider.NewCredentialStore(nil)
 	childCreds.SetOverride(resolvedName, apiKey)
 	subCtx := &subagentRuntimeConfig{
+		workingDir:    cwd,
 		model:         model,
 		providerName:  resolvedName,
 		provider:      prov,
@@ -292,7 +353,10 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 		factory := func() runtime.RunConfig {
 			return subCtx.buildRunConfig(cwd, policy)
 		}
-		tools = append(tools, runtime.NewTaskTool(factory, sem))
+		tools = append(tools, runtime.NewTaskToolWithOptions(factory, sem, runtime.TaskToolOptions{
+			WorkingDirFunc: subCtx.getWorkingDir,
+			OnUsage:        subCtx.reportUsage,
+		}))
 	}
 	// Wire the session-local reminder scheduler (issue #565) unless tools are
 	// disabled: three schedule_* tools over one in-memory store, whose due
