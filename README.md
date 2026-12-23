@@ -409,7 +409,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 
 内置斜杠命令按功能分组：
 
-- **模型与推理**：`/model`、`/models`、`/think`（别名 `/effect`）。
+- **模型与推理**：`/model`、`/models`、`/think`（别名 `/effort`）。
 - **会话管理**：`/session`、`/status`、`/export`、`/import`、`/copy`、`/fork`、`/clone`、`/tree`、`/rewind`、`/exit`（别名 `/quit`）。
 - **上下文与记忆**：`/compact`、`/memory`（持久化记忆与无限上下文报告，未列入 `/help` 与补全）、`/rebuild`（从 checkpoint 重建上下文，未列入 `/help` 与补全）、`/dream [--dry-run]`。
 - **自主任务与侧线**：`/goal [--tokens N] <objective> | pause | resume | clear`（自主循环，最多自动续跑 25 轮，连续 3 轮无工具调用自动暂停）、`/btw [question]`（基于主上下文副本回答侧线问题，不写入主会话）。
