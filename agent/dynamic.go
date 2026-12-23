@@ -135,10 +135,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 
 	resolvedModel := provider.ResolvedModelID(nextProv, nextProvName, model)
-	nextEntry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, resolvedModel)
-	if nextEntry == nil && model != resolvedModel {
-		nextEntry = resolveActiveModelEntry(s.explicitModelEntry, s.catalog, nextProvName, model)
-	}
+	nextAlias := modelAliasFor(model, resolvedModel)
+	nextEntry := resolveActiveModelEntryWithAlias(s.explicitModelEntry, s.appCfg, s.catalog, nextProvName, resolvedModel, nextAlias)
 	if nextEntry == nil && routingHint != nil {
 		nextEntry = cloneModelEntry(*routingHint)
 	}
@@ -161,8 +159,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 	resolved := resolveEffectiveModelSettings(nextEntry, s.appCfg, nextProvName, resolvedModel, nextThinking, s.contextWindow, s.contextWindowSet)
 
-	// Idempotent no-op when model, provider, endpoint, API key, and thinking are unchanged.
-	if resolvedModel == s.model && nextProvName == s.env.ProviderName && nextThinking == prevThinking &&
+	// Idempotent no-op when model, alias, provider, endpoint, API key, and thinking are unchanged.
+	if resolvedModel == s.model && nextAlias == s.modelAlias && nextProvName == s.env.ProviderName && nextThinking == prevThinking &&
 		effectiveBaseURL == s.baseURL && effectiveProtocol == s.protocol && !cfg.apiKeySet && !cfg.baseURLSet {
 		return nil
 	}
@@ -172,7 +170,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		now := time.Now().UTC()
 		parent := s.leafID
 		var toAppend []session.Entry
-		if resolvedModel != s.model || nextProvName != s.env.ProviderName || cfg.baseURLSet {
+		if resolvedModel != s.model || nextAlias != s.modelAlias || nextProvName != s.env.ProviderName || cfg.baseURLSet {
 			mcID := session.NewEntryID()
 			toAppend = append(toAppend, session.Entry{
 				ID:        mcID,
@@ -180,8 +178,9 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 				Timestamp: now,
 				Type:      session.EntryTypeModelChange,
 				ModelChange: &session.ModelChangeData{
-					Provider: nextProvName,
-					Model:    resolvedModel,
+					Provider:   nextProvName,
+					Model:      resolvedModel,
+					ModelAlias: nextAlias,
 				},
 			})
 			parent = mcID
@@ -222,6 +221,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	s.env.Provider = nextProv
 	s.env.ProviderName = nextProvName
 	s.model = resolvedModel
+	s.modelAlias = nextAlias
 	s.activeModelEntry = nextEntry
 	s.activeImageLimits = resolved.imageLimits
 	s.runCfg.Provider = nextProvName

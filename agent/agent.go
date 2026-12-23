@@ -46,16 +46,18 @@ var (
 // while a run is active. Concurrent runs are rejected fail-fast with
 // ErrSessionBusy.
 type Session struct {
-	env      run.Env
-	runCfg   runtime.RunConfig
-	agentCtx *agentcore.AgentContext
-	model    string
+	env        run.Env
+	runCfg     runtime.RunConfig
+	agentCtx   *agentcore.AgentContext
+	model      string
+	modelAlias string
 
 	baseProv           provider.Provider
 	baseProvName       string
 	baseEndpointURL    string
 	baseEndpointProto  string
 	baseModel          string
+	baseModelAlias     string
 	baseThinking       agentcore.ThinkingLevel
 	baseWindow         int
 	creds              *provider.CredentialStore
@@ -282,10 +284,8 @@ func New(opts ...Option) (*Session, error) {
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, c.model)
-	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
-	if activeEntry == nil && c.model != model {
-		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, c.model)
-	}
+	modelAlias := modelAliasFor(c.model, model)
+	activeEntry := resolveActiveModelEntryWithAlias(c.modelEntry, c.appCfg, c.catalog, env.ProviderName, model, modelAlias)
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
@@ -306,11 +306,13 @@ func New(opts ...Option) (*Session, error) {
 			Tools:        env.Tools,
 		},
 		model:              model,
+		modelAlias:         modelAlias,
 		baseProv:           env.Provider,
 		baseProvName:       env.ProviderName,
 		baseEndpointURL:    c.baseURL,
 		baseEndpointProto:  c.protocol,
 		baseModel:          model,
+		baseModelAlias:     modelAlias,
 		baseThinking:       thinking,
 		baseWindow:         contextWindow,
 		creds:              creds,
@@ -347,6 +349,7 @@ func New(opts ...Option) (*Session, error) {
 			UpdatedAt:      now,
 			Cwd:            env.Cwd,
 			Model:          model,
+			ModelAlias:     modelAlias,
 			Provider:       env.ProviderName,
 			ThinkingLevel:  string(thinking),
 			SystemPrompt:   env.SysPrompt,
@@ -406,14 +409,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	modelArg := res.ActiveModel
+	aliasArg := res.ActiveModelAlias
 	if c.modelSet && c.model != "" {
 		modelArg = c.model
+		aliasArg = ""
 	}
 	if modelArg == "" {
 		modelArg = "openrouter/free"
 	}
 
 	providerArg := ""
+	providerFromSession := false
 	switch {
 	case c.providerSet && c.provider != "":
 		providerArg = c.provider
@@ -424,6 +430,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	case res.ActiveProvider != "":
 		if _, ok := provider.LookupProviderSpec(res.ActiveProvider); ok {
 			providerArg = res.ActiveProvider
+			providerFromSession = true
 		}
 	}
 
@@ -461,14 +468,16 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if lookupProv == "" && res.ActiveProvider != "" {
 		lookupProv = res.ActiveProvider
 	}
-	resumeRouting := resolveRoutingEntry(c.modelEntry, c.appCfg, c.catalog, lookupProv, modelArg)
-	resumeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, lookupProv, modelArg)
+	resumeRouting := resolveRoutingEntryWithAlias(c.modelEntry, c.appCfg, c.catalog, lookupProv, modelArg, aliasArg)
+	resumeEntry := resolveActiveModelEntryWithAlias(c.modelEntry, c.appCfg, c.catalog, lookupProv, modelArg, aliasArg)
 	if resumeRouting != nil {
 		entryProv, entryBaseURL, entryProtocol := cli.EffectiveEntryRouting(*resumeRouting, defaultBaseURL, defaultProtocol, os.Getenv)
 		if !c.providerSet {
 			if entryProv != "" {
 				providerArg = entryProv
-			} else if entryBaseURL != "" || entryProtocol != "" {
+			} else if entryProtocol != "" {
+				providerArg = ""
+			} else if entryBaseURL != "" && !providerFromSession {
 				providerArg = ""
 			}
 		}
@@ -640,10 +649,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 
 	model := provider.ResolvedModelID(env.Provider, env.ProviderName, modelArg)
-	activeEntry := resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, model)
-	if activeEntry == nil && modelArg != model {
-		activeEntry = resolveActiveModelEntry(c.modelEntry, c.catalog, env.ProviderName, modelArg)
+	modelAlias := modelAliasFor(aliasArg, model)
+	if c.modelSet && c.model != "" {
+		modelAlias = modelAliasFor(c.model, model)
 	}
+	activeEntry := resolveActiveModelEntryWithAlias(c.modelEntry, c.appCfg, c.catalog, env.ProviderName, model, modelAlias)
 	if activeEntry == nil {
 		activeEntry = resumeEntry
 	}
@@ -694,11 +704,13 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			Tools:        env.Tools,
 		},
 		model:              model,
+		modelAlias:         modelAlias,
 		baseProv:           env.Provider,
 		baseProvName:       env.ProviderName,
 		baseEndpointURL:    baseURLArg,
 		baseEndpointProto:  protocolArg,
 		baseModel:          model,
+		baseModelAlias:     modelAlias,
 		baseThinking:       thinking,
 		baseWindow:         contextWindow,
 		creds:              creds,
@@ -742,7 +754,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	s.wireSubagentHooks()
 	s.runCfg.OnCompacted = s.handleCompacted
 
-	modelOverridden := (c.modelSet && c.model != "" && model != res.ActiveModel) ||
+	modelOverridden := (c.modelSet && c.model != "" && (model != res.ActiveModel || modelAlias != res.ActiveModelAlias)) ||
 		(c.providerSet && c.provider != "" && env.ProviderName != res.ActiveProvider)
 	thinkingOverridden := c.thinkingSet && string(thinking) != res.ActiveThinkingLevel
 	if modelOverridden || thinkingOverridden {
@@ -757,8 +769,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 				Timestamp: now,
 				Type:      session.EntryTypeModelChange,
 				ModelChange: &session.ModelChangeData{
-					Provider: env.ProviderName,
-					Model:    model,
+					Provider:   env.ProviderName,
+					Model:      model,
+					ModelAlias: modelAlias,
 				},
 			})
 			parent = mcID
@@ -916,12 +929,13 @@ type branchConfigPlan struct {
 	nextBaseURL      string
 	nextProtocol     string
 	nextModel        string
+	nextModelAlias   string
 	nextWindow       int
 	resolvedThinking agentcore.ThinkingLevel
 	configChanged    bool
 }
 
-func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking string) (branchConfigPlan, error) {
+func (s *Session) planBranchConfig(targetModel, targetModelAlias, targetProvider, targetThinking string) (branchConfigPlan, error) {
 	resolvedThinking, err := run.ResolveThinkingLevel(targetThinking)
 	if err != nil {
 		return branchConfigPlan{}, err
@@ -931,11 +945,13 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	nextProv := s.env.Provider
 	nextProvName := s.env.ProviderName
 	effectiveModel := s.model
+	effectiveAlias := s.modelAlias
 	if targetModel != "" {
 		effectiveModel = targetModel
+		effectiveAlias = modelAliasFor(targetModelAlias, targetModel)
 	}
 
-	branchEntry := resolveRoutingEntry(s.explicitModelEntry, s.appCfg, s.catalog, targetProvider, effectiveModel)
+	branchEntry := resolveRoutingEntryWithAlias(s.explicitModelEntry, s.appCfg, s.catalog, targetProvider, effectiveModel, effectiveAlias)
 	nextBaseURL := s.defaultBaseURL
 	nextProtocol := s.defaultProtocol
 	hasCustomBranchEndpoint := false
@@ -953,7 +969,7 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	}
 
 	leavingCustomEndpoint := s.activeModelEntry != nil && strings.TrimSpace(s.activeModelEntry.BaseURL) != "" &&
-		!hasCustomBranchEndpoint && effectiveModel != s.model
+		!hasCustomBranchEndpoint && (effectiveModel != s.model || effectiveAlias != s.modelAlias)
 	resolveModelWithProvider := false
 	needProviderRebuild := (resolveProv != "" && resolveProv != s.env.ProviderName) ||
 		nextBaseURL != s.baseURL || nextProtocol != s.protocol || leavingCustomEndpoint
@@ -996,7 +1012,8 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	if resolveModelWithProvider {
 		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
 	}
-	if nextModel != s.model || nextProvName != s.env.ProviderName || nextBaseURL != s.baseURL || nextProtocol != s.protocol {
+	nextModelAlias := modelAliasFor(effectiveAlias, nextModel)
+	if nextModel != s.model || nextModelAlias != s.modelAlias || nextProvName != s.env.ProviderName || nextBaseURL != s.baseURL || nextProtocol != s.protocol {
 		configChanged = true
 	}
 
@@ -1014,6 +1031,7 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 		nextBaseURL:      nextBaseURL,
 		nextProtocol:     nextProtocol,
 		nextModel:        nextModel,
+		nextModelAlias:   nextModelAlias,
 		nextWindow:       nextWindow,
 		resolvedThinking: resolvedThinking,
 		configChanged:    configChanged,
@@ -1039,16 +1057,20 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		s.model = plan.nextModel
 		s.runCfg.Model = plan.nextModel
 	}
+	s.modelAlias = plan.nextModelAlias
 	if plan.nextWindow != s.runCfg.ContextWindow {
 		s.runCfg.ContextWindow = plan.nextWindow
 	}
 	if plan.resolvedThinking != s.runCfg.ThinkingLevel {
 		s.runCfg.ThinkingLevel = plan.resolvedThinking
 	}
-	if s.catalog != nil || s.activeModelEntry != nil || s.explicitModelEntry != nil {
-		entry := resolveActiveModelEntry(s.explicitModelEntry, s.catalog, s.env.ProviderName, s.model)
-		if entry == nil && s.activeModelEntry != nil && strings.TrimSpace(s.activeModelEntry.ID) == strings.TrimSpace(s.model) {
-			entry = cloneModelEntry(*s.activeModelEntry)
+	if s.catalog != nil || s.appCfg != nil || s.activeModelEntry != nil || s.explicitModelEntry != nil {
+		entry := resolveActiveModelEntryWithAlias(s.explicitModelEntry, s.appCfg, s.catalog, s.env.ProviderName, s.model, s.modelAlias)
+		if entry == nil && s.activeModelEntry != nil {
+			activeID := strings.TrimSpace(s.activeModelEntry.ID)
+			if activeID == strings.TrimSpace(s.model) || (s.modelAlias != "" && activeID == strings.TrimSpace(s.modelAlias)) {
+				entry = cloneModelEntry(*s.activeModelEntry)
+			}
 		}
 		resolved := resolveEffectiveModelSettings(entry, s.appCfg, s.env.ProviderName, s.model, s.runCfg.ThinkingLevel, s.contextWindow, s.contextWindowSet)
 		s.activeModelEntry = entry
@@ -1154,7 +1176,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 			return err
 		}
 		targetMsgs, targetIDs = intsession.PubEntriesToMessages(res.ContextEntries)
-		plan, err = s.planBranchConfig(res.ActiveModel, res.ActiveProvider, res.ActiveThinkingLevel)
+		plan, err = s.planBranchConfig(res.ActiveModel, res.ActiveModelAlias, res.ActiveProvider, res.ActiveThinkingLevel)
 		if err != nil {
 			return err
 		}
@@ -1165,7 +1187,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		if err != nil {
 			return err
 		}
-		plan, err = s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel)
+		plan, err = s.planBranchConfig(tr.Header.Model, tr.Header.ModelAlias, tr.Header.Provider, tr.Header.ThinkingLevel)
 		if err != nil {
 			return err
 		}
@@ -1714,7 +1736,7 @@ func (s *Session) Reset() {
 
 	if s.store != nil && s.id != "" {
 		if tr, err := s.store.Get(s.id); err == nil {
-			if plan, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
+			if plan, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.ModelAlias, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
 				s.applyBranchConfig(plan)
 				return
 			}
@@ -1727,9 +1749,11 @@ func (s *Session) Reset() {
 			nextBaseURL:      s.baseEndpointURL,
 			nextProtocol:     s.baseEndpointProto,
 			nextModel:        s.baseModel,
+			nextModelAlias:   s.baseModelAlias,
 			nextWindow:       s.baseWindow,
 			resolvedThinking: s.baseThinking,
 			configChanged: s.model != s.baseModel ||
+				s.modelAlias != s.baseModelAlias ||
 				s.env.ProviderName != s.baseProvName ||
 				s.env.Provider != s.baseProv ||
 				s.baseURL != s.baseEndpointURL ||

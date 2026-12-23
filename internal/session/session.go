@@ -29,6 +29,7 @@ type SessionHeader struct {
 	UpdatedAt        time.Time `json:"updatedAt"`
 	Title            string    `json:"title,omitempty"`
 	Model            string    `json:"model,omitempty"`
+	ModelAlias       string    `json:"modelAlias,omitempty"`
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
@@ -445,6 +446,7 @@ func (s *Store) LoadActiveBranchWithIDs(id, leafID string) (SessionHeader, agent
 	h := headerWithEffectiveUpdatedAt(tr.Header, tr.Entries)
 	if res.ActiveModel != "" {
 		h.Model = res.ActiveModel
+		h.ModelAlias = res.ActiveModelAlias
 	}
 	if res.ActiveProvider != "" {
 		h.Provider = res.ActiveProvider
@@ -669,6 +671,7 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 	}
 	var copiedPub []pubsession.Entry
 	activeModel := src.Header.Model
+	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
 	activeThinking := src.Header.ThinkingLevel
 	if leafID != "" {
@@ -679,6 +682,7 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		copiedPub = res.Path
 		if res.ActiveModel != "" {
 			activeModel = res.ActiveModel
+			activeModelAlias = res.ActiveModelAlias
 		}
 		if res.ActiveProvider != "" {
 			activeProvider = res.ActiveProvider
@@ -694,6 +698,7 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		UpdatedAt:     now,
 		Title:         src.Header.Title,
 		Model:         activeModel,
+		ModelAlias:    activeModelAlias,
 		Provider:      activeProvider,
 		ThinkingLevel: activeThinking,
 		SystemPrompt:  src.Header.SystemPrompt,
@@ -726,6 +731,7 @@ func toPubHeader(h SessionHeader) pubsession.Header {
 		Title:            h.Title,
 		Cwd:              h.Cwd,
 		Model:            h.Model,
+		ModelAlias:       h.ModelAlias,
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
@@ -743,6 +749,7 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 		UpdatedAt:        h.UpdatedAt,
 		Title:            h.Title,
 		Model:            h.Model,
+		ModelAlias:       h.ModelAlias,
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,

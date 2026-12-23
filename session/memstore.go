@@ -214,6 +214,7 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 
 	var copied []Entry
 	activeModel := ms.header.Model
+	activeModelAlias := ms.header.ModelAlias
 	activeProvider := ms.header.Provider
 	activeThinking := ms.header.ThinkingLevel
 	if fromEntryID != "" {
@@ -223,6 +224,7 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		}
 		copied = res.Path
 		activeModel = res.ActiveModel
+		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
 		activeThinking = res.ActiveThinkingLevel
 	}
@@ -245,6 +247,7 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		Title:         title,
 		Cwd:           cwd,
 		Model:         activeModel,
+		ModelAlias:    activeModelAlias,
 		Provider:      activeProvider,
 		ThinkingLevel: activeThinking,
 		SystemPrompt:  ms.header.SystemPrompt,

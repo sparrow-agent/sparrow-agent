@@ -1,7 +1,9 @@
 package session_test
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -245,6 +247,122 @@ func TestGroupByCwd(t *testing.T) {
 	}
 	if groups[1].Sessions[0].ID != "p1b" || groups[1].Sessions[1].ID != "p1a" {
 		t.Errorf("proj/a order = [%s, %s]", groups[1].Sessions[0].ID, groups[1].Sessions[1].ID)
+	}
+}
+
+func TestResolveBranchEntriesModelAliasPropagationAndClearing(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	hdr := session.Header{
+		Version:    session.SchemaVersion,
+		ID:         "alias-sess",
+		Model:      "claude-fable-5-2",
+		ModelAlias: "anthropic",
+		Provider:   "anthropic",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+
+	// Empty entries inherits header ModelAlias.
+	emptyRes, err := session.ResolveBranchEntries(hdr, nil, "")
+	if err != nil {
+		t.Fatalf("empty ResolveBranchEntries: %v", err)
+	}
+	if emptyRes.ActiveModel != "claude-fable-5-2" || emptyRes.ActiveModelAlias != "anthropic" {
+		t.Fatalf("empty branch active = (%q, %q), want (claude-fable-5-2, anthropic)", emptyRes.ActiveModel, emptyRes.ActiveModelAlias)
+	}
+
+	entries := []session.Entry{
+		msgEntry("u1", "", session.RoleUser, "start", now),
+		{
+			ID:        "m-alias",
+			ParentID:  "u1",
+			Timestamp: now.Add(time.Second),
+			Type:      session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{
+				Provider:   "minimax-cn",
+				Model:      "custom-m",
+				ModelAlias: "minimax-cn/custom-m",
+			},
+		},
+		msgEntry("u2", "m-alias", session.RoleUser, "alias turn", now.Add(2*time.Second)),
+		{
+			ID:        "m-canon",
+			ParentID:  "u2",
+			Timestamp: now.Add(3 * time.Second),
+			Type:      session.EntryTypeModelChange,
+			ModelChange: &session.ModelChangeData{
+				Provider: "openai",
+				Model:    "gpt-5.4",
+			},
+		},
+		msgEntry("u3", "m-canon", session.RoleUser, "canon turn", now.Add(4*time.Second)),
+		// Sibling branch off u1 stays on header alias.
+		msgEntry("b1", "u1", session.RoleUser, "header branch", now.Add(5*time.Second)),
+	}
+
+	resHeader, err := session.ResolveBranchEntries(hdr, entries, "b1")
+	if err != nil {
+		t.Fatalf("ResolveBranchEntries(b1): %v", err)
+	}
+	if resHeader.ActiveModelAlias != "anthropic" {
+		t.Errorf("b1 ActiveModelAlias = %q, want anthropic", resHeader.ActiveModelAlias)
+	}
+
+	resAlias, err := session.ResolveBranchEntries(hdr, entries, "u2")
+	if err != nil {
+		t.Fatalf("ResolveBranchEntries(u2): %v", err)
+	}
+	if resAlias.ActiveModel != "custom-m" || resAlias.ActiveModelAlias != "minimax-cn/custom-m" {
+		t.Errorf("u2 active = (%q, %q), want (custom-m, minimax-cn/custom-m)", resAlias.ActiveModel, resAlias.ActiveModelAlias)
+	}
+
+	// Switching to a canonical model (empty ModelAlias) must clear the prior alias.
+	resCanon, err := session.ResolveBranchEntries(hdr, entries, "u3")
+	if err != nil {
+		t.Fatalf("ResolveBranchEntries(u3): %v", err)
+	}
+	if resCanon.ActiveModel != "gpt-5.4" || resCanon.ActiveModelAlias != "" {
+		t.Errorf("u3 active = (%q, %q), want (gpt-5.4, \"\")", resCanon.ActiveModel, resCanon.ActiveModelAlias)
+	}
+
+	// JSONL round-trip preserves modelAlias when set and omits it when empty.
+	var buf bytes.Buffer
+	if err := session.WriteJSONL(&buf, hdr, entries); err != nil {
+		t.Fatalf("WriteJSONL: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if !strings.Contains(lines[0], `"modelAlias":"anthropic"`) {
+		t.Errorf("header JSON missing modelAlias: %s", lines[0])
+	}
+	if !strings.Contains(lines[2], `"modelAlias":"minimax-cn/custom-m"`) {
+		t.Errorf("alias model_change JSON missing modelAlias: %s", lines[2])
+	}
+	if strings.Contains(lines[4], `"modelAlias"`) {
+		t.Errorf("canonical model_change JSON should omit modelAlias: %s", lines[4])
+	}
+	gotHdr, gotEntries, err := session.ReadJSONL(&buf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if gotHdr.ModelAlias != "anthropic" || gotEntries[1].ModelChange.ModelAlias != "minimax-cn/custom-m" || gotEntries[3].ModelChange.ModelAlias != "" {
+		t.Errorf("round-trip aliases = (%q, %q, %q)", gotHdr.ModelAlias, gotEntries[1].ModelChange.ModelAlias, gotEntries[3].ModelChange.ModelAlias)
+	}
+
+	// Canonical header omits modelAlias; legacy JSONL without modelAlias decodes cleanly.
+	canonJSON := `{"version":4,"id":"legacy","createdAt":"2026-12-23T12:00:00Z","updatedAt":"2026-12-23T12:00:00Z","model":"gpt-5.4","provider":"openai"}` + "\n"
+	legHdr, _, err := session.ReadJSONL(strings.NewReader(canonJSON))
+	if err != nil {
+		t.Fatalf("ReadJSONL legacy: %v", err)
+	}
+	if legHdr.Model != "gpt-5.4" || legHdr.ModelAlias != "" {
+		t.Errorf("legacy header = (%q, %q)", legHdr.Model, legHdr.ModelAlias)
+	}
+	var canonBuf bytes.Buffer
+	if err := session.WriteJSONL(&canonBuf, legHdr, nil); err != nil {
+		t.Fatalf("WriteJSONL legacy: %v", err)
+	}
+	if strings.Contains(canonBuf.String(), `"modelAlias"`) {
+		t.Errorf("canonical header should omit modelAlias: %s", canonBuf.String())
 	}
 }
 

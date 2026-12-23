@@ -56,6 +56,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 		}
 		return &BranchResolution{
 			ActiveModel:         header.Model,
+			ActiveModelAlias:    header.ModelAlias,
 			ActiveProvider:      header.Provider,
 			ActiveThinkingLevel: header.ThinkingLevel,
 			ActiveTools:         append([]string(nil), header.ActiveTools...),
@@ -81,6 +82,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 
 	path := PathToLeaf(entries, targetLeaf)
 	model := header.Model
+	modelAlias := header.ModelAlias
 	prov := header.Provider
 	thinking := header.ThinkingLevel
 	var activeTools []string
@@ -96,6 +98,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 		case EntryTypeModelChange:
 			if e.ModelChange != nil {
 				model = e.ModelChange.Model
+				modelAlias = e.ModelChange.ModelAlias
 				if e.ModelChange.Provider != "" {
 					prov = e.ModelChange.Provider
 				}
@@ -157,6 +160,7 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 		Path:                cloneEntries(path),
 		ContextEntries:      contextEntries,
 		ActiveModel:         model,
+		ActiveModelAlias:    modelAlias,
 		ActiveProvider:      prov,
 		ActiveThinkingLevel: thinking,
 		ActiveTools:         activeTools,

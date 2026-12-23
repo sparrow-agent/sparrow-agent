@@ -170,6 +170,38 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 	}
 }
 
+func modelAliasFor(raw, resolved string) string {
+	r := strings.TrimSpace(raw)
+	if r == "" || r == strings.TrimSpace(resolved) {
+		return ""
+	}
+	return r
+}
+
+func lookupAppModelEntry(appCfg *config.Config, provName, model string) *config.ModelEntry {
+	if appCfg == nil || len(appCfg.Models) == 0 {
+		return nil
+	}
+	targetID := strings.TrimSpace(model)
+	if targetID == "" {
+		return nil
+	}
+	targetProv := strings.ToLower(strings.TrimSpace(provName))
+	if targetProv != "" {
+		for _, m := range appCfg.Models {
+			if strings.TrimSpace(m.ID) == targetID && strings.ToLower(strings.TrimSpace(m.Provider)) == targetProv {
+				return cloneModelEntry(m)
+			}
+		}
+	}
+	for _, m := range appCfg.Models {
+		if strings.TrimSpace(m.ID) == targetID {
+			return cloneModelEntry(m)
+		}
+	}
+	return nil
+}
+
 func lookupCatalogEntry(catalog *config.Catalog, provName, model string) (config.ModelEntry, bool) {
 	if catalog == nil {
 		return config.ModelEntry{}, false
@@ -178,6 +210,22 @@ func lookupCatalogEntry(catalog *config.Catalog, provName, model string) (config
 		return e, true
 	}
 	return catalog.Lookup("", model)
+}
+
+func lookupCatalogEntryForAlias(catalog *config.Catalog, provName, alias string) (config.ModelEntry, bool) {
+	if catalog == nil {
+		return config.ModelEntry{}, false
+	}
+	if e, ok := catalog.Lookup(provName, alias); ok {
+		return e, true
+	}
+	if e, ok := catalog.Lookup("", alias); ok {
+		entryProv := strings.TrimSpace(e.Provider)
+		if strings.TrimSpace(provName) == "" || entryProv == "" || strings.EqualFold(entryProv, strings.TrimSpace(provName)) {
+			return e, true
+		}
+	}
+	return config.ModelEntry{}, false
 }
 
 func mergeModelEntryOverlay(high, low config.ModelEntry) *config.ModelEntry {
@@ -242,27 +290,7 @@ func mergeModelEntryOverlay(high, low config.ModelEntry) *config.ModelEntry {
 // returns nil so top-level gateway defaults are preserved; built-in presets and
 // discovered entries never clobber a user's top-level gateway configuration.
 func resolveRoutingEntry(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, model string) *config.ModelEntry {
-	var base *config.ModelEntry
-	if appCfg != nil && len(appCfg.Models) > 0 {
-		targetID := strings.TrimSpace(model)
-		targetProv := strings.ToLower(strings.TrimSpace(provName))
-		if targetProv != "" {
-			for _, m := range appCfg.Models {
-				if strings.TrimSpace(m.ID) == targetID && strings.ToLower(strings.TrimSpace(m.Provider)) == targetProv {
-					base = cloneModelEntry(m)
-					break
-				}
-			}
-		}
-		if base == nil {
-			for _, m := range appCfg.Models {
-				if strings.TrimSpace(m.ID) == targetID {
-					base = cloneModelEntry(m)
-					break
-				}
-			}
-		}
-	}
+	base := lookupAppModelEntry(appCfg, provName, model)
 	if base == nil && catalog != nil {
 		if e, ok := lookupCatalogEntry(catalog, provName, model); ok &&
 			(strings.TrimSpace(e.BaseURL) != "" || strings.TrimSpace(e.Protocol) != "") {
@@ -285,6 +313,48 @@ func resolveRoutingEntry(explicit *config.ModelEntry, appCfg *config.Config, cat
 	return base
 }
 
+func resolveRoutingEntryWithAlias(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, resolvedModel, rawAlias string) *config.ModelEntry {
+	trimmedAlias := strings.TrimSpace(rawAlias)
+	trimmedModel := strings.TrimSpace(resolvedModel)
+	if trimmedAlias == "" || trimmedAlias == trimmedModel {
+		return resolveRoutingEntry(explicit, appCfg, catalog, provName, resolvedModel)
+	}
+
+	base := lookupAppModelEntry(appCfg, provName, trimmedAlias)
+	if base == nil && catalog != nil {
+		if e, ok := lookupCatalogEntryForAlias(catalog, provName, trimmedAlias); ok &&
+			(strings.TrimSpace(e.BaseURL) != "" || strings.TrimSpace(e.Protocol) != "") {
+			base = cloneModelEntry(e)
+		}
+	}
+	if base == nil {
+		base = lookupAppModelEntry(appCfg, provName, resolvedModel)
+	}
+	if base == nil && catalog != nil {
+		if e, ok := lookupCatalogEntry(catalog, provName, resolvedModel); ok &&
+			(strings.TrimSpace(e.BaseURL) != "" || strings.TrimSpace(e.Protocol) != "") {
+			base = cloneModelEntry(e)
+		}
+	}
+
+	if explicit != nil {
+		explicitID := strings.TrimSpace(explicit.ID)
+		if explicitID == "" || explicitID == trimmedAlias || explicitID == trimmedModel {
+			explicitHasRouting := strings.TrimSpace(explicit.Provider) != "" ||
+				strings.TrimSpace(explicit.BaseURL) != "" ||
+				strings.TrimSpace(explicit.Protocol) != ""
+			if base != nil {
+				return mergeModelEntryOverlay(*explicit, *base)
+			}
+			if explicitHasRouting {
+				return cloneModelEntry(*explicit)
+			}
+			return nil
+		}
+	}
+	return base
+}
+
 func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalog, provName, model string) *config.ModelEntry {
 	var looked *config.ModelEntry
 	if catalog != nil {
@@ -302,6 +372,40 @@ func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalo
 		return cloneModelEntry(*looked)
 	}
 	return nil
+}
+
+func resolveActiveModelEntryWithAlias(explicit *config.ModelEntry, appCfg *config.Config, catalog *config.Catalog, provName, resolvedModel, rawAlias string) *config.ModelEntry {
+	trimmedAlias := strings.TrimSpace(rawAlias)
+	trimmedModel := strings.TrimSpace(resolvedModel)
+	if trimmedAlias == "" || trimmedAlias == trimmedModel {
+		return resolveActiveModelEntry(explicit, catalog, provName, resolvedModel)
+	}
+
+	// Prefer alias-specific user entries over canonical catalog entries so
+	// built-in presets (e.g. "claude-fable-5-2") cannot shadow a user-declared
+	// alias entry (e.g. "anthropic").
+	base := lookupAppModelEntry(appCfg, provName, trimmedAlias)
+	if base == nil && catalog != nil {
+		if e, ok := lookupCatalogEntryForAlias(catalog, provName, trimmedAlias); ok {
+			base = cloneModelEntry(e)
+		}
+	}
+	explicitMatchesAlias := explicit != nil && strings.TrimSpace(explicit.ID) == trimmedAlias
+	if base == nil && !explicitMatchesAlias && catalog != nil {
+		if e, ok := lookupCatalogEntry(catalog, provName, resolvedModel); ok {
+			base = cloneModelEntry(e)
+		}
+	}
+	if explicit != nil {
+		explicitID := strings.TrimSpace(explicit.ID)
+		if explicitID == "" || explicitID == trimmedAlias || explicitID == trimmedModel {
+			if base != nil {
+				return mergeModelEntryOverlay(*explicit, *base)
+			}
+			return cloneModelEntry(*explicit)
+		}
+	}
+	return base
 }
 
 func resolveEffectiveModelSettings(
