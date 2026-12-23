@@ -48,11 +48,13 @@ type LiveConfig struct {
 	ThinkingLevel agentcore.ThinkingLevel
 	// ThinkingLevelOverride holds an explicit CLI `--thinking-level` override,
 	// which wins over [[models]].thinking_level and top-level/default settings
-	// when switching models.
+	// when switching models. An explicit in-session `/think` (`/effort`) clears
+	// it so the user's new choice is not reverted on subsequent model switches.
 	ThinkingLevelOverride agentcore.ThinkingLevel
 	// DefaultThinkingLevel holds the fallback thinking level (resolved from
 	// top-level config.toml / env / project / built-in default), applied when
-	// switching to a model without its own [[models]].thinking_level.
+	// switching to a model without its own [[models]].thinking_level. An
+	// explicit in-session `/think` (`/effort`) updates this session baseline.
 	DefaultThinkingLevel agentcore.ThinkingLevel
 	// ContextWindow is the model's total context-token budget, used to gate
 	// automatic compaction. When 0 the window is unknown and auto-compaction is
