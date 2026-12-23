@@ -9,9 +9,19 @@ package provider
 import (
 	"fmt"
 	"strings"
-
-	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 )
+
+// GenericBaseURLEnvVar derives the generic base-url override env var name for a
+// provider: uppercased with hyphens rewritten to underscores, suffixed with
+// _BASE_URL (e.g. "zai-coding-cn" -> "ZAI_CODING_CN_BASE_URL").
+func GenericBaseURLEnvVar(providerName string) string {
+	n := strings.TrimSpace(providerName)
+	if n == "" {
+		return ""
+	}
+	n = strings.ReplaceAll(n, "-", "_")
+	return strings.ToUpper(n) + "_BASE_URL"
+}
 
 // ResolveProvider maps a model id to a built-in provider. An explicit
 // --provider name wins over every other rule: it selects a built-in provider
@@ -386,7 +396,7 @@ func ResolveBaseURL(spec ProviderSpec, flagBaseURL string, env func(string) stri
 		}
 	}
 	// 3. Generic <PROVIDER>_BASE_URL convention.
-	if envName := config.GenericBaseURLEnvVar(spec.Name); envName != "" {
+	if envName := GenericBaseURLEnvVar(spec.Name); envName != "" {
 		if v := strings.TrimSpace(env(envName)); v != "" {
 			return v
 		}
@@ -430,7 +440,7 @@ func EffectiveEndpoint(providerName, explicitBaseURL, explicitProtocol string, e
 
 	baseURL = explicitBaseURL
 	if baseURL == "" && name != "" {
-		if envName := config.GenericBaseURLEnvVar(name); envName != "" {
+		if envName := GenericBaseURLEnvVar(name); envName != "" {
 			baseURL = strings.TrimSpace(env(envName))
 		}
 	}

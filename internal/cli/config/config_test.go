@@ -9,6 +9,7 @@ import (
 )
 
 func TestFileConfigPath_XDGOverride(t *testing.T) {
+	t.Setenv("SPARROW_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdgroot")
 	got := FileConfigPath()
 	want := filepath.Join("/tmp/xdgroot", "sparrow", "config.toml")
@@ -18,6 +19,7 @@ func TestFileConfigPath_XDGOverride(t *testing.T) {
 }
 
 func TestFileConfigPath_DefaultHome(t *testing.T) {
+	t.Setenv("SPARROW_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -440,8 +442,8 @@ func TestSetDefaultModel_InsertsBeforeFirstTable(t *testing.T) {
 	if cfg.Model != "my-model" {
 		t.Errorf("cfg.Model = %q, want my-model", cfg.Model)
 	}
-	if cfg.Compaction.MaxContext != "50%" {
-		t.Errorf("compaction.max_context = %q, want 50%%", cfg.Compaction.MaxContext)
+	if cfg.Compaction.MaxContext.String() != "50%" {
+		t.Errorf("compaction.max_context = %q, want 50%%", cfg.Compaction.MaxContext.String())
 	}
 	// A second write replaces the inserted key rather than duplicating it.
 	if err := SetDefaultModel(path, "other-model"); err != nil {

@@ -474,7 +474,7 @@ func collectContextConfigWarnings(cfg config.FileConfig) []string {
 			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring thinking_level)", strings.TrimSpace(m.ID), err))
 		}
 	}
-	if strings.TrimSpace(cfg.Compaction.MaxContext) != "" {
+	if cfg.Compaction.MaxContext.Set && strings.TrimSpace(cfg.Compaction.MaxContext.String()) != "" {
 		if _, err := cfg.Compaction.ResolveMaxContext(); err != nil {
 			warnings = append(warnings, fmt.Sprintf("%v (ignoring compaction.max_context)", err))
 		}
