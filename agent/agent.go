@@ -53,10 +53,14 @@ type Session struct {
 
 	baseProv          provider.Provider
 	baseProvName      string
+	baseEndpointURL   string
+	baseEndpointProto string
 	baseModel         string
 	baseThinking      agentcore.ThinkingLevel
 	baseWindow        int
 	creds             *provider.CredentialStore
+	defaultBaseURL    string
+	defaultProtocol   string
 	baseURL           string
 	protocol          string
 	apiKey            string
@@ -159,6 +163,16 @@ func New(opts ...Option) (*Session, error) {
 	c := sessionConfig{model: "openrouter/free"}
 	for _, o := range opts {
 		o(&c)
+	}
+	defaultBaseURL := strings.TrimSpace(c.baseURL)
+	defaultProtocol := strings.TrimSpace(c.protocol)
+	if c.appCfg != nil {
+		if defaultBaseURL == "" {
+			defaultBaseURL = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if defaultProtocol == "" {
+			defaultProtocol = strings.TrimSpace(c.appCfg.Protocol)
+		}
 	}
 	applyConfigDefaults(&c)
 	if c.contextWindowSet && c.contextWindow < 0 {
@@ -286,10 +300,14 @@ func New(opts ...Option) (*Session, error) {
 		model:             model,
 		baseProv:          env.Provider,
 		baseProvName:      env.ProviderName,
+		baseEndpointURL:   c.baseURL,
+		baseEndpointProto: c.protocol,
 		baseModel:         model,
 		baseThinking:      thinking,
 		baseWindow:        contextWindow,
 		creds:             creds,
+		defaultBaseURL:    defaultBaseURL,
+		defaultProtocol:   defaultProtocol,
 		baseURL:           c.baseURL,
 		protocol:          c.protocol,
 		apiKey:            c.apiKey,
@@ -399,6 +417,16 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 	}
 
+	defaultBaseURL := strings.TrimSpace(c.baseURL)
+	defaultProtocol := strings.TrimSpace(c.protocol)
+	if c.appCfg != nil {
+		if defaultBaseURL == "" {
+			defaultBaseURL = strings.TrimSpace(c.appCfg.BaseURL)
+		}
+		if defaultProtocol == "" {
+			defaultProtocol = strings.TrimSpace(c.appCfg.Protocol)
+		}
+	}
 	baseURLArg := c.baseURL
 	protocolArg := c.protocol
 	apiKeyArg := c.apiKey
@@ -626,10 +654,14 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		model:             model,
 		baseProv:          env.Provider,
 		baseProvName:      env.ProviderName,
+		baseEndpointURL:   baseURLArg,
+		baseEndpointProto: protocolArg,
 		baseModel:         model,
 		baseThinking:      thinking,
 		baseWindow:        contextWindow,
 		creds:             creds,
+		defaultBaseURL:    defaultBaseURL,
+		defaultProtocol:   defaultProtocol,
 		baseURL:           baseURLArg,
 		protocol:          protocolArg,
 		apiKey:            apiKeyArg,
@@ -837,6 +869,8 @@ func (s *Session) LeafID() string {
 type branchConfigPlan struct {
 	nextProv         provider.Provider
 	nextProvName     string
+	nextBaseURL      string
+	nextProtocol     string
 	nextModel        string
 	nextWindow       int
 	resolvedThinking agentcore.ThinkingLevel
@@ -858,13 +892,13 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	}
 
 	branchEntry := resolveActiveModelEntry(nil, s.catalog, targetProvider, effectiveModel)
-	branchBaseURL := s.baseURL
-	branchProtocol := s.protocol
+	nextBaseURL := s.defaultBaseURL
+	nextProtocol := s.defaultProtocol
 	hasCustomBranchEndpoint := false
 	if branchEntry != nil && strings.TrimSpace(branchEntry.BaseURL) != "" {
-		branchBaseURL = strings.TrimSpace(branchEntry.BaseURL)
+		nextBaseURL = strings.TrimSpace(branchEntry.BaseURL)
 		if strings.TrimSpace(branchEntry.Protocol) != "" {
-			branchProtocol = strings.TrimSpace(branchEntry.Protocol)
+			nextProtocol = strings.TrimSpace(branchEntry.Protocol)
 		}
 		hasCustomBranchEndpoint = true
 	}
@@ -873,10 +907,10 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 		!hasCustomBranchEndpoint && effectiveModel != s.model
 	resolveModelWithProvider := false
 	needProviderRebuild := (targetProvider != "" && targetProvider != s.env.ProviderName) ||
-		(hasCustomBranchEndpoint && (effectiveModel != s.model || branchBaseURL != s.baseURL || branchProtocol != s.protocol)) ||
-		leavingCustomEndpoint
+		nextBaseURL != s.baseURL || nextProtocol != s.protocol || leavingCustomEndpoint
 	if needProviderRebuild {
-		if !hasCustomBranchEndpoint && s.baseProv != nil && targetProvider == s.baseProvName {
+		if s.baseProv != nil && targetProvider == s.baseProvName &&
+			nextBaseURL == s.baseEndpointURL && nextProtocol == s.baseEndpointProto {
 			nextProv = s.baseProv
 			nextProvName = s.baseProvName
 		} else {
@@ -887,16 +921,17 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 			)
 			namedBaseURL, namedProtocol := "", ""
 			if hasCustomBranchEndpoint {
-				namedBaseURL, namedProtocol = branchBaseURL, branchProtocol
+				namedBaseURL, namedProtocol = nextBaseURL, nextProtocol
 			}
 			if targetProvider != "" {
 				if _, ok := provider.LookupProviderSpec(targetProvider); ok {
 					p, pName, pErr = provider.ResolveNamedProvider(targetProvider, effectiveModel, namedBaseURL, namedProtocol, os.Getenv)
+					nextBaseURL, nextProtocol = namedBaseURL, namedProtocol
 				} else {
-					p, pName, pErr = provider.ResolveProvider(effectiveModel, branchBaseURL, branchProtocol, targetProvider, os.Getenv)
+					p, pName, pErr = provider.ResolveProvider(effectiveModel, nextBaseURL, nextProtocol, targetProvider, os.Getenv)
 				}
 			} else {
-				p, pName, pErr = provider.ResolveProvider(effectiveModel, branchBaseURL, branchProtocol, "", os.Getenv)
+				p, pName, pErr = provider.ResolveProvider(effectiveModel, nextBaseURL, nextProtocol, "", os.Getenv)
 			}
 			if pErr != nil {
 				return branchConfigPlan{}, pErr
@@ -912,7 +947,7 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	if resolveModelWithProvider {
 		nextModel = provider.ResolvedModelID(nextProv, nextProvName, effectiveModel)
 	}
-	if nextModel != s.model || nextProvName != s.env.ProviderName {
+	if nextModel != s.model || nextProvName != s.env.ProviderName || nextBaseURL != s.baseURL || nextProtocol != s.protocol {
 		configChanged = true
 	}
 
@@ -927,6 +962,8 @@ func (s *Session) planBranchConfig(targetModel, targetProvider, targetThinking s
 	return branchConfigPlan{
 		nextProv:         nextProv,
 		nextProvName:     nextProvName,
+		nextBaseURL:      nextBaseURL,
+		nextProtocol:     nextProtocol,
 		nextModel:        nextModel,
 		nextWindow:       nextWindow,
 		resolvedThinking: resolvedThinking,
@@ -938,6 +975,8 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	if !plan.configChanged {
 		return
 	}
+	s.baseURL = plan.nextBaseURL
+	s.protocol = plan.nextProtocol
 	if plan.nextProv != nil && (plan.nextProvName != s.env.ProviderName || plan.nextProv != s.env.Provider) {
 		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)

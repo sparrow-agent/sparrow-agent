@@ -77,8 +77,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		o(&cfg)
 	}
 
-	effectiveBaseURL := s.baseURL
-	effectiveProtocol := s.protocol
+	effectiveBaseURL := s.defaultBaseURL
+	effectiveProtocol := s.defaultProtocol
 	if cfg.baseURLSet {
 		effectiveBaseURL = cfg.baseURL
 		effectiveProtocol = cfg.protocol
@@ -157,7 +157,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	resolved := resolveEffectiveModelSettings(nextEntry, s.appCfg, nextProvName, resolvedModel, nextThinking, s.contextWindow, s.contextWindowSet)
 
 	// Idempotent no-op when model, provider, endpoint, API key, and thinking are unchanged.
-	if resolvedModel == s.model && nextProvName == s.env.ProviderName && nextThinking == prevThinking && !cfg.apiKeySet && !cfg.baseURLSet {
+	if resolvedModel == s.model && nextProvName == s.env.ProviderName && nextThinking == prevThinking &&
+		effectiveBaseURL == s.baseURL && effectiveProtocol == s.protocol && !cfg.apiKeySet && !cfg.baseURLSet {
 		return nil
 	}
 
@@ -202,10 +203,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		}
 	}
 
-	if cfg.baseURLSet {
-		s.baseURL = effectiveBaseURL
-		s.protocol = effectiveProtocol
-	}
+	s.baseURL = effectiveBaseURL
+	s.protocol = effectiveProtocol
 	if cfg.apiKeySet && s.creds != nil {
 		// Store per-provider credential override without overwriting s.apiKey
 		// (which belongs to s.baseProvName) so switching back to another

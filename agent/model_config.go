@@ -173,7 +173,7 @@ func resolveActiveModelEntry(explicit *config.ModelEntry, catalog *config.Catalo
 		}
 	}
 	if explicit != nil {
-		if strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model) || looked == nil {
+		if strings.TrimSpace(explicit.ID) == "" || strings.TrimSpace(explicit.ID) == strings.TrimSpace(model) {
 			return cloneModelEntry(*explicit)
 		}
 	}

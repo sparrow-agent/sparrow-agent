@@ -424,7 +424,25 @@ func TestWithConfig_CustomEndpointInNewResumeAndSwitchLeaf(t *testing.T) {
 	if resumed.env.Provider == prevProv {
 		t.Fatal("SwitchLeaf to model with different custom BaseURL must rebuild Provider")
 	}
+	if resumed.baseURL != "https://gw-one.example/v1" || resumed.protocol != "anthropic" {
+		t.Fatalf("after SwitchLeaf(root) endpoint = (%q, %q), want (https://gw-one.example/v1, anthropic)", resumed.baseURL, resumed.protocol)
+	}
 	if resumed.Model() != "custom-gw-model" || resumed.runCfg.ContextWindow != 150_000 {
 		t.Fatalf("after SwitchLeaf(root): model=%s window=%d", resumed.Model(), resumed.runCfg.ContextWindow)
+	}
+
+	// Switching from custom-endpoint model to a non-custom built-in model must
+	// clear the stale custom baseURL/protocol back to defaultBaseURL/defaultProtocol.
+	if err := resumed.SetModel("claude-sonnet-5-5"); err != nil {
+		t.Fatalf("SetModel(claude-sonnet-5-5): %v", err)
+	}
+	if resumed.baseURL != "" || resumed.protocol != "" {
+		t.Fatalf("after SetModel(claude-sonnet-5-5) endpoint = (%q, %q), want empty defaults", resumed.baseURL, resumed.protocol)
+	}
+
+	// resolveActiveModelEntry must not leak an explicit WithModelConfig entry onto a different model id.
+	explicit := &config.ModelEntry{ID: "custom-gw-model", ContextWindow: config.IntVal(99_000)}
+	if got := resolveActiveModelEntry(explicit, nil, "anthropic", "unknown-other-model"); got != nil {
+		t.Fatalf("expected nil when explicit ID mismatches model, got %+v", got)
 	}
 }
