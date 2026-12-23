@@ -56,6 +56,7 @@ type Header struct {
 	Title            string    `json:"title,omitempty"`
 	Cwd              string    `json:"cwd,omitempty"`
 	Model            string    `json:"model,omitempty"`
+	ModelAlias       string    `json:"modelAlias,omitempty"`
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
@@ -172,8 +173,9 @@ func (m Message) ToolCalls() []ContentBlock {
 
 // ModelChangeData records a model/provider switch along a branch.
 type ModelChangeData struct {
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model"`
+	ModelAlias string `json:"modelAlias,omitempty"`
 }
 
 // ThinkingLevelChangeData records a reasoning-effort change along a branch.
@@ -258,6 +260,7 @@ type BranchResolution struct {
 	Path                []Entry  `json:"path"`
 	ContextEntries      []Entry  `json:"contextEntries"`
 	ActiveModel         string   `json:"activeModel,omitempty"`
+	ActiveModelAlias    string   `json:"activeModelAlias,omitempty"`
 	ActiveProvider      string   `json:"activeProvider,omitempty"`
 	ActiveThinkingLevel string   `json:"activeThinkingLevel,omitempty"`
 	ActiveTools         []string `json:"activeTools,omitempty"`

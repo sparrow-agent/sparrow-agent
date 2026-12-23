@@ -86,6 +86,7 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 		Title:         srcHeader.Title,
 		Cwd:           srcHeader.Cwd,
 		Model:         srcHeader.Model,
+		ModelAlias:    srcHeader.ModelAlias,
 		Provider:      srcHeader.Provider,
 		ThinkingLevel: srcHeader.ThinkingLevel,
 		SystemPrompt:  srcHeader.SystemPrompt,

@@ -637,6 +637,7 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 
 	var copied []Entry
 	activeModel := src.Header.Model
+	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
 	activeThinking := src.Header.ThinkingLevel
 	if fromEntryID != "" {
@@ -646,6 +647,7 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 		}
 		copied = res.Path
 		activeModel = res.ActiveModel
+		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
 		activeThinking = res.ActiveThinkingLevel
 	}
@@ -678,6 +680,7 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			Title:         title,
 			Cwd:           cwd,
 			Model:         activeModel,
+			ModelAlias:    activeModelAlias,
 			Provider:      activeProvider,
 			ThinkingLevel: activeThinking,
 			SystemPrompt:  src.Header.SystemPrompt,

@@ -777,3 +777,103 @@ func TestFileStoreCreateDeleteCycleConcurrentStripedLocks(t *testing.T) {
 		t.Errorf("remaining sessions = %d, want 0", len(remaining))
 	}
 }
+
+func TestStoreForkPreservesModelAlias(t *testing.T) {
+	run := func(t *testing.T, s session.Store) {
+		t.Helper()
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		hdr := session.Header{
+			ID:         "alias-src",
+			Model:      "claude-fable-5-2",
+			ModelAlias: "anthropic",
+			Provider:   "anthropic",
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		}
+		if _, err := s.Create(hdr); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		appended, err := s.Append("alias-src",
+			session.Entry{
+				ID:        "e1",
+				Timestamp: now,
+				Type:      session.EntryTypeMessage,
+				Message:   &session.Message{Role: session.RoleUser, Content: []session.ContentBlock{{Type: session.ContentTypeText, Text: "hi"}}},
+			},
+			session.Entry{
+				ID:        "mc1",
+				ParentID:  "e1",
+				Timestamp: now.Add(time.Second),
+				Type:      session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{
+					Provider:   "minimax-cn",
+					Model:      "custom-m",
+					ModelAlias: "minimax-cn/custom-m",
+				},
+			},
+			session.Entry{
+				ID:        "mc2",
+				ParentID:  "mc1",
+				Timestamp: now.Add(2 * time.Second),
+				Type:      session.EntryTypeModelChange,
+				ModelChange: &session.ModelChangeData{
+					Provider: "openai",
+					Model:    "gpt-5.4",
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+
+		// Fork from empty inherits header ModelAlias.
+		fEmpty, err := s.Fork("alias-src", "", session.ForkOptions{})
+		if err != nil {
+			t.Fatalf("Fork empty: %v", err)
+		}
+		trEmpty, err := s.Get(fEmpty.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trEmpty.Header.ModelAlias != "anthropic" {
+			t.Errorf("empty fork ModelAlias = %q, want anthropic", trEmpty.Header.ModelAlias)
+		}
+
+		// Fork at mc1 preserves minimax-cn/custom-m alias.
+		fAlias, err := s.Fork("alias-src", appended[1].ID, session.ForkOptions{})
+		if err != nil {
+			t.Fatalf("Fork mc1: %v", err)
+		}
+		trAlias, err := s.Get(fAlias.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trAlias.Header.Model != "custom-m" || trAlias.Header.ModelAlias != "minimax-cn/custom-m" {
+			t.Errorf("mc1 fork = (%q, %q), want (custom-m, minimax-cn/custom-m)", trAlias.Header.Model, trAlias.Header.ModelAlias)
+		}
+
+		// Fork at mc2 clears alias.
+		fCanon, err := s.Fork("alias-src", appended[2].ID, session.ForkOptions{})
+		if err != nil {
+			t.Fatalf("Fork mc2: %v", err)
+		}
+		trCanon, err := s.Get(fCanon.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trCanon.Header.Model != "gpt-5.4" || trCanon.Header.ModelAlias != "" {
+			t.Errorf("mc2 fork = (%q, %q), want (gpt-5.4, \"\")", trCanon.Header.Model, trCanon.Header.ModelAlias)
+		}
+	}
+
+	t.Run("FileStore", func(t *testing.T) {
+		fs, err := session.NewFileStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(t, fs)
+	})
+	t.Run("MemoryStore", func(t *testing.T) {
+		run(t, session.NewMemoryStore())
+	})
+}

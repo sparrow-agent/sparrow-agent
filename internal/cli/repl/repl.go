@@ -582,8 +582,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			if !exclude {
 				deps.agentCtx.Messages = append(deps.agentCtx.Messages, cli.ShellContextUserMessage(res))
-				deps.header.Model = deps.live.Model
-				deps.header.Provider = deps.live.ProviderName
+				cli.SyncHeaderModel(&deps.header, deps.live.Model, deps.live.ProviderName)
 				cli.PersistTurn(out, &deps)
 			}
 			continue
@@ -634,8 +633,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Persist the turn as a branch descending from the active leaf, so a
 		// prior /tree leaf-switch produces a real sibling branch on disk rather
 		// than a truncated linear rewrite.
-		deps.header.Model = deps.live.Model
-		deps.header.Provider = deps.live.ProviderName
+		cli.SyncHeaderModel(&deps.header, deps.live.Model, deps.live.ProviderName)
 		cli.PersistTurn(out, &deps)
 		// Group this turn's file mutations (if any) into a rewind restore point.
 		deps.snap.Commit(preTurnLeaf, rewindLabel(prompt))
