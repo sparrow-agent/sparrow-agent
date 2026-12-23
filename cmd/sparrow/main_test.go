@@ -661,7 +661,7 @@ func TestWarnInvalidContextConfig(t *testing.T) {
 
 func TestPerModelThinkingLevelPrecedence(t *testing.T) {
 	cfg := config.FileConfig{
-		ThinkingLevel: "low",
+		ThinkingLevel: " low ",
 		Models: []config.ModelConfig{
 			{ID: "k3.2-flash", Provider: "kimi-coding", ThinkingLevel: "high"},
 			{ID: "plain-model", Provider: "kimi-coding"},

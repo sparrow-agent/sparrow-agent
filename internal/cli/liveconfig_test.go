@@ -3,6 +3,7 @@ package cli
 import (
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 )
@@ -89,5 +90,69 @@ func TestFormatTokenCount(t *testing.T) {
 		if got := FormatTokenCount(tc.in); got != tc.want {
 			t.Errorf("FormatTokenCount(%d) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestResolveModelThinkingLevelPrecedence(t *testing.T) {
+	if got := ResolveModelThinkingLevel(agentcore.ThinkingXHigh, agentcore.ThinkingHigh, agentcore.ThinkingLow); got != agentcore.ThinkingXHigh {
+		t.Errorf("CLI override = %q, want xhigh", got)
+	}
+	if got := ResolveModelThinkingLevel("", agentcore.ThinkingHigh, agentcore.ThinkingLow); got != agentcore.ThinkingHigh {
+		t.Errorf("entry override = %q, want high", got)
+	}
+	if got := ResolveModelThinkingLevel("", "", agentcore.ThinkingLow); got != agentcore.ThinkingLow {
+		t.Errorf("default fallback = %q, want low", got)
+	}
+	if got := ResolveModelThinkingLevel("", "", ""); got != "" {
+		t.Errorf("all empty = %q, want empty", got)
+	}
+}
+
+func TestNewLiveConfigResolvesThinkingLevel(t *testing.T) {
+	models := []config.ModelConfig{
+		{ID: "high-entry", ThinkingLevel: "high"},
+		{ID: "bad-entry", ThinkingLevel: "ultra"},
+	}
+
+	// Explicit ThinkingLevel is preserved verbatim.
+	explicit := NewLiveConfig(LiveConfigParams{
+		Model:                 "high-entry",
+		Models:                models,
+		ThinkingLevel:         agentcore.ThinkingMinimal,
+		ThinkingLevelOverride: agentcore.ThinkingXHigh,
+		DefaultThinkingLevel:  agentcore.ThinkingLow,
+	})
+	if explicit.ThinkingLevel != agentcore.ThinkingMinimal {
+		t.Errorf("explicit ThinkingLevel = %q, want minimal", explicit.ThinkingLevel)
+	}
+
+	// Empty ThinkingLevel resolves CLI override > entry > default.
+	fromCLI := NewLiveConfig(LiveConfigParams{
+		Model:                 "high-entry",
+		Models:                models,
+		ThinkingLevelOverride: agentcore.ThinkingXHigh,
+		DefaultThinkingLevel:  agentcore.ThinkingLow,
+	})
+	if fromCLI.ThinkingLevel != agentcore.ThinkingXHigh {
+		t.Errorf("CLI override ThinkingLevel = %q, want xhigh", fromCLI.ThinkingLevel)
+	}
+
+	fromEntry := NewLiveConfig(LiveConfigParams{
+		Model:                "high-entry",
+		Models:               models,
+		DefaultThinkingLevel: agentcore.ThinkingLow,
+	})
+	if fromEntry.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Errorf("entry ThinkingLevel = %q, want high", fromEntry.ThinkingLevel)
+	}
+
+	// Invalid entry thinking_level falls back to DefaultThinkingLevel.
+	fromBadEntry := NewLiveConfig(LiveConfigParams{
+		Model:                "bad-entry",
+		Models:               models,
+		DefaultThinkingLevel: agentcore.ThinkingLow,
+	})
+	if fromBadEntry.ThinkingLevel != agentcore.ThinkingLow {
+		t.Errorf("bad entry ThinkingLevel = %q, want low", fromBadEntry.ThinkingLevel)
 	}
 }

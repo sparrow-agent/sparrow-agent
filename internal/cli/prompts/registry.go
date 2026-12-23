@@ -368,9 +368,9 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 		}
 		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
 		ctxWindow := cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, provName, resolvedID, live.DefaultContextWindow)
-		var entryThinking string
+		var entryThinking agentcore.ThinkingLevel
 		if lvl, err := config.ParseThinkingLevel(entry.ThinkingLevel); err == nil {
-			entryThinking = lvl
+			entryThinking = agentcore.ThinkingLevel(lvl)
 		}
 		choices = append(choices, ModelChoice{
 			ID:            entry.ID,
@@ -380,7 +380,7 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 			Protocol:      protocol,
 			Credential:    entry.Credential,
 			CredStatus:    credStatus,
-			ThinkingLevel: entryThinking,
+			ThinkingLevel: string(cli.ResolveModelThinkingLevel(live.ThinkingLevelOverride, entryThinking, "")),
 			ContextWindow: ctxWindow,
 			Active:        isActiveModelChoice(entry, res, err, live),
 			Default:       live.DefaultModel != "" && entry.ID == live.DefaultModel,
@@ -494,6 +494,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.Protocol = res.Protocol
 		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
+		prevThinking := live.ThinkingLevel
 		live.ThinkingLevel = resolveSwitchThinkingLevel(live, entry.ThinkingLevel)
 		if cliKeyWins {
 			live.ActiveCredential = ""
@@ -504,10 +505,11 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
 		}
+		extra := ""
 		if res.BaseURL != "" {
-			return fmt.Sprintf("model switched to %s (provider: %s, base URL: %s)", res.ModelID, res.ProviderName, res.BaseURL), true
+			extra = "base URL: " + res.BaseURL
 		}
-		return fmt.Sprintf("model switched to %s (provider: %s)", res.ModelID, res.ProviderName), true
+		return formatSwitchMessage(res.ModelID, res.ProviderName, extra, prevThinking, live.ThinkingLevel), true
 	}
 	// 2. An id from the fetched online catalog (issue #566) stays on the
 	// gateway that served it: resolve with the live provider name
@@ -522,11 +524,12 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.ProviderName = name
 		live.Provider = prov
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
+		prevThinking := live.ThinkingLevel
 		live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
 		}
-		return fmt.Sprintf("model switched to %s (provider: %s, from fetched catalog)", id, name), true
+		return formatSwitchMessage(id, name, "from fetched catalog", prevThinking, live.ThinkingLevel), true
 	}
 	// 3. Heuristic resolution: if leaving an entry-scoped [[models]]
 	// selection, restore the startup default base URL / protocol so an
@@ -549,13 +552,26 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 	live.BaseURL = baseURL
 	live.Protocol = protocol
 	live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
+	prevThinking := live.ThinkingLevel
 	live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")
 	live.ActiveCredential = ""
 	live.EntryScoped = false
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}
-	return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName), true
+	return formatSwitchMessage(model, providerName, "", prevThinking, live.ThinkingLevel), true
+}
+
+func formatSwitchMessage(model, providerName, extra string, prevThinking, newThinking agentcore.ThinkingLevel) string {
+	parts := make([]string, 0, 3)
+	parts = append(parts, "provider: "+providerName)
+	if extra != "" {
+		parts = append(parts, extra)
+	}
+	if newThinking != "" && newThinking != prevThinking {
+		parts = append(parts, "thinking: "+string(newThinking))
+	}
+	return fmt.Sprintf("model switched to %s (%s)", model, strings.Join(parts, ", "))
 }
 
 // resolveSwitchThinkingLevel computes the thinking level to apply when
@@ -624,6 +640,8 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			return fmt.Sprintf("think: invalid level %q (want off|minimal|low|medium|high|xhigh|max)", lvl)
 		}
 		live.ThinkingLevel = v
+		live.DefaultThinkingLevel = v
+		live.ThinkingLevelOverride = ""
 		return fmt.Sprintf("think level set to %s (applies to the next turn)", v)
 	}
 	reg.AddBuiltin(runtime.SlashCommand{

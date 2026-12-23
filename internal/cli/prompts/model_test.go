@@ -359,53 +359,82 @@ func TestSwitchModelResolvesThinkingLevelPrecedence(t *testing.T) {
 	reg := runtime.NewSlashRegistry()
 	RegisterLiveCommands(reg, live, provider.NewCredentialStore(nil))
 
-	// Branch 1: [[models]] entry with explicit thinking_level applies it.
-	if _, err := reg.ResolveOutcome("/model high-entry"); err != nil {
+	// Branch 1: [[models]] entry with explicit thinking_level applies it and reports the change.
+	out, err := reg.ResolveOutcome("/model high-entry")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if live.ThinkingLevel != agentcore.ThinkingHigh {
 		t.Errorf("branch 1 high-entry = %q, want high", live.ThinkingLevel)
 	}
+	if !strings.Contains(out.Message, "thinking: high") {
+		t.Errorf("high-entry switch message = %q, want thinking: high", out.Message)
+	}
 
-	// Branch 1: [[models]] entry without thinking_level restores default.
-	if _, err := reg.ResolveOutcome("/model plain-entry"); err != nil {
+	// Switching to the same thinking level omits the redundant thinking notice.
+	out, err = reg.ResolveOutcome("/model high-entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.Message, "thinking:") {
+		t.Errorf("unchanged thinking switch message = %q, must omit thinking:", out.Message)
+	}
+
+	// Branch 1: [[models]] entry without thinking_level restores default and reports it.
+	out, err = reg.ResolveOutcome("/model plain-entry")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("branch 1 plain-entry = %q, want low", live.ThinkingLevel)
+	}
+	if !strings.Contains(out.Message, "thinking: low") {
+		t.Errorf("plain-entry switch message = %q, want thinking: low", out.Message)
 	}
 
 	// Branch 1: invalid per-model thinking_level falls back to default.
 	if _, err := reg.ResolveOutcome("/model high-entry"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.ResolveOutcome("/model bad-entry"); err != nil {
+	out, err = reg.ResolveOutcome("/model bad-entry")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("branch 1 bad-entry = %q, want low", live.ThinkingLevel)
+	}
+	if !strings.Contains(out.Message, "thinking: low") {
+		t.Errorf("bad-entry switch message = %q, want thinking: low", out.Message)
 	}
 
 	// Branch 2: fetched catalog restores default.
 	if _, err := reg.ResolveOutcome("/model high-entry"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.ResolveOutcome("/model fetched-model"); err != nil {
+	out, err = reg.ResolveOutcome("/model fetched-model")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("branch 2 fetched-model = %q, want low", live.ThinkingLevel)
+	}
+	if !strings.Contains(out.Message, "from fetched catalog, thinking: low") {
+		t.Errorf("fetched-model switch message = %q, want fetched catalog + thinking: low", out.Message)
 	}
 
 	// Branch 3: heuristic switch restores default.
 	if _, err := reg.ResolveOutcome("/model high-entry"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.ResolveOutcome("/model deepseek-flash"); err != nil {
+	out, err = reg.ResolveOutcome("/model deepseek-flash")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("branch 3 deepseek-flash = %q, want low", live.ThinkingLevel)
+	}
+	if !strings.Contains(out.Message, "thinking: low") {
+		t.Errorf("deepseek-flash switch message = %q, want thinking: low", out.Message)
 	}
 
 	// CLI override wins across all switches.
@@ -428,11 +457,79 @@ func TestSwitchModelResolvesThinkingLevelPrecedence(t *testing.T) {
 	}
 	legacyReg := runtime.NewSlashRegistry()
 	RegisterLiveCommands(legacyReg, legacy, provider.NewCredentialStore(nil))
-	if _, err := legacyReg.ResolveOutcome("/model plain-entry"); err != nil {
+	out, err = legacyReg.ResolveOutcome("/model plain-entry")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if legacy.ThinkingLevel != agentcore.ThinkingMedium {
 		t.Errorf("legacy plain-entry = %q, want medium (preserved)", legacy.ThinkingLevel)
+	}
+	if strings.Contains(out.Message, "thinking:") {
+		t.Errorf("legacy unchanged message = %q, must omit thinking:", out.Message)
+	}
+}
+
+func TestThinkCommandUpdatesBaselineAcrossModelSwitches(t *testing.T) {
+	live := &cli.LiveConfig{
+		Model:                 "start",
+		ProviderName:          "openai",
+		BaseURL:               "https://gw.example/v1",
+		Protocol:              "openai",
+		DefaultBaseURL:        "https://gw.example/v1",
+		DefaultProtocol:       "openai",
+		ThinkingLevel:         agentcore.ThinkingXHigh,
+		ThinkingLevelOverride: agentcore.ThinkingXHigh,
+		DefaultThinkingLevel:  agentcore.ThinkingLow,
+		ConfiguredModels: []config.ModelConfig{
+			{ID: "high-entry", BaseURL: "https://gw.example/v1", Protocol: "openai", ThinkingLevel: "high"},
+			{ID: "plain-entry", BaseURL: "https://gw.example/v1", Protocol: "openai"},
+		},
+		FetchedModels: []string{"fetched-model"},
+	}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, provider.NewCredentialStore(nil))
+
+	// /think clears the stale CLI override and updates the session baseline.
+	if _, err := reg.ResolveOutcome("/think max"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ThinkingLevelOverride != "" || live.DefaultThinkingLevel != agentcore.ThinkingMax {
+		t.Fatalf("after /think max: override=%q default=%q, want (\"\", max)", live.ThinkingLevelOverride, live.DefaultThinkingLevel)
+	}
+
+	// Switching to plain, fetched, and heuristic models preserves /think max.
+	for _, cmd := range []string{"/model plain-entry", "/model fetched-model", "/model deepseek-flash"} {
+		if _, err := reg.ResolveOutcome(cmd); err != nil {
+			t.Fatal(err)
+		}
+		if live.ThinkingLevel != agentcore.ThinkingMax {
+			t.Errorf("after %s: ThinkingLevel = %q, want max", cmd, live.ThinkingLevel)
+		}
+	}
+
+	// Switching to an entry with explicit thinking_level applies it, then switching away restores /think max.
+	if _, err := reg.ResolveOutcome("/model high-entry"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Errorf("after high-entry: ThinkingLevel = %q, want high", live.ThinkingLevel)
+	}
+	if _, err := reg.ResolveOutcome("/model plain-entry"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ThinkingLevel != agentcore.ThinkingMax {
+		t.Errorf("after returning to plain-entry: ThinkingLevel = %q, want max", live.ThinkingLevel)
+	}
+
+	// /effort alias behaves the same way.
+	if _, err := reg.ResolveOutcome("/effort low"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.ResolveOutcome("/model plain-entry"); err != nil {
+		t.Fatal(err)
+	}
+	if live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Errorf("after /effort low + /model plain-entry: ThinkingLevel = %q, want low", live.ThinkingLevel)
 	}
 }
 
@@ -456,6 +553,15 @@ func TestBuildModelChoicesIncludesThinkingLevel(t *testing.T) {
 	}
 	if choices[1].ThinkingLevel != "" || strings.Contains(choices[1].FormatMeta(), "think:") {
 		t.Errorf("choices[1] invalid thinking leaked: %+v (%q)", choices[1].ThinkingLevel, choices[1].FormatMeta())
+	}
+
+	// When CLI --thinking-level override is active, choices show the effective override.
+	live.ThinkingLevelOverride = agentcore.ThinkingXHigh
+	choices = BuildModelChoices(live, provider.NewCredentialStore(nil))
+	for i, c := range choices {
+		if c.ThinkingLevel != "xhigh" || !strings.Contains(c.FormatMeta(), "think: xhigh") {
+			t.Errorf("CLI override choices[%d] = (%q, %q), want xhigh / think: xhigh", i, c.ThinkingLevel, c.FormatMeta())
+		}
 	}
 }
 

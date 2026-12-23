@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 )
 
@@ -367,5 +368,50 @@ func TestModelPickerStatusHintAndDefaultMarkerAtNarrowWidth(t *testing.T) {
 	}
 	if rendered := gm.picker.view(40); !strings.Contains(rendered, "· default") {
 		t.Fatalf("default marker should appear before meta and survive truncation:\n%s", rendered)
+	}
+}
+
+func TestModelPickerSwitchUpdatesThinkingLevelAndStatusBar(t *testing.T) {
+	opts := Options{
+		Model:                "plain",
+		ProviderName:         "openai",
+		BaseURL:              "https://gw.example/v1",
+		Protocol:             "openai",
+		DefaultBaseURL:       "https://gw.example/v1",
+		DefaultProtocol:      "openai",
+		ThinkingLevel:        agentcore.ThinkingLow,
+		DefaultThinkingLevel: agentcore.ThinkingLow,
+		Models: []config.ModelConfig{
+			{ID: "plain", BaseURL: "https://gw.example/v1", Protocol: "openai"},
+			{ID: "deep", BaseURL: "https://gw.example/v1", Protocol: "openai", ThinkingLevel: "high"},
+		},
+	}
+	m := NewModel(opts)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	next, _ = next.(Model).runSlash("/model")
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	gm := next.(Model)
+
+	if gm.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("after switching to deep: live.ThinkingLevel = %q, want high", gm.live.ThinkingLevel)
+	}
+	if bar := gm.statusBar.Render(100); !strings.Contains(bar, "high") {
+		t.Fatalf("status bar did not update to high: %q", bar)
+	}
+	if joined := strings.Join(blockTexts(gm.transcript), "\n"); !strings.Contains(joined, "thinking: high") {
+		t.Fatalf("transcript missing thinking: high:\n%s", joined)
+	}
+
+	next, _ = gm.runSlash("/model plain")
+	gm = next.(Model)
+	if gm.live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Fatalf("after switching back to plain: live.ThinkingLevel = %q, want low", gm.live.ThinkingLevel)
+	}
+	if bar := gm.statusBar.Render(100); !strings.Contains(bar, "low") {
+		t.Fatalf("status bar did not restore low: %q", bar)
+	}
+	if joined := strings.Join(blockTexts(gm.transcript), "\n"); !strings.Contains(joined, "thinking: low") {
+		t.Fatalf("transcript missing thinking: low:\n%s", joined)
 	}
 }

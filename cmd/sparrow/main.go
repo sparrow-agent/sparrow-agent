@@ -358,14 +358,15 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	}
 	opts.defaultBaseURL = opts.baseURL
 	opts.defaultProtocol = opts.protocol
+	cfgThinking := strings.TrimSpace(cfg.ThinkingLevel)
 	if changed("thinking-level") {
 		if v := strings.TrimSpace(opts.thinkingLevel); v != "" {
 			opts.thinkingLevelOverride = v
 		}
-		opts.defaultThinkingLevel = cfg.ThinkingLevel
+		opts.defaultThinkingLevel = cfgThinking
 	} else {
-		if cfg.ThinkingLevel != "" {
-			opts.thinkingLevel = cfg.ThinkingLevel
+		if cfgThinking != "" {
+			opts.thinkingLevel = cfgThinking
 		}
 		opts.defaultThinkingLevel = opts.thinkingLevel
 	}
