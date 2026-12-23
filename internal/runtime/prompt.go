@@ -118,25 +118,8 @@ func BuildSystemPrompt(cfg PromptConfig) (string, error) {
 	var b strings.Builder
 	b.WriteString(base)
 
-	b.WriteString("\n\nEnvironment:\n")
-	fmt.Fprintf(&b, "- Working directory: %s\n", wd)
-	fmt.Fprintf(&b, "- OS: %s/%s", runtime.GOOS, runtime.GOARCH)
-
-	dirs := agentsDirChain(cfg.Root, wd)
-	for _, dir := range dirs {
-		path := filepath.Join(dir, agentsFileName)
-		data, err := readFile(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return "", fmt.Errorf("read %s: %w", path, err)
-		}
-		content := strings.TrimSpace(string(data))
-		if content == "" {
-			continue
-		}
-		fmt.Fprintf(&b, "\n\n# Project instructions (%s)\n%s", path, content)
+	if err := appendEnvironmentAndAgents(&b, wd, cfg.Root, readFile, true); err != nil {
+		return "", err
 	}
 
 	// Appended instructions (--append-system-prompt) come last so they layer on
@@ -160,6 +143,39 @@ func BuildSystemPrompt(cfg PromptConfig) (string, error) {
 	}
 
 	return b.String(), nil
+}
+
+// appendEnvironmentAndAgents appends the Environment block and any AGENTS.md
+// files found on the path from root down to wd, general-to-specific. When
+// leadingBlankLine is true, the Environment block is preceded by "\n\n".
+func appendEnvironmentAndAgents(b *strings.Builder, wd, root string, readFile func(string) ([]byte, error), leadingBlankLine bool) error {
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
+	if leadingBlankLine {
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Environment:\n")
+	fmt.Fprintf(b, "- Working directory: %s\n", wd)
+	fmt.Fprintf(b, "- OS: %s/%s", runtime.GOOS, runtime.GOARCH)
+
+	dirs := agentsDirChain(root, wd)
+	for _, dir := range dirs {
+		path := filepath.Join(dir, agentsFileName)
+		data, err := readFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		content := strings.TrimSpace(string(data))
+		if content == "" {
+			continue
+		}
+		fmt.Fprintf(b, "\n\n# Project instructions (%s)\n%s", path, content)
+	}
+	return nil
 }
 
 // agentsDirChain returns the directories whose AGENTS.md should be injected, in

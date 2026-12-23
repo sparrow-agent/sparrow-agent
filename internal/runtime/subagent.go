@@ -26,9 +26,12 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/jsonrpc"
@@ -96,12 +99,45 @@ type SubAgentRunParams struct {
 	BaseURL      string   `json:"baseUrl,omitempty"`
 	Protocol     string   `json:"protocol,omitempty"`
 	Tools        []string `json:"tools,omitempty"`
+	WorkingDir   string   `json:"workingDir,omitempty"`
+}
+
+// SubAgentUsage captures exact aggregated token and cost metrics across every
+// turn (and internal compaction) of one child sub-agent run.
+type SubAgentUsage struct {
+	Provider         string  `json:"provider,omitempty"`
+	Model            string  `json:"model,omitempty"`
+	InputTokens      int     `json:"inputTokens"`
+	OutputTokens     int     `json:"outputTokens"`
+	CacheReadTokens  int     `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int     `json:"cacheWriteTokens,omitempty"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd,omitempty"`
+	Turns            int     `json:"turns,omitempty"`
+}
+
+// IsZero reports whether the child consumed no tokens and incurred no cost.
+func (u SubAgentUsage) IsZero() bool {
+	return u.InputTokens == 0 &&
+		u.OutputTokens == 0 &&
+		u.CacheReadTokens == 0 &&
+		u.CacheWriteTokens == 0 &&
+		u.EstimatedCostUSD == 0
+}
+
+// Add accumulates token and cost usage from one turn or compaction summary.
+func (u *SubAgentUsage) Add(add agentcore.Usage) {
+	u.InputTokens += add.InputTokens
+	u.OutputTokens += add.OutputTokens
+	u.CacheReadTokens += add.CacheReadTokens
+	u.CacheWriteTokens += add.CacheWriteTokens
+	u.EstimatedCostUSD += add.EstimatedCostUSD
 }
 
 // SubAgentRunResult is the JSON-RPC response payload carrying the child's final
-// assistant text.
+// assistant text and aggregated token/cost usage.
 type SubAgentRunResult struct {
-	Text string `json:"text"`
+	Text  string         `json:"text"`
+	Usage *SubAgentUsage `json:"usage,omitempty"`
 }
 
 // SubAgentRPCMethod is the JSON-RPC method name the parent calls on the
@@ -154,6 +190,16 @@ type SubAgentSpec struct {
 	// blocks (queues) the acquire rather than erroring. nil disables limiting, so
 	// existing sub-agent specs run unbounded exactly as before.
 	Sem chan struct{}
+	// WorkingDir anchors the child's Environment block, AGENTS.md discovery, and
+	// process-mode tool/hook root.
+	WorkingDir string
+	// WorkingDirFunc, when non-nil, is called per spawn to obtain the latest
+	// effective working directory (e.g. after Resume with MissingCwdContinue/Fork).
+	// Precedence: WorkingDirFunc() > WorkingDir > Process.Dir.
+	WorkingDirFunc func() string
+	// OnUsage, when non-nil, is called once when the child run settles
+	// (including error/aborted runs so callers can record any consumed usage).
+	OnUsage func(ctx context.Context, toolCallID, description string, usage SubAgentUsage, runErr error)
 }
 
 // subAgentArgs is the JSON argument shape for a sub-agent tool call: a
@@ -187,7 +233,7 @@ type SubAgentTool struct {
 	// process-isolated mode. Tests inject a fake to exercise the process-mode
 	// logic (params shaping, crash-as-error, result forwarding) without building
 	// a real binary; production leaves it nil so Execute uses defaultProcessCall.
-	processCall func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error)
+	processCall func(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error)
 }
 
 // NewSubAgentTool builds a sub-agent tool from a spec. In goroutine mode
@@ -243,9 +289,75 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		// Process mode returns only the child's final text (the JSON-RPC protocol
 		// does not stream partial updates), so onUpdate is intentionally not
 		// forwarded here; a caller supplying a sink gets no deltas in this mode.
-		return t.executeProcess(ctx, a.Prompt)
+		return t.executeProcess(ctx, id, a.Prompt, a.Description)
 	}
 	return t.executeGoroutine(ctx, id, a.Prompt, a.Description, onUpdate)
+}
+
+// resolveWorkingDir returns the effective working directory for one spawn.
+// Precedence: WorkingDirFunc() > WorkingDir > Process.Dir.
+func (t *SubAgentTool) resolveWorkingDir() string {
+	if t.spec.WorkingDirFunc != nil {
+		if wd := t.spec.WorkingDirFunc(); wd != "" {
+			return wd
+		}
+	}
+	if t.spec.WorkingDir != "" {
+		return t.spec.WorkingDir
+	}
+	return t.spec.Process.Dir
+}
+
+// BuildSubAgentSystemPrompt anchors basePrompt with the Environment block and
+// AGENTS.md discovered at workingDir. When workingDir is empty or basePrompt
+// already contains an Environment block, basePrompt is returned unchanged. When
+// basePrompt is empty and workingDir is set, only Environment and AGENTS.md are
+// emitted so DefaultBaseInstruction (which contains taskGuide) is never injected
+// into a child sub-agent.
+func BuildSubAgentSystemPrompt(basePrompt, workingDir string) (string, error) {
+	if workingDir == "" {
+		return basePrompt, nil
+	}
+	if strings.Contains(basePrompt, "\n\nEnvironment:\n") || strings.HasPrefix(basePrompt, "Environment:\n") {
+		return basePrompt, nil
+	}
+	cleanDir := filepath.Clean(workingDir)
+	if basePrompt != "" {
+		return BuildSystemPrompt(PromptConfig{
+			BaseInstruction: basePrompt,
+			WorkingDir:      cleanDir,
+			Root:            cleanDir,
+		})
+	}
+	var b strings.Builder
+	if err := appendEnvironmentAndAgents(&b, cleanDir, cleanDir, nil, false); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// accumulateSubAgentEvent adds per-turn and compaction usage observed on one
+// child event into usage.
+func accumulateSubAgentEvent(usage *SubAgentUsage, ev agentcore.AgentEvent) {
+	switch e := ev.(type) {
+	case agentcore.MessageEndEvent:
+		if msg, ok := e.Message.(agentcore.AssistantMessage); ok {
+			usage.Turns++
+			if usage.Provider == "" && msg.Provider != "" {
+				usage.Provider = msg.Provider
+			}
+			if usage.Model == "" && msg.Model != "" {
+				usage.Model = msg.Model
+			}
+			if msg.Usage != nil {
+				usage.Add(*msg.Usage)
+			}
+		}
+	case agentcore.CompactionEvent:
+		if e.Usage != nil {
+			usage.Add(*e.Usage)
+		}
+	}
 }
 
 // executeGoroutine runs the child agent loop in-process and returns its final
@@ -272,6 +384,10 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 			return agentcore.AgentToolResult{}, ctx.Err()
 		}
 	}
+	sysPrompt, err := BuildSubAgentSystemPrompt(t.spec.SystemPrompt, t.resolveWorkingDir())
+	if err != nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: build system prompt: %w", t.spec.Name, err)
+	}
 	runCfg := t.spec.NewRunConfig()
 	// Advertise the child's tools to the model. A spec may pin an explicit set
 	// (spec.Tools); otherwise fall back to the run config's registry — the tools
@@ -284,7 +400,7 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		tools = runCfg.Batch.ToolExecutorConfig.Registry.List()
 	}
 	childCtx := &agentcore.AgentContext{
-		SystemPrompt: t.spec.SystemPrompt,
+		SystemPrompt: sysPrompt,
 		Messages: agentcore.MessageList{
 			agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}},
 		},
@@ -301,16 +417,13 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 			onUpdate(agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(delta)}})
 		}
 	}
-	// Progress reporting: when the parent loop injected a run-level emitter into
-	// ctx, translate the child's tool-execution / turn boundaries into
-	// SubAgentProgressEvent and emit them up the parent stream. Reporting is at
-	// activity granularity (per child tool start / turn boundary), NOT per text
-	// delta, so event volume stays proportional to the child's tool calls. When
-	// no emitter is present the OnEvent hook is left nil and progress is skipped.
-	if parentEmit := agentcore.ProgressEmitterFromContext(ctx); parentEmit != nil {
+	usage := SubAgentUsage{Provider: runCfg.Provider, Model: runCfg.Model}
+	parentEmit := agentcore.ProgressEmitterFromContext(ctx)
+	var chars int
+	if parentEmit != nil {
 		// chars accumulates the child's streamed text length so a coarse output
-		// token estimate can ride along on each progress event (0 = unknown).
-		chars := 0
+		// token estimate can ride along until the first MessageEndEvent reports
+		// exact token accounting.
 		if prev := h.OnText; prev != nil {
 			h.OnText = func(delta string) {
 				chars += len(delta)
@@ -319,30 +432,51 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		} else {
 			h.OnText = func(delta string) { chars += len(delta) }
 		}
-		h.OnEvent = func(ev agentcore.AgentEvent) {
-			act := activityOf(ev)
-			if act == "" {
-				return
-			}
-			_ = parentEmit(ctx, agentcore.SubAgentProgressEvent{
-				ToolCallID:  id,
-				Description: description,
-				Activity:    act,
-				Tokens:      estimateTokens(chars),
-			})
+	}
+	// Always observe child events to aggregate exact per-turn and compaction
+	// usage. When the parent loop injected a run-level emitter into ctx, also
+	// translate tool-execution / turn boundaries into SubAgentProgressEvent.
+	h.OnEvent = func(ev agentcore.AgentEvent) {
+		accumulateSubAgentEvent(&usage, ev)
+		if parentEmit == nil {
+			return
 		}
+		act := activityOf(ev)
+		if act == "" {
+			return
+		}
+		tokens := usage.OutputTokens
+		if tokens <= 0 {
+			tokens = estimateTokens(chars)
+		}
+		_ = parentEmit(ctx, agentcore.SubAgentProgressEvent{
+			ToolCallID:  id,
+			Description: description,
+			Activity:    act,
+			Tokens:      tokens,
+		})
 	}
 	final, err := DrainStream(ctx, stream, h)
-	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: %w", t.spec.Name, err)
-	}
+	var runErr error
 	text := ""
-	if final != nil {
-		text = agentcore.ContentToText(final.Content)
+	if err != nil {
+		runErr = fmt.Errorf("sub-agent %q: %w", t.spec.Name, err)
+	} else {
+		if final != nil {
+			text = agentcore.ContentToText(final.Content)
+		}
+		if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
+			msg := subAgentErrorText(text, final)
+			runErr = fmt.Errorf("sub-agent %q failed (%s): %s", t.spec.Name, final.StopReason, msg)
+		} else if ctx.Err() != nil {
+			runErr = fmt.Errorf("sub-agent %q: %w", t.spec.Name, ctx.Err())
+		}
 	}
-	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		msg := subAgentErrorText(text, final)
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q failed (%s): %s", t.spec.Name, final.StopReason, msg)
+	if t.spec.OnUsage != nil {
+		t.spec.OnUsage(ctx, id, description, usage, runErr)
+	}
+	if runErr != nil {
+		return agentcore.AgentToolResult{}, runErr
 	}
 	if text == "" {
 		text = fmt.Sprintf("(sub-agent %q produced no text output)", t.spec.Name)
@@ -355,7 +489,7 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 // failed child run is surfaced as a tool error; the parent loop is unaffected.
 // Streamed child text is not forwarded (the process protocol returns only the
 // final result); the parent sees the complete result when the child settles.
-func (t *SubAgentTool) executeProcess(ctx context.Context, prompt string) (agentcore.AgentToolResult, error) {
+func (t *SubAgentTool) executeProcess(ctx context.Context, id, prompt, description string) (agentcore.AgentToolResult, error) {
 	cfg := t.spec.Process
 	if cfg.Model == "" {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: process mode requires Process.Model", t.spec.Name)
@@ -376,14 +510,30 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, prompt string) (agent
 		Protocol:     cfg.Protocol,
 		Tools:        toolNames,
 	}
+	if cwd := t.resolveWorkingDir(); cwd != "" {
+		params.WorkingDir = cwd
+		cfg.Dir = cwd
+	}
 	call := t.processCall
 	if call == nil {
 		call = defaultProcessCall
 	}
-	text, err := call(ctx, cfg, params)
+	res, err := call(ctx, cfg, params)
+	var runErr error
 	if err != nil {
-		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q (process): %w", t.spec.Name, err)
+		runErr = fmt.Errorf("sub-agent %q (process): %w", t.spec.Name, err)
 	}
+	if t.spec.OnUsage != nil {
+		var usage SubAgentUsage
+		if res.Usage != nil {
+			usage = *res.Usage
+		}
+		t.spec.OnUsage(ctx, id, description, usage, runErr)
+	}
+	if runErr != nil {
+		return agentcore.AgentToolResult{}, runErr
+	}
+	text := res.Text
 	if text == "" {
 		text = fmt.Sprintf("(sub-agent %q produced no text output)", t.spec.Name)
 	}
@@ -393,15 +543,16 @@ func (t *SubAgentTool) executeProcess(ctx context.Context, prompt string) (agent
 // defaultProcessCall is the production subprocess transport: it launches the
 // sparrow binary (or cfg.Command) with the subagent-rpc flag, sends a single
 // "subagent/run" JSON-RPC request over the child's stdin, and returns the
-// child's final text from the response. The child is closed (killed if it does
+// child's final result from the response. The child is closed (killed if it does
 // not exit on its own) before returning. A crash, transport error, or RPC error
-// is returned as a Go error so executeProcess surfaces it as a tool error.
-func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (string, error) {
+// is returned as a Go error so executeProcess surfaces it as a tool error; if an
+// RPC error carries partial usage in Error.Data, it is returned alongside err.
+func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params SubAgentRunParams) (SubAgentRunResult, error) {
 	command := cfg.Command
 	if command == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return "", fmt.Errorf("resolve sparrow executable: %w", err)
+			return SubAgentRunResult{}, fmt.Errorf("resolve sparrow executable: %w", err)
 		}
 		command = exe
 	}
@@ -423,18 +574,63 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 		Stderr:  cfg.Stderr,
 	})
 	if err != nil {
-		return "", err
+		return SubAgentRunResult{}, err
 	}
 	defer client.Close()
 	raw, err := client.Call(ctx, SubAgentRPCMethod, params)
 	if err != nil {
-		return "", err
+		var rpcErr *jsonrpc.Error
+		if errors.As(err, &rpcErr) && len(rpcErr.Data) > 0 {
+			var payload struct {
+				Usage *SubAgentUsage `json:"usage,omitempty"`
+			}
+			if uerr := json.Unmarshal(rpcErr.Data, &payload); uerr == nil && payload.Usage != nil {
+				return SubAgentRunResult{Usage: payload.Usage}, err
+			}
+		}
+		return SubAgentRunResult{}, err
 	}
 	var res SubAgentRunResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return "", fmt.Errorf("decode sub-agent result: %w", err)
+		return SubAgentRunResult{}, fmt.Errorf("decode sub-agent result: %w", err)
 	}
-	return res.Text, nil
+	return res, nil
+}
+
+// RunSubAgentOnceWithUsage runs one sub-agent loop to completion and returns
+// the child's final assistant text, aggregated usage across all turns and
+// internal compactions, and any run error. Consumed usage is still returned on
+// error or abort so callers can report it accurately.
+func RunSubAgentOnceWithUsage(ctx context.Context, systemPrompt, prompt string, tools []agentcore.AgentTool, runCfg RunConfig) (string, SubAgentUsage, error) {
+	childCtx := &agentcore.AgentContext{
+		SystemPrompt: systemPrompt,
+		Messages: agentcore.MessageList{
+			agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}},
+		},
+		Tools: tools,
+	}
+	usage := SubAgentUsage{Provider: runCfg.Provider, Model: runCfg.Model}
+	stream := StartRun(ctx, childCtx, runCfg)
+	final, err := DrainStream(ctx, stream, StreamHandler{
+		OnEvent: func(ev agentcore.AgentEvent) {
+			accumulateSubAgentEvent(&usage, ev)
+		},
+	})
+	if err != nil {
+		return "", usage, err
+	}
+	text := ""
+	if final != nil {
+		text = agentcore.ContentToText(final.Content)
+	}
+	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
+		text = subAgentErrorText(text, final)
+		return text, usage, fmt.Errorf("sub-agent failed (%s): %s", final.StopReason, text)
+	}
+	if ctx.Err() != nil {
+		return text, usage, ctx.Err()
+	}
+	return text, usage, nil
 }
 
 // RunSubAgentOnce runs one sub-agent loop to completion and returns the child's
@@ -446,27 +642,8 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 // rather than returning empty text. It does not stream partial updates: the
 // process protocol returns only the final result.
 func RunSubAgentOnce(ctx context.Context, systemPrompt, prompt string, tools []agentcore.AgentTool, runCfg RunConfig) (string, error) {
-	childCtx := &agentcore.AgentContext{
-		SystemPrompt: systemPrompt,
-		Messages: agentcore.MessageList{
-			agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}},
-		},
-		Tools: tools,
-	}
-	stream := StartRun(ctx, childCtx, runCfg)
-	final, err := DrainStream(ctx, stream, StreamHandler{})
-	if err != nil {
-		return "", err
-	}
-	text := ""
-	if final != nil {
-		text = agentcore.ContentToText(final.Content)
-	}
-	if final != nil && (final.StopReason == agentcore.StopReasonError || final.StopReason == agentcore.StopReasonAborted) {
-		text = subAgentErrorText(text, final)
-		return text, fmt.Errorf("sub-agent failed (%s): %s", final.StopReason, text)
-	}
-	return text, nil
+	text, _, err := RunSubAgentOnceWithUsage(ctx, systemPrompt, prompt, tools, runCfg)
+	return text, err
 }
 
 func subAgentErrorText(text string, final *agentcore.AssistantMessage) string {

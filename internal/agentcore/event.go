@@ -112,6 +112,9 @@ type CompactionEvent struct {
 	// ErrorMessage is non-empty when compaction failed; the original context is
 	// preserved in that case.
 	ErrorMessage string
+	// Usage carries provider-reported token and cost accounting from the
+	// summarization call when available.
+	Usage *Usage
 }
 
 // CompactionStartEvent is emitted immediately before the loop runs compaction,

@@ -8,6 +8,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strconv"
@@ -55,6 +56,18 @@ var taskSchema = json.RawMessage(`{
   "additionalProperties": false
 }`)
 
+// TaskToolOptions configures optional working-directory anchoring and usage
+// reporting for the generic `task` sub-agent tool.
+type TaskToolOptions struct {
+	// WorkingDir anchors the child's Environment block and AGENTS.md discovery.
+	WorkingDir string
+	// WorkingDirFunc, when non-nil, supplies the latest effective working
+	// directory per spawn (takes precedence over WorkingDir).
+	WorkingDirFunc func() string
+	// OnUsage, when non-nil, is called once when each child run settles.
+	OnUsage func(ctx context.Context, toolCallID, description string, usage SubAgentUsage, runErr error)
+}
+
 // NewTaskTool builds the generic `task` sub-agent tool. factory produces a fresh
 // child RunConfig per spawn (reusing the parent's provider stream/model and a
 // child tool registry that must exclude `task` for the nesting guard); sem is a
@@ -62,13 +75,22 @@ var taskSchema = json.RawMessage(`{
 // The child prompt comes from the call arguments at runtime, so a single generic
 // spec serves every delegated task.
 func NewTaskTool(factory func() RunConfig, sem chan struct{}) *SubAgentTool {
+	return NewTaskToolWithOptions(factory, sem, TaskToolOptions{})
+}
+
+// NewTaskToolWithOptions is like NewTaskTool with optional WorkingDir /
+// WorkingDirFunc anchoring and OnUsage settlement reporting.
+func NewTaskToolWithOptions(factory func() RunConfig, sem chan struct{}, opts TaskToolOptions) *SubAgentTool {
 	return NewSubAgentTool(SubAgentSpec{
-		Name:         "task",
-		Description:  taskDescription,
-		SystemPrompt: taskSystemPrompt,
-		Schema:       taskSchema,
-		NewRunConfig: factory,
-		Sem:          sem,
+		Name:           "task",
+		Description:    taskDescription,
+		SystemPrompt:   taskSystemPrompt,
+		Schema:         taskSchema,
+		NewRunConfig:   factory,
+		Sem:            sem,
+		WorkingDir:     opts.WorkingDir,
+		WorkingDirFunc: opts.WorkingDirFunc,
+		OnUsage:        opts.OnUsage,
 	})
 }
 
