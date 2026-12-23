@@ -643,17 +643,115 @@ func TestWarnInvalidContextConfig(t *testing.T) {
 		Compaction:    config.CompactionConfig{MaxContext: "bogus"},
 		Models: []config.ModelConfig{
 			{ID: "bad-model", ContextWindow: config.IntOrString{Set: true, IsInt: true, Int: -1}},
+			{ID: "bad-think", ThinkingLevel: "ultra"},
 		},
 	}
 	var buf bytes.Buffer
 	warnInvalidContextConfig(cfg, &buf)
 	out := buf.String()
-	for _, want := range []string{"ignoring top-level context_window", "bad-model", "ignoring compaction.max_context"} {
+	for _, want := range []string{"ignoring top-level context_window", "bad-model", "bad-think", "ignoring thinking_level", "ignoring compaction.max_context"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("warnings missing %q:\n%s", want, out)
 		}
 	}
-	if warns := collectContextConfigWarnings(cfg); len(warns) != 3 {
-		t.Errorf("collectContextConfigWarnings len = %d, want 3 (%v)", len(warns), warns)
+	if warns := collectContextConfigWarnings(cfg); len(warns) != 4 {
+		t.Errorf("collectContextConfigWarnings len = %d, want 4 (%v)", len(warns), warns)
+	}
+}
+
+func TestPerModelThinkingLevelPrecedence(t *testing.T) {
+	cfg := config.FileConfig{
+		ThinkingLevel: "low",
+		Models: []config.ModelConfig{
+			{ID: "k3.2-flash", Provider: "kimi-coding", ThinkingLevel: "high"},
+			{ID: "plain-model", Provider: "kimi-coding"},
+			{ID: "invalid-think", Provider: "kimi-coding", ThinkingLevel: "ultra"},
+		},
+	}
+
+	// CLI flag wins over [[models]].thinking_level and top-level thinking_level.
+	o := cliOptions{model: "k3.2-flash", thinkingLevel: "xhigh"}
+	applyFileConfig(&o, cfg, changedSet("model", "thinking-level"))
+	applySelectedModelConfig(&o, changedSet("model", "thinking-level"), os.Getenv)
+	if o.thinkingLevel != "xhigh" || o.thinkingLevelOverride != "xhigh" || o.defaultThinkingLevel != "low" {
+		t.Errorf("CLI override = (%q, override=%q, default=%q), want (xhigh, xhigh, low)", o.thinkingLevel, o.thinkingLevelOverride, o.defaultThinkingLevel)
+	}
+
+	// Without CLI flag, [[models]].thinking_level wins while default preserves top-level.
+	o2 := cliOptions{model: "k3.2-flash"}
+	applyFileConfig(&o2, cfg, changedSet("model"))
+	applySelectedModelConfig(&o2, changedSet("model"), os.Getenv)
+	if o2.thinkingLevel != "high" || o2.thinkingLevelOverride != "" || o2.defaultThinkingLevel != "low" {
+		t.Errorf("entry override = (%q, override=%q, default=%q), want (high, \"\", low)", o2.thinkingLevel, o2.thinkingLevelOverride, o2.defaultThinkingLevel)
+	}
+
+	// Model without thinking_level falls back to top-level thinking_level.
+	o3 := cliOptions{model: "plain-model"}
+	applyFileConfig(&o3, cfg, changedSet("model"))
+	applySelectedModelConfig(&o3, changedSet("model"), os.Getenv)
+	if o3.thinkingLevel != "low" || o3.defaultThinkingLevel != "low" {
+		t.Errorf("plain model = (%q, default=%q), want (low, low)", o3.thinkingLevel, o3.defaultThinkingLevel)
+	}
+
+	// Invalid per-model thinking_level is ignored, keeping top-level.
+	o4 := cliOptions{model: "invalid-think"}
+	applyFileConfig(&o4, cfg, changedSet("model"))
+	applySelectedModelConfig(&o4, changedSet("model"), os.Getenv)
+	if o4.thinkingLevel != "low" || o4.defaultThinkingLevel != "low" {
+		t.Errorf("invalid-think model = (%q, default=%q), want (low, low)", o4.thinkingLevel, o4.defaultThinkingLevel)
+	}
+}
+
+func TestResolveInteractiveThinking(t *testing.T) {
+	// Isolate from real ~/.sparrow/config.json and ./.sparrow/config.json.
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("SPARROW_THINKING_LEVEL", "")
+	wd := t.TempDir()
+	origWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wd); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWd) }()
+
+	// Shadowed invalid top-level thinking_level warns and falls back (CLI override).
+	o1 := cliOptions{thinkingLevel: "xhigh", thinkingLevelOverride: "xhigh", defaultThinkingLevel: "bogus"}
+	th, def, ov, err := resolveInteractiveThinking(&o1)
+	if err != nil {
+		t.Fatalf("shadowed CLI override unexpected error: %v", err)
+	}
+	if th != "xhigh" || def != "medium" || ov != "xhigh" {
+		t.Errorf("o1 = (%q, %q, %q), want (xhigh, medium, xhigh)", th, def, ov)
+	}
+	if len(o1.startupWarnings) != 1 || !strings.Contains(o1.startupWarnings[0], "ignoring top-level thinking_level") {
+		t.Errorf("o1 warnings = %v, want ignoring top-level thinking_level", o1.startupWarnings)
+	}
+
+	// Shadowed invalid top-level thinking_level warns and falls back ([[models]].thinking_level).
+	o2 := cliOptions{thinkingLevel: "high", defaultThinkingLevel: "bogus"}
+	th, def, ov, err = resolveInteractiveThinking(&o2)
+	if err != nil {
+		t.Fatalf("shadowed model entry unexpected error: %v", err)
+	}
+	if th != "high" || def != "medium" || ov != "" {
+		t.Errorf("o2 = (%q, %q, %q), want (high, medium, \"\")", th, def, ov)
+	}
+	if len(o2.startupWarnings) != 1 {
+		t.Errorf("o2 warnings = %v, want 1 warning", o2.startupWarnings)
+	}
+
+	// Malformed project config.json layer must still hard-fail even with --thinking-level.
+	if err := os.MkdirAll(filepath.Join(wd, ".sparrow"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wd, ".sparrow", "config.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o3 := cliOptions{thinkingLevel: "xhigh", thinkingLevelOverride: "xhigh", defaultThinkingLevel: "bogus"}
+	if _, _, _, err := resolveInteractiveThinking(&o3); err == nil {
+		t.Fatal("malformed .sparrow/config.json was swallowed; expected error")
 	}
 }

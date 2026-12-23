@@ -83,7 +83,24 @@ type ModelConfig struct {
 	BaseURL       string      `toml:"base_url"`
 	Protocol      string      `toml:"protocol"`
 	Credential    string      `toml:"credential"`
+	ThinkingLevel string      `toml:"thinking_level"`
 	ContextWindow IntOrString `toml:"context_window"`
+}
+
+// ParseThinkingLevel validates a configured reasoning-effort level
+// (off|minimal|low|medium|high|xhigh|max). Empty/whitespace input returns
+// ("", nil) so callers can treat an absent field as "use default".
+func ParseThinkingLevel(s string) (string, error) {
+	v := strings.TrimSpace(s)
+	if v == "" {
+		return "", nil
+	}
+	switch v {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		return v, nil
+	default:
+		return "", fmt.Errorf("thinking_level: invalid level %q (want off|minimal|low|medium|high|xhigh|max)", v)
+	}
 }
 
 // NormalizeModels trims fields on each configured model entry, drops entries
@@ -118,6 +135,7 @@ func NormalizeModels(models []ModelConfig) []ModelConfig {
 			BaseURL:       strings.TrimSpace(m.BaseURL),
 			Protocol:      strings.TrimSpace(m.Protocol),
 			Credential:    strings.TrimSpace(m.Credential),
+			ThinkingLevel: strings.TrimSpace(m.ThinkingLevel),
 			ContextWindow: cw,
 		})
 	}

@@ -46,6 +46,14 @@ type LiveConfig struct {
 	// ThinkingLevel is the reasoning-effort level applied to each turn. It is
 	// seeded from the resolved config chain and read on every prompt.
 	ThinkingLevel agentcore.ThinkingLevel
+	// ThinkingLevelOverride holds an explicit CLI `--thinking-level` override,
+	// which wins over [[models]].thinking_level and top-level/default settings
+	// when switching models.
+	ThinkingLevelOverride agentcore.ThinkingLevel
+	// DefaultThinkingLevel holds the fallback thinking level (resolved from
+	// top-level config.toml / env / project / built-in default), applied when
+	// switching to a model without its own [[models]].thinking_level.
+	DefaultThinkingLevel agentcore.ThinkingLevel
 	// ContextWindow is the model's total context-token budget, used to gate
 	// automatic compaction. When 0 the window is unknown and auto-compaction is
 	// disabled; the REPL seeds it with a conservative default so long sessions
@@ -102,6 +110,8 @@ type LiveConfigParams struct {
 	ActiveCredential      string
 	EntryScoped           bool
 	ThinkingLevel         agentcore.ThinkingLevel
+	ThinkingLevelOverride agentcore.ThinkingLevel
+	DefaultThinkingLevel  agentcore.ThinkingLevel
 	ContextWindow         int
 	ContextWindowOverride int
 	DefaultContextWindow  int
@@ -114,6 +124,16 @@ type LiveConfigParams struct {
 func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 	entry, matched := config.LookupModel(p.Models, p.Model)
 	entryScoped := p.EntryScoped || matched
+	thinking := p.ThinkingLevel
+	if thinking == "" {
+		var entryThinking agentcore.ThinkingLevel
+		if matched {
+			if lvl, err := config.ParseThinkingLevel(entry.ThinkingLevel); err == nil {
+				entryThinking = agentcore.ThinkingLevel(lvl)
+			}
+		}
+		thinking = ResolveModelThinkingLevel(p.ThinkingLevelOverride, entryThinking, p.DefaultThinkingLevel)
+	}
 	ctxWindow := p.ContextWindow
 	if ctxWindow <= 0 {
 		entryWindow := 0
@@ -134,13 +154,31 @@ func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 		DefaultModel:          p.DefaultModel,
 		ActiveCredential:      p.ActiveCredential,
 		EntryScoped:           entryScoped,
-		ThinkingLevel:         p.ThinkingLevel,
+		ThinkingLevel:         thinking,
+		ThinkingLevelOverride: p.ThinkingLevelOverride,
+		DefaultThinkingLevel:  p.DefaultThinkingLevel,
 		ContextWindow:         ctxWindow,
 		ContextWindowOverride: p.ContextWindowOverride,
 		DefaultContextWindow:  p.DefaultContextWindow,
 		MaxContext:            p.MaxContext,
 		OnModelSwitch:         p.OnModelSwitch,
 	}
+}
+
+// ResolveModelThinkingLevel resolves the effective reasoning-effort level for
+// a model following the precedence:
+//
+//	cliOverride (--thinking-level)
+//	  > entryLevel ([[models]].thinking_level)
+//	  > defaultLevel (top-level config / env / project / built-in default)
+func ResolveModelThinkingLevel(cliOverride, entryLevel, defaultLevel agentcore.ThinkingLevel) agentcore.ThinkingLevel {
+	if cliOverride != "" {
+		return cliOverride
+	}
+	if entryLevel != "" {
+		return entryLevel
+	}
+	return defaultLevel
 }
 
 // DefaultContextWindow is the fallback context-token budget used when a model's

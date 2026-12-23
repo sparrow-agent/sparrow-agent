@@ -282,6 +282,7 @@ type ModelChoice struct {
 	Protocol      string
 	Credential    string
 	CredStatus    string // "set" | "not set" | "local"
+	ThinkingLevel string
 	ContextWindow int
 	Active        bool
 	Default       bool
@@ -307,7 +308,7 @@ func (c ModelChoice) FormattedName() string {
 // FormatMeta renders the bracketed metadata summary (provider, base URL, key
 // status, context window) shared by the TUI picker and REPL `/model` listing.
 func (c ModelChoice) FormatMeta() string {
-	parts := make([]string, 0, 4)
+	parts := make([]string, 0, 5)
 	if c.Provider != "" {
 		parts = append(parts, c.Provider)
 	}
@@ -319,6 +320,9 @@ func (c ModelChoice) FormatMeta() string {
 	}
 	if c.ContextWindow > 0 {
 		parts = append(parts, "ctx: "+cli.FormatTokenCount(c.ContextWindow))
+	}
+	if c.ThinkingLevel != "" {
+		parts = append(parts, "think: "+c.ThinkingLevel)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -364,6 +368,10 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 		}
 		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
 		ctxWindow := cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, provName, resolvedID, live.DefaultContextWindow)
+		var entryThinking string
+		if lvl, err := config.ParseThinkingLevel(entry.ThinkingLevel); err == nil {
+			entryThinking = lvl
+		}
 		choices = append(choices, ModelChoice{
 			ID:            entry.ID,
 			Label:         entry.Label,
@@ -372,6 +380,7 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 			Protocol:      protocol,
 			Credential:    entry.Credential,
 			CredStatus:    credStatus,
+			ThinkingLevel: entryThinking,
 			ContextWindow: ctxWindow,
 			Active:        isActiveModelChoice(entry, res, err, live),
 			Default:       live.DefaultModel != "" && entry.ID == live.DefaultModel,
@@ -485,6 +494,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.Protocol = res.Protocol
 		entryWindow, _ := entry.ContextWindow.ResolveContextWindow()
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
+		live.ThinkingLevel = resolveSwitchThinkingLevel(live, entry.ThinkingLevel)
 		if cliKeyWins {
 			live.ActiveCredential = ""
 		} else {
@@ -512,6 +522,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.ProviderName = name
 		live.Provider = prov
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
+		live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
 		}
@@ -538,12 +549,29 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 	live.BaseURL = baseURL
 	live.Protocol = protocol
 	live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
+	live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")
 	live.ActiveCredential = ""
 	live.EntryScoped = false
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}
 	return fmt.Sprintf("model switched to %s (provider: %s)", model, providerName), true
+}
+
+// resolveSwitchThinkingLevel computes the thinking level to apply when
+// switching models. An explicit CLI override always wins, followed by a valid
+// per-model [[models]].thinking_level, then live.DefaultThinkingLevel. When
+// none of those are set, the current live.ThinkingLevel is preserved so callers
+// that only seed ThinkingLevel are not cleared.
+func resolveSwitchThinkingLevel(live *cli.LiveConfig, entryLevel string) agentcore.ThinkingLevel {
+	var parsed agentcore.ThinkingLevel
+	if lvl, err := config.ParseThinkingLevel(entryLevel); err == nil {
+		parsed = agentcore.ThinkingLevel(lvl)
+	}
+	if next := cli.ResolveModelThinkingLevel(live.ThinkingLevelOverride, parsed, live.DefaultThinkingLevel); next != "" {
+		return next
+	}
+	return live.ThinkingLevel
 }
 
 // RegisterLiveCommands installs the built-in action commands that need live

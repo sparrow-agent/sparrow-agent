@@ -30,6 +30,7 @@ import (
 
 	flag "github.com/spf13/pflag"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
@@ -124,6 +125,15 @@ type cliOptions struct {
 	// precedence layer in resolveThinkingLevel, overriding SPARROW_THINKING_LEVEL, the
 	// config files, and the built-in default (medium).
 	thinkingLevel string
+	// thinkingLevelOverride holds the explicit --thinking-level CLI flag value
+	// (when provided), so it takes precedence over [[models]].thinking_level on
+	// both startup and runtime /model switches.
+	thinkingLevelOverride string
+	// defaultThinkingLevel holds the non-entry baseline thinking level (top-level
+	// config.toml thinking_level when set, otherwise resolved from env/project/
+	// built-in default), used to restore the baseline when switching away from a
+	// model with its own thinking_level.
+	defaultThinkingLevel string
 	// showVersion prints build metadata (version/commit/date, injected at release
 	// time by goreleaser) and exits, without running the agent.
 	showVersion bool
@@ -348,8 +358,16 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	}
 	opts.defaultBaseURL = opts.baseURL
 	opts.defaultProtocol = opts.protocol
-	if cfg.ThinkingLevel != "" && !changed("thinking-level") {
-		opts.thinkingLevel = cfg.ThinkingLevel
+	if changed("thinking-level") {
+		if v := strings.TrimSpace(opts.thinkingLevel); v != "" {
+			opts.thinkingLevelOverride = v
+		}
+		opts.defaultThinkingLevel = cfg.ThinkingLevel
+	} else {
+		if cfg.ThinkingLevel != "" {
+			opts.thinkingLevel = cfg.ThinkingLevel
+		}
+		opts.defaultThinkingLevel = opts.thinkingLevel
 	}
 	if w, err := cfg.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
 		opts.defaultContextWindow = w
@@ -420,6 +438,11 @@ func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env f
 	if entry.Credential != "" && !changed("api-key") {
 		opts.activeCredential = entry.Credential
 	}
+	if !changed("thinking-level") {
+		if lvl, err := config.ParseThinkingLevel(entry.ThinkingLevel); err == nil && lvl != "" {
+			opts.thinkingLevel = lvl
+		}
+	}
 	if w, err := entry.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
 		opts.entryContextWindow = w
 	}
@@ -445,6 +468,9 @@ func collectContextConfigWarnings(cfg config.FileConfig) []string {
 	for _, m := range cfg.Models {
 		if _, err := m.ContextWindow.ResolveContextWindow(); err != nil {
 			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring context_window)", strings.TrimSpace(m.ID), err))
+		}
+		if _, err := config.ParseThinkingLevel(m.ThinkingLevel); err != nil {
+			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring thinking_level)", strings.TrimSpace(m.ID), err))
 		}
 	}
 	if strings.TrimSpace(cfg.Compaction.MaxContext) != "" {
@@ -607,7 +633,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		if env.Memory != nil {
 			defer env.Memory.Close()
 		}
-		thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
+		thinking, defaultThinking, thinkingOverride, err := resolveInteractiveThinking(&opts)
 		if err != nil {
 			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
@@ -639,6 +665,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				OnModelSwitch:         onModelSwitch,
 				Version:               version,
 				ThinkingLevel:         thinking,
+				ThinkingLevelOverride: thinkingOverride,
+				DefaultThinkingLevel:  defaultThinking,
 				Tools:                 env.Tools,
 				SysPrompt:             env.SysPrompt,
 				ResumeID:              resumeID,
@@ -682,6 +710,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			MaxContext:            opts.memory.MaxContext,
 			OnModelSwitch:         onModelSwitch,
 			ThinkingLevel:         thinking,
+			ThinkingLevelOverride: thinkingOverride,
+			DefaultThinkingLevel:  defaultThinking,
 			Tools:                 env.Tools,
 			SysPrompt:             env.SysPrompt,
 			ResumeID:              resumeID,
@@ -732,6 +762,31 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		ContextWindow: contextWindow,
 		MaxContext:    opts.memory.MaxContext,
 	}, out, errOut)
+}
+
+// resolveInteractiveThinking resolves the active, fallback default, and CLI
+// override thinking levels for interactive startup. A malformed top-level
+// config.toml thinking_level is warned and ignored only when shadowed by an
+// explicit --thinking-level flag or valid [[models]].thinking_level; layer
+// file errors from run.ResolveThinkingLevel are never swallowed.
+func resolveInteractiveThinking(opts *cliOptions) (thinking, defaultThinking, thinkingOverride agentcore.ThinkingLevel, err error) {
+	thinking, err = run.ResolveThinkingLevel(opts.thinkingLevel)
+	if err != nil {
+		return "", "", "", err
+	}
+	defaultArg := opts.defaultThinkingLevel
+	if _, parseErr := config.ParseThinkingLevel(defaultArg); parseErr != nil {
+		opts.startupWarnings = append(opts.startupWarnings, fmt.Sprintf("%v (ignoring top-level thinking_level)", parseErr))
+		defaultArg = ""
+	}
+	defaultThinking, err = run.ResolveThinkingLevel(defaultArg)
+	if err != nil {
+		return "", "", "", err
+	}
+	if opts.thinkingLevelOverride != "" {
+		thinkingOverride = thinking
+	}
+	return thinking, defaultThinking, thinkingOverride, nil
 }
 
 // setupExitCode maps a run.SetupEnv failure to a process exit code. A bad tool
