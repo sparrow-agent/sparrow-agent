@@ -6,6 +6,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
@@ -83,5 +84,41 @@ func TestEffortAliasesThink(t *testing.T) {
 	}
 	if !strings.Contains(out.Message, "high") {
 		t.Errorf("bare /effort message = %q, want current level high", out.Message)
+	}
+}
+
+// TestThinkAndEffortInvokeOnModelSwitchOnlyOnChange verifies /think and /effort
+// notify OnModelSwitch with the updated level on valid changes, and do not fire
+// for bare queries or invalid levels.
+func TestThinkAndEffortInvokeOnModelSwitchOnlyOnChange(t *testing.T) {
+	var seen []agentcore.ThinkingLevel
+	live := &cli.LiveConfig{
+		Model:         "test",
+		ProviderName:  "test",
+		ThinkingLevel: agentcore.ThinkingMedium,
+		OnModelSwitch: func(l *cli.LiveConfig, _ *provider.CredentialStore) {
+			seen = append(seen, l.ThinkingLevel)
+		},
+	}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, nil)
+
+	for _, cmd := range []string{"/think", "/think bogus", "/effort", "/effort invalid"} {
+		if _, err := reg.ResolveOutcome(cmd); err != nil {
+			t.Fatalf("ResolveOutcome %q: %v", cmd, err)
+		}
+	}
+	if len(seen) != 0 {
+		t.Fatalf("OnModelSwitch fired on no-op/invalid commands: %v", seen)
+	}
+
+	if _, err := reg.ResolveOutcome("/think low"); err != nil {
+		t.Fatalf("ResolveOutcome /think low: %v", err)
+	}
+	if _, err := reg.ResolveOutcome("/effort xhigh"); err != nil {
+		t.Fatalf("ResolveOutcome /effort xhigh: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != agentcore.ThinkingLow || seen[1] != agentcore.ThinkingXHigh {
+		t.Fatalf("OnModelSwitch levels = %v, want [low xhigh]", seen)
 	}
 }

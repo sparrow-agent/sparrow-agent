@@ -80,8 +80,9 @@ type LiveConfig struct {
 	FetchedModels []string
 	FetchedAt     time.Time
 
-	// OnModelSwitch is invoked after SwitchModel succeeds so drivers can keep
-	// dependent runtime components (e.g. task sub-agents) synced with live.
+	// OnModelSwitch is invoked after SwitchModel or /think (/effort) succeeds so
+	// drivers can keep dependent runtime components (e.g. task sub-agents'
+	// runtime config and thinking level) synced with live.
 	OnModelSwitch func(live *LiveConfig, creds *provider.CredentialStore)
 }
 
