@@ -80,6 +80,65 @@ func TestStore_ValidationAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestStore_UpdateIntervalRecomputesFromNow(t *testing.T) {
+	t0 := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+	now := t0
+	s := NewMemoryStore()
+	s.Now = func() time.Time { return now }
+
+	// Create a 6-hour interval job and fire it once at t0+6h.
+	j, err := s.Create(CreateJobInput{
+		Prompt:          "check",
+		Kind:            KindInterval,
+		IntervalSeconds: 6 * 3600,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	now = t0.Add(6 * time.Hour)
+	if due := s.DrainDue(now, false); len(due) != 1 {
+		t.Fatalf("expected 1 due job at t0+6h, got %d", len(due))
+	}
+
+	// Advance 2 more hours and shorten interval to 10m. NextFireAt must anchor
+	// to now (t0+8h10m), NOT stale LastFired (t0+6h10m).
+	now = t0.Add(8 * time.Hour)
+	updated, err := s.Update(j.ID, func(job *Job) error {
+		job.IntervalSeconds = 600
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update interval: %v", err)
+	}
+	wantNext := now.Add(10 * time.Minute)
+	if !updated.NextFireAt.Equal(wantNext) {
+		t.Fatalf("updated NextFireAt = %s, want %s", updated.NextFireAt, wantNext)
+	}
+	if updated.Status(now) != StatusScheduled {
+		t.Fatalf("updated Status = %q, want %q", updated.Status(now), StatusScheduled)
+	}
+	if due := s.DrainDue(now, true); len(due) != 0 {
+		t.Fatalf("unexpected drain immediately after update: %+v", due)
+	}
+	after, _ := s.Get(j.ID)
+	if !after.NextFireAt.Equal(wantNext) {
+		t.Fatalf("MisfireSkip altered NextFireAt to %s, want %s", after.NextFireAt, wantNext)
+	}
+
+	// Updating only Prompt preserves the existing NextFireAt.
+	now = now.Add(2 * time.Minute)
+	promptOnly, err := s.Update(j.ID, func(job *Job) error {
+		job.Prompt = "updated prompt"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update prompt: %v", err)
+	}
+	if !promptOnly.NextFireAt.Equal(wantNext) {
+		t.Fatalf("prompt-only Update changed NextFireAt to %s, want %s", promptOnly.NextFireAt, wantNext)
+	}
+}
+
 func TestDrainDue_GraceWindowAndMisfirePolicies(t *testing.T) {
 	t0 := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
 

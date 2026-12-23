@@ -206,3 +206,23 @@ func TestProbePlugin_TimeoutKillsHangingChild(t *testing.T) {
 		t.Fatalf("ProbePlugin took %s to abort hanging child (want < 5s)", elapsed)
 	}
 }
+
+func TestProbePlugin_CapsLongParentDeadline(t *testing.T) {
+	prev := defaultPluginProbeTimeout
+	defaultPluginProbeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultPluginProbeTimeout = prev })
+
+	bin := buildProbeTestPlugin(t, "hang-cap", probeHangPluginSrc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := ProbePlugin(ctx, bin)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from hanging plugin when capped by defaultPluginProbeTimeout")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("ProbePlugin took %s; expected cap near %s instead of 30s parent deadline", elapsed, defaultPluginProbeTimeout)
+	}
+}

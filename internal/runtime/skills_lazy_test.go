@@ -144,3 +144,31 @@ func TestLoadSkillsDirWithWarnings_DuplicateNestedWins(t *testing.T) {
 		t.Fatalf("expected shadow warning for flat skill, got %+v", warns)
 	}
 }
+
+func TestSkillLoadBody_MissingFileDegradesGracefully(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vanish", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nname: vanish\ndescription: disappears\n---\nsecret body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skills, warns := LoadSkillsDirWithWarnings(dir)
+	if len(warns) != 0 || len(skills) != 1 {
+		t.Fatalf("unexpected load result: skills=%d warns=%+v", len(skills), warns)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := skills[0].LoadBody(); err == nil {
+		t.Fatal("expected LoadBody error after file removal")
+	}
+	if got := skills[0].SlashCommand().Expand(""); got != "" {
+		t.Fatalf("expected empty fallback body on SlashCommand.Expand, got %q", got)
+	}
+	if spec := skills[0].SubAgentSpec(nil, nil); spec.SystemPrompt != "" {
+		t.Fatalf("expected empty fallback SystemPrompt on SubAgentSpec, got %q", spec.SystemPrompt)
+	}
+}

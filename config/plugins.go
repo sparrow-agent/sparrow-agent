@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	defaultPluginProbeTimeout = 5 * time.Second
-	pluginShutdownNotifyWait  = 500 * time.Millisecond
-	pluginGracefulCloseWait   = 2 * time.Second
-	pluginAbortCloseWait      = 200 * time.Millisecond
+	pluginShutdownNotifyWait = 500 * time.Millisecond
+	pluginGracefulCloseWait  = 2 * time.Second
+	pluginAbortCloseWait     = 200 * time.Millisecond
 )
+
+var defaultPluginProbeTimeout = 5 * time.Second
 
 // PluginSummary is returned by zero-subprocess static directory scanning.
 type PluginSummary struct {
@@ -109,7 +110,7 @@ func ListPlugins(opts ListPluginsOptions) ([]PluginSummary, []ResourceWarning) {
 
 // ProbePlugin launches a single plugin executable under strict safeguards:
 //   - scrubbed environment via provider.ScrubEnv (no ambient secrets leaked);
-//   - bounded timeout (defaults to 5s when ctx has no earlier deadline);
+//   - bounded timeout capped at 5s (or earlier if ctx has a shorter deadline);
 //   - JSON-RPC initialize handshake followed immediately by shutdown + Close.
 func ProbePlugin(ctx context.Context, pluginPath string) (PluginDetail, error) {
 	cleanPath := strings.TrimSpace(pluginPath)
@@ -132,11 +133,9 @@ func ProbePlugin(ctx context.Context, pluginPath string) (PluginDetail, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultPluginProbeTimeout)
-		defer cancel()
-	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, defaultPluginProbeTimeout)
+	defer cancel()
 
 	client, err := jsonrpc.NewClient(jsonrpc.Config{
 		Command: cleanPath,

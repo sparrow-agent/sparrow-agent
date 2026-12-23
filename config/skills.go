@@ -56,7 +56,10 @@ type SkillDetail struct {
 
 // ListSkillsOptions configures skill discovery.
 type ListSkillsOptions struct {
-	WorkingDir string   // scans project .sparrow/skills and .agents/skills when set
+	// WorkingDir enables read-only scanning of project .sparrow/skills and
+	// .agents/skills. Callers enforcing project trust policies should check
+	// trust before passing WorkingDir.
+	WorkingDir string
 	ExtraDirs  []string // additional user-scoped directories to scan
 	// IncludeDisabled controls whether skills with disable-model-invocation=true
 	// are returned. Because Go's zero value is false, UI listings should pass
