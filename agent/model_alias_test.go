@@ -296,3 +296,132 @@ func TestModelAlias_InMemoryResetAndMissingCwdForkAndCanonicalOmitsField(t *test
 		t.Fatalf("canonical session JSONL should omit modelAlias: %s", string(raw))
 	}
 }
+
+func TestModelAlias_ResumeProviderAndProtocolOverrideClearsAlias(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appCfg := config.Config{
+		Model:  "anthropic",
+		APIKey: "sk-alias-key",
+		Models: []config.ModelEntry{
+			{
+				ID:            "anthropic",
+				BaseURL:       "https://ant-alias.example/v1",
+				ContextWindow: config.IntVal(115_000),
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"off": {Temperature: f64(0.25)},
+				},
+				Compaction: &config.CompactionBudget{
+					MaxContext: config.IntVal(70_000),
+					Reserved:   config.IntVal(7_000),
+				},
+				ImageLimits: &config.ImageInputLimits{MaxWidthPx: 320},
+			},
+		},
+	}
+
+	newAliasSession := func(id string) {
+		t.Helper()
+		s, err := New(
+			WithConfig(appCfg, nil),
+			WithThinkingLevel("off"),
+			WithSessionStore(store),
+			WithSessionID(id),
+		)
+		if err != nil {
+			t.Fatalf("New(%s): %v", id, err)
+		}
+		assertAliasSettings(t, s, "anthropic", "claude-fable-5-2", "anthropic", "https://ant-alias.example/v1", 115_000, 0.25, 70_000, 7_000, 320)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Same WithProvider("anthropic") preserves alias and custom settings/BaseURL.
+	newAliasSession("same-prov")
+	sameProv, err := Resume(context.Background(), store, "same-prov",
+		WithConfig(appCfg, nil),
+		WithProvider("anthropic"),
+	)
+	if err != nil {
+		t.Fatalf("Resume same provider: %v", err)
+	}
+	assertAliasSettings(t, sameProv, "anthropic", "claude-fable-5-2", "anthropic", "https://ant-alias.example/v1", 115_000, 0.25, 70_000, 7_000, 320)
+	if err := sameProv.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Different WithProvider("openai") clears alias, avoids old BaseURL, and persists model_change with empty ModelAlias.
+	newAliasSession("diff-prov")
+	diffProv, err := Resume(context.Background(), store, "diff-prov",
+		WithConfig(appCfg, nil),
+		WithProvider("openai"),
+	)
+	if err != nil {
+		t.Fatalf("Resume diff provider: %v", err)
+	}
+	if diffProv.Provider() != "openai" || diffProv.modelAlias != "" || diffProv.baseURL != "" {
+		t.Fatalf("after WithProvider(openai): prov=%q alias=%q baseURL=%q, want (openai, \"\", \"\")",
+			diffProv.Provider(), diffProv.modelAlias, diffProv.baseURL)
+	}
+	if err := diffProv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resProv, err := store.ResolveBranch("diff-prov", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resProv.ActiveProvider != "openai" || resProv.ActiveModelAlias != "" {
+		t.Fatalf("persisted branch after WithProvider(openai) = (%q, %q), want (openai, \"\")",
+			resProv.ActiveProvider, resProv.ActiveModelAlias)
+	}
+	plainAfterProv, err := Resume(context.Background(), store, "diff-prov", WithConfig(appCfg, nil))
+	if err != nil {
+		t.Fatalf("plain Resume after WithProvider: %v", err)
+	}
+	defer plainAfterProv.Close()
+	if plainAfterProv.Provider() != "openai" || plainAfterProv.modelAlias != "" || plainAfterProv.baseURL != "" {
+		t.Fatalf("plain Resume after WithProvider = (prov=%q, alias=%q, baseURL=%q), want (openai, \"\", \"\")",
+			plainAfterProv.Provider(), plainAfterProv.modelAlias, plainAfterProv.baseURL)
+	}
+
+	// 3. Explicit protocol override via WithBaseURL(..., "openai") clears alias and persists empty ModelAlias.
+	newAliasSession("override-proto")
+	protoSess, err := Resume(context.Background(), store, "override-proto",
+		WithConfig(appCfg, nil),
+		WithBaseURL("https://override-proto.example/v1"),
+		WithProtocol("openai"),
+	)
+	if err != nil {
+		t.Fatalf("Resume protocol override: %v", err)
+	}
+	if protoSess.Provider() != "openai" || protoSess.protocol != "openai" ||
+		protoSess.baseURL != "https://override-proto.example/v1" || protoSess.modelAlias != "" {
+		t.Fatalf("after protocol override: prov=%q proto=%q baseURL=%q alias=%q",
+			protoSess.Provider(), protoSess.protocol, protoSess.baseURL, protoSess.modelAlias)
+	}
+	if err := protoSess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resProto, err := store.ResolveBranch("override-proto", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resProto.ActiveProvider != "openai" || resProto.ActiveModelAlias != "" {
+		t.Fatalf("persisted branch after protocol override = (%q, %q), want (openai, \"\")",
+			resProto.ActiveProvider, resProto.ActiveModelAlias)
+	}
+	plainAfterProto, err := Resume(context.Background(), store, "override-proto", WithConfig(appCfg, nil))
+	if err != nil {
+		t.Fatalf("plain Resume after protocol override: %v", err)
+	}
+	defer plainAfterProto.Close()
+	if plainAfterProto.Provider() != "openai" || plainAfterProto.modelAlias != "" || plainAfterProto.baseURL == "https://ant-alias.example/v1" {
+		t.Fatalf("plain Resume after protocol override = (prov=%q, alias=%q, baseURL=%q)",
+			plainAfterProto.Provider(), plainAfterProto.modelAlias, plainAfterProto.baseURL)
+	}
+}
