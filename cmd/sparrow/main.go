@@ -43,9 +43,11 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/sessioncmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/tui"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/selfupdate"
+	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/webhook"
 )
 
@@ -924,38 +926,30 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
-	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
-	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
-	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
-	env.SetSubagentContext(contextWindow, compSettings)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
 	if env.Memory != nil {
 		defer env.Memory.Close()
 	}
+	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
+	thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
+	if err != nil {
+		fmt.Fprintf(errOut, "sparrow: %v\n", err)
+		return 2
+	}
+	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
+	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
+	env.SetSubagentContext(contextWindow, compSettings)
+	env.SetSubagentThinkingLevel(thinking)
+	syncSubagentModelParams(&env, opts.activeModelEntry, thinking)
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	store, err := headless.SessionStore()
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 1
 	}
-	srv := &webhook.Server{
-		Secret:        secret,
-		Repo:          opts.githubWebhookRepo,
-		Store:         store,
-		Workspace:     env.Cwd,
-		Model:         opts.model,
-		ProviderName:  env.ProviderName,
-		SysPrompt:     env.SysPrompt,
-		APIKey:        opts.apiKey,
-		Provider:      env.Provider,
-		ContextWindow: contextWindow,
-		Compaction:    compSettings,
-		ErrOut:        errOut,
-		Runner:        nil, // set below via DefaultRunner once srv is built
-	}
-	srv.Runner = srv.DefaultRunner()
+	srv := newGitHubReviewServer(secret, opts, env, store, thinking, contextWindow, compSettings, errOut)
 	fmt.Fprintf(errOut, "sparrow: github review webhook listening on %s (repo filter: %q; TLS reverse proxy required in front)\n", opts.githubWebhookAddr, opts.githubWebhookRepo)
 	httpSrv := &http.Server{Addr: opts.githubWebhookAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
@@ -970,6 +964,43 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		_ = httpSrv.Shutdown(context.Background())
 	}
 	return 0
+}
+
+func newGitHubReviewServer(
+	secret string,
+	opts cliOptions,
+	env run.Env,
+	store *session.Store,
+	thinking agentcore.ThinkingLevel,
+	contextWindow int,
+	compSettings compaction.CompactionSettings,
+	errOut io.Writer,
+) *webhook.Server {
+	temp, topP := cli.ResolveEntrySamplingParams(opts.activeModelEntry, thinking)
+	var imgLimits *pubconfig.ImageInputLimits
+	if opts.activeModelEntry != nil {
+		imgLimits = cli.CloneImageLimits(opts.activeModelEntry.ImageLimits)
+	}
+	srv := &webhook.Server{
+		Secret:        secret,
+		Repo:          opts.githubWebhookRepo,
+		Store:         store,
+		Workspace:     env.Cwd,
+		Model:         opts.model,
+		ProviderName:  env.ProviderName,
+		SysPrompt:     env.SysPrompt,
+		APIKey:        opts.apiKey,
+		Provider:      env.Provider,
+		ContextWindow: contextWindow,
+		Compaction:    compSettings,
+		ThinkingLevel: thinking,
+		Temperature:   temp,
+		TopP:          topP,
+		ImageLimits:   imgLimits,
+		ErrOut:        errOut,
+	}
+	srv.Runner = srv.DefaultRunner()
+	return srv
 }
 
 func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {

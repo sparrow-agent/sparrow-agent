@@ -113,6 +113,24 @@ func ResolveCompactionSettings(
 	return s
 }
 
+// SanitizeSamplingParams validates Temperature in [0, 2] and TopP in (0, 1]
+// (omitting NaN/Inf and out-of-range values) and returns cloned pointers.
+func SanitizeSamplingParams(rawTemp, rawTopP *float64) (temp *float64, topP *float64) {
+	if rawTemp != nil {
+		t := *rawTemp
+		if !math.IsNaN(t) && !math.IsInf(t, 0) && t >= 0 && t <= 2 {
+			temp = CloneFloatPtr(rawTemp)
+		}
+	}
+	if rawTopP != nil {
+		p := *rawTopP
+		if !math.IsNaN(p) && !math.IsInf(p, 0) && p > 0 && p <= 1 {
+			topP = CloneFloatPtr(rawTopP)
+		}
+	}
+	return temp, topP
+}
+
 // ResolveEntrySamplingParams returns cloned Temperature and TopP overrides for
 // the given thinking level, omitting any value outside config.Validate bounds.
 func ResolveEntrySamplingParams(entry *config.ModelConfig, thinking agentcore.ThinkingLevel) (temp *float64, topP *float64) {
@@ -123,19 +141,7 @@ func ResolveEntrySamplingParams(entry *config.ModelConfig, thinking agentcore.Th
 	if !ok {
 		return nil, nil
 	}
-	if sp.Temperature != nil {
-		t := *sp.Temperature
-		if !math.IsNaN(t) && !math.IsInf(t, 0) && t >= 0 && t <= 2 {
-			temp = CloneFloatPtr(sp.Temperature)
-		}
-	}
-	if sp.TopP != nil {
-		p := *sp.TopP
-		if !math.IsNaN(p) && !math.IsInf(p, 0) && p > 0 && p <= 1 {
-			topP = CloneFloatPtr(sp.TopP)
-		}
-	}
-	return temp, topP
+	return SanitizeSamplingParams(sp.Temperature, sp.TopP)
 }
 
 // WrapStreamWithImageLimits returns a StreamFn that enforces limits on outbound
