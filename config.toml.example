@@ -144,7 +144,8 @@ no_skills = false
 # top_p = 0.9
 #
 # # Optional per-model compaction budget.
-# # Precedence: CLI flag > [[models]].compaction > global [compaction]/[checkpoint] > built-in default.
+# # Precedence: [[models]].compaction > global [compaction]/[checkpoint] > built-in default
+# # (resolved against and clamped by the active context window, including --context-window).
 # [models.compaction]
 # max_context = "200K"       # int, K/M suffix, or percentage (e.g. "50%")
 # reserved = "10%"           # int, K/M suffix, or percentage (e.g. "10%")

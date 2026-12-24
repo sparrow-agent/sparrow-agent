@@ -30,13 +30,13 @@ import (
 // run.SetupEnv — so their distinct exit codes stay at the call site; Run owns
 // the rest of the run lifecycle.
 type RunParams struct {
-	Mode          runtime.HeadlessMode
-	Env           run.Env
-	Prompt        string
-	Model         string
-	APIKey        string
-	ThinkingLevel string
-	ResumeID      string
+	Mode               runtime.HeadlessMode
+	Env                run.Env
+	Prompt             string
+	Model              string
+	APIKey             string
+	ThinkingLevel      string
+	ResumeID           string
 	ContextWindow      int
 	MaxContext         config.MaxContext
 	CheckpointReserved config.IntOrString

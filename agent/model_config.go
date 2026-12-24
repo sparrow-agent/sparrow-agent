@@ -458,13 +458,9 @@ func resolveEffectiveModelSettings(
 		}
 	}
 
-	var temp, topP *float64
+	temp, topP := cli.ResolveEntrySamplingParams(entry, thinking)
 	var imgLimits *config.ImageInputLimits
 	if entry != nil {
-		if sp, ok := entry.ResolveSamplingParams(string(thinking)); ok {
-			temp = cloneFloatPtr(sp.Temperature)
-			topP = cloneFloatPtr(sp.TopP)
-		}
 		imgLimits = cloneImageLimits(entry.ImageLimits)
 	}
 

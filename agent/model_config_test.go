@@ -766,3 +766,49 @@ func main() {
 		}
 	}
 }
+
+func TestWithConfig_OmitsOutOfRangeSamplingParams(t *testing.T) {
+	cfg := config.Config{
+		Model:         "custom-sampling",
+		BaseURL:       "https://gw.example/v1",
+		Protocol:      "openai",
+		ThinkingLevel: "off",
+		Models: []config.ModelEntry{
+			{
+				ID: "custom-sampling",
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"off":    {Temperature: f64(3.0), TopP: f64(0.8)},
+					"low":    {Temperature: f64(0.25), TopP: f64(0)},
+					"medium": {Temperature: f64(-0.1), TopP: f64(1.5)},
+				},
+			},
+		},
+	}
+
+	sess, err := New(WithConfig(cfg, nil), WithAPIKey("sk-test"), WithoutTools())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sess.Close()
+
+	// Initial "off": out-of-range Temperature omitted, valid TopP kept.
+	if sess.runCfg.Temperature != nil || sess.runCfg.TopP == nil || *sess.runCfg.TopP != 0.8 {
+		t.Fatalf("initial off sampling = (%v, %v), want (nil, 0.8)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+
+	// SetThinkingLevel("low"): valid Temperature kept, out-of-range TopP omitted.
+	if err := sess.SetThinkingLevel("low"); err != nil {
+		t.Fatalf("SetThinkingLevel(low): %v", err)
+	}
+	if sess.runCfg.Temperature == nil || *sess.runCfg.Temperature != 0.25 || sess.runCfg.TopP != nil {
+		t.Fatalf("low sampling = (%v, %v), want (0.25, nil)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+
+	// SetThinkingLevel("medium"): both out-of-range omitted.
+	if err := sess.SetThinkingLevel("medium"); err != nil {
+		t.Fatalf("SetThinkingLevel(medium): %v", err)
+	}
+	if sess.runCfg.Temperature != nil || sess.runCfg.TopP != nil {
+		t.Fatalf("medium sampling = (%v, %v), want (nil, nil)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+}
