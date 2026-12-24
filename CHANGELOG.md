@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.0 - 2026-12-24
+
+- **公开 `config/` SDK、模型目录、发现与凭据管理（Stage 3A，#85）**：新增纯标准库友好的公开 `config/` 包，暴露配置读写存储、模型目录（catalog）、Provider/模型自动发现、凭据解析与图片缩放等能力；CLI 内部配置与内存实现复用公开 `config` 包。
+- **每模型运行时参数：`thinking_level`、采样参数、压缩与图片限制（#80、#83、#84、#86、#96、#97）**：支持在 `config.toml` 的 `[[models]]` 中按模型配置 `thinking_level`、采样参数、压缩参数与图片尺寸/大小限制；在 `provider`、`runtime`、`agent` 与 CLI（含 `headless`、`btw`、`goal`、`github-review` webhook）及 `task` 子 Agent 中统一接通并保持切换模型时 `/think` 基线与端点路由一致性；将 `/think` 的旧别名 `/effect` 重命名为 `/effort`（#81、#82）。
+- **懒加载 Skills、模板、插件管理与公开 `schedule/` SDK（Stage 3B，#88、#89、#90）**：`config` / `runtime` / `plugin` 新增懒加载 Skills、Templates 与 Plugins 管理 API；新增纯标准库 `schedule/` SDK 并将定时任务工具委派至统一实现，补齐评审跟进修复。
+- **子 Agent 增强与会话模型别名保真（#91–#94）**：锚定子 Agent `WorkingDir` 并聚合真实 `Usage` 消耗，中断时正确传播 ctx cancel 并在交互式 `/think` 时同步更新子 Agent 思考等级；跨 `Resume`、`SwitchLeaf` 与 `Import` 保留原始 `ModelAlias`（显式覆盖 provider/protocol 时自动清除别名）。
+- **文档与示例（#96）**：更新 `README.md`、`config.toml.example` 与 `examples/sdk/README.md`，新增 `11-config-and-model-catalog` 与 `12-schedule-runner` 两个可运行 SDK 示例。
+
 ## v0.3.1 - 2026-12-22
 
 - **交互命令补齐：`/clear`、`/new`、`/resume`、`/rename` 与 TUI 命令对齐（#55、#75）**：TUI 与 REPL 双端新增 `/clear`（及别名 `/new`）重置会话并自动持久化旧会话、重绑 Hook 与重置遥测/文件回滚快照/定时提醒/一次性 reminder；新增 `/resume [id|n|query|--all]`（TUI 提供支持目录/全局作用域切换、实时过滤与 UTF-8 退格的交互式会话选择器，REPL 支持按实际展示列表编号及 ID/前缀/`last`/关键字恢复并回放历史）；新增 `/rename <title>`（落盘成功后更新内存，并在 `/session` 中展示标题）；补齐 TUI 中 `/compact`（异步压缩）、`/copy`、`/export` 拦截，并在 `/help` 与补全菜单注册 `/clear`、`/new`、`/resume`、`/rename`、`/memory`、`/rebuild`。
