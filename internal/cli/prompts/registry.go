@@ -501,6 +501,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		} else {
 			live.ActiveCredential = entry.Credential
 		}
+		live.ActiveModelEntry = cli.CloneModelEntry(&entry)
 		live.EntryScoped = true
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
@@ -523,6 +524,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.Model = id
 		live.ProviderName = name
 		live.Provider = prov
+		live.ActiveModelEntry = nil
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, name, id, live.DefaultContextWindow)
 		prevThinking := live.ThinkingLevel
 		live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")
@@ -551,6 +553,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 	live.Provider = prov
 	live.BaseURL = baseURL
 	live.Protocol = protocol
+	live.ActiveModelEntry = nil
 	live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, 0, providerName, model, live.DefaultContextWindow)
 	prevThinking := live.ThinkingLevel
 	live.ThinkingLevel = resolveSwitchThinkingLevel(live, "")

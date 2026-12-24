@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
@@ -627,5 +628,100 @@ func TestFormatModelListMarksDefaultModel(t *testing.T) {
 		if strings.Contains(line, "deepseek-flash") && strings.Contains(line, "· default") {
 			t.Errorf("unexpected default marker on deepseek-flash line: %q", line)
 		}
+	}
+}
+
+func TestSwitchModelUpdatesActiveModelEntryAndParams(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	globalMC, err := config.ParseMaxContext("70%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := []config.ModelConfig{
+		{
+			ID:            "gw-a",
+			BaseURL:       "https://gw-a.example/v1",
+			Protocol:      "openai",
+			ThinkingLevel: "off",
+			SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+				"off":  {Temperature: f64(0.1), TopP: f64(0.8)},
+				"high": {Temperature: f64(0.6)},
+			},
+			Compaction: &pubconfig.CompactionBudget{
+				MaxContext: pubconfig.IntVal(90_000),
+				Reserved:   pubconfig.IntVal(8_000),
+			},
+			ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 512},
+		},
+		{
+			ID:            "gw-b",
+			BaseURL:       "https://gw-b.example/v1",
+			Protocol:      "openai",
+			ThinkingLevel: "low",
+			SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+				"low": {Temperature: f64(0.4)},
+			},
+			ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 1024},
+		},
+	}
+	live := cli.NewLiveConfig(cli.LiveConfigParams{
+		Model:                "gw-a",
+		ProviderName:         "openai",
+		BaseURL:              "https://gw-a.example/v1",
+		Protocol:             "openai",
+		DefaultBaseURL:       "https://gw-a.example/v1",
+		DefaultProtocol:      "openai",
+		Models:               models,
+		DefaultContextWindow: 200_000,
+		MaxContext:           globalMC,
+	})
+	creds := provider.NewCredentialStore(nil)
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, creds)
+
+	// Initial gw-a settings.
+	tA, pA := live.SamplingParams()
+	if tA == nil || *tA != 0.1 || pA == nil || *pA != 0.8 {
+		t.Fatalf("gw-a sampling = (%v, %v), want (0.1, 0.8)", tA, pA)
+	}
+	if cs := live.CompactionSettings(); cs.MaxContext != 90_000 || cs.ReserveTokens != 8_000 {
+		t.Fatalf("gw-a compaction = %+v, want (max=90000, res=8000)", cs)
+	}
+	if lim := live.ImageLimits(); lim == nil || lim.MaxWidthPx != 512 {
+		t.Fatalf("gw-a image limits = %+v, want MaxWidthPx=512", lim)
+	}
+
+	// /think high updates sampling params on gw-a.
+	if _, err := reg.ResolveOutcome("/think high"); err != nil {
+		t.Fatal(err)
+	}
+	tHigh, pHigh := live.SamplingParams()
+	if tHigh == nil || *tHigh != 0.6 || pHigh != nil {
+		t.Fatalf("gw-a after /think high sampling = (%v, %v), want (0.6, nil)", tHigh, pHigh)
+	}
+
+	// Switch to gw-b updates ActiveModelEntry, sampling, compaction (falls back to global 70%), and image limits.
+	if _, ok := SwitchModel(live, creds, "gw-b"); !ok {
+		t.Fatal("SwitchModel(gw-b) failed")
+	}
+	if cs := live.CompactionSettings(); cs.MaxContext != 140_000 || cs.ReserveTokens != 16384 {
+		t.Fatalf("gw-b compaction = %+v, want (max=140000, res=16384)", cs)
+	}
+	if lim := live.ImageLimits(); lim == nil || lim.MaxWidthPx != 1024 {
+		t.Fatalf("gw-b image limits = %+v, want MaxWidthPx=1024", lim)
+	}
+
+	// Switch to heuristic preset clears ActiveModelEntry, sampling, and image limits.
+	if _, ok := SwitchModel(live, creds, "deepseek-flash"); !ok {
+		t.Fatal("SwitchModel(deepseek-flash) failed")
+	}
+	if live.ActiveModelEntry != nil {
+		t.Fatalf("expected ActiveModelEntry=nil after heuristic switch, got %+v", live.ActiveModelEntry)
+	}
+	if tH, pH := live.SamplingParams(); tH != nil || pH != nil {
+		t.Fatalf("expected nil sampling after heuristic switch, got (%v, %v)", tH, pH)
+	}
+	if live.ImageLimits() != nil {
+		t.Fatalf("expected nil image limits after heuristic switch, got %+v", live.ImageLimits())
 	}
 }

@@ -23,13 +23,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	flag "github.com/spf13/pflag"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
@@ -187,6 +190,7 @@ type cliOptions struct {
 	contextWindowOverride int
 	defaultContextWindow  int
 	entryContextWindow    int
+	activeModelEntry      *config.ModelConfig
 	startupWarnings       []string
 }
 
@@ -430,6 +434,7 @@ func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env f
 		return
 	}
 	opts.entryScoped = true
+	opts.activeModelEntry = cli.CloneModelEntry(&entry)
 	explicitProv, baseURL, protocol := cli.EffectiveEntryRouting(entry, opts.defaultBaseURL, opts.defaultProtocol, env)
 	if !changed("provider") {
 		opts.provider = explicitProv
@@ -470,12 +475,66 @@ func collectContextConfigWarnings(cfg config.FileConfig) []string {
 	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
 		warnings = append(warnings, fmt.Sprintf("%v (ignoring top-level context_window)", err))
 	}
+	if cfg.Checkpoint.Reserved.Set && strings.TrimSpace(cfg.Checkpoint.Reserved.String()) != "" {
+		if _, err := pubconfig.ResolveTokenBudget("checkpoint.reserved", cfg.Checkpoint.Reserved); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%v (ignoring checkpoint.reserved)", err))
+		}
+	}
 	for _, m := range cfg.Models {
+		id := strings.TrimSpace(m.ID)
 		if _, err := m.ContextWindow.ResolveContextWindow(); err != nil {
-			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring context_window)", strings.TrimSpace(m.ID), err))
+			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring context_window)", id, err))
 		}
 		if _, err := config.ParseThinkingLevel(m.ThinkingLevel); err != nil {
-			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring thinking_level)", strings.TrimSpace(m.ID), err))
+			warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring thinking_level)", id, err))
+		}
+		if m.Compaction != nil {
+			if m.Compaction.MaxContext.Set && strings.TrimSpace(m.Compaction.MaxContext.String()) != "" {
+				if _, err := pubconfig.ResolveTokenBudget("compaction.max_context", m.Compaction.MaxContext); err != nil {
+					warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring compaction.max_context)", id, err))
+				}
+			}
+			if m.Compaction.Reserved.Set && strings.TrimSpace(m.Compaction.Reserved.String()) != "" {
+				if _, err := pubconfig.ResolveTokenBudget("compaction.reserved", m.Compaction.Reserved); err != nil {
+					warnings = append(warnings, fmt.Sprintf("model %q: %v (ignoring compaction.reserved)", id, err))
+				}
+			}
+		}
+		if len(m.SamplingParamsByThinkingLevel) > 0 {
+			levels := make([]string, 0, len(m.SamplingParamsByThinkingLevel))
+			for lvl := range m.SamplingParamsByThinkingLevel {
+				levels = append(levels, lvl)
+			}
+			sort.Strings(levels)
+			for _, lvl := range levels {
+				sp := m.SamplingParamsByThinkingLevel[lvl]
+				if _, err := config.ParseThinkingLevel(strings.ToLower(lvl)); err != nil {
+					warnings = append(warnings, fmt.Sprintf("model %q: sampling_params_by_thinking_level.%s: invalid thinking level (ignoring entry)", id, lvl))
+				}
+				if sp.Temperature != nil {
+					t := *sp.Temperature
+					if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+						warnings = append(warnings, fmt.Sprintf("model %q: sampling_params_by_thinking_level.%s.temperature %v out of range [0, 2] (ignoring temperature)", id, lvl, t))
+					}
+				}
+				if sp.TopP != nil {
+					p := *sp.TopP
+					if math.IsNaN(p) || math.IsInf(p, 0) || p <= 0 || p > 1 {
+						warnings = append(warnings, fmt.Sprintf("model %q: sampling_params_by_thinking_level.%s.top_p %v out of range (0, 1] (ignoring top_p)", id, lvl, p))
+					}
+				}
+			}
+		}
+		if m.ImageLimits != nil {
+			if m.ImageLimits.MaxWidthPx < 0 {
+				warnings = append(warnings, fmt.Sprintf("model %q: image_limits.max_width_px must be non-negative (%d) (ignoring limit)", id, m.ImageLimits.MaxWidthPx))
+			}
+			if m.ImageLimits.MaxHeightPx < 0 {
+				warnings = append(warnings, fmt.Sprintf("model %q: image_limits.max_height_px must be non-negative (%d) (ignoring limit)", id, m.ImageLimits.MaxHeightPx))
+			}
+			if m.ImageLimits.MaxBytes < 0 {
+				warnings = append(warnings, fmt.Sprintf("model %q: image_limits.max_bytes must be non-negative (%d) (ignoring limit)", id, m.ImageLimits.MaxBytes))
+			}
 		}
 	}
 	if cfg.Compaction.MaxContext.Set && strings.TrimSpace(cfg.Compaction.MaxContext.String()) != "" {
@@ -484,6 +543,27 @@ func collectContextConfigWarnings(cfg config.FileConfig) []string {
 		}
 	}
 	return warnings
+}
+
+func entryCompaction(entry *config.ModelConfig) *pubconfig.CompactionBudget {
+	if entry == nil {
+		return nil
+	}
+	return entry.Compaction
+}
+
+func syncSubagentModelParams(env *run.Env, entry *config.ModelConfig, thinking agentcore.ThinkingLevel) {
+	if env == nil {
+		return
+	}
+	temp, topP := cli.ResolveEntrySamplingParams(entry, thinking)
+	var imgLimits *pubconfig.ImageInputLimits
+	if entry != nil {
+		imgLimits = cli.CloneImageLimits(entry.ImageLimits)
+	}
+	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
+		return cli.WrapStreamWithImageLimits(base, imgLimits)
+	})
 }
 
 func warnInvalidContextConfig(cfg config.FileConfig, errOut io.Writer) {
@@ -625,13 +705,19 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		}
 		opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
-		env.SetSubagentContext(contextWindow, cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext))
+		compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
+		env.SetSubagentContext(contextWindow, compSettings)
 		onModelSwitch := func(live *cli.LiveConfig, creds *provider.CredentialStore) {
 			if live == nil {
 				return
 			}
 			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings())
 			env.SetSubagentThinkingLevel(live.ThinkingLevel)
+			temp, topP := live.SamplingParams()
+			imgLimits := live.ImageLimits()
+			env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
+				return cli.WrapStreamWithImageLimits(base, imgLimits)
+			})
 		}
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
@@ -646,6 +732,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			return 2
 		}
 		env.SetSubagentThinkingLevel(thinking)
+		syncSubagentModelParams(&env, opts.activeModelEntry, thinking)
 		if shouldUseTUI(opts, isTTY) {
 			// Refresh the cached latest-release check off the hot path so the banner
 			// can show an upgrade hint on this or the next launch without blocking
@@ -669,6 +756,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ContextWindowOverride: opts.contextWindowOverride,
 				DefaultContextWindow:  opts.defaultContextWindow,
 				MaxContext:            opts.memory.MaxContext,
+				CheckpointReserved:    opts.memory.CheckpointReserved,
+				ActiveModelEntry:      opts.activeModelEntry,
 				OnModelSwitch:         onModelSwitch,
 				Version:               version,
 				ThinkingLevel:         thinking,
@@ -715,6 +804,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			ContextWindowOverride: opts.contextWindowOverride,
 			DefaultContextWindow:  opts.defaultContextWindow,
 			MaxContext:            opts.memory.MaxContext,
+			CheckpointReserved:    opts.memory.CheckpointReserved,
+			ActiveModelEntry:      opts.activeModelEntry,
 			OnModelSwitch:         onModelSwitch,
 			ThinkingLevel:         thinking,
 			ThinkingLevelOverride: thinkingOverride,
@@ -750,7 +841,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
-	env.SetSubagentContext(contextWindow, cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext))
+	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
+	env.SetSubagentContext(contextWindow, compSettings)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
@@ -759,15 +851,17 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
-		Mode:          mode,
-		Env:           env,
-		Prompt:        opts.prompt,
-		Model:         opts.model,
-		APIKey:        opts.apiKey,
-		ThinkingLevel: opts.thinkingLevel,
-		ResumeID:      resumeID,
-		ContextWindow: contextWindow,
-		MaxContext:    opts.memory.MaxContext,
+		Mode:               mode,
+		Env:                env,
+		Prompt:             opts.prompt,
+		Model:              opts.model,
+		APIKey:             opts.apiKey,
+		ThinkingLevel:      opts.thinkingLevel,
+		ResumeID:           resumeID,
+		ContextWindow:      contextWindow,
+		MaxContext:         opts.memory.MaxContext,
+		CheckpointReserved: opts.memory.CheckpointReserved,
+		ActiveModelEntry:   opts.activeModelEntry,
 	}, out, errOut)
 }
 
@@ -832,7 +926,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
-	compSettings := cli.EffectiveCompactionSettings(contextWindow, opts.memory.MaxContext)
+	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
 	if env.Plugins != nil {
 		defer env.Plugins.Close()

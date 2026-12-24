@@ -30,9 +30,11 @@ import (
 	"io"
 	"strings"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
@@ -216,15 +218,33 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 	// own line; the streamed answer follows below it.
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Answering…"))
 
+	live := host.Live()
+	var entry *config.ModelConfig
+	if settings.Model == live.Model && settings.ProviderName == live.ProviderName {
+		entry = live.ActiveModelEntry
+	} else if e, ok := config.LookupModel(live.ConfiguredModels, settings.Model); ok {
+		entry = &e
+	}
+	var entryComp *pubconfig.CompactionBudget
+	var imgLimits *pubconfig.ImageInputLimits
+	if entry != nil {
+		entryComp = entry.Compaction
+		imgLimits = cli.CloneImageLimits(entry.ImageLimits)
+	}
+	temp, topP := cli.ResolveEntrySamplingParams(entry, settings.ThinkingLevel)
+	comp := cli.ResolveCompactionSettings(live.ContextWindow, live.MaxContext, live.CheckpointReserved, entryComp)
+
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         settings.Model,
 			Provider:      settings.ProviderName,
 			ThinkingLevel: settings.ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(settings.Provider),
+			Temperature:   temp,
+			TopP:          topP,
+			Stream:        cli.WrapStreamWithImageLimits(provider.StreamFnFromProvider(settings.Provider), imgLimits),
 			GetAPIKey:     host.Creds().GetAPIKey,
-			ContextWindow: host.Live().ContextWindow,
-			Compaction:    host.Live().CompactionSettings(),
+			ContextWindow: live.ContextWindow,
+			Compaction:    comp,
 		},
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{

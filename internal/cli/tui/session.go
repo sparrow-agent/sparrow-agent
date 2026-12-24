@@ -412,12 +412,15 @@ func chainTUIEvent(prev, next func(agentcore.AgentEvent)) func(agentcore.AgentEv
 // per-call BeforeToolCall prompt. The stream fn is derived from the live provider
 // and the API key resolved through the credential store, exactly as the REPL does.
 func (s *runSession) buildConfig() runtime.RunConfig {
+	temp, topP := s.live.SamplingParams()
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         s.live.Model,
 			Provider:      s.live.ProviderName,
 			ThinkingLevel: s.live.ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(s.live.Provider),
+			Temperature:   temp,
+			TopP:          topP,
+			Stream:        s.live.StreamFn(),
 			GetAPIKey:     s.creds.GetAPIKey,
 			ContextWindow: s.live.ContextWindow,
 			Compaction:    s.live.CompactionSettings(),
@@ -472,7 +475,7 @@ func (s *runSession) compact() (string, error) {
 	settings := s.live.CompactionSettings()
 	before := compaction.EstimateContextTokens(msgs).Tokens
 
-	stream := provider.StreamFnFromProvider(s.live.Provider)
+	stream := s.live.StreamFn()
 	model := provider.Model{Provider: s.live.ProviderName, ID: s.live.Model, ContextWindow: s.live.ContextWindow}
 	scfg := provider.StreamConfig{}
 	if s.creds != nil {

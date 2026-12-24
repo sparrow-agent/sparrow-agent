@@ -39,6 +39,9 @@ type subagentRuntimeConfig struct {
 	creds           *provider.CredentialStore
 	contextWindow   int
 	compaction      compaction.CompactionSettings
+	temperature     *float64
+	topP            *float64
+	wrapStream      func(provider.StreamFn) provider.StreamFn
 	beforeToolCall  agentcore.BeforeToolCallFunc
 	afterToolCall   agentcore.AfterToolCallFunc
 	overrideTools   []agentcore.AgentTool
@@ -71,6 +74,9 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 	creds := c.creds
 	cw := c.contextWindow
 	cs := c.compaction
+	temp := cloneFloatPtrRun(c.temperature)
+	topP := cloneFloatPtrRun(c.topP)
+	wrapStream := c.wrapStream
 	before := c.beforeToolCall
 	after := c.afterToolCall
 	hasOverride := c.hasToolOverride
@@ -101,6 +107,9 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 	var streamFn provider.StreamFn
 	if p != nil {
 		streamFn = provider.StreamFnFromProvider(p)
+		if wrapStream != nil {
+			streamFn = wrapStream(streamFn)
+		}
 	}
 	var getAPIKey func(context.Context, string) string
 	if creds != nil {
@@ -111,6 +120,8 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 			Model:         m,
 			Provider:      pn,
 			ThinkingLevel: tl,
+			Temperature:   temp,
+			TopP:          topP,
 			Stream:        streamFn,
 			GetAPIKey:     getAPIKey,
 			ContextWindow: cw,
@@ -234,6 +245,28 @@ func (e *Env) SetSubagentThinkingLevel(level agentcore.ThinkingLevel) {
 	e.subagentCtx.mu.Lock()
 	e.subagentCtx.thinkingLevel = level
 	e.subagentCtx.mu.Unlock()
+}
+
+// SetSubagentModelParams updates sampling overrides and an optional outbound
+// stream wrapper (e.g. image-limit scaling) forwarded to child sub-agents.
+// Safe for concurrent use.
+func (e *Env) SetSubagentModelParams(temp, topP *float64, wrapStream func(provider.StreamFn) provider.StreamFn) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.temperature = cloneFloatPtrRun(temp)
+	e.subagentCtx.topP = cloneFloatPtrRun(topP)
+	e.subagentCtx.wrapStream = wrapStream
+	e.subagentCtx.mu.Unlock()
+}
+
+func cloneFloatPtrRun(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // SetSubagentUsageHook registers the callback invoked once when a child

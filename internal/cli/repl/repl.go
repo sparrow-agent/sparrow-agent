@@ -679,12 +679,15 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		Content:   content,
 	})
 	var compactErrBuf bytes.Buffer
+	temp, topP := deps.live.SamplingParams()
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         deps.live.Model,
 			Provider:      deps.live.ProviderName,
 			ThinkingLevel: deps.live.ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(deps.live.Provider),
+			Temperature:   temp,
+			TopP:          topP,
+			Stream:        deps.live.StreamFn(),
 			GetAPIKey:     deps.creds.GetAPIKey,
 			ContextWindow: deps.live.ContextWindow,
 			Compaction:    deps.live.CompactionSettings(),
@@ -1420,7 +1423,7 @@ func runManualCompact(out io.Writer, deps *replDeps) {
 	settings := deps.live.CompactionSettings()
 	before := compaction.EstimateContextTokens(msgs).Tokens
 
-	stream := provider.StreamFnFromProvider(deps.live.Provider)
+	stream := deps.live.StreamFn()
 	model := provider.Model{Provider: deps.live.ProviderName, ID: deps.live.Model, ContextWindow: deps.live.ContextWindow}
 
 	// Resolve the API key like a normal turn so summarization authenticates
@@ -1470,7 +1473,7 @@ func runManualRebuild(out io.Writer, deps replDeps) {
 			Model:         deps.live.Model,
 			Provider:      deps.live.ProviderName,
 			ThinkingLevel: deps.live.ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(deps.live.Provider),
+			Stream:        deps.live.StreamFn(),
 			ContextWindow: deps.live.ContextWindow,
 			Compaction:    deps.live.CompactionSettings(),
 		},

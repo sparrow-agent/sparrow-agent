@@ -1,11 +1,20 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 func TestResolveContextWindowPrecedence(t *testing.T) {
@@ -154,5 +163,162 @@ func TestNewLiveConfigResolvesThinkingLevel(t *testing.T) {
 	})
 	if fromBadEntry.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("bad entry ThinkingLevel = %q, want low", fromBadEntry.ThinkingLevel)
+	}
+}
+
+func testFloatPtr(v float64) *float64 { return &v }
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8((x * 7) % 256), G: uint8((y * 11) % 256), B: 128, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestGIF(t *testing.T, w, h int) []byte {
+	t.Helper()
+	pal := color.Palette{color.Black, color.White}
+	img := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	var buf bytes.Buffer
+	if err := gif.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestResolveCompactionSettingsPrecedence(t *testing.T) {
+	globalMC, err := config.ParseMaxContext("60%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalReserved := pubconfig.StringVal("10%")
+
+	// Unknown window returns DefaultCompactionSettings unchanged.
+	if got := ResolveCompactionSettings(0, globalMC, globalReserved, &pubconfig.CompactionBudget{
+		MaxContext: pubconfig.IntVal(50_000),
+		Reserved:   pubconfig.IntVal(5_000),
+	}); got != compaction.DefaultCompactionSettings {
+		t.Fatalf("window=0 got %+v, want default", got)
+	}
+
+	// Global layer applies when model entry is nil.
+	gotGlobal := ResolveCompactionSettings(200_000, globalMC, globalReserved, nil)
+	if gotGlobal.MaxContext != 120_000 || gotGlobal.ReserveTokens != 20_000 {
+		t.Fatalf("global got (max=%d, res=%d), want (120000, 20000)", gotGlobal.MaxContext, gotGlobal.ReserveTokens)
+	}
+
+	// Per-model entry partially overrides max_context while inheriting global reserved.
+	gotPartial := ResolveCompactionSettings(200_000, globalMC, globalReserved, &pubconfig.CompactionBudget{
+		MaxContext: pubconfig.StringVal("80K"),
+	})
+	if gotPartial.MaxContext != 80_000 || gotPartial.ReserveTokens != 20_000 {
+		t.Fatalf("partial got (max=%d, res=%d), want (80000, 20000)", gotPartial.MaxContext, gotPartial.ReserveTokens)
+	}
+
+	// Per-model entry overrides both max_context and reserved; invalid values are ignored.
+	gotBoth := ResolveCompactionSettings(200_000, globalMC, globalReserved, &pubconfig.CompactionBudget{
+		MaxContext: pubconfig.StringVal("50%"),
+		Reserved:   pubconfig.IntVal(12_345),
+	})
+	if gotBoth.MaxContext != 100_000 || gotBoth.ReserveTokens != 12_345 {
+		t.Fatalf("both got (max=%d, res=%d), want (100000, 12345)", gotBoth.MaxContext, gotBoth.ReserveTokens)
+	}
+
+	gotInvalid := ResolveCompactionSettings(200_000, globalMC, globalReserved, &pubconfig.CompactionBudget{
+		MaxContext: pubconfig.StringVal("bogus"),
+		Reserved:   pubconfig.IntVal(-5),
+	})
+	if gotInvalid.MaxContext != 120_000 || gotInvalid.ReserveTokens != 20_000 {
+		t.Fatalf("invalid ignored got (max=%d, res=%d), want (120000, 20000)", gotInvalid.MaxContext, gotInvalid.ReserveTokens)
+	}
+}
+
+func TestLiveConfigSamplingParamsAndImageLimits(t *testing.T) {
+	live := &LiveConfig{
+		ThinkingLevel: agentcore.ThinkingOff,
+		ActiveModelEntry: &config.ModelConfig{
+			ID: "vision-m",
+			SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+				"OFF":  {Temperature: testFloatPtr(0.25), TopP: testFloatPtr(0.85)},
+				"high": {Temperature: testFloatPtr(3.0), TopP: testFloatPtr(0.0)}, // out-of-range -> omitted
+			},
+			ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 120, MaxHeightPx: 120},
+		},
+	}
+
+	temp, topP := live.SamplingParams()
+	if temp == nil || *temp != 0.25 || topP == nil || *topP != 0.85 {
+		t.Fatalf("OFF sampling = (%v, %v), want (0.25, 0.85)", temp, topP)
+	}
+	*temp = 1.9 // mutating returned copy must not affect live config
+	temp2, _ := live.SamplingParams()
+	if temp2 == nil || *temp2 != 0.25 {
+		t.Fatalf("mutating returned temp corrupted entry: %v", temp2)
+	}
+
+	live.ThinkingLevel = agentcore.ThinkingHigh
+	if tHigh, pHigh := live.SamplingParams(); tHigh != nil || pHigh != nil {
+		t.Fatalf("out-of-range HIGH sampling should be omitted, got (%v, %v)", tHigh, pHigh)
+	}
+
+	limits := live.ImageLimits()
+	if limits == nil || limits.MaxWidthPx != 120 {
+		t.Fatalf("ImageLimits = %+v, want MaxWidthPx=120", limits)
+	}
+	limits.MaxWidthPx = 999
+	if live.ImageLimits().MaxWidthPx != 120 {
+		t.Fatal("mutating returned ImageLimits corrupted entry")
+	}
+
+	// WrapStreamWithImageLimits scales oversized PNG without mutating input messages.
+	rawPNG := makeTestPNG(t, 400, 200)
+	encoded := base64.StdEncoding.EncodeToString(rawPNG)
+	msgs := agentcore.MessageList{
+		agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content: agentcore.ContentList{
+				agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: encoded, MimeType: "image/png"},
+			},
+		},
+	}
+	var seenImg agentcore.ImageContent
+	base := func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		seenImg = llm.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent)
+		s := provider.NewAssistantMessageEventStream(0)
+		s.Close()
+		return s, nil
+	}
+	wrapped := WrapStreamWithImageLimits(base, &pubconfig.ImageInputLimits{MaxWidthPx: 100})
+	if _, err := wrapped(context.Background(), "vision-m", provider.LlmContext{Messages: msgs}, provider.StreamConfig{}); err != nil {
+		t.Fatalf("wrapped stream: %v", err)
+	}
+	if seenImg.Data == encoded {
+		t.Fatal("expected outbound image to be downscaled")
+	}
+	origAfter := msgs[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data
+	if origAfter != encoded {
+		t.Fatal("original message image was mutated")
+	}
+
+	// Oversized GIF returns explicit error.
+	rawGIF := makeTestGIF(t, 300, 300)
+	gifMsgs := agentcore.MessageList{
+		agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content: agentcore.ContentList{
+				agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: base64.StdEncoding.EncodeToString(rawGIF), MimeType: "image/gif"},
+			},
+		},
+	}
+	if _, err := wrapped(context.Background(), "vision-m", provider.LlmContext{Messages: gifMsgs}, provider.StreamConfig{}); err == nil {
+		t.Fatal("expected error for oversized GIF")
 	}
 }

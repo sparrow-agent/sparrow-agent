@@ -250,7 +250,7 @@ deepseek-main: sk-xxx
 
 解析优先级：`--api-key` > config `api_key` > config `credential` 引用 > 环境变量。子进程（进程隔离子 Agent）默认继承**已清洗**的环境：凭证形态的变量（`*_API_KEY`/`*_TOKEN`/`*_SECRET` 等）与 `SPARROW_*` 内部变量不会传给子进程。
 
-**默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`provider`、`base_url`、`protocol`、`credential`、`thinking_level`、`context_window` 字段；未配置顶层 `model` 时取第一条作为默认模型）。顶层与 `[[models]]` 均支持配置 `thinking_level`（`off|minimal|low|medium|high|xhigh|max`），解析优先级为 `--thinking-level` > `[[models]].thinking_level` > 顶层 `thinking_level` > 默认（`medium`）。顶层与 `[[models]]` 均支持配置 `context_window`（整数或 `"200K"` / `"1M"`），解析优先级为 `--context-window` > `[[models]].context_window` > 内置预置窗口 > 顶层 `context_window` > 默认 `128000`；另可通过 `[compaction].max_context`（如 `"300K"`、`"50%"`）收紧自动压缩触发上限。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器（`Enter` 切换当前会话，`Ctrl+S` 将高亮项写入顶层 `model` 作为启动默认模型，并在列表中以 `default` 标记），在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
+**默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`badge`、`rank`、`tags`、`provider`、`base_url`、`protocol`、`credential`、`thinking_level`、`context_window`、`sampling_params_by_thinking_level`、`compaction`、`image_limits` 字段；未配置顶层 `model` 时取第一条作为默认模型）。顶层与 `[[models]]` 均支持配置 `thinking_level`（`off|minimal|low|medium|high|xhigh|max`），解析优先级为 `--thinking-level` > `[[models]].thinking_level` > 顶层 `thinking_level` > 默认（`medium`）。顶层与 `[[models]]` 均支持配置 `context_window`（整数或 `"200K"` / `"1M"`），解析优先级为 `--context-window` > `[[models]].context_window` > 内置预置窗口 > 顶层 `context_window` > 默认 `128000`；另可通过 `[compaction].max_context` / `[checkpoint].reserved` 以及模型级 `[[models]].compaction`（`max_context` / `reserved`）收紧自动压缩触发与预留预算（优先级：`CLI flag > [[models]].compaction > 全局 [compaction]/[checkpoint] > 内置默认`）。模型级 `sampling_params_by_thinking_level`（按思考等级透传 `temperature` / `top_p`，在 `/model` 与 `/think` 切换时同步更新，并在推理关闭时由驱动下发）与 `image_limits`（`max_width_px` / `max_height_px` / `max_bytes`，纯 Go 对发往 Provider 的内存副本按上限缩放，不修改落盘 `.jsonl`）在 SDK（`agent.WithConfig` / `agent.WithModelConfig`）与 CLI（TUI / REPL / Headless）三条路径行为一致。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器（`Enter` 切换当前会话，`Ctrl+S` 将高亮项写入顶层 `model` 作为启动默认模型，并在列表中以 `default` 标记），在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
 
 **按模型名推断的前缀对照**（仅推断能唯一确定 Provider 的前缀；`llama-*`、`qwq-*`、`gemma-*`、`mixtral-*` 等被多家网关服务的家族，以及未命中内置 Provider 前缀的 OpenRouter 形态 `vendor/model` id，不推断，回落到 OpenRouter 默认）：
 
@@ -472,6 +472,8 @@ fmt.Println(reply)
 
 - **公开包分层**：
   - `agent`：核心嵌入式 Agent 会话（`New` / `Resume`、`Prompt` / `Stream` / `StreamEvents` / `StreamContent`、并发运行时控制、审批、Go Hooks / Extension、Events v2 与动态配置）。
+  - `config`：公开配置、模型目录、在线发现、脱敏凭证管理、纯 Go 图片缩放以及 Skills/Templates/Plugins 管理 API（`Store`：`NewStore` / `NewMemoryStore`、`Load` / `Save` / `Update` / `SetDefaultModel`；`Catalog`：`NewCatalog`、`List` / `Lookup` / `Default` / `MergeDiscovered`；`DiscoverModels`；`CredentialManager`：`NewCredentialManager` / `NewMemoryCredentialManager`、`Set` / `Delete` / `Status` / `List` / `ProviderStatuses` / `Resolve`；`ScaleImage`；以及 `ListSkills` / `LoadSkillBody`、`ListTemplates` / `LoadTemplateBody` / `ExpandTemplate`、`ListPlugins` / `ProbePlugin`）。
+  - `schedule`：纯标准库定时任务 SDK（`MemoryStore` / `FileStore`、`ParseCron` 5 段 Cron + IANA 时区、`Runner` 含 `OverlapSkip`、`MisfireSkip` / `MisfireCatchUpOnce` 与有界 `RunRecord` 历史）。
   - `session`：纯标准库 Schema v4 树状 JSONL 会话存储（`FileStore` / `MemStore`），与 CLI（TUI / REPL / Headless / `session export`）100% 双向互通。
   - `trust`：纯标准库、并发安全的目录信任存储（兼容 `~/.sparrow/trust.json`），与 `agent.WithTrustManager` / `agent.WithApprovalHandler` 配合实现交互式工具审批。
 - **默认启用工具且自动执行**：会话默认拥有全部内置工具，并且不经确认即执行（等价于 CLI 的 `--approve`）。可用 `WithTools`（白名单）、`WithDisallowedTools`（黑名单，始终优先）或 `WithoutTools`（不启用内置工具）加以约束；`WithCustomTools` 可注册调用方自有工具（配合 `WithoutTools` 得到「仅自定义工具」会话）。如需对副作用工具（默认 `bash`/`write`/`edit`，可用 `WithApprovalTools` 自定义）做交互式确认，接入 `WithTrustManager` + `WithApprovalHandler`（支持 `Once` / `Session` / `Directory` 三档授权范围，并自动透传至 `task` 子 Agent）。
@@ -480,9 +482,9 @@ fmt.Println(reply)
 - **会话持久化与树状分支**：通过 `WithSessionStore` / `WithSessionID` 持久化会话，用 `agent.Resume` 恢复历史会话，`SwitchLeaf` 在树状历史任意节点间跳转（可选生成分支摘要）。
 - **并发控制与运行时队列**：同一 `Session` 的并发控制操作是并发安全的——可在运行期间从其他 goroutine 调用 `IsRunning` / `Abort` / `WaitForIdle` / `Steer` / `SteerContent` / `FollowUp` / `FollowUpContent` / `Subscribe` / `Close`；并发重复发起运行会立即返回 `ErrSessionBusy`（空闲时调用队列操作返回 `ErrSessionIdle`，关闭后返回 `ErrSessionClosed`）。
 - **Events v2 与动态热切换**：支持 `Subscribe` 注册多路并发安全、panic 隔离的事件监听器（含 `AgentStart/End/Settled`、`QueueUpdate`、`ApprovalRequired/Resolved`、`CompactionStart/End`、`SubagentUpdate`、`Error` 以及带 `TurnID`/`MessageID` 与缓存 token 统计的 `UsageEvent`）；空闲时可动态调用 `SetModel`（内置 Clean Model Switching，跨模型切换自动清洗不兼容 thinking 块且磁盘无损）、`SetThinkingLevel`、`SetTools`（支持 `*` / `name` / `+name` / `-name` 增量语法并持久化到 Schema v4）、`Compact`（手动压缩）与 `AppendUsage`。
-- **常用 Option**：`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithContextWindow`（覆盖上下文窗口大小；未设时按内置模型预置窗口或默认 128K，`0` 禁用自动压缩）、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
+- **常用 Option**：`WithConfig(cfg, catalog)`、`WithModelConfig(entry)`、`WithModel` / `WithProvider` / `WithBaseURL` / `WithProtocol` / `WithAPIKey`、`WithContextWindow`（覆盖上下文窗口大小；未设时按内置模型预置窗口或默认 128K，`0` 禁用自动压缩）、`WithThinkingLevel`、`WithSystemPrompt` / `WithAppendSystemPrompt`、`WithWorkingDir`（限定文件工具根目录、bash 起始目录与 `AGENTS.md` 发现位置；bash 本身不做沙箱隔离）。
 
-完整的可运行示例（01~10：最小调用、流式输出、模型与推理强度、系统提示词、工具策略、多轮对话、自定义 Provider、会话持久化与分支切换、信任审批与 Go Hooks、交互式运行时队列与动态控制）见 [`examples/sdk/`](examples/sdk/)，API 文档见 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
+完整的可运行示例（01~12：最小调用、流式输出、模型与推理强度、系统提示词、工具策略、多轮对话、自定义 Provider、会话持久化与分支切换、信任审批与 Go Hooks、交互式运行时队列与动态控制、`config` 配置/模型目录与 `agent.WithConfig`、`schedule` 定时任务 `FileStore`/Cron/`Runner`）见 [`examples/sdk/`](examples/sdk/)，API 文档见 `go doc github.com/sparrow-agent/sparrow-agent/agent`、`go doc github.com/sparrow-agent/sparrow-agent/config` 与 `go doc github.com/sparrow-agent/sparrow-agent/schedule`。
 
 ---
 
@@ -587,7 +589,7 @@ Review the PR at $1. Focus on:
 
 - **形态与协议**：插件是位于该目录下的**可执行普通文件**（子目录与无执行位文件会被忽略），可用任意语言编写。sparrow 将其作为子进程启动，通过 stdin/stdout 走**按行 JSON-RPC 2.0**：`initialize` 握手返回 manifest（10s 超时），`tools/call` 调用工具，`event` 单向推送事件，`shutdown` 通知退出。
 - **可提供工具、斜杠命令与事件订阅**：manifest 中的 `tools[]` 注册额外工具（工具名不做命名空间隔离，与内置或其他插件重名时会被静默丢弃）；`commands[]` 注册 `/命令`（内建命令优先，重名会被压制并提示 shadowed）；`events[]` 声明订阅的生命周期事件（如 `agent_start`、`tool_execution_end` 等，单向 fire-and-forget，单次投递 2s 超时，不含凭证）。
-- **容错发现**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现。
+- **容错发现与禁用**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现；也可在 `config.toml` 顶层配置 `disabled_plugins = ["plugin-name"]`（按文件名或完整路径匹配）按需禁用特定插件。
 
 ---
 
