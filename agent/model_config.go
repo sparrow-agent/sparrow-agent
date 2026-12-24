@@ -7,6 +7,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
@@ -471,6 +472,16 @@ func resolveEffectiveModelSettings(
 		topP:          topP,
 		imageLimits:   imgLimits,
 	}
+}
+
+func syncSubagentModelParams(env *run.Env, temp, topP *float64, limits *config.ImageInputLimits) {
+	if env == nil {
+		return
+	}
+	imgLimits := cloneImageLimits(limits)
+	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
+		return wrapStreamWithImageLimits(base, imgLimits)
+	})
 }
 
 // wrapStreamWithImageLimits returns a StreamFn that enforces limits on outbound

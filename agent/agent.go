@@ -289,6 +289,7 @@ func New(opts ...Option) (*Session, error) {
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
+	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits)
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
@@ -664,6 +665,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
+	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits)
 
 	var thinkingOverride agentcore.ThinkingLevel
 	if c.thinkingSet {
@@ -1087,6 +1089,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
+	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits)
 }
 
 func (s *Session) wireSubagentHooks() {

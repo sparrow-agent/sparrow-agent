@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
@@ -810,5 +816,177 @@ func TestWithConfig_OmitsOutOfRangeSamplingParams(t *testing.T) {
 	}
 	if sess.runCfg.Temperature != nil || sess.runCfg.TopP != nil {
 		t.Fatalf("medium sampling = (%v, %v), want (nil, nil)", sess.runCfg.Temperature, sess.runCfg.TopP)
+	}
+}
+
+type staticImageTool struct {
+	dataB64 string
+}
+
+func (s *staticImageTool) Name() string            { return "emit_img" }
+func (s *staticImageTool) Description() string     { return "returns an image" }
+func (s *staticImageTool) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (s *staticImageTool) ExecutionMode() agentcore.ToolExecutionMode {
+	return agentcore.ToolExecutionParallel
+}
+func (s *staticImageTool) Execute(_ context.Context, _ string, _ json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	return agentcore.AgentToolResult{
+		Content: agentcore.ContentList{
+			agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: s.dataB64, MimeType: "image/png"},
+		},
+	}, nil
+}
+
+func TestWithConfig_SubagentInheritsSamplingAndImageLimits(t *testing.T) {
+	origPNG := makeTestPNG(t, 240, 120)
+	origB64 := base64.StdEncoding.EncodeToString(origPNG)
+
+	type capturedReq struct {
+		Model string   `json:"model"`
+		Temp  *float64 `json:"temperature"`
+		TopP  *float64 `json:"top_p"`
+		Body  string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []capturedReq
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var parsed struct {
+			Model string   `json:"model"`
+			Temp  *float64 `json:"temperature"`
+			TopP  *float64 `json:"top_p"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		reqs = append(reqs, capturedReq{Model: parsed.Model, Temp: parsed.Temp, TopP: parsed.TopP, Body: string(raw)})
+		callIdx := len(reqs)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		write := func(payload any) {
+			b, _ := json.Marshal(payload)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		write(map[string]any{"id": "c1", "model": parsed.Model, "choices": []any{map[string]any{"delta": map[string]any{"role": "assistant"}}}})
+		if callIdx == 1 {
+			// First call in New: trigger emit_img so the second call checks image downscaling.
+			write(map[string]any{"id": "c1", "model": parsed.Model, "choices": []any{map[string]any{"delta": map[string]any{
+				"tool_calls": []any{map[string]any{"index": 0, "id": "tc1", "type": "function", "function": map[string]any{"name": "emit_img", "arguments": "{}"}}},
+			}}}})
+			write(map[string]any{"id": "c1", "model": parsed.Model, "choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "tool_calls"}}})
+		} else {
+			write(map[string]any{"id": "c1", "model": parsed.Model, "choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}}}})
+			write(map[string]any{"id": "c1", "model": parsed.Model, "choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "stop"}}})
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		Model:         "sa-m1",
+		BaseURL:       srv.URL,
+		Protocol:      "openai",
+		ThinkingLevel: "off",
+		Models: []config.ModelEntry{
+			{
+				ID:            "sa-m1",
+				BaseURL:       srv.URL,
+				Protocol:      "openai",
+				ThinkingLevel: "off",
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"off": {Temperature: f64(0.15), TopP: f64(0.85)},
+				},
+				ImageLimits: &config.ImageInputLimits{MaxWidthPx: 80},
+			},
+			{
+				ID:            "sa-m2",
+				BaseURL:       srv.URL,
+				Protocol:      "openai",
+				ThinkingLevel: "off",
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"off": {Temperature: f64(0.45), TopP: f64(0.7)},
+				},
+			},
+		},
+	}
+
+	sess, err := New(WithConfig(cfg, nil), WithAPIKey("sk-test"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sess.Close()
+	sess.env.SetSubagentTools([]agentcore.AgentTool{&staticImageTool{dataB64: origB64}})
+
+	var taskTool agentcore.AgentTool
+	for _, tool := range sess.env.Tools {
+		if tool.Name() == "task" {
+			taskTool = tool
+			break
+		}
+	}
+	if taskTool == nil {
+		t.Fatal("task tool not found")
+	}
+
+	runTask := func() {
+		t.Helper()
+		rawArgs, _ := json.Marshal(map[string]any{"description": "check", "prompt": "run"})
+		if _, err := taskTool.Execute(context.Background(), "call-task", rawArgs, nil); err != nil {
+			t.Fatalf("task.Execute: %v", err)
+		}
+	}
+
+	// 1. After New: subagent gets sa-m1 sampling (0.15, 0.85) and downscales outbound tool-result image.
+	runTask()
+	mu.Lock()
+	if len(reqs) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected >= 2 subagent requests on first task, got %d", len(reqs))
+	}
+	r0, r1 := reqs[0], reqs[1]
+	mu.Unlock()
+	if r0.Temp == nil || *r0.Temp != 0.15 || r0.TopP == nil || *r0.TopP != 0.85 {
+		t.Fatalf("New subagent sampling = (%v, %v), want (0.15, 0.85)", r0.Temp, r0.TopP)
+	}
+	if strings.Contains(r1.Body, origB64) {
+		t.Fatal("expected subagent outbound image to be downscaled by ImageLimits")
+	}
+
+	// 2. After SetThinkingLevel("low"): sa-m1 has no "low" entry -> sampling cleared for subagent.
+	if err := sess.SetThinkingLevel("low"); err != nil {
+		t.Fatalf("SetThinkingLevel(low): %v", err)
+	}
+	runTask()
+	mu.Lock()
+	r2 := reqs[len(reqs)-1]
+	mu.Unlock()
+	if r2.Temp != nil || r2.TopP != nil {
+		t.Fatalf("after SetThinkingLevel(low) subagent sampling = (%v, %v), want (nil, nil)", r2.Temp, r2.TopP)
+	}
+
+	// 3. After SetModel("sa-m2"): subagent switches to sa-m2 sampling (0.45, 0.7).
+	if err := sess.SetModel("sa-m2"); err != nil {
+		t.Fatalf("SetModel(sa-m2): %v", err)
+	}
+	runTask()
+	mu.Lock()
+	r3 := reqs[len(reqs)-1]
+	mu.Unlock()
+	if r3.Model != "sa-m2" || r3.Temp == nil || *r3.Temp != 0.45 || r3.TopP == nil || *r3.TopP != 0.7 {
+		t.Fatalf("after SetModel(sa-m2) subagent = (model=%s, temp=%v, topP=%v), want (sa-m2, 0.45, 0.7)", r3.Model, r3.Temp, r3.TopP)
 	}
 }
