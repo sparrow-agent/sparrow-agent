@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -810,5 +811,53 @@ func TestApplySelectedModelConfigCapturesActiveEntryAndWarnings(t *testing.T) {
 		if !strings.Contains(warns, want) {
 			t.Errorf("collectContextConfigWarnings missing %q:\n%s", want, warns)
 		}
+	}
+}
+
+func TestNewGitHubReviewServerWiresModelParams(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	entry := &config.ModelConfig{
+		ID:            "review-model",
+		ThinkingLevel: "off",
+		SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+			"off": {Temperature: f64(0.15), TopP: f64(0.9)},
+		},
+		Compaction: &pubconfig.CompactionBudget{
+			MaxContext: pubconfig.IntVal(90_000),
+			Reserved:   pubconfig.IntVal(8_000),
+		},
+		ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 1024, MaxBytes: 1_048_576},
+	}
+	opts := cliOptions{
+		model:            "review-model",
+		activeModelEntry: entry,
+	}
+	comp := cli.ResolveCompactionSettings(200_000, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
+	srv := newGitHubReviewServer(
+		"secret",
+		opts,
+		run.Env{Cwd: "/tmp/ws", ProviderName: "openai", SysPrompt: "sys"},
+		nil,
+		agentcore.ThinkingOff,
+		200_000,
+		comp,
+		&bytes.Buffer{},
+	)
+	if srv.ThinkingLevel != agentcore.ThinkingOff {
+		t.Fatalf("ThinkingLevel = %q, want off", srv.ThinkingLevel)
+	}
+	if srv.Temperature == nil || *srv.Temperature != 0.15 || srv.TopP == nil || *srv.TopP != 0.9 {
+		t.Fatalf("sampling = (%v, %v), want (0.15, 0.9)", srv.Temperature, srv.TopP)
+	}
+	if srv.Compaction.MaxContext != 90_000 || srv.Compaction.ReserveTokens != 8_000 {
+		t.Fatalf("Compaction = %+v, want (max=90000, res=8000)", srv.Compaction)
+	}
+	if srv.ImageLimits == nil || srv.ImageLimits.MaxWidthPx != 1024 || srv.ImageLimits.MaxBytes != 1_048_576 {
+		t.Fatalf("ImageLimits = %+v, want (MaxWidthPx=1024, MaxBytes=1048576)", srv.ImageLimits)
+	}
+	// Mutating original entry must not mutate webhook server copy.
+	entry.ImageLimits.MaxWidthPx = 42
+	if srv.ImageLimits.MaxWidthPx != 1024 {
+		t.Fatal("mutating entry.ImageLimits mutated srv.ImageLimits")
 	}
 }

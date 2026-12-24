@@ -39,6 +39,7 @@ import (
 	"sync"
 	"time"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -107,6 +108,13 @@ type Server struct {
 	// ContextWindow and Compaction configure auto-compaction for review runs.
 	ContextWindow int
 	Compaction    compaction.CompactionSettings
+	// ThinkingLevel is the reasoning-effort level forwarded to review runs.
+	ThinkingLevel agentcore.ThinkingLevel
+	// Temperature and TopP optionally override sampling parameters for review runs.
+	Temperature *float64
+	TopP        *float64
+	// ImageLimits bounds outbound images sent to the provider (in-memory copy only).
+	ImageLimits *pubconfig.ImageInputLimits
 	// Runner is called (in its own goroutine) for each accepted event. Required.
 	Runner Runner
 	// MaxConcurrent bounds simultaneous review runs (<=0 uses defaultMaxConcurrent).
@@ -418,7 +426,9 @@ func (s *Server) buildRunConfig(tools []agentcore.AgentTool, creds *provider.Cre
 		_ = reg.Register(t)
 	}
 	reminders := runtime.NewReminderRegistry(&runtime.DateReminderProvider{})
-	cfg := run.NewConfig(s.Model, s.ProviderName, "", s.Provider, creds, reg, reminders, nil)
+	cfg := run.NewConfig(s.Model, s.ProviderName, s.ThinkingLevel, s.Provider, creds, reg, reminders, nil)
+	cfg.Temperature, cfg.TopP = cli.SanitizeSamplingParams(s.Temperature, s.TopP)
+	cfg.Stream = cli.WrapStreamWithImageLimits(cfg.Stream, s.ImageLimits)
 	window := s.ContextWindow
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, s.ProviderName, s.Model, 0)

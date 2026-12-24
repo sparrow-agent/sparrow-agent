@@ -9,7 +9,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -430,4 +435,108 @@ func TestDefaultRunnerReportsErrorStopReason(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected ErrOut to contain %q, got %q", "upstream 401", errLog.String())
+}
+
+type capturingStreamProvider struct {
+	mu      sync.Mutex
+	lastReq provider.CompletionRequest
+	calls   int
+}
+
+func (p *capturingStreamProvider) Name() string             { return "fake" }
+func (p *capturingStreamProvider) Models() []provider.Model { return nil }
+func (p *capturingStreamProvider) StreamCompletion(ctx context.Context, req provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	p.mu.Lock()
+	p.lastReq = req
+	p.calls++
+	p.mu.Unlock()
+	s := provider.NewAssistantMessageEventStream(0)
+	go func() {
+		_ = s.Emit(ctx, provider.StreamDoneEvent{Message: agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			Content:    agentcore.ContentList{agentcore.NewTextContent("ok")},
+			StopReason: agentcore.StopReasonEndTurn,
+		}})
+		s.Close()
+	}()
+	return s, nil
+}
+
+func TestServerBuildRunConfigAppliesThinkingSamplingAndImageLimits(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	prov := &capturingStreamProvider{}
+	srv, _ := newTestServer(t)
+	srv.Provider = prov
+	srv.Model = "review-vision"
+	srv.ProviderName = "openai"
+	srv.ThinkingLevel = agentcore.ThinkingOff
+	srv.Temperature = f64(0.2)
+	srv.TopP = f64(0.85)
+	srv.ImageLimits = &pubconfig.ImageInputLimits{MaxWidthPx: 64}
+
+	cfg := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
+	if cfg.ThinkingLevel != agentcore.ThinkingOff {
+		t.Fatalf("ThinkingLevel = %q, want off", cfg.ThinkingLevel)
+	}
+	if cfg.Temperature == nil || *cfg.Temperature != 0.2 || cfg.TopP == nil || *cfg.TopP != 0.85 {
+		t.Fatalf("sampling = (%v, %v), want (0.2, 0.85)", cfg.Temperature, cfg.TopP)
+	}
+
+	// Out-of-range sampling values are sanitized out.
+	srv.Temperature = f64(3.0)
+	srv.TopP = f64(0)
+	cfgBad := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
+	if cfgBad.Temperature != nil || cfgBad.TopP != nil {
+		t.Fatalf("out-of-range sampling should be omitted, got (%v, %v)", cfgBad.Temperature, cfgBad.TopP)
+	}
+
+	// DefaultRunner forwards thinking/sampling and scales outbound images without mutating persisted JSONL.
+	srv.Temperature = f64(0.2)
+	srv.TopP = f64(0.85)
+	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	origB64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+	now := time.Now().UTC()
+	sid := "wh-img-test"
+	if err := srv.Store.Save(
+		session.SessionHeader{ID: sid, CreatedAt: now, UpdatedAt: now, Model: srv.Model, Provider: srv.ProviderName},
+		agentcore.MessageList{
+			agentcore.UserMessage{
+				RoleField: agentcore.RoleUser,
+				Content: agentcore.ContentList{
+					agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: origB64, MimeType: "image/png"},
+				},
+			},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.DefaultRunner()(context.Background(), ReviewRequest{SessionID: sid}); err != nil {
+		t.Fatalf("DefaultRunner: %v", err)
+	}
+	if prov.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", prov.calls)
+	}
+	if prov.lastReq.Config.ThinkingLevel != agentcore.ThinkingOff {
+		t.Fatalf("request ThinkingLevel = %q, want off", prov.lastReq.Config.ThinkingLevel)
+	}
+	if prov.lastReq.Config.Temperature == nil || *prov.lastReq.Config.Temperature != 0.2 ||
+		prov.lastReq.Config.TopP == nil || *prov.lastReq.Config.TopP != 0.85 {
+		t.Fatalf("request sampling = (%v, %v), want (0.2, 0.85)", prov.lastReq.Config.Temperature, prov.lastReq.Config.TopP)
+	}
+	sentB64 := prov.lastReq.Context.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data
+	if sentB64 == origB64 {
+		t.Fatal("expected webhook outbound image to be downscaled")
+	}
+	_, loaded, err := srv.Store.Load(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data; got != origB64 {
+		t.Fatal("persisted webhook JSONL image was mutated")
+	}
 }
