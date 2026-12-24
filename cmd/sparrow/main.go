@@ -926,6 +926,12 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
+	if env.Plugins != nil {
+		defer env.Plugins.Close()
+	}
+	if env.Memory != nil {
+		defer env.Memory.Close()
+	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
 	if err != nil {
@@ -937,12 +943,6 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 	env.SetSubagentContext(contextWindow, compSettings)
 	env.SetSubagentThinkingLevel(thinking)
 	syncSubagentModelParams(&env, opts.activeModelEntry, thinking)
-	if env.Plugins != nil {
-		defer env.Plugins.Close()
-	}
-	if env.Memory != nil {
-		defer env.Memory.Close()
-	}
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	store, err := headless.SessionStore()
 	if err != nil {
