@@ -1,16 +1,13 @@
 package agent
 
 import (
-	"bytes"
-	"context"
-	"encoding/base64"
-	"fmt"
 	"os"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
@@ -462,13 +459,9 @@ func resolveEffectiveModelSettings(
 		}
 	}
 
-	var temp, topP *float64
+	temp, topP := cli.ResolveEntrySamplingParams(entry, thinking)
 	var imgLimits *config.ImageInputLimits
 	if entry != nil {
-		if sp, ok := entry.ResolveSamplingParams(string(thinking)); ok {
-			temp = cloneFloatPtr(sp.Temperature)
-			topP = cloneFloatPtr(sp.TopP)
-		}
 		imgLimits = cloneImageLimits(entry.ImageLimits)
 	}
 
@@ -481,102 +474,19 @@ func resolveEffectiveModelSettings(
 	}
 }
 
+func syncSubagentModelParams(env *run.Env, temp, topP *float64, limits *config.ImageInputLimits) {
+	if env == nil {
+		return
+	}
+	imgLimits := cloneImageLimits(limits)
+	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
+		return wrapStreamWithImageLimits(base, imgLimits)
+	})
+}
+
 // wrapStreamWithImageLimits returns a StreamFn that enforces limits on outbound
 // in-memory copies of message images without mutating agentCtx.Messages or
 // persisted JSONL history. Zero/nil limits return base directly (zero cost).
 func wrapStreamWithImageLimits(base provider.StreamFn, limits *config.ImageInputLimits) provider.StreamFn {
-	if base == nil || !hasActiveImageLimits(limits) {
-		return base
-	}
-	lim := *limits
-	return func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
-		scaledMsgs, err := scaleOutboundMessages(llm.Messages, lim)
-		if err != nil {
-			return nil, err
-		}
-		llm.Messages = scaledMsgs
-		return base(ctx, model, llm, cfg)
-	}
-}
-
-func scaleOutboundMessages(msgs agentcore.MessageList, lim config.ImageInputLimits) (agentcore.MessageList, error) {
-	if len(msgs) == 0 {
-		return msgs, nil
-	}
-	var out agentcore.MessageList
-	for i, m := range msgs {
-		var (
-			nextMsg agentcore.Message
-			changed bool
-			err     error
-		)
-		switch msg := m.(type) {
-		case agentcore.UserMessage:
-			var content agentcore.ContentList
-			content, changed, err = scaleContentList(msg.Content, lim)
-			if changed {
-				cp := msg
-				cp.Content = content
-				nextMsg = cp
-			}
-		case agentcore.ToolResultMessage:
-			var content agentcore.ContentList
-			content, changed, err = scaleContentList(msg.Content, lim)
-			if changed {
-				cp := msg
-				cp.Content = content
-				nextMsg = cp
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-		if changed {
-			if out == nil {
-				out = make(agentcore.MessageList, len(msgs))
-				copy(out, msgs)
-			}
-			out[i] = nextMsg
-		}
-	}
-	if out == nil {
-		return msgs, nil
-	}
-	return out, nil
-}
-
-func scaleContentList(content agentcore.ContentList, lim config.ImageInputLimits) (agentcore.ContentList, bool, error) {
-	if len(content) == 0 {
-		return content, false, nil
-	}
-	var out agentcore.ContentList
-	for i, block := range content {
-		img, ok := block.(agentcore.ImageContent)
-		if !ok {
-			continue
-		}
-		raw, err := base64.StdEncoding.DecodeString(img.Data)
-		if err != nil {
-			return nil, false, fmt.Errorf("image scale: invalid base64 image data: %w", err)
-		}
-		scaled, outMIME, err := config.ScaleImage(raw, img.MimeType, lim)
-		if err != nil {
-			return nil, false, err
-		}
-		if bytes.Equal(scaled, raw) && outMIME == img.MimeType {
-			continue
-		}
-		if out == nil {
-			out = make(agentcore.ContentList, len(content))
-			copy(out, content)
-		}
-		cp := img
-		cp.Data = base64.StdEncoding.EncodeToString(scaled)
-		cp.MimeType = outMIME
-		out[i] = cp
-	}
-	if out == nil {
-		return content, false, nil
-	}
-	return out, true, nil
+	return cli.WrapStreamWithImageLimits(base, limits)
 }

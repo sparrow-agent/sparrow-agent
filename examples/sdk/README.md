@@ -51,6 +51,8 @@ go run ./examples/sdk/01-minimal
 | 08 | [`08-session-persistence`](08-session-persistence) | Persist sessions with `session.FileStore`, `Resume`, and `SwitchLeaf`. · 使用 `session.FileStore` 持久化会话、`Resume` 恢复与 `SwitchLeaf` 分支切换。 |
 | 09 | [`09-approval-and-hooks`](09-approval-and-hooks) | Directory trust (`trust.Manager`), interactive `ApprovalHandler`, and in-process Go `Hooks`. · 目录信任（`trust.Manager`）、交互式 `ApprovalHandler` 审批与进程内 Go `Hooks`。 |
 | 10 | [`10-interactive-runtime`](10-interactive-runtime) | `Subscribe` v2 events, `StreamContent`, concurrent `FollowUp`/`WaitForIdle`, and dynamic `SetTools`/`SetThinkingLevel`. · `Subscribe` v2 事件订阅、`StreamContent`、并发 `FollowUp`/`WaitForIdle` 与运行时热切换 `SetTools`/`SetThinkingLevel`。 |
+| 11 | [`11-config-and-model-catalog`](11-config-and-model-catalog) | Public `config` package (`Store`, `Catalog`, `CredentialManager`) with `agent.WithConfig` and `agent.WithModelConfig`. · 公开 `config` 包（`Store`、`Catalog`、`CredentialManager`）结合 `agent.WithConfig` 与 `agent.WithModelConfig`。 |
+| 12 | [`12-schedule-runner`](12-schedule-runner) | Pure-stdlib `schedule` SDK (`FileStore`, 5-field `ParseCron`, `Runner` with `RunRecord` history). · 纯标准库 `schedule` SDK（`FileStore`、5 段 `ParseCron`、`Runner` 与 `RunRecord` 历史）。 |
 
 ## Minimal usage · 最小用法
 
@@ -103,7 +105,9 @@ not read or write the machine's shared sparrow state unless you opt in.
 Full docs: `go doc github.com/sparrow-agent/sparrow-agent/agent`. 完整文档见
 `go doc github.com/sparrow-agent/sparrow-agent/agent`。
 
-- `New(opts ...Option) (*Session, error)` / `Resume(ctx, store, id, opts...) (*Session, error)` — build or resume a session; validates provider, tools, and thinking level up front. · 构建或恢复会话；预先校验服务商、工具与推理等级。
+- `New(opts ...Option) (*Session, error)` / `Resume(ctx, store, id, opts...) (*Session, error)` — build or resume a session; validates provider, tools, and thinking level up front. Supports `WithConfig(cfg, catalog)` and `WithModelConfig(entry)` for Stage 3 per-model sampling, compaction, and image limits. · 构建或恢复会话；预先校验服务商、工具与推理等级。支持 `WithConfig(cfg, catalog)` 与 `WithModelConfig(entry)` 注入模型级采样、压缩与图片上限。
+- `github.com/sparrow-agent/sparrow-agent/config` — `Store` (`NewStore` / `NewMemoryStore`), `Catalog` (`NewCatalog`, `List`, `Lookup`, `Default`, `MergeDiscovered`), `DiscoverModels`, `CredentialManager`, `ScaleImage`, and lazy Skills/Templates/Plugins management APIs. · 公开配置、模型目录、在线发现、脱敏凭证管理、纯 Go 图片缩放及 Skills/Templates/Plugins 管理 API。
+- `github.com/sparrow-agent/sparrow-agent/schedule` — `MemoryStore` / `FileStore`, `ParseCron` (5-field cron + IANA timezone), and `Runner` (`NewRunner`, `Run`, `OverlapSkip`, `MisfireSkip` / `MisfireCatchUpOnce`). · 纯标准库定时任务存储、5 段 Cron 解析与调度运行器。
 - `(*Session) Prompt(ctx, prompt)` / `Stream(ctx, prompt, onText)` / `StreamEvents(ctx, prompt, onEvent)` / `StreamContent(ctx, parts, onEvent)` — run a turn with text or multimodal `[]ContentPart` input. · 执行单轮对话，支持纯文本或 `[]ContentPart` 多模态输入与结构化事件流。
 - `(*Session) Subscribe(fn) (unsubscribe func())` — register concurrent-safe, panic-isolated v2 event listeners across runs. · 注册跨轮次的并发安全、panic 隔离 v2 事件监听器。
 - `(*Session) IsRunning()` / `Abort()` / `WaitForIdle(ctx)` / `Steer(ctx, text)` / `FollowUp(ctx, text)` — concurrency-safe runtime control while a turn is running. · 运行中的并发安全控制与消息队列注入。

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -70,6 +71,12 @@ type LiveConfig struct {
 	DefaultContextWindow int
 	// MaxContext is the resolved [compaction].max_context setting (unset by default).
 	MaxContext config.MaxContext
+	// CheckpointReserved is the configured [checkpoint].reserved budget (unset by default).
+	CheckpointReserved config.IntOrString
+	// ActiveModelEntry holds a deep copy of the active [[models]] entry (if any),
+	// preserving per-model sampling/compaction/image-limit overrides even after
+	// model ID canonicalization.
+	ActiveModelEntry *config.ModelConfig
 
 	// FetchedModels is the online model catalog pulled from the live provider's
 	// endpoint by an explicit "/models fetch" (issue #566), sorted and
@@ -119,19 +126,26 @@ type LiveConfigParams struct {
 	ContextWindowOverride int
 	DefaultContextWindow  int
 	MaxContext            config.MaxContext
+	CheckpointReserved    config.IntOrString
+	ActiveModelEntry      *config.ModelConfig
 	OnModelSwitch         func(*LiveConfig, *provider.CredentialStore)
 }
 
 // NewLiveConfig builds a LiveConfig from p, resolving EntryScoped and the
 // initial ContextWindow using the shared model-lookup and window precedence.
 func NewLiveConfig(p LiveConfigParams) *LiveConfig {
-	entry, matched := config.LookupModel(p.Models, p.Model)
-	entryScoped := p.EntryScoped || matched
+	var activeEntry *config.ModelConfig
+	if p.ActiveModelEntry != nil {
+		activeEntry = CloneModelEntry(p.ActiveModelEntry)
+	} else if entry, matched := config.LookupModel(p.Models, p.Model); matched {
+		activeEntry = CloneModelEntry(&entry)
+	}
+	entryScoped := p.EntryScoped || activeEntry != nil
 	thinking := p.ThinkingLevel
 	if thinking == "" {
 		var entryThinking agentcore.ThinkingLevel
-		if matched {
-			if lvl, err := config.ParseThinkingLevel(entry.ThinkingLevel); err == nil {
+		if activeEntry != nil {
+			if lvl, err := config.ParseThinkingLevel(activeEntry.ThinkingLevel); err == nil {
 				entryThinking = agentcore.ThinkingLevel(lvl)
 			}
 		}
@@ -140,8 +154,8 @@ func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 	ctxWindow := p.ContextWindow
 	if ctxWindow <= 0 {
 		entryWindow := 0
-		if matched {
-			entryWindow, _ = entry.ContextWindow.ResolveContextWindow()
+		if activeEntry != nil {
+			entryWindow, _ = activeEntry.ContextWindow.ResolveContextWindow()
 		}
 		ctxWindow = ResolveContextWindow(p.ContextWindowOverride, entryWindow, p.ProviderName, p.Model, p.DefaultContextWindow)
 	}
@@ -164,6 +178,8 @@ func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 		ContextWindowOverride: p.ContextWindowOverride,
 		DefaultContextWindow:  p.DefaultContextWindow,
 		MaxContext:            p.MaxContext,
+		CheckpointReserved:    p.CheckpointReserved,
+		ActiveModelEntry:      activeEntry,
 		OnModelSwitch:         p.OnModelSwitch,
 	}
 }
@@ -217,20 +233,48 @@ func ResolveContextWindow(cliOverride, entryWindow int, providerName, modelID st
 // EffectiveCompactionSettings builds CompactionSettings for contextWindow with
 // maxCtx resolved and applied when set.
 func EffectiveCompactionSettings(contextWindow int, maxCtx config.MaxContext) compaction.CompactionSettings {
-	s := compaction.DefaultCompactionSettings
-	if maxCtx.IsSet() && contextWindow > 0 {
-		s.MaxContext = maxCtx.Resolve(contextWindow)
-	}
-	return s
+	return ResolveCompactionSettings(contextWindow, maxCtx, config.IntOrString{}, nil)
 }
 
 // CompactionSettings returns the effective CompactionSettings for the current
-// LiveConfig (applying MaxContext against ContextWindow when configured).
+// LiveConfig (applying [[models]].compaction > global [compaction]/[checkpoint]
+// > built-in default against ContextWindow).
 func (l *LiveConfig) CompactionSettings() compaction.CompactionSettings {
 	if l == nil {
 		return compaction.DefaultCompactionSettings
 	}
-	return EffectiveCompactionSettings(l.ContextWindow, l.MaxContext)
+	var entryComp *pubconfig.CompactionBudget
+	if l.ActiveModelEntry != nil {
+		entryComp = l.ActiveModelEntry.Compaction
+	}
+	return ResolveCompactionSettings(l.ContextWindow, l.MaxContext, l.CheckpointReserved, entryComp)
+}
+
+// SamplingParams returns cloned Temperature and TopP overrides for the active
+// model entry at the current ThinkingLevel. Nil-safe.
+func (l *LiveConfig) SamplingParams() (temperature *float64, topP *float64) {
+	if l == nil {
+		return nil, nil
+	}
+	return ResolveEntrySamplingParams(l.ActiveModelEntry, l.ThinkingLevel)
+}
+
+// ImageLimits returns a cloned copy of the active model entry's image limits,
+// or nil when unset. Nil-safe.
+func (l *LiveConfig) ImageLimits() *pubconfig.ImageInputLimits {
+	if l == nil || l.ActiveModelEntry == nil {
+		return nil
+	}
+	return CloneImageLimits(l.ActiveModelEntry.ImageLimits)
+}
+
+// StreamFn returns a provider StreamFn wrapped with the active model entry's
+// outbound image limits (zero-cost passthrough when unset). Nil-safe.
+func (l *LiveConfig) StreamFn() provider.StreamFn {
+	if l == nil {
+		return nil
+	}
+	return WrapStreamWithImageLimits(provider.StreamFnFromProvider(l.Provider), l.ImageLimits())
 }
 
 // FormatTokenCount formats a token count compactly (e.g. 1000000 -> "1M",

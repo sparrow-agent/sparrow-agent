@@ -10,6 +10,10 @@ package repl
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,9 +22,11 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -724,5 +730,130 @@ func TestREPLNonDestructiveCompactAndSDKInterop(t *testing.T) {
 	}
 	if !strings.Contains(exp.String(), `"type":"compaction"`) {
 		t.Errorf("JSONL export missing compaction entry: %s", exp.String())
+	}
+}
+
+type capturingREPLProvider struct {
+	reqs []provider.CompletionRequest
+}
+
+func (c *capturingREPLProvider) Name() string             { return "openai" }
+func (c *capturingREPLProvider) Models() []provider.Model { return nil }
+func (c *capturingREPLProvider) StreamCompletion(ctx context.Context, req provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	c.reqs = append(c.reqs, req)
+	s := provider.NewAssistantMessageEventStream(0)
+	msg := agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("ok")},
+		StopReason: agentcore.StopReasonEndTurn,
+	}
+	go func() {
+		_ = s.Emit(ctx, provider.StreamDoneEvent{Message: msg})
+		s.Close()
+	}()
+	return s, nil
+}
+
+func TestREPLStreamRunModelParamsAndImageLimits(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	prov := &capturingREPLProvider{}
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := config.ModelConfig{
+		ID:            "repl-vision",
+		BaseURL:       "https://gw.example/v1",
+		Protocol:      "openai",
+		ThinkingLevel: "off",
+		SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+			"off":  {Temperature: f64(0.2), TopP: f64(0.85)},
+			"high": {Temperature: f64(0.65)},
+		},
+		Compaction:  &pubconfig.CompactionBudget{MaxContext: pubconfig.IntVal(80_000)},
+		ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 64},
+	}
+	live := cli.NewLiveConfig(cli.LiveConfigParams{
+		Model:            "repl-vision",
+		ProviderName:     "openai",
+		Provider:         prov,
+		BaseURL:          "https://gw.example/v1",
+		Protocol:         "openai",
+		DefaultBaseURL:   "https://gw.example/v1",
+		DefaultProtocol:  "openai",
+		Models:           []config.ModelConfig{entry},
+		ActiveModelEntry: &entry,
+		ContextWindow:    200_000,
+		ThinkingLevel:    agentcore.ThinkingOff,
+	})
+	slash := runtime.NewSlashRegistry()
+	prompts.RegisterLiveCommands(slash, live, provider.NewCredentialStore(nil))
+
+	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	img.Set(0, 0, color.RGBA{B: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	origB64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+
+	deps := replDeps{
+		store:  store,
+		header: session.SessionHeader{ID: "repl-params-sess", Model: "repl-vision", Provider: "openai"},
+		agentCtx: &agentcore.AgentContext{
+			Messages: agentcore.MessageList{
+				agentcore.UserMessage{
+					RoleField: agentcore.RoleUser,
+					Content: agentcore.ContentList{
+						agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: origB64, MimeType: "image/png"},
+					},
+				},
+			},
+		},
+		live:      live,
+		reg:       agenttool.NewToolRegistry(),
+		slash:     slash,
+		creds:     provider.NewCredentialStore(nil),
+		persistMu: &sync.Mutex{},
+	}
+	cli.PersistTurn(&bytes.Buffer{}, &deps)
+
+	var out bytes.Buffer
+	streamRun(context.Background(), &out, &deps, "turn 1")
+	if len(prov.reqs) != 1 {
+		t.Fatalf("reqs = %d, want 1", len(prov.reqs))
+	}
+	if prov.reqs[0].Config.Temperature == nil || *prov.reqs[0].Config.Temperature != 0.2 ||
+		prov.reqs[0].Config.TopP == nil || *prov.reqs[0].Config.TopP != 0.85 {
+		t.Fatalf("turn 1 sampling = (%v, %v), want (0.2, 0.85)", prov.reqs[0].Config.Temperature, prov.reqs[0].Config.TopP)
+	}
+	sentB64 := prov.reqs[0].Context.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data
+	if sentB64 == origB64 {
+		t.Fatal("expected REPL outbound image to be downscaled")
+	}
+	if got := deps.agentCtx.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data; got != origB64 {
+		t.Fatal("REPL agentCtx image was mutated")
+	}
+	_, loaded, err := store.Load(deps.header.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data; got != origB64 {
+		t.Fatal("persisted REPL JSONL image was mutated")
+	}
+
+	// /think high updates the next turn's sampling params.
+	if _, err := slash.ResolveOutcome("/think high"); err != nil {
+		t.Fatal(err)
+	}
+	streamRun(context.Background(), &out, &deps, "turn 2")
+	if len(prov.reqs) != 2 {
+		t.Fatalf("reqs = %d, want 2", len(prov.reqs))
+	}
+	if prov.reqs[1].Config.Temperature == nil || *prov.reqs[1].Config.Temperature != 0.65 || prov.reqs[1].Config.TopP != nil {
+		t.Fatalf("turn 2 sampling = (%v, %v), want (0.65, nil)", prov.reqs[1].Config.Temperature, prov.reqs[1].Config.TopP)
+	}
+	if cs := live.CompactionSettings(); cs.MaxContext != 80_000 {
+		t.Fatalf("compaction MaxContext = %d, want 80000", cs.MaxContext)
 	}
 }

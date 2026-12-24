@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -120,5 +121,34 @@ func TestThinkAndEffortInvokeOnModelSwitchOnlyOnChange(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0] != agentcore.ThinkingLow || seen[1] != agentcore.ThinkingXHigh {
 		t.Fatalf("OnModelSwitch levels = %v, want [low xhigh]", seen)
+	}
+}
+
+func TestThinkUpdatesSamplingParamsAndNotifiesCallback(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	var observedTemp *float64
+	live := &cli.LiveConfig{
+		Model:         "gw-m",
+		ProviderName:  "openai",
+		ThinkingLevel: agentcore.ThinkingOff,
+		ActiveModelEntry: &pubconfig.ModelEntry{
+			ID: "gw-m",
+			SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+				"off":    {Temperature: f64(0.2)},
+				"medium": {Temperature: f64(0.5)},
+			},
+		},
+		OnModelSwitch: func(l *cli.LiveConfig, _ *provider.CredentialStore) {
+			observedTemp, _ = l.SamplingParams()
+		},
+	}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, nil)
+
+	if _, err := reg.ResolveOutcome("/think medium"); err != nil {
+		t.Fatalf("ResolveOutcome /think medium: %v", err)
+	}
+	if observedTemp == nil || *observedTemp != 0.5 {
+		t.Fatalf("OnModelSwitch observed temp = %v, want 0.5", observedTemp)
 	}
 }

@@ -32,7 +32,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
-	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
@@ -207,12 +206,15 @@ func runGoalLoop(setCancel func(context.CancelFunc), out io.Writer, host cli.Hos
 	// their output tokens (budget) and whether any tool ran (no-progress guard).
 	lastSeen := len(host.AgentCtx().Messages)
 
+	temp, topP := host.Live().SamplingParams()
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
 			Model:         host.Live().Model,
 			Provider:      host.Live().ProviderName,
 			ThinkingLevel: host.Live().ThinkingLevel,
-			Stream:        provider.StreamFnFromProvider(host.Live().Provider),
+			Temperature:   temp,
+			TopP:          topP,
+			Stream:        host.Live().StreamFn(),
 			GetAPIKey:     host.Creds().GetAPIKey,
 			ContextWindow: host.Live().ContextWindow,
 			Compaction:    host.Live().CompactionSettings(),

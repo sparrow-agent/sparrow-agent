@@ -203,3 +203,29 @@ func TestSetSubagentWorkingDirThinkingAndUsageHookConcurrency(t *testing.T) {
 		t.Fatalf("child read oldFile = %q, want boundary error", got)
 	}
 }
+
+func TestSetSubagentModelParams(t *testing.T) {
+	t.Setenv("KIMI_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	env, err := SetupEnv("k3.1-pro", "", "", "kimi-coding", "", false, true, "", nil, false, ToolPolicy{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("SetupEnv: %v", err)
+	}
+	temp := 0.25
+	topP := 0.9
+	wrapped := false
+	env.SetSubagentModelParams(&temp, &topP, func(base provider.StreamFn) provider.StreamFn {
+		wrapped = true
+		return base
+	})
+	temp = 1.9 // mutating caller value must not leak into subagent config
+
+	rc := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
+	if !wrapped {
+		t.Fatal("expected wrapStream to be applied")
+	}
+	if rc.Temperature == nil || *rc.Temperature != 0.25 || rc.TopP == nil || *rc.TopP != 0.9 {
+		t.Fatalf("subagent sampling = (%v, %v), want (0.25, 0.9)", rc.Temperature, rc.TopP)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -753,5 +754,61 @@ func TestResolveInteractiveThinking(t *testing.T) {
 	o3 := cliOptions{thinkingLevel: "xhigh", thinkingLevelOverride: "xhigh", defaultThinkingLevel: "bogus"}
 	if _, _, _, err := resolveInteractiveThinking(&o3); err == nil {
 		t.Fatal("malformed .sparrow/config.json was swallowed; expected error")
+	}
+}
+
+func TestApplySelectedModelConfigCapturesActiveEntryAndWarnings(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	cfg := config.FileConfig{
+		Checkpoint: pubconfig.CheckpointSettings{Reserved: pubconfig.StringVal("bad")},
+		Models: []config.ModelConfig{
+			{
+				ID:       "zai",
+				Protocol: "openai",
+				SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+					"off": {Temperature: f64(0.15)},
+				},
+				Compaction:  &pubconfig.CompactionBudget{MaxContext: pubconfig.IntVal(64_000)},
+				ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 800},
+			},
+			{
+				ID: "bad-stage3",
+				SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+					"invalid": {Temperature: f64(3.0), TopP: f64(0)},
+				},
+				Compaction: &pubconfig.CompactionBudget{
+					MaxContext: pubconfig.StringVal("nope"),
+					Reserved:   pubconfig.IntVal(-10),
+				},
+				ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: -1, MaxHeightPx: -2, MaxBytes: -3},
+			},
+		},
+	}
+
+	opts := cliOptions{model: "zai"}
+	applyFileConfig(&opts, cfg, changedSet("model"))
+	applySelectedModelConfig(&opts, changedSet("model"), os.Getenv)
+	if opts.activeModelEntry == nil || opts.activeModelEntry.ID != "zai" {
+		t.Fatalf("activeModelEntry = %+v, want ID=zai", opts.activeModelEntry)
+	}
+	if opts.activeModelEntry.ImageLimits == nil || opts.activeModelEntry.ImageLimits.MaxWidthPx != 800 {
+		t.Fatalf("activeModelEntry.ImageLimits = %+v, want MaxWidthPx=800", opts.activeModelEntry.ImageLimits)
+	}
+
+	warns := strings.Join(collectContextConfigWarnings(cfg), "\n")
+	for _, want := range []string{
+		"ignoring checkpoint.reserved",
+		"ignoring compaction.max_context",
+		"ignoring compaction.reserved",
+		"sampling_params_by_thinking_level.invalid",
+		"out of range [0, 2]",
+		"out of range (0, 1]",
+		"image_limits.max_width_px",
+		"image_limits.max_height_px",
+		"image_limits.max_bytes",
+	} {
+		if !strings.Contains(warns, want) {
+			t.Errorf("collectContextConfigWarnings missing %q:\n%s", want, warns)
+		}
 	}
 }

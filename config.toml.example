@@ -72,6 +72,10 @@ no_skills = false
 # Prompt template files or directories (non-recursive) loaded at the settings tier.
 # prompts = ["./my-prompts"]
 
+# External plugins under $SPARROW_HOME/plugins to skip loading (by filename or
+# full path).
+# disabled_plugins = ["noisy-plugin"]
+
 # --- Persistent memory + infinite context (nested tables) ---
 
 # [memory] controls the persistent memory system. All keys are optional and
@@ -121,8 +125,34 @@ no_skills = false
 # [[models]]
 # id = "my-model"
 # label = "My Gateway Model"
+# badge = "custom"           # preset | local | draft | custom
+# rank = 10                  # lower values sort first in config.Catalog
+# tags = ["reasoning", "vision"]
 # base_url = "https://my-gateway.example.com/v1"
 # protocol = "openai"        # openai | openai/resp_api | anthropic
 # credential = "my-gateway-main" # optional ~/.sparrow/.credentials.yaml reference
 # thinking_level = "high"    # optional per-model reasoning effort override
 # context_window = "1M"      # optional context window override (int or K/M suffix)
+#
+# # Optional sampling overrides keyed by thinking level
+# # (off | minimal | low | medium | high | xhigh | max).
+# # Valid ranges: temperature in [0, 2], top_p in (0, 1].
+# # Note: OpenAI / Responses drivers omit temperature/top_p when reasoning is
+# # active to avoid HTTP 400 unsupported-parameter errors.
+# [models.sampling_params_by_thinking_level.off]
+# temperature = 0.2
+# top_p = 0.9
+#
+# # Optional per-model compaction budget.
+# # Precedence: [[models]].compaction > global [compaction]/[checkpoint] > built-in default
+# # (resolved against and clamped by the active context window, including --context-window).
+# [models.compaction]
+# max_context = "200K"       # int, K/M suffix, or percentage (e.g. "50%")
+# reserved = "10%"           # int, K/M suffix, or percentage (e.g. "10%")
+#
+# # Optional outbound image limits (pure-Go scaling on in-memory request copies;
+# # persisted session .jsonl files are never modified).
+# [models.image_limits]
+# max_width_px = 1568
+# max_height_px = 1568
+# max_bytes = 2097152        # 2 MiB

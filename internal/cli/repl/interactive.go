@@ -55,6 +55,8 @@ type Options struct {
 	ContextWindowOverride int
 	DefaultContextWindow  int
 	MaxContext            config.MaxContext
+	CheckpointReserved    config.IntOrString
+	ActiveModelEntry      *config.ModelConfig
 	OnModelSwitch         func(*cli.LiveConfig, *provider.CredentialStore)
 	// ThinkingLevel is the resolved reasoning-effort level (US-023): it seeds the
 	// live run config so every REPL turn requests it, until a control command
@@ -179,6 +181,8 @@ func Run(opts Options) error {
 		ContextWindowOverride: opts.ContextWindowOverride,
 		DefaultContextWindow:  opts.DefaultContextWindow,
 		MaxContext:            opts.MaxContext,
+		CheckpointReserved:    opts.CheckpointReserved,
+		ActiveModelEntry:      opts.ActiveModelEntry,
 		OnModelSwitch:         opts.OnModelSwitch,
 	})
 	if live.OnModelSwitch != nil {

@@ -1,15 +1,23 @@
 package tui
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
@@ -412,5 +420,124 @@ func TestTUIAutoCompactionNonDestructivePreservesBranches(t *testing.T) {
 	}
 	if !sawSide || !sawComp {
 		t.Errorf("expected non-destructive compaction (%v) and preserved side branch (%v)", sawComp, sawSide)
+	}
+}
+
+type capturingTUIProvider struct {
+	lastReq provider.CompletionRequest
+}
+
+func (c *capturingTUIProvider) Name() string             { return "openai" }
+func (c *capturingTUIProvider) Models() []provider.Model { return nil }
+func (c *capturingTUIProvider) StreamCompletion(ctx context.Context, req provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	c.lastReq = req
+	s := provider.NewAssistantMessageEventStream(0)
+	msg := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: agentcore.StopReasonEndTurn}
+	go func() {
+		_ = s.Emit(ctx, provider.StreamDoneEvent{Message: msg})
+		s.Close()
+	}()
+	return s, nil
+}
+
+func TestTUIBuildConfigModelParamsAndImageLimits(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	store := newTestStore(t)
+	prov := &capturingTUIProvider{}
+	entry := &config.ModelConfig{
+		ID:            "gw-vision",
+		BaseURL:       "https://gw.example/v1",
+		Protocol:      "openai",
+		ThinkingLevel: "off",
+		SamplingParamsByThinkingLevel: map[string]pubconfig.SamplingParams{
+			"off":  {Temperature: f64(0.15), TopP: f64(0.9)},
+			"high": {Temperature: f64(0.7)},
+		},
+		Compaction: &pubconfig.CompactionBudget{
+			MaxContext: pubconfig.IntVal(75_000),
+			Reserved:   pubconfig.StringVal("10%"),
+		},
+		ImageLimits: &pubconfig.ImageInputLimits{MaxWidthPx: 80},
+	}
+	s, _, err := newRunSessionWithStore(store, Options{
+		Model:              "gw-vision",
+		ProviderName:       "openai",
+		Provider:           prov,
+		BaseURL:            "https://gw.example/v1",
+		Protocol:           "openai",
+		DefaultBaseURL:     "https://gw.example/v1",
+		DefaultProtocol:    "openai",
+		Models:             []config.ModelConfig{*entry},
+		ActiveModelEntry:   entry,
+		ContextWindow:      100_000,
+		CheckpointReserved: pubconfig.IntVal(20_000),
+		ThinkingLevel:      agentcore.ThinkingOff,
+	})
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+
+	cfg := s.buildConfig()
+	if cfg.Temperature == nil || *cfg.Temperature != 0.15 || cfg.TopP == nil || *cfg.TopP != 0.9 {
+		t.Fatalf("initial sampling = (%v, %v), want (0.15, 0.9)", cfg.Temperature, cfg.TopP)
+	}
+	if cfg.Compaction.MaxContext != 75_000 || cfg.Compaction.ReserveTokens != 10_000 {
+		t.Fatalf("compaction = %+v, want (max=75000, res=10000)", cfg.Compaction)
+	}
+
+	// Outbound image scaling must leave s.agentCtx.Messages and persisted .jsonl untouched.
+	img := image.NewRGBA(image.Rect(0, 0, 240, 120))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	origB64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+	s.agentCtx.Messages = agentcore.MessageList{
+		agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content: agentcore.ContentList{
+				agentcore.ImageContent{Type: agentcore.ContentTypeImage, Data: origB64, MimeType: "image/png"},
+			},
+		},
+	}
+	if err := s.persist(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.Stream(context.Background(), s.live.Model, provider.LlmContext{Messages: s.agentCtx.Messages}, provider.StreamConfig{}); err != nil {
+		t.Fatalf("cfg.Stream: %v", err)
+	}
+	sentB64 := prov.lastReq.Context.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data
+	if sentB64 == origB64 {
+		t.Fatal("expected outbound TUI image to be downscaled")
+	}
+	if got := s.agentCtx.Messages[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data; got != origB64 {
+		t.Fatal("TUI agentCtx image was mutated")
+	}
+	_, loaded, err := store.Load(s.header.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded[0].(agentcore.UserMessage).Content[0].(agentcore.ImageContent).Data; got != origB64 {
+		t.Fatal("persisted TUI JSONL image was mutated")
+	}
+
+	// /think updates next buildConfig sampling params.
+	s.live.ThinkingLevel = agentcore.ThinkingHigh
+	cfg2 := s.buildConfig()
+	if cfg2.Temperature == nil || *cfg2.Temperature != 0.7 || cfg2.TopP != nil {
+		t.Fatalf("after think=high sampling = (%v, %v), want (0.7, nil)", cfg2.Temperature, cfg2.TopP)
+	}
+
+	// Switching to a heuristic model clears model-level overrides and keeps global CheckpointReserved.
+	if _, ok := prompts.SwitchModel(s.live, s.creds, "deepseek-flash"); !ok {
+		t.Fatal("SwitchModel(deepseek-flash) failed")
+	}
+	cfg3 := s.buildConfig()
+	if cfg3.Temperature != nil || cfg3.TopP != nil {
+		t.Fatalf("after heuristic switch sampling = (%v, %v), want (nil, nil)", cfg3.Temperature, cfg3.TopP)
+	}
+	if cfg3.Compaction.ReserveTokens != 20_000 {
+		t.Fatalf("after heuristic switch reserve = %d, want global 20000", cfg3.Compaction.ReserveTokens)
 	}
 }

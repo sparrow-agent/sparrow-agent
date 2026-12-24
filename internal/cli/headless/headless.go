@@ -13,6 +13,7 @@ import (
 	"io"
 	"strings"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -29,15 +30,17 @@ import (
 // run.SetupEnv — so their distinct exit codes stay at the call site; Run owns
 // the rest of the run lifecycle.
 type RunParams struct {
-	Mode          runtime.HeadlessMode
-	Env           run.Env
-	Prompt        string
-	Model         string
-	APIKey        string
-	ThinkingLevel string
-	ResumeID      string
-	ContextWindow int
-	MaxContext    config.MaxContext
+	Mode               runtime.HeadlessMode
+	Env                run.Env
+	Prompt             string
+	Model              string
+	APIKey             string
+	ThinkingLevel      string
+	ResumeID           string
+	ContextWindow      int
+	MaxContext         config.MaxContext
+	CheckpointReserved config.IntOrString
+	ActiveModelEntry   *config.ModelConfig
 }
 
 // Run executes one headless run over p.Prompt, writing agent output to out and
@@ -94,8 +97,22 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, env.ProviderName, p.Model, 0)
 	}
+	var entryComp *pubconfig.CompactionBudget
+	var imgLimits *pubconfig.ImageInputLimits
+	if p.ActiveModelEntry != nil {
+		entryComp = p.ActiveModelEntry.Compaction
+		imgLimits = cli.CloneImageLimits(p.ActiveModelEntry.ImageLimits)
+	}
 	runCfg.ContextWindow = window
-	runCfg.Compaction = cli.EffectiveCompactionSettings(window, p.MaxContext)
+	runCfg.Compaction = cli.ResolveCompactionSettings(window, p.MaxContext, p.CheckpointReserved, entryComp)
+	temp, topP := cli.ResolveEntrySamplingParams(p.ActiveModelEntry, thinking)
+	runCfg.Temperature = temp
+	runCfg.TopP = topP
+	runCfg.Stream = cli.WrapStreamWithImageLimits(runCfg.Stream, imgLimits)
+	env.SetSubagentContext(window, runCfg.Compaction)
+	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
+		return cli.WrapStreamWithImageLimits(base, imgLimits)
+	})
 	runCfg.SessionID = hs.header.ID
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
