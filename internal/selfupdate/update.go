@@ -53,14 +53,27 @@ type Updater struct {
 // release, compares it to current, and replaces the running binary when a
 // newer release exists. When current is a source build ("dev"), it cannot
 // compare and proceeds to install the latest. Returns a process exit code.
-func Run(ctx context.Context, current string, out, errOut io.Writer) int {
-	tag, err := LatestTag(ctx, nil, Repo)
+func Run(ctx context.Context, current string, out, errOut io.Writer, args ...string) int {
+	return runUpdate(ctx, current, out, errOut, args, nil)
+}
+
+func runUpdate(ctx context.Context, current string, out, errOut io.Writer, args []string, client *http.Client) int {
+	check := len(args) == 1 && args[0] == "--check"
+	if len(args) > 0 && !check {
+		fmt.Fprintln(errOut, "usage: sparrow update [--check]")
+		return 2
+	}
+	tag, err := LatestTag(ctx, client, Repo)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: failed to check for updates: %v\n", err)
 		return 1
 	}
 	if avail, comparable := UpdateAvailable(current, tag); comparable && !avail {
 		fmt.Fprintf(out, "already up to date at %s\n", current)
+		return 0
+	}
+	if check {
+		fmt.Fprintf(out, "latest release: %s (current: %s)\n", tag, current)
 		return 0
 	}
 	u, err := NewUpdater()
@@ -133,17 +146,20 @@ func (u *Updater) binaryName() string {
 // Apply downloads the release identified by tag, verifies its checksum, and
 // atomically replaces the target executable. tag is like "v0.4.0".
 func (u *Updater) Apply(ctx context.Context, tag string, out io.Writer) error {
-	versionNoV := strings.TrimPrefix(strings.TrimSpace(tag), "v")
+	if !validTag(tag) {
+		return errors.New("selfupdate: invalid release tag")
+	}
+	versionNoV := strings.TrimPrefix(tag, "v")
 	archive := u.archiveName(versionNoV)
 	base := fmt.Sprintf("%s/%s", strings.TrimRight(u.ReleaseBaseURL, "/"), tag)
 
 	fmt.Fprintf(out, "downloading %s ...\n", archive)
-	archiveBytes, err := u.download(ctx, base+"/"+archive)
+	archiveBytes, err := u.download(ctx, base+"/"+archive, maxArchiveBytes)
 	if err != nil {
 		return fmt.Errorf("selfupdate: download archive: %w", err)
 	}
 
-	sums, err := u.download(ctx, base+"/"+checksumsFile)
+	sums, err := u.download(ctx, base+"/"+checksumsFile, maxMetadataBytes)
 	if err != nil {
 		return fmt.Errorf("selfupdate: download checksums: %w", err)
 	}
@@ -152,7 +168,7 @@ func (u *Updater) Apply(ctx context.Context, tag string, out io.Writer) error {
 		return err
 	}
 	got := sha256.Sum256(archiveBytes)
-	if hex.EncodeToString(got[:]) != want {
+	if !strings.EqualFold(hex.EncodeToString(got[:]), want) {
 		return fmt.Errorf("selfupdate: checksum mismatch for %s (archive corrupt or tampered)", archive)
 	}
 
@@ -167,12 +183,12 @@ func (u *Updater) Apply(ctx context.Context, tag string, out io.Writer) error {
 }
 
 // download fetches url and returns the full body. A non-200 status is an error.
-func (u *Updater) download(ctx context.Context, url string) ([]byte, error) {
+func (u *Updater) download(ctx context.Context, url string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := u.HTTPClient.Do(req)
+	resp, err := releaseClient(u.HTTPClient, false).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +196,7 @@ func (u *Updater) download(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	return readLimited(resp.Body, limit)
 }
 
 // replace atomically swaps the target executable with newBin: it writes a temp
@@ -330,12 +346,22 @@ func legacySiblingBinary(execPath string) string {
 // checksumFor finds the hex SHA256 for archive in a goreleaser checksums.txt
 // body (lines of "<hex>  <filename>").
 func checksumFor(sums []byte, archive string) (string, error) {
+	var found string
 	sc := bufio.NewScanner(bytes.NewReader(sums))
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) == 2 && fields[1] == archive {
-			return fields[0], nil
+			if found != "" {
+				return "", errors.New("selfupdate: ambiguous checksum")
+			}
+			found = fields[0]
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("selfupdate: read checksums: %w", err)
+	}
+	if found != "" {
+		return found, nil
 	}
 	return "", fmt.Errorf("selfupdate: %s not found in checksums.txt", archive)
 }
@@ -355,7 +381,7 @@ func extractFromTarGz(archive []byte, name string) ([]byte, error) {
 		return nil, fmt.Errorf("selfupdate: gzip reader: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(io.LimitReader(gz, 2*maxBinaryBytes))
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -365,7 +391,7 @@ func extractFromTarGz(archive []byte, name string) ([]byte, error) {
 			return nil, fmt.Errorf("selfupdate: read tar: %w", err)
 		}
 		if filepath.Base(hdr.Name) == name && hdr.Typeflag == tar.TypeReg {
-			return io.ReadAll(tr)
+			return readBinary(tr, hdr.Size)
 		}
 	}
 	return nil, fmt.Errorf("selfupdate: %s not found in archive", name)
@@ -377,13 +403,13 @@ func extractFromZip(archive []byte, name string) ([]byte, error) {
 		return nil, fmt.Errorf("selfupdate: zip reader: %w", err)
 	}
 	for _, f := range zr.File {
-		if filepath.Base(f.Name) == name {
+		if filepath.Base(f.Name) == name && f.Mode().IsRegular() {
 			rc, err := f.Open()
 			if err != nil {
 				return nil, fmt.Errorf("selfupdate: open %s in zip: %w", name, err)
 			}
 			defer rc.Close()
-			return io.ReadAll(rc)
+			return readBinary(rc, int64(f.UncompressedSize64))
 		}
 	}
 	return nil, fmt.Errorf("selfupdate: %s not found in archive", name)

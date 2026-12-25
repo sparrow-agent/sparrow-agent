@@ -226,7 +226,7 @@ func main() {
 			os.Exit(0)
 		}
 		if os.Args[1] == "update" && updateIsSelfUpdate(os.Args[2:]) {
-			os.Exit(selfupdate.Run(context.Background(), version, os.Stdout, os.Stderr))
+			os.Exit(selfupdate.Run(context.Background(), version, os.Stdout, os.Stderr, os.Args[2:]...))
 		}
 		os.Exit(pkgcmd.Run(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -1103,6 +1103,7 @@ func hasHelpFlag(args []string) bool {
 func writeUpdateUsage(out io.Writer, prog string) {
 	fmt.Fprintf(out, "Usage:\n")
 	fmt.Fprintf(out, "  %s update              self-update the sparrow binary to the latest GitHub release\n", prog)
+	fmt.Fprintf(out, "  %s update --check      check for a new version without installing it\n", prog)
 	fmt.Fprintf(out, "  %s update <pkg>...     update installed packages to their latest versions\n", prog)
 }
 

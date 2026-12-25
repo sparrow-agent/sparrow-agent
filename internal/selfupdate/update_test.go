@@ -105,7 +105,7 @@ func TestApplyEndToEnd(t *testing.T) {
 	archive := makeTarGz(t, "sparrow", binary)
 	sum := sha256.Sum256(archive)
 	archiveName := "sparrow_0.4.0_Linux_x86_64.tar.gz"
-	sums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+	sums := fmt.Sprintf("%X  %s\n", sum[:], archiveName)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch filepath.Base(r.URL.Path) {
