@@ -333,6 +333,10 @@ func parseConsolidateResponse(raw string, allowed map[string]struct{}) Consolida
 		return clean, true
 	}
 
+	touched := map[string]bool{}
+	conflict := func() ConsolidateResult {
+		return ConsolidateResult{Notes: []string{"dream: conflicting merges; kept all entries"}}
+	}
 	for _, m := range dec.Merges {
 		keep, ok := valid(m.Keep)
 		if !ok || strings.TrimSpace(m.Body) == "" {
@@ -340,14 +344,18 @@ func parseConsolidateResponse(raw string, allowed map[string]struct{}) Consolida
 			continue
 		}
 		removed := 0
+		if touched[keep] {
+			return conflict()
+		}
 		for _, r := range m.Remove {
 			rp, ok := valid(r)
-			if !ok || rp == keep {
+			if !ok {
 				continue
 			}
-			if _, dup := delSet[rp]; dup {
-				continue
+			if rp == keep || touched[rp] {
+				return conflict()
 			}
+			touched[rp] = true
 			delSet[rp] = struct{}{}
 			removed++
 		}
@@ -356,6 +364,7 @@ func parseConsolidateResponse(raw string, allowed map[string]struct{}) Consolida
 			// gratuitously touching a file the model merely echoed back.
 			continue
 		}
+		touched[keep] = true
 		res.MergedBodies[keep] = m.Body
 		res.Merged += removed
 	}

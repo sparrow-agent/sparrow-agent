@@ -223,6 +223,9 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 	}
 	defer store.Close()
 
+	if err := validateConsolidation(memoryRoot, opts.ProjectDir, cres); err != nil {
+		return Report{}, err
+	}
 	deleted, deduped, err := applyDedupe(memoryRoot, opts.ProjectDir, plan)
 	if err != nil {
 		return Report{}, fmt.Errorf("dream: apply dedupe: %w", err)
@@ -472,24 +475,62 @@ func applyPathClean(memoryRoot, projectDir string, plan Plan, deleted map[string
 	return count, nil
 }
 
-// applyConsolidation writes the Consolidator's decisions: rewritten merged
-// bodies, new distilled entries, and deletions. Every write/delete target is
-// guarded by withinScope so an LLM cannot escape the memory store (SPEC §5.2 /
-// §7.1). Deletions already performed by dedupe are skipped.
-func applyConsolidation(memoryRoot, projectDir string, cres ConsolidateResult, deleted map[string]struct{}) error {
-	for path, body := range cres.MergedBodies {
-		if !withinScope(memoryRoot, projectDir, path) {
-			return fmt.Errorf("refusing out-of-scope merged-body target %q", path)
+// Validate the entire set before any destructive pass, including dedupe.
+func validateConsolidation(root, project string, c ConsolidateResult) error {
+	seen := map[string]bool{}
+	check := func(path string, fresh bool) error {
+		if !withinScope(root, project, path) || isMemoryIndex(filepath.Clean(path)) {
+			return fmt.Errorf("refusing out-of-scope consolidation target %q", path)
 		}
-		if err := atomicWrite(path, []byte(body)); err != nil {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		key := resolveExisting(abs)
+		if seen[key] {
+			return fmt.Errorf("conflicting consolidation target %q", path)
+		}
+		seen[key] = true
+		if fresh {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				if err == nil {
+					err = os.ErrExist
+				}
+				return fmt.Errorf("new entry %q: %w", path, err)
+			}
+		}
+		return nil
+	}
+	for path := range c.MergedBodies {
+		if err := check(path, false); err != nil {
 			return err
 		}
 	}
-	for _, e := range cres.NewEntries {
-		if !withinScope(memoryRoot, projectDir, e.Path) {
-			return fmt.Errorf("refusing out-of-scope new-entry target %q", e.Path)
+	for _, e := range c.NewEntries {
+		if err := check(e.Path, true); err != nil {
+			return err
 		}
-		if err := atomicWrite(e.Path, []byte(e.Body)); err != nil {
+	}
+	for _, path := range c.Deletions {
+		if err := check(path, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Revalidate when called independently or after deterministic cleanup.
+func applyConsolidation(memoryRoot, projectDir string, cres ConsolidateResult, deleted map[string]struct{}) error {
+	if err := validateConsolidation(memoryRoot, projectDir, cres); err != nil {
+		return err
+	}
+	for _, e := range cres.NewEntries {
+		if err := publishMemory(e.Path, []byte(e.Body), true); err != nil {
+			return err
+		}
+	}
+	for path, body := range cres.MergedBodies {
+		if err := atomicWrite(path, []byte(body)); err != nil {
 			return err
 		}
 	}
@@ -511,6 +552,10 @@ func applyConsolidation(memoryRoot, projectDir string, cres ConsolidateResult, d
 // so a crash mid-write cannot leave a truncated memory file (SPEC §6.3). The
 // parent directory is created lazily.
 func atomicWrite(path string, data []byte) error {
+	return publishMemory(path, data, false)
+}
+
+func publishMemory(path string, data []byte, exclusive bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -528,6 +573,11 @@ func atomicWrite(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return err
+	}
+	if exclusive {
+		// Publish complete bytes without replacing a concurrent writer.
+		defer os.Remove(tmpName)
+		return os.Link(tmpName, path)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		os.Remove(tmpName)
