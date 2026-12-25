@@ -212,26 +212,35 @@ func (s *FileStore) Append(id string, entries ...Entry) ([]Entry, error) {
 			return nil, fmt.Errorf("%w: %d (supported 1..%d)", ErrUnsupportedVersion, ver, SchemaVersion)
 		}
 		if ver < SchemaVersion {
-			tr, err := s.getLocked(id)
-			if err != nil {
-				return nil, err
-			}
-			tr.Header.Version = SchemaVersion
-			combined := append(tr.Entries, prepared...)
-			if err := s.writeAtomicEntries(id, tr.Header, combined); err != nil {
-				return nil, err
-			}
-			s.refreshCacheFromStat(id, tr.Header, combined)
-			return cloneEntries(prepared), nil
+			return s.rewriteAppendLocked(id, prepared)
 		}
 	}
 
-	f, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(target, os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 		}
 		return nil, fmt.Errorf("session: open append %s: %w", id, err)
+	}
+	// Normal append probes just the final byte. If the prior write was
+	// interrupted, decode and atomically republish the recovered transcript
+	// with the batch. A valid last entry without a newline is preserved.
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	var end [1]byte
+	if _, err := f.ReadAt(end[:], info.Size()-1); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("session: read tail: %w", err)
+	}
+	if end[0] != '\n' {
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		return s.rewriteAppendLocked(id, prepared)
 	}
 	n, writeErr := f.Write(buf.Bytes())
 	closeErr := f.Close()
@@ -246,6 +255,21 @@ func (s *FileStore) Append(id string, entries ...Entry) ([]Entry, error) {
 	}
 
 	s.updateCacheAfterAppend(id, prepared)
+	return cloneEntries(prepared), nil
+}
+
+// Legacy migration and recovery both need a complete, atomic rewrite.
+func (s *FileStore) rewriteAppendLocked(id string, prepared []Entry) ([]Entry, error) {
+	tr, err := s.getLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	tr.Header.Version = SchemaVersion
+	combined := append(tr.Entries, prepared...)
+	if err := s.writeAtomicEntries(id, tr.Header, combined); err != nil {
+		return nil, err
+	}
+	s.refreshCacheFromStat(id, tr.Header, combined)
 	return cloneEntries(prepared), nil
 }
 
@@ -266,18 +290,14 @@ func readFileHeaderVersion(path string) (int, error) {
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, scanBufInit), scanBufMax)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return 0, fmt.Errorf("session: read header: %w", err)
-		}
-		return 0, fmt.Errorf("session: empty file (no header)")
+	raw, _, err := readLine(bufio.NewReaderSize(f, scanBufInit))
+	if err != nil {
+		return 0, fmt.Errorf("session: read header: %w", err)
 	}
 	var probe struct {
 		Version int `json:"version"`
 	}
-	if err := json.Unmarshal(sc.Bytes(), &probe); err != nil {
+	if err := json.Unmarshal(raw, &probe); err != nil {
 		return 0, fmt.Errorf("session: parse header: %w", err)
 	}
 	return probe.Version, nil
@@ -287,8 +307,6 @@ func prepareAppendBatch(entries []Entry) ([]Entry, bytes.Buffer, error) {
 	now := time.Now().UTC()
 	prepared := cloneEntries(entries)
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
 
 	for i := range prepared {
 		if prepared[i].ID == "" {
@@ -303,7 +321,7 @@ func prepareAppendBatch(entries []Entry) ([]Entry, bytes.Buffer, error) {
 		if err := validateEntry(prepared[i]); err != nil {
 			return nil, bytes.Buffer{}, fmt.Errorf("session: entry[%d]: %w", i, err)
 		}
-		if err := enc.Encode(prepared[i]); err != nil {
+		if err := encodeLine(&buf, prepared[i]); err != nil {
 			return nil, bytes.Buffer{}, fmt.Errorf("session: encode entry[%d]: %w", i, err)
 		}
 	}
