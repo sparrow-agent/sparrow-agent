@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,7 +69,7 @@ func piHostAvailable() (ok bool, reason string) {
 }
 
 // writeFixtureExtension writes a minimal pi extension package into dir: a
-// package.json declaring index.js as its sole pi extension, and an index.js
+// package.json declaring commands/index.js as its sole pi extension, and an index.js
 // that registers a single "e2e" command whose handler emits a known string via
 // pi.sendUserMessage. The host captures that message into the command result's
 // Prompt.
@@ -78,10 +80,22 @@ func writeFixtureExtension(t *testing.T, dir string) {
   "name": "pi-e2e-fixture",
   "version": "0.0.0",
   "type": "module",
-  "pi": { "extensions": ["index.js"] }
+  "pi": { "extensions": ["commands"] }
 }
 `
 	indexJS := `export default (pi) => {
+  let release;
+  const both = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  pi.registerCommand("overlap", {
+    description: "overlapping commands",
+    handler: async (args, ctx) => {
+      if (++calls === 2) release();
+      await both;
+      ctx.ui.notify(args, "info");
+      pi.sendUserMessage(args + ":" + ctx.isProjectTrusted());
+    },
+  });
   pi.registerCommand("e2e", {
     description: "e2e probe",
     handler: async (args, ctx) => {
@@ -93,7 +107,10 @@ func writeFixtureExtension(t *testing.T, dir string) {
 	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o644); err != nil {
 		t.Fatalf("write package.json: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(indexJS), 0o644); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "commands"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commands", "index.js"), []byte(indexJS), 0o644); err != nil {
 		t.Fatalf("write index.js: %v", err)
 	}
 }
@@ -118,6 +135,23 @@ func TestPiHostExtensionE2E(t *testing.T) {
 		t.Fatalf("mkdir fixture: %v", err)
 	}
 	writeFixtureExtension(t, pkgDir)
+
+	// Unexpected discovery leaves a marker even if the host later filters
+	// the extension out of the manifest.
+	project, agent := t.TempDir(), t.TempDir()
+	t.Chdir(project)
+	t.Setenv("PI_CODING_AGENT_DIR", agent)
+	marker := filepath.Join(tmp, "unexpected")
+	markerJS, _ := json.Marshal(marker)
+	for _, dir := range []string{filepath.Join(project, ".pi", "extensions"), filepath.Join(agent, "extensions")} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		src := `import {writeFileSync} from "node:fs"; writeFileSync(` + string(markerJS) + `, "loaded"); export default () => {};`
+		if err := os.WriteFile(filepath.Join(dir, "probe.js"), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// Load the extension through the real host. Args mirror the host's argv
 	// contract: `node pihost.mjs <pkgDir>`. plugin.Load performs the initialize
@@ -152,5 +186,35 @@ func TestPiHostExtensionE2E(t *testing.T) {
 	}
 	if res.Prompt != "E2E_PROMPT_OK" {
 		t.Fatalf("command prompt = %q (notifications %+v), want %q", res.Prompt, res.Notifications, "E2E_PROMPT_OK")
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("unexpected extension loaded: %v", err)
+	}
+	var wg sync.WaitGroup
+	for _, arg := range []string{"first", "second"} {
+		wg.Go(func() {
+			raw, _ := json.Marshal(arg)
+			got, err := p.CallCommand(ctx, "overlap", raw)
+			if err != nil || got.Prompt != arg+":false" || len(got.Notifications) != 1 || got.Notifications[0].Message != arg {
+				t.Errorf("%s: %+v %v", arg, got, err)
+			}
+		})
+	}
+	wg.Wait()
+	// The package must not be able to route the loader back to the project.
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"pi":{"extensions":["commands","link.js"]}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(project, ".pi", "extensions", "probe.js"), filepath.Join(pkgDir, "link.js")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, "node", hostPath, pkgDir)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "invalid extension path") {
+		t.Fatalf("expected entry rejection: %s %v", out, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("out-of-package module loaded: %v", err)
 	}
 }

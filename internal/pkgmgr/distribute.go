@@ -172,6 +172,17 @@ func extensionBin(pkgDir, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if info.IsDir() && isPiExtension(pkgDir, entry) {
+		// Resolve a declared directory to a single module. Do not make
+		// arbitrary helper files in that directory executable.
+		for _, base := range []string{"index.ts", "index.js"} {
+			candidate := filepath.Join(entry, base)
+			if fi, err := root.Lstat(candidate); err == nil && fi.Mode().IsRegular() {
+				return candidate, nil
+			}
+		}
+		return "", fmt.Errorf("pkgmgr: extension directory %q requires index.ts or index.js", entry)
+	}
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("pkgmgr: invalid entry %q", entry)
 	}

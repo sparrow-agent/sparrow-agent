@@ -262,3 +262,17 @@ func TestDistributeExtensionNoBin(t *testing.T) {
 		t.Fatal("DistributeExtension without bin = nil error, want error")
 	}
 }
+
+func TestPiDirectoryEntry(t *testing.T) {
+	pkg := writePkg(t, `{"name":"pi-dir","pi":{"extensions":["./ext"]}}`, map[string]string{"ext/index.ts": "export default () => {}", "ext/helper.js": "// helper"})
+	entry, err := extensionBin(pkg, "pi-dir")
+	if err != nil || entry != filepath.Join("ext", "index.ts") {
+		t.Fatal(entry, err)
+	}
+	if err := os.Remove(filepath.Join(pkg, "ext", "index.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extensionBin(pkg, "pi-dir"); err == nil {
+		t.Fatal("unexpected discovery of helper")
+	}
+}
