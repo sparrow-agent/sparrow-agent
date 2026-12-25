@@ -461,7 +461,7 @@ func applyPathClean(memoryRoot, projectDir string, plan Plan, deleted map[string
 				count++
 				refs[tok] = true
 			}
-			return ""
+			return tok[len(pathReference(tok)):]
 		})
 		if body != string(raw) {
 			if err := atomicWrite(file, []byte(body)); err != nil {

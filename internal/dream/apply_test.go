@@ -184,3 +184,19 @@ func TestIndexPathsScopedAndExact(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanSentencePunctuation(t *testing.T) {
+	root, project := t.TempDir(), t.TempDir()
+	writeMemFile(t, project, "real.go,", "valid")
+	note := writeMemFile(t, root, "projects/"+projectID(project)+"/user/a.md", "./lost.go, ./also.go. ./real.go, https://example.org/./lost.go,")
+	plan, err := BuildPlan(root, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := applyPathClean(root, project, plan, nil); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if got, err := os.ReadFile(note); err != nil || string(got) != ", . ./real.go, https://example.org/./lost.go," {
+		t.Fatal(string(got), err)
+	}
+}

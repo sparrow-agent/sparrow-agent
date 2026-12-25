@@ -200,14 +200,15 @@ func invalidPathRefs(files []MemoryFile, projectDir string) []InvalidPathRef {
 	var out []InvalidPathRef
 	for _, f := range files {
 		seen := make(map[string]struct{})
-		for _, ref := range pathTokens.FindAllString(f.Body, -1) {
+		for _, token := range pathTokens.FindAllString(f.Body, -1) {
+			ref := pathReference(token)
 			if !isLocalPathRef(ref) {
 				continue
 			}
-			if _, dup := seen[ref]; dup {
+			if _, dup := seen[token]; dup {
 				continue
 			}
-			seen[ref] = struct{}{}
+			seen[token] = struct{}{}
 			// A bare relative reference is only meaningful against a project
 			// base. Without one (global-only plan) skip it rather than
 			// resolving against an arbitrary cwd and flagging spuriously.
@@ -222,8 +223,14 @@ func invalidPathRefs(files []MemoryFile, projectDir string) []InvalidPathRef {
 			if strings.HasPrefix(ref, "~/") && !filepath.IsAbs(resolved) {
 				continue
 			}
+			// A punctuation suffix may be part of an existing filename.
+			if ref != token {
+				if _, err := os.Stat(resolveRef(token, projectDir)); !os.IsNotExist(err) {
+					continue
+				}
+			}
 			if _, err := os.Stat(resolved); err != nil && os.IsNotExist(err) {
-				out = append(out, InvalidPathRef{File: f.Path, Ref: ref})
+				out = append(out, InvalidPathRef{File: f.Path, Ref: token})
 			}
 		}
 	}
@@ -269,6 +276,10 @@ func projectID(projectDir string) string {
 // Use identical token boundaries for planning and rewriting. Keep URL
 // punctuation inside the token so a path fragment cannot match on its own.
 var pathTokens = regexp.MustCompile("(?i)[a-z][a-z0-9+.-]*://[^\\s`<>]+|[^\\s`\\[\\]()<>\"']+")
+
+func pathReference(token string) string {
+	return strings.TrimRight(token, ".,;!?")
+}
 
 // Bare module names, slash commands and API routes are ambiguous. Only
 // explicit relative references and absolute file paths are candidates.
