@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,22 +37,13 @@ func (s *Store) Export(id, outPath string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	f, err := os.Create(outPath)
-	if err != nil {
-		return 0, fmt.Errorf("session: create export %s: %w", outPath, err)
-	}
-	defer f.Close()
-
 	ext := strings.ToLower(filepath.Ext(outPath))
 	format := pubsession.FormatJSONL
 	if ext == ".html" || ext == ".htm" {
 		format = pubsession.FormatHTML
 	}
-	if err := s.pub.Export(id, f, pubsession.ExportOptions{Format: format}); err != nil {
+	if err := s.writeExport(id, outPath, pubsession.ExportOptions{Format: format}); err != nil {
 		return 0, err
-	}
-	if err := f.Close(); err != nil {
-		return 0, fmt.Errorf("session: finalize export %s: %w", outPath, err)
 	}
 	return len(tr.Entries), nil
 }
@@ -80,17 +72,19 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 		}
 	}
 	newPubHeader := pubsession.Header{
-		Version:       SchemaVersion,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		Title:         srcHeader.Title,
-		Cwd:           srcHeader.Cwd,
-		Model:         srcHeader.Model,
-		ModelAlias:    srcHeader.ModelAlias,
-		Provider:      srcHeader.Provider,
-		ThinkingLevel: srcHeader.ThinkingLevel,
-		SystemPrompt:  srcHeader.SystemPrompt,
-		ParentSession: srcHeader.ID,
+		Version:        SchemaVersion,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Title:          srcHeader.Title,
+		Cwd:            srcHeader.Cwd,
+		Model:          srcHeader.Model,
+		ModelAlias:     srcHeader.ModelAlias,
+		Provider:       srcHeader.Provider,
+		ThinkingLevel:  srcHeader.ThinkingLevel,
+		SystemPrompt:   srcHeader.SystemPrompt,
+		ActiveTools:    slices.Clone(srcHeader.ActiveTools),
+		HasActiveTools: srcHeader.HasActiveTools || srcHeader.ActiveTools != nil,
+		ParentSession:  srcHeader.ID,
 	}
 
 	s.mu.Lock()
@@ -106,4 +100,22 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 		}
 	}
 	return fromPubHeader(created), filterAndReparentMessageEntries(pubEntries), nil
+}
+
+// Write privately even when replacing an existing world-readable file.
+// Rename only after a successful export so errors preserve the old file.
+func (s *Store) writeExport(id, outPath string, opts pubsession.ExportOptions) error {
+	f, err := os.CreateTemp(filepath.Dir(outPath), ".sparrow-export-*")
+	if err != nil {
+		return fmt.Errorf("session: create export %s: %w", outPath, err)
+	}
+	defer os.Remove(f.Name())
+	if err := s.pub.Export(id, f, opts); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("session: finalize export %s: %w", outPath, err)
+	}
+	return os.Rename(f.Name(), outPath)
 }

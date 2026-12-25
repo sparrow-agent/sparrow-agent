@@ -877,3 +877,51 @@ func TestStoreForkPreservesModelAlias(t *testing.T) {
 		run(t, session.NewMemoryStore())
 	})
 }
+
+func TestForkToolIsolation(t *testing.T) {
+	disk, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]session.Store{"memory": session.NewMemoryStore(), "disk": disk} {
+		t.Run(name, func(t *testing.T) {
+			tools := []string{"read"}
+			h, err := s.Create(session.Header{ID: "restricted", ActiveTools: tools, HasActiveTools: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools[0] = "bash"
+			h.ActiveTools[0] = "write"
+			tr, err := s.Get("restricted")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tr.Header.ActiveTools) != 1 || tr.Header.ActiveTools[0] != "read" {
+				t.Fatalf("Create alias: %+v", tr.Header)
+			}
+			tr.Header.ActiveTools[0] = "edit"
+			tools = []string{"read"}
+			if err := s.UpdateHeader("restricted", func(h *session.Header) error {
+				if h.ActiveTools[0] != "read" {
+					t.Fatal("Get alias")
+				}
+				h.ActiveTools = tools
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tools[0] = "bash"
+			fork, err := s.Fork("restricted", "", session.ForkOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy, err := s.Get(fork.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !copy.Header.HasActiveTools || len(copy.Header.ActiveTools) != 1 || copy.Header.ActiveTools[0] != "read" {
+				t.Fatalf("fork permissions: %+v", copy.Header)
+			}
+		})
+	}
+}

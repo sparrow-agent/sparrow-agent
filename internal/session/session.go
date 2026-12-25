@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ type SessionHeader struct {
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
+	ActiveTools      []string  `json:"activeTools,omitempty"`
+	HasActiveTools   bool      `json:"hasActiveTools,omitempty"`
 	ParentSession    string    `json:"parentSession,omitempty"`
 	Cwd              string    `json:"cwd,omitempty"`
 	ContextFrom      string    `json:"contextFrom,omitempty"`
@@ -703,17 +706,19 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 	}
 
 	newPubHeader := pubsession.Header{
-		Version:       SchemaVersion,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		Title:         src.Header.Title,
-		Model:         activeModel,
-		ModelAlias:    activeModelAlias,
-		Provider:      activeProvider,
-		ThinkingLevel: activeThinking,
-		SystemPrompt:  src.Header.SystemPrompt,
-		ParentSession: sourceID,
-		Cwd:           src.Header.Cwd,
+		Version:        SchemaVersion,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Title:          src.Header.Title,
+		Model:          activeModel,
+		ModelAlias:     activeModelAlias,
+		Provider:       activeProvider,
+		ThinkingLevel:  activeThinking,
+		SystemPrompt:   src.Header.SystemPrompt,
+		ActiveTools:    slices.Clone(src.Header.ActiveTools),
+		HasActiveTools: src.Header.HasActiveTools || src.Header.ActiveTools != nil,
+		ParentSession:  sourceID,
+		Cwd:            src.Header.Cwd,
 	}
 
 	s.mu.Lock()
@@ -745,6 +750,8 @@ func toPubHeader(h SessionHeader) pubsession.Header {
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
+		ActiveTools:      slices.Clone(h.ActiveTools),
+		HasActiveTools:   h.HasActiveTools || h.ActiveTools != nil,
 		ParentSession:    h.ParentSession,
 		ContextFrom:      h.ContextFrom,
 		ContextWatermark: h.ContextWatermark,
@@ -763,6 +770,8 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
+		ActiveTools:      slices.Clone(h.ActiveTools),
+		HasActiveTools:   h.HasActiveTools || h.ActiveTools != nil,
 		ParentSession:    h.ParentSession,
 		Cwd:              h.Cwd,
 		ContextFrom:      h.ContextFrom,

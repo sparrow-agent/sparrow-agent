@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -673,18 +674,20 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			newID = baseID + "-" + NewEntryID()
 		}
 		newHeader := Header{
-			Version:       SchemaVersion,
-			ID:            newID,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-			Title:         title,
-			Cwd:           cwd,
-			Model:         activeModel,
-			ModelAlias:    activeModelAlias,
-			Provider:      activeProvider,
-			ThinkingLevel: activeThinking,
-			SystemPrompt:  src.Header.SystemPrompt,
-			ParentSession: sessionID,
+			Version:        SchemaVersion,
+			ID:             newID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Title:          title,
+			Cwd:            cwd,
+			Model:          activeModel,
+			ModelAlias:     activeModelAlias,
+			Provider:       activeProvider,
+			ThinkingLevel:  activeThinking,
+			SystemPrompt:   src.Header.SystemPrompt,
+			ActiveTools:    slices.Clone(src.Header.ActiveTools),
+			HasActiveTools: src.Header.HasActiveTools || src.Header.ActiveTools != nil,
+			ParentSession:  sessionID,
 		}
 
 		mu := s.sessionLock(newID)

@@ -1118,3 +1118,62 @@ func TestResetAlignsRuntimeModelWithDiskAfterBranchModelChange(t *testing.T) {
 		t.Errorf("Resumed Model = %q, want gpt-4o-mini", resumed.Model())
 	}
 }
+
+func TestResumeForkToolScope(t *testing.T) {
+	for _, storage := range []string{"memory", "file"} {
+		for _, tool := range []string{"", "read"} {
+			t.Run(storage+"/"+tool, func(t *testing.T) {
+				var store session.Store = session.NewMemoryStore()
+				if storage == "file" {
+					disk, err := session.NewFileStore(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					store = disk
+				}
+				opt := agent.WithoutTools()
+				if tool != "" {
+					opt = agent.WithTools(tool)
+				}
+				old := filepath.Join(t.TempDir(), "original")
+				if err := os.Mkdir(old, 0700); err != nil {
+					t.Fatal(err)
+				}
+				original, err := agent.New(agent.WithWorkingDir(old), agent.WithModel("gpt-4o"), agent.WithAPIKey("test"), agent.WithSessionStore(store), agent.WithSessionID("source"), opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := original.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(old); err != nil {
+					t.Fatal(err)
+				}
+				check := func(s *agent.Session) {
+					t.Helper()
+					if got := strings.Join(s.ToolNames(), ","); got != tool {
+						t.Fatalf("tools = %q want %q", got, tool)
+					}
+				}
+				fork, err := agent.Resume(t.Context(), store, "source", agent.WithAPIKey("test"), agent.WithWorkingDir(t.TempDir()), agent.WithMissingCwdPolicy(session.MissingCwdFork))
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(fork)
+				id := fork.ID()
+				if id == "source" {
+					t.Fatal("expected auto fork")
+				}
+				if err := fork.Close(); err != nil {
+					t.Fatal(err)
+				}
+				resumed, err := agent.Resume(t.Context(), store, id, agent.WithAPIKey("test"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resumed.Close()
+				check(resumed)
+			})
+		}
+	}
+}

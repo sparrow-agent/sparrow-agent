@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +344,30 @@ func TestExportAll8EntryTypesMarkdownAndHTML(t *testing.T) {
 	for _, secret := range []string{sec1, sec2, sec3} {
 		if strings.Contains(doc, secret) {
 			t.Errorf("HTML leaked secret %q", secret)
+		}
+	}
+}
+
+func TestShareCredentialShapes(t *testing.T) {
+	for _, s := range []string{
+		`api_key = "sensitive value"`, `export TOKEN='sensitive value'`, `PASSWORD=sensitive`,
+		"Authorization: Bearer sensitive", `{"api_key":"sensitive"}`, "password: sensitive",
+		"-----BEGIN RSA PRIVATE KEY-----\nsensitive\n-----END RSA PRIVATE KEY-----",
+		"github_pat_" + strings.Repeat("sensitive", 4), "AIza" + strings.Repeat("sensitive", 4),
+		"https://user:sensitive@example.org",
+	} {
+		if got := session.RedactText(s); strings.Contains(got, "sensitive") || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("redaction failed for %q: %s", s, got)
+		}
+	}
+	entries := []session.Entry{{Type: session.EntryTypeMessage, Message: &session.Message{Role: session.RoleAssistant, Content: []session.ContentBlock{{Type: session.ContentTypeToolCall, Name: "test", Arguments: json.RawMessage(`{"nested":[{"apiKey":"sensitive","password":"sensitive","input_tokens":42}]}`)}}}}}
+	for _, write := range []func(io.Writer, session.Header, []session.Entry, session.ExportOptions) error{session.WriteJSON, session.WriteHTML, session.WriteMarkdown} {
+		var b bytes.Buffer
+		if err := write(&b, session.Header{}, entries, session.ExportOptions{Redact: true}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(b.String(), "sensitive") || !strings.Contains(b.String(), "42") || !strings.Contains(b.String(), "[REDACTED]") {
+			t.Fatal(b.String())
 		}
 	}
 }
