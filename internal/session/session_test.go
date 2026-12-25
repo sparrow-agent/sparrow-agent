@@ -1307,3 +1307,14 @@ func TestStoreModelAliasImportAndHeaderSync(t *testing.T) {
 		t.Fatalf("after canon switch header = (%q, %q, %q)", tr.Header.Provider, tr.Header.Model, tr.Header.ModelAlias)
 	}
 }
+
+func TestDamagedTreeAndUnicodeLabel(t *testing.T) {
+	entries := []Entry{{ID: "a", ParentID: "b"}, {ID: "b", ParentID: "a"}, {ID: "c"}, {ID: "c", ParentID: "c"}}
+	if got := RenderTreeLines(entries, "a"); len(got) != 3 {
+		t.Fatal(got)
+	}
+	label := strings.Repeat("中文🙂", 24)
+	if got := treeOneLine(label + "fin"); got != label+" …" {
+		t.Fatal(got)
+	}
+}

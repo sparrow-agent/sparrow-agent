@@ -17,7 +17,6 @@ import (
 
 const (
 	scanBufInit = 64 * 1024
-	scanBufMax  = 16 * 1024 * 1024
 )
 
 // NewID returns a time-ordered session identifier in UTC (YYYYMMDD-HHMMSS-mmmmmm).
@@ -57,16 +56,15 @@ func validateSessionID(id string) error {
 // entries in Schema v4 JSONL format.
 func WriteJSONL(w io.Writer, header Header, entries []Entry) error {
 	header.Version = SchemaVersion
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(header); err != nil {
+
+	if err := encodeLine(w, header); err != nil {
 		return fmt.Errorf("session: encode header: %w", err)
 	}
 	for i, e := range entries {
 		if err := validateEntry(e); err != nil {
 			return fmt.Errorf("session: entry[%d]: %w", i, err)
 		}
-		if err := enc.Encode(e); err != nil {
+		if err := encodeLine(w, e); err != nil {
 			return fmt.Errorf("session: encode entry[%d]: %w", i, err)
 		}
 	}
@@ -76,18 +74,16 @@ func WriteJSONL(w io.Writer, header Header, entries []Entry) error {
 // ReadJSONL decodes a Schema v1, v2, v3, or v4 session JSONL stream into a
 // Header and typed Entry slice.
 func ReadJSONL(r io.Reader) (Header, []Entry, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, scanBufInit), scanBufMax)
-
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return Header{}, nil, fmt.Errorf("session: read header: %w", err)
-		}
+	reader := bufio.NewReaderSize(r, scanBufInit)
+	raw, _, err := readLine(reader)
+	if err == io.EOF {
 		return Header{}, nil, fmt.Errorf("session: empty file (no header)")
 	}
-
+	if err != nil {
+		return Header{}, nil, fmt.Errorf("session: read header: %w", err)
+	}
 	var header Header
-	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+	if err := json.Unmarshal(raw, &header); err != nil {
 		return Header{}, nil, fmt.Errorf("session: parse header: %w", err)
 	}
 	if header.Version <= 0 || header.Version > SchemaVersion {
@@ -96,8 +92,17 @@ func ReadJSONL(r io.Reader) (Header, []Entry, error) {
 
 	var entries []Entry
 	prevID := ""
-	for line := 2; sc.Scan(); line++ {
-		raw := sc.Bytes()
+	for line := 2; ; line++ {
+		raw, terminated, readErr := readLine(reader)
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return Header{}, nil, fmt.Errorf("session: read line %d: %w", line, readErr)
+		}
+		if !terminated && tornObject(raw) {
+			break
+		}
 		if len(strings.TrimSpace(string(raw))) == 0 {
 			continue
 		}
@@ -116,9 +121,6 @@ func ReadJSONL(r io.Reader) (Header, []Entry, error) {
 		}
 		entries = append(entries, e)
 		prevID = e.ID
-	}
-	if err := sc.Err(); err != nil {
-		return Header{}, nil, fmt.Errorf("session: scan: %w", err)
 	}
 	return header, entries, nil
 }

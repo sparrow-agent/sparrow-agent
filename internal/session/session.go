@@ -173,9 +173,14 @@ func RenderTreeLines(entries []Entry, leafID string) []TreeLine {
 		sortEntries(childrenOf[k])
 	}
 
+	visited := make(map[string]bool, len(entries))
 	var lines []TreeLine
 	var walk func(e Entry, prefix string, isRoot, isLast bool)
 	walk = func(e Entry, prefix string, isRoot, isLast bool) {
+		if visited[e.ID] {
+			return
+		}
+		visited[e.ID] = true
 		connector := ""
 		if !isRoot {
 			if isLast {
@@ -191,7 +196,7 @@ func RenderTreeLines(entries []Entry, leafID string) []TreeLine {
 		lines = append(lines, TreeLine{Entry: e, Text: prefix + connector + entrySummary(e) + marker})
 
 		childPrefix := prefix
-		if !isRoot {
+		if !isRoot && len(prefix) < 256 {
 			if isLast {
 				childPrefix += "   "
 			} else {
@@ -205,6 +210,12 @@ func RenderTreeLines(entries []Entry, leafID string) []TreeLine {
 	}
 	for i, r := range roots {
 		walk(r, "", true, i == len(roots)-1)
+	}
+	// A component consisting only of a cycle has no natural root.
+	for _, e := range entries {
+		if !visited[e.ID] {
+			walk(e, "", true, true)
+		}
 	}
 	return lines
 }
@@ -281,8 +292,12 @@ func treeOneLine(s string) string {
 		s = s[:i] + " …"
 	}
 	const max = 72
-	if len(s) > max {
-		s = s[:max] + " …"
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i] + " …"
+		}
+		count++
 	}
 	return s
 }
