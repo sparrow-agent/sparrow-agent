@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -16,6 +17,10 @@ const (
 
 // MinIntervalSeconds is the minimum allowed interval for KindInterval jobs.
 const MinIntervalSeconds int64 = 300
+
+// MaxIntervalSeconds is the maximum allowed interval for KindInterval jobs so
+// converting seconds to time.Duration never overflows int64 nanoseconds.
+const MaxIntervalSeconds int64 = math.MaxInt64 / int64(time.Second)
 
 // DefaultMisfireGrace is the grace window within which a slightly late tick
 // still fires normally instead of being treated as a downtime misfire.
@@ -86,10 +91,14 @@ type Job struct {
 	History       []RunRecord `json:"history,omitempty"`
 }
 
-// IntervalDuration returns IntervalSeconds as a time.Duration.
+// IntervalDuration returns IntervalSeconds as a time.Duration, clamped to
+// math.MaxInt64 when IntervalSeconds exceeds MaxIntervalSeconds.
 func (j Job) IntervalDuration() time.Duration {
 	if j.IntervalSeconds <= 0 {
 		return 0
+	}
+	if j.IntervalSeconds > MaxIntervalSeconds {
+		return time.Duration(math.MaxInt64)
 	}
 	return time.Duration(j.IntervalSeconds) * time.Second
 }
@@ -129,6 +138,9 @@ func (j Job) NextFire(after time.Time) (time.Time, error) {
 	case KindInterval:
 		if j.IntervalSeconds < MinIntervalSeconds {
 			return time.Time{}, fmt.Errorf("intervalSeconds must be >= %d", MinIntervalSeconds)
+		}
+		if j.IntervalSeconds > MaxIntervalSeconds {
+			return time.Time{}, fmt.Errorf("intervalSeconds must be <= %d", MaxIntervalSeconds)
 		}
 		base := after.UTC()
 		if base.IsZero() {

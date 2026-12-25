@@ -236,7 +236,8 @@ func TestScheduleReset(t *testing.T) {
 
 	s := NewSchedule()
 	at := time.Now().UTC().Add(time.Hour)
-	if _, err := s.Create("r1", &at, 0); err != nil {
+	r1, err := s.Create("r1", &at, 0)
+	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	s.Reset()
@@ -247,7 +248,7 @@ func TestScheduleReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create after Reset: %v", err)
 	}
-	if r2.ID != "sched-1" {
-		t.Fatalf("expected ID sequence reset to sched-1, got %q", r2.ID)
+	if r2.ID == r1.ID || r2.ID != "sched-2" {
+		t.Fatalf("expected monotonic ID sched-2 after Reset (prev %q), got %q", r1.ID, r2.ID)
 	}
 }

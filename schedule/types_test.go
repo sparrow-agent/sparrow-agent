@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -84,5 +85,35 @@ func TestJobStatusAndNextFire(t *testing.T) {
 	next, err = cronJob.NextFire(now)
 	if err != nil || !next.Equal(time.Date(2026, 9, 13, 9, 0, 0, 0, time.UTC)) {
 		t.Fatalf("cron NextFire = (%v, %v)", next, err)
+	}
+}
+
+func TestJobIntervalDurationAndNextFireBounds(t *testing.T) {
+	now := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+
+	minJob := Job{Kind: KindInterval, IntervalSeconds: MinIntervalSeconds}
+	if minJob.IntervalDuration() != time.Duration(MinIntervalSeconds)*time.Second {
+		t.Fatalf("min duration = %s", minJob.IntervalDuration())
+	}
+	if _, err := minJob.NextFire(now); err != nil {
+		t.Fatalf("min NextFire: %v", err)
+	}
+
+	maxJob := Job{Kind: KindInterval, IntervalSeconds: MaxIntervalSeconds}
+	if maxJob.IntervalDuration() != time.Duration(MaxIntervalSeconds)*time.Second {
+		t.Fatalf("max duration = %s", maxJob.IntervalDuration())
+	}
+	if next, err := maxJob.NextFire(now); err != nil || !next.After(now) {
+		t.Fatalf("max NextFire = (%v, %v), want after %v", next, err, now)
+	}
+
+	for _, invalid := range []int64{MaxIntervalSeconds + 1, math.MaxInt64} {
+		over := Job{Kind: KindInterval, IntervalSeconds: invalid}
+		if d := over.IntervalDuration(); d != time.Duration(math.MaxInt64) {
+			t.Fatalf("overflow (%d) IntervalDuration = %v, want math.MaxInt64", invalid, d)
+		}
+		if _, err := over.NextFire(now); err == nil {
+			t.Fatalf("overflow (%d) NextFire should return error", invalid)
+		}
 	}
 }

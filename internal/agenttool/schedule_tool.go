@@ -160,8 +160,8 @@ func (s *Schedule) Delete(id string) bool {
 	return s.ensureStore().Delete(id)
 }
 
-// Reset drops all session-local reminders and resets the sequence counter.
-// A nil schedule is a no-op.
+// Reset drops all session-local reminders while keeping job IDs monotonic so
+// IDs are never reused across Reset. A nil schedule is a no-op.
 func (s *Schedule) Reset() {
 	if s == nil {
 		return

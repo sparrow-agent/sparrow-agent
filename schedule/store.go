@@ -3,15 +3,21 @@ package schedule
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const fileStoreSchemaVersion = 1
+
+// ErrJobNotFound is returned when an operation targets a job ID that does not
+// exist (for example after Delete or Reset).
+var ErrJobNotFound = errors.New("schedule: job not found")
 
 // CreateJobInput holds the parameters for Store.Create.
 type CreateJobInput struct {
@@ -98,6 +104,9 @@ func validateAndNormalizeJob(j *Job, now time.Time, isCreate bool) error {
 	case KindInterval:
 		if j.IntervalSeconds < MinIntervalSeconds {
 			return fmt.Errorf("intervalSeconds must be >= %d", MinIntervalSeconds)
+		}
+		if j.IntervalSeconds > MaxIntervalSeconds {
+			return fmt.Errorf("intervalSeconds must be <= %d", MaxIntervalSeconds)
 		}
 		j.At = time.Time{}
 		j.Cron = ""
@@ -189,7 +198,7 @@ func (c *coreState) update(id string, fn func(*Job) error) (*Job, error) {
 
 	idx := c.findIndexLocked(id)
 	if idx < 0 {
-		return nil, fmt.Errorf("unknown job id %q", id)
+		return nil, fmt.Errorf("unknown job id %q: %w", id, ErrJobNotFound)
 	}
 	prev := cloneJob(*c.jobs[idx])
 	cand := cloneJob(*c.jobs[idx])
@@ -263,7 +272,7 @@ func (c *coreState) setEnabled(id string, enabled bool) (*Job, error) {
 	defer c.mu.Unlock()
 	idx := c.findIndexLocked(id)
 	if idx < 0 {
-		return nil, fmt.Errorf("unknown job id %q", id)
+		return nil, fmt.Errorf("unknown job id %q: %w", id, ErrJobNotFound)
 	}
 	prev := cloneJob(*c.jobs[idx])
 	j := c.jobs[idx]
@@ -292,7 +301,7 @@ func (c *coreState) recordRun(id string, rec RunRecord) error {
 	defer c.mu.Unlock()
 	idx := c.findIndexLocked(id)
 	if idx < 0 {
-		return fmt.Errorf("unknown job id %q", id)
+		return fmt.Errorf("unknown job id %q: %w", id, ErrJobNotFound)
 	}
 	prev := cloneJob(*c.jobs[idx])
 	j := c.jobs[idx]
@@ -445,15 +454,24 @@ func (c *coreState) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prevJobs := c.jobs
-	prevNextID := c.nextID
 	c.jobs = nil
-	c.nextID = 0
 	if c.onMutate != nil {
 		if err := c.onMutate(); err != nil {
 			c.jobs = prevJobs
-			c.nextID = prevNextID
 		}
 	}
+}
+
+func parseSchedID(id string) (int, bool) {
+	rest, ok := strings.CutPrefix(id, "sched-")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (c *coreState) findIndexLocked(id string) int {
@@ -599,11 +617,18 @@ func NewFileStore(path string) (*FileStore, error) {
 		return nil, fmt.Errorf("unsupported schedule store version %d (want %d)", disk.Version, fileStoreSchemaVersion)
 	}
 	fs.core.nextID = disk.NextID
-	for _, j := range disk.Jobs {
+	now := fs.core.clock()
+	for i, j := range disk.Jobs {
 		if j == nil {
 			continue
 		}
 		cp := cloneJob(*j)
+		if err := validateAndNormalizeJob(&cp, now, false); err != nil {
+			return nil, fmt.Errorf("invalid job at index %d (%q) in schedule store %s: %w", i, cp.ID, cleanPath, err)
+		}
+		if n, ok := parseSchedID(cp.ID); ok && n > fs.core.nextID {
+			fs.core.nextID = n
+		}
 		if len(cp.History) > MaxHistoryEntries {
 			cp.History = append([]RunRecord(nil), cp.History[len(cp.History)-MaxHistoryEntries:]...)
 		}
