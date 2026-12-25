@@ -53,7 +53,7 @@ func makeResp(status int, ctype, body string) *http.Response {
 // execWebFetch runs the tool with a client whose transport is fn.
 func execWebFetch(t *testing.T, fn roundTripFunc, args string) agentcore.AgentToolResult {
 	t.Helper()
-	tool := &WebFetchTool{Client: &http.Client{Transport: fn}}
+	tool := &WebFetchTool{transport: fn}
 	res, err := tool.Execute(context.Background(), "c1", json.RawMessage(args), nil)
 	if err != nil {
 		t.Fatalf("Execute returned Go error: %v", err)

@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -38,13 +40,10 @@ const (
 )
 
 // WebFetchTool fetches a URL and returns its text as simplified Markdown. The
-// zero value is usable; Client defaults to a redirect-blocking http.Client with
-// webFetchTimeout.
+// zero value uses direct, public-address-only connections.
 type WebFetchTool struct {
-	// Client performs the HTTP request. When nil, a default client is built that
-	// blocks cross-origin redirects and enforces webFetchTimeout. Injected for
-	// tests so a fake transport can serve canned responses.
-	Client *http.Client
+	// Tests may substitute a canned transport without performing real I/O.
+	transport http.RoundTripper
 }
 
 // webFetchArgs is the decoded argument shape for WebFetchTool.
@@ -96,9 +95,15 @@ func (e *errRedirectBlocked) Error() string { return "cross-origin redirect bloc
 // allowed only when it stays on the same host (scheme+host); a cross-origin hop
 // stops with errRedirectBlocked carrying the target URL.
 func newWebFetchClient() *http.Client {
+	// A proxy would resolve the destination outside the checked dial path.
+	dialer := fetchDialer{lookup: net.DefaultResolver.LookupNetIP, dial: (&net.Dialer{Timeout: webFetchTimeout}).DialContext}
 	return &http.Client{
-		Timeout: webFetchTimeout,
+		Transport: &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true, TLSHandshakeTimeout: 10 * time.Second},
+		Timeout:   webFetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if err := checkFetchHost(req.URL); err != nil {
+				return err
+			}
 			if len(via) == 0 {
 				return nil
 			}
@@ -131,9 +136,9 @@ func (t *WebFetchTool) Execute(ctx context.Context, id string, args json.RawMess
 		return errorResult("webfetch: " + err.Error()), nil
 	}
 
-	client := t.Client
-	if client == nil {
-		client = newWebFetchClient()
+	client := newWebFetchClient()
+	if t.transport != nil {
+		client.Transport = t.transport
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -217,10 +222,20 @@ func normalizeFetchURL(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported url scheme %q (want http or https)", u.Scheme)
 	}
-	if u.Host == "" {
-		return "", fmt.Errorf("url has no host: %q", raw)
+	if err := checkFetchHost(u); err != nil {
+		return "", err
 	}
 	return u.String(), nil
+}
+
+func checkFetchHost(u *url.URL) error {
+	if u.Hostname() == "" || u.User != nil {
+		return errors.New("expected a host without user credentials")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !publicFetchIP(ip) {
+		return errors.New("webfetch requires a public address")
+	}
+	return nil
 }
 
 // looksLikeHTML sniffs whether body begins with an HTML marker, used when the
