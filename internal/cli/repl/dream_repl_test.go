@@ -200,55 +200,14 @@ type fakeErr struct{}
 
 func (*fakeErr) Error() string { return "boom" }
 
-func TestDreamLockHeld(t *testing.T) {
-	// No memory root → never held.
-	if dreamLockHeld("") {
-		t.Fatal("empty memoryRoot must read as not held")
-	}
-	root := t.TempDir()
-	// No lock file yet → not held.
-	if dreamLockHeld(root) {
-		t.Fatal("missing lock must read as not held")
-	}
-	// Acquire a real lock via the dream package → held.
-	lock, err := dream.AcquireLock(root)
-	if err != nil {
-		t.Fatalf("AcquireLock: %v", err)
-	}
-	if !dreamLockHeld(root) {
-		t.Error("a freshly acquired lock must read as held")
-	}
-	// Release → not held.
-	if err := lock.Release(); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	if dreamLockHeld(root) {
-		t.Error("a released lock must read as not held")
-	}
-}
-
-// TestRunDreamLockedNotice asserts the manual command surfaces the locked
-// message and does NOT spawn when a live lock is present (SPEC §6.1).
 func TestRunDreamLockedNotice(t *testing.T) {
-	root := t.TempDir()
-	lock, err := dream.AcquireLock(root)
-	if err != nil {
-		t.Fatalf("AcquireLock: %v", err)
-	}
-	t.Cleanup(func() { _ = lock.Release() })
-
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawned := false
-	spawnDream = func(_ context.Context, _ string, _ bool) (dreamSubprocessResult, error) {
-		spawned = true
-		return dreamSubprocessResult{}, nil
+	spawnDream = func(context.Context, string, bool) (dreamSubprocessResult, error) {
+		return dreamSubprocessResult{report: dream.Report{Locked: true}}, nil
 	}
 	var buf bytes.Buffer
-	runDream(&buf, replDeps{memoryRoot: root}, "/dream")
-	if spawned {
-		t.Error("runDream must not spawn while a live lock is held")
-	}
+	runDream(&buf, replDeps{}, "/dream")
 	if !strings.Contains(buf.String(), "已有 dream 在运行") {
 		t.Errorf("locked run should print the locked notice:\n%s", buf.String())
 	}

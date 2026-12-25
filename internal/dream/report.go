@@ -10,11 +10,12 @@ package dream
 // scripted/headless caller) can decode the stdout contract without a shared Go
 // type.
 type Report struct {
-	Merged       int      `json:"merged"`        // entries merged away by the LLM apply step
-	Deduped      int      `json:"deduped"`       // exact (content-hash) duplicates removed
-	PathsCleaned int      `json:"paths_cleaned"` // stale local path references cleaned
-	Pruned       int      `json:"pruned"`        // stale/contradictory entries pruned
-	Distilled    int      `json:"distilled"`     // new memories distilled from session JSONL
+	Locked       bool     `json:"locked,omitempty"` // skipped due to an active consolidation
+	Merged       int      `json:"merged"`           // entries merged away by the LLM apply step
+	Deduped      int      `json:"deduped"`          // exact (content-hash) duplicates removed
+	PathsCleaned int      `json:"paths_cleaned"`    // stale local path references cleaned
+	Pruned       int      `json:"pruned"`           // stale/contradictory entries pruned
+	Distilled    int      `json:"distilled"`        // new memories distilled from session JSONL
 	BytesBefore  int64    `json:"bytes_before"`
 	BytesAfter   int64    `json:"bytes_after"`
 	FilesBefore  int      `json:"files_before"`

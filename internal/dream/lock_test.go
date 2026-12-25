@@ -1,32 +1,13 @@
 package dream
 
 import (
-	"encoding/json"
+	"bufio"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 )
-
-// writeLock writes a lock file with the given pid and started_at directly, for
-// tests that need to simulate a pre-existing (possibly stale) lock.
-func writeLock(t *testing.T, root string, pid int, startedAt time.Time) string {
-	t.Helper()
-	dir := filepath.Join(root, "global", "dream")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "dream.lock")
-	data, err := json.Marshal(lockInfo{PID: pid, StartedAt: startedAt})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
 
 func TestAcquireLockMutualExclusion(t *testing.T) {
 	root := t.TempDir()
@@ -46,31 +27,6 @@ func TestAcquireLockMutualExclusion(t *testing.T) {
 	}
 }
 
-func TestAcquireLockCreatesFileWithBody(t *testing.T) {
-	root := t.TempDir()
-	l, err := AcquireLock(root)
-	if err != nil {
-		t.Fatalf("AcquireLock: %v", err)
-	}
-	defer l.Release()
-
-	path := filepath.Join(root, "global", "dream", "dream.lock")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read lock file: %v", err)
-	}
-	var info lockInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		t.Fatalf("lock body not valid JSON: %v", err)
-	}
-	if info.PID != os.Getpid() {
-		t.Errorf("lock pid = %d, want %d", info.PID, os.Getpid())
-	}
-	if info.StartedAt.IsZero() {
-		t.Errorf("lock started_at is zero, want current time")
-	}
-}
-
 func TestAcquireLockDoesNotTouchState(t *testing.T) {
 	root := t.TempDir()
 	l, err := AcquireLock(root)
@@ -80,41 +36,6 @@ func TestAcquireLockDoesNotTouchState(t *testing.T) {
 	defer l.Release()
 	if _, err := os.Stat(filepath.Join(root, "global", "dream", "state.json")); !os.IsNotExist(err) {
 		t.Errorf("AcquireLock created/left state.json (err=%v); lock must be a separate file", err)
-	}
-}
-
-func TestAcquireLockStaleTakeover(t *testing.T) {
-	root := t.TempDir()
-	// Existing lock older than staleAfter → takeable.
-	writeLock(t, root, 99999, time.Now().Add(-DefaultStaleAfter-time.Minute))
-
-	l, err := AcquireLock(root)
-	if err != nil {
-		t.Fatalf("AcquireLock over stale lock err = %v, want takeover success", err)
-	}
-	defer l.Release()
-
-	// The lock body should now reflect our pid.
-	data, err := os.ReadFile(filepath.Join(root, "global", "dream", "dream.lock"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var info lockInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		t.Fatal(err)
-	}
-	if info.PID != os.Getpid() {
-		t.Errorf("after takeover pid = %d, want %d (our pid)", info.PID, os.Getpid())
-	}
-}
-
-func TestAcquireLockFreshLockNotTakeable(t *testing.T) {
-	root := t.TempDir()
-	// A recently-started lock is live, not stale.
-	writeLock(t, root, 99999, time.Now().Add(-time.Minute))
-
-	if _, err := AcquireLock(root); !errors.Is(err, ErrLocked) {
-		t.Fatalf("AcquireLock over fresh lock err = %v, want ErrLocked", err)
 	}
 }
 
@@ -143,10 +64,6 @@ func TestReleaseAndReacquire(t *testing.T) {
 	}
 	if err := l1.Release(); err != nil {
 		t.Fatalf("Release: %v", err)
-	}
-	// File must be gone after release.
-	if _, err := os.Stat(filepath.Join(root, "global", "dream", "dream.lock")); !os.IsNotExist(err) {
-		t.Errorf("lock file still present after Release (err=%v)", err)
 	}
 	// Re-acquire must succeed now that the lock is free.
 	l2, err := AcquireLock(root)
@@ -178,14 +95,66 @@ func TestReleaseNilSafe(t *testing.T) {
 	}
 }
 
-func TestStaleLockBoundary(t *testing.T) {
+func TestLockProcesses(t *testing.T) {
+	if root := os.Getenv("DREAM_TEST_LOCK_DIR"); root != "" {
+		l, err := AcquireLock(root)
+		if errors.Is(err, ErrLocked) {
+			os.Stdout.WriteString("busy\n")
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Release()
+		os.Stdout.WriteString("won\n")
+		bufio.NewReader(os.Stdin).ReadByte()
+		return
+	}
 	root := t.TempDir()
-	path := writeLock(t, root, 1, time.Unix(0, 0).UTC())
-	now := time.Unix(0, 0).UTC()
-	if staleLock(path, now.Add(DefaultStaleAfter-time.Second)) {
-		t.Errorf("lock within staleAfter reported stale")
+	var cmds []*exec.Cmd
+	var readers []*bufio.Reader
+	for range 8 {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLockProcesses$")
+		cmd.Env = append(os.Environ(), "DREAM_TEST_LOCK_DIR="+root)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { in.Close() })
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		readers = append(readers, bufio.NewReader(out))
+		cmds = append(cmds, cmd)
 	}
-	if !staleLock(path, now.Add(DefaultStaleAfter+time.Second)) {
-		t.Errorf("lock past staleAfter reported not stale")
+	wins := 0
+	for i, r := range readers {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch line {
+		case "won\n":
+			wins++
+		case "busy\n":
+		default:
+			t.Fatalf("child %d: %s", i, line)
+		}
 	}
+	for _, c := range cmds {
+		c.Process.Kill()
+		c.Wait()
+	}
+	if wins != 1 {
+		t.Fatalf("got %d owners", wins)
+	}
+	l, err := AcquireLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Release()
 }

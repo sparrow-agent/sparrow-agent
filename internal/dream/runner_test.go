@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // stubConsolidator returns a fixed result and records that it was called.
@@ -103,7 +102,7 @@ func TestRunLockedSkips(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run under held lock should not error, got %v", err)
 	}
-	if rep.FilesBefore != 0 || rep.Deduped != 0 {
+	if !rep.Locked || rep.FilesBefore != 0 || rep.Deduped != 0 {
 		t.Fatalf("skipped run should have zero report, got %+v", rep)
 	}
 	// State untouched (never ran).
@@ -289,12 +288,6 @@ func TestRunDryRunLockReleased(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	// Fresh acquire must succeed immediately (lock released, not merely stale).
-	// Force a long stale window so a leftover *live* lock would block acquisition,
-	// proving Run released it rather than leaving it to be reclaimed as stale.
-	// Restore the package default afterward so this does not leak into other tests.
-	orig := DefaultStaleAfter
-	DefaultStaleAfter = time.Hour
-	defer func() { DefaultStaleAfter = orig }()
 	lk, err := AcquireLock(root)
 	if err != nil {
 		t.Fatalf("lock not released: %v", err)

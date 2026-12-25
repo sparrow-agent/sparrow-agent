@@ -276,6 +276,9 @@ func parseDistillResponse(raw string, existing []MemoryFile, memoryRoot, project
 	var notes []string
 	acceptedTokens := make([]map[string]struct{}, 0)
 	usedPaths := make(map[string]struct{})
+	for _, f := range existing {
+		usedPaths[filepath.Clean(f.Path)] = struct{}{}
+	}
 
 	for _, e := range resp.Entries {
 		typ := strings.ToLower(strings.TrimSpace(e.Type))
@@ -336,12 +339,18 @@ func distillPath(memoryRoot, scopeDir, typ, title, body string, used map[string]
 	if slug == "" {
 		slug = shortHash(body)
 	}
-	name := slug + ".md"
-	path := filepath.Join(memoryRoot, scopeDir, typ, name)
-	if _, taken := used[filepath.Clean(path)]; taken {
-		path = filepath.Join(memoryRoot, scopeDir, typ, slug+"-"+shortHash(body)+".md")
+	dir := filepath.Join(memoryRoot, scopeDir, typ)
+	name := slug
+	for i := 0; ; i++ {
+		path := filepath.Join(dir, name+".md")
+		if _, taken := used[path]; !taken && !isMemoryIndex(path) {
+			return path
+		}
+		name = slug + "-" + shortHash(body)
+		if i > 0 {
+			name += fmt.Sprintf("-%d", i)
+		}
 	}
-	return path
 }
 
 // isNearDup reports whether tok is at or above NearDupThreshold Jaccard

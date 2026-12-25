@@ -20,7 +20,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -92,15 +91,6 @@ func spawnDreamSubprocess(ctx context.Context, projectDir string, dryRun bool) (
 func runDream(out io.Writer, deps replDeps, line string) {
 	dryRun := dreamHasDryRun(line)
 
-	// Pre-spawn lock check: if a background (or other) dream already holds a live
-	// lock, the subprocess would just skip and emit an all-zero report,
-	// indistinguishable from "nothing changed". Detect it here so the manual
-	// command can tell the user (SPEC §6.1 locked row: "已有 dream 在运行").
-	if dreamLockHeld(deps.memoryRoot) {
-		fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Yellow, "已有 dream 在运行 (a dream consolidation is already running)"))
-		return
-	}
-
 	progress := "Dreaming… (consolidating memory)"
 	if dryRun {
 		progress = "Dreaming… (dry-run, analyzing memory — nothing will be written)"
@@ -117,6 +107,11 @@ func runDream(out io.Writer, deps replDeps, line string) {
 		fmt.Fprintf(out, "%s %v\n", ui.Colorize(ui.Enabled(), ui.Red, "dream failed:"), err)
 		return
 	}
+	if res.report.Locked {
+		fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Yellow, "已有 dream 在运行 (a dream consolidation is already running)"))
+		return
+	}
+
 	RenderReportTable(out, res.report)
 }
 
@@ -133,39 +128,6 @@ func dreamHasDryRun(line string) bool {
 		}
 	}
 	return false
-}
-
-// dreamLockPayload mirrors the on-disk dream.lock body (SPEC §3.1:
-// {"pid":..,"started_at":..}). It is decoded read-only in the parent to detect
-// a running dream; the authoritative lock logic lives in internal/dream/lock.go.
-type dreamLockPayload struct {
-	StartedAt time.Time `json:"started_at"`
-}
-
-// dreamLockHeld reports whether a live (non-stale) dream lock exists under
-// memoryRoot. A missing root/lock or a stale lock (older than
-// dream.DefaultStaleAfter, matching the runner's takeover rule) reads as not
-// held. Read-only: it never creates, removes, or takes over the lock — that is
-// the subprocess Runner's job.
-func dreamLockHeld(memoryRoot string) bool {
-	if memoryRoot == "" {
-		return false
-	}
-	path := filepath.Join(memoryRoot, "global", "dream", "dream.lock")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	var info dreamLockPayload
-	if err := json.Unmarshal(data, &info); err != nil {
-		// Malformed lock body: the runner treats it as stale/takeable, so it is
-		// not a live lock from the user's perspective.
-		return false
-	}
-	if info.StartedAt.IsZero() {
-		return false
-	}
-	return time.Since(info.StartedAt) <= dream.DefaultStaleAfter
 }
 
 // RenderReportTable writes the full change report (SPEC §2.2/§6.1 manual row):
