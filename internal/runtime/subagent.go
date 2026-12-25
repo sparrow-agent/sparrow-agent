@@ -389,6 +389,9 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: build system prompt: %w", t.spec.Name, err)
 	}
 	runCfg := t.spec.NewRunConfig()
+	if runCfg.Cleanup != nil {
+		defer runCfg.Cleanup()
+	}
 	// Advertise the child's tools to the model. A spec may pin an explicit set
 	// (spec.Tools); otherwise fall back to the run config's registry — the tools
 	// the executor can actually run — so a factory that wires only the registry

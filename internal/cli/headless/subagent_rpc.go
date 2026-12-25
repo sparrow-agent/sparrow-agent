@@ -127,7 +127,11 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		return
 	}
 	model := resolveSubAgentModelID(prov, providerName, params.Model)
-	tools := filterBuiltinTools(run.BuiltinTools(cwd, false), params.Tools)
+	allBuiltin := run.BuiltinTools(cwd, false)
+	if jobs := run.BashJobStoreFromTools(allBuiltin); jobs != nil {
+		defer jobs.KillAll()
+	}
+	tools := filterBuiltinTools(allBuiltin, params.Tools)
 	reg := run.ToolRegistry(tools)
 	creds := provider.NewCredentialStore(nil) // env-resolved
 	runCfg := runtime.RunConfig{

@@ -50,6 +50,13 @@ type RunParams struct {
 // messages ahead of the new prompt.
 func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	env := p.Env
+	bashJobs := env.BashJobs
+	if bashJobs == nil {
+		bashJobs = run.BashJobStoreFromTools(env.Tools)
+	}
+	if bashJobs != nil {
+		defer bashJobs.KillAll()
+	}
 	// Best-effort plugin slash-command support in headless mode: if the prompt is
 	// a "/cmd ..." naming a plugin command, invoke it, print its notifications to
 	// errOut, and use the returned prompt for this run (appending the raw args if

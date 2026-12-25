@@ -129,6 +129,11 @@ type RunConfig struct {
 	// messages are appended to agentCtx.Messages, passing the full message list
 	// so callers can persist newly dequeued messages before the next LLM turn.
 	OnMessagesAppended func(msgs agentcore.MessageList)
+
+	// Cleanup, when set, is invoked by sub-agent executors once the run has
+	// settled so child-owned resources (such as a child-private BashJobStore)
+	// are reclaimed before the tool call returns.
+	Cleanup func()
 }
 
 // LoopEventStream is the stream returned by the loop entry points: it carries

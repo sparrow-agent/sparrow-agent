@@ -129,7 +129,11 @@ type BashJobStore struct {
 	mu   sync.Mutex
 	jobs map[string]*BashJob
 	seq  int
+	wg   sync.WaitGroup
 }
+
+func (s *BashJobStore) trackStart() { s.wg.Add(1) }
+func (s *BashJobStore) trackDone()  { s.wg.Done() }
 
 // NewBashJobStore returns an empty store.
 func NewBashJobStore() *BashJobStore {
@@ -174,10 +178,12 @@ func (s *BashJobStore) List() []*BashJob {
 	return out
 }
 
-// KillAll cancels every still-running job. It is intended for session shutdown so
+// KillAll cancels every still-running job and waits for tracked background
+// command goroutines to finish. It is intended for session shutdown so
 // background processes are not orphaned.
 func (s *BashJobStore) KillAll() {
 	for _, j := range s.List() {
 		j.kill()
 	}
+	s.wg.Wait()
 }

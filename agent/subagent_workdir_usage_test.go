@@ -584,3 +584,98 @@ func TestSubagentUsageErrorAbortedAndQueuedZeroSkip(t *testing.T) {
 		}
 	})
 }
+
+func TestSubagentUsagePersistedOnSessionClose(t *testing.T) {
+	hermetic(t)
+	t.Setenv("SPARROW_MAX_SUBAGENTS", "1")
+	var childEntered atomic.Int32
+	secondEntered := make(chan struct{})
+	srv := newSubagentMockServer(t, func(req subagentTestRequest) sseReply {
+		if isChildRequest(req) {
+			if childEntered.Add(1) == 1 {
+				return sseReply{
+					ToolCalls:    []sseToolCall{{ID: "c-f", Name: "find", Args: `{"pattern":"*.none"}`}},
+					InputTokens:  55,
+					OutputTokens: 19,
+				}
+			}
+			return sseReply{
+				BlockUntilCancel: true,
+				OnEntered:        func() { close(secondEntered) },
+			}
+		}
+		return sseReply{
+			ToolCalls: []sseToolCall{
+				{ID: "tc-a1", Name: "task", Args: `{"description":"first","prompt":"FIRST"}`},
+				{ID: "tc-a2", Name: "task", Args: `{"description":"queued","prompt":"SECOND"}`},
+			},
+			InputTokens:  5,
+			OutputTokens: 2,
+		}
+	})
+	store, err := session.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := agent.New(
+		agent.WithModel("mock"), agent.WithBaseURL(srv.URL), agent.WithProtocol("openai"), agent.WithAPIKey("k"),
+		agent.WithWorkingDir(t.TempDir()), agent.WithSessionStore(store),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var usageEvents []agent.UsageEvent
+	var evMu sync.Mutex
+	unsub := sess.Subscribe(func(ev agent.Event) {
+		if ue, ok := ev.(agent.UsageEvent); ok && ue.Source == "subagent" {
+			evMu.Lock()
+			usageEvents = append(usageEvents, ue)
+			evMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	done := make(chan error, 1)
+	go func() {
+		_, e := sess.Prompt(context.Background(), "close me")
+		done <- e
+	}()
+	select {
+	case <-secondEntered:
+		if err := sess.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = sess.Close()
+		t.Fatal("timed out waiting for child second turn")
+	}
+	<-done
+
+	tr, err := store.Get(sess.ID())
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
+	}
+	var entries []session.Entry
+	for _, e := range tr.Entries {
+		if e.Type == session.EntryTypeUsage && e.Usage != nil && e.Usage.Source == "subagent" {
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected exactly 1 subagent usage entry on Close, got %d", len(entries))
+	}
+	var meta map[string]any
+	_ = json.Unmarshal(entries[0].Usage.Metadata, &meta)
+	if meta["status"] != "aborted" || entries[0].Usage.InputTokens != 55 || entries[0].Usage.OutputTokens != 19 {
+		t.Fatalf("unexpected aborted usage entry: usage=%+v meta=%+v", entries[0].Usage, meta)
+	}
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(usageEvents) != 1 || usageEvents[0].Usage.InputTokens != 55 || usageEvents[0].Usage.OutputTokens != 19 {
+		t.Fatalf("unexpected UsageEvents = %+v", usageEvents)
+	}
+	if err := sess.AppendUsage(agent.UsageRecord{Source: "ext", InputTokens: 1}); err != agent.ErrSessionClosed {
+		t.Fatalf("AppendUsage after Close err = %v, want ErrSessionClosed", err)
+	}
+}

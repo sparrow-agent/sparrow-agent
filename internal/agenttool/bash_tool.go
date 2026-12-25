@@ -412,7 +412,9 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 		return errorResult(fmt.Sprintf("bash: could not start background command: %v", err)), nil
 	}
 
+	t.Jobs.trackStart()
 	go func() {
+		defer t.Jobs.trackDone()
 		err := cmd.Wait()
 		cancel()
 		exitCode := 0

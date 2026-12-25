@@ -90,6 +90,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 	}
 
 	var childTools []agentcore.AgentTool
+	var cleanup func()
 	if hasOverride {
 		childTools = make([]agentcore.AgentTool, 0, len(overrideTools))
 		for _, t := range overrideTools {
@@ -102,6 +103,9 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 		childTools = ChildToolSet(effectiveCwd, policy)
 		if inherited := agenttool.CollectAllowedReadRoots(parentTools); len(inherited) > 0 {
 			agenttool.AllowReadRoots(childTools, inherited...)
+		}
+		if childJobs := BashJobStoreFromTools(childTools); childJobs != nil {
+			cleanup = childJobs.KillAll
 		}
 	}
 	var streamFn provider.StreamFn
@@ -134,6 +138,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 				AfterToolCall:  after,
 			},
 		},
+		Cleanup: cleanup,
 	}
 }
 
@@ -183,6 +188,11 @@ type Env struct {
 	// GetFollowUpMessages seam (see NewConfig) and front-ends can reach it via
 	// agenttool.ScheduleFromTools.
 	Schedule *agenttool.Schedule
+
+	// BashJobs is the shared background bash job store created before tool
+	// policy filtering so callers can KillAll on shutdown even if bash is later
+	// hidden via SetTools or filtered out.
+	BashJobs *agenttool.BashJobStore
 
 	subagentCtx *subagentRuntimeConfig
 }
@@ -424,6 +434,7 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 		return Env{}, err
 	}
 	allTools := append([]agentcore.AgentTool(nil), tools...)
+	bashJobs := BashJobStoreFromTools(allTools)
 	tools = ApplyToolPolicy(tools, policy)
 	if len(tools) == 0 && !noTools && !policy.IsZero() {
 		fmt.Fprintln(os.Stderr, "sparrow: warning: the tool policy removed every tool; the model will run without tools")
@@ -465,6 +476,7 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 		Plugins:       mgr,
 		Memory:        memStore,
 		Schedule:      sched,
+		BashJobs:      bashJobs,
 		subagentCtx:   subCtx,
 	}, nil
 }
