@@ -91,15 +91,6 @@ func spawnDreamSubprocess(ctx context.Context, projectDir string, dryRun bool) (
 func runDream(out io.Writer, deps replDeps, line string) {
 	dryRun := dreamHasDryRun(line)
 
-	// Pre-spawn lock check: if a background (or other) dream already holds a live
-	// lock, the subprocess would just skip and emit an all-zero report,
-	// indistinguishable from "nothing changed". Detect it here so the manual
-	// command can tell the user (SPEC §6.1 locked row: "已有 dream 在运行").
-	if dreamLockHeld(deps.memoryRoot) {
-		fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Yellow, "已有 dream 在运行 (a dream consolidation is already running)"))
-		return
-	}
-
 	progress := "Dreaming… (consolidating memory)"
 	if dryRun {
 		progress = "Dreaming… (dry-run, analyzing memory — nothing will be written)"
@@ -116,6 +107,11 @@ func runDream(out io.Writer, deps replDeps, line string) {
 		fmt.Fprintf(out, "%s %v\n", ui.Colorize(ui.Enabled(), ui.Red, "dream failed:"), err)
 		return
 	}
+	if res.report.Locked {
+		fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Yellow, "已有 dream 在运行 (a dream consolidation is already running)"))
+		return
+	}
+
 	RenderReportTable(out, res.report)
 }
 
@@ -133,8 +129,6 @@ func dreamHasDryRun(line string) bool {
 	}
 	return false
 }
-
-func dreamLockHeld(root string) bool { return dream.LockHeld(root) }
 
 // RenderReportTable writes the full change report (SPEC §2.2/§6.1 manual row):
 // one aligned row per counter, byte/file before→after, and any Notes. A dry-run

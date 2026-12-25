@@ -40,18 +40,3 @@ func (l *Lock) Release() error {
 	}
 	return l.file.Unlock()
 }
-
-// LockHeld is a best-effort status probe. Run always takes its own lock.
-func LockHeld(root string) bool {
-	if root == "" {
-		return false
-	}
-	if _, err := os.Stat(lockPath(root)); err != nil {
-		return false
-	}
-	l, err := AcquireLock(root)
-	if err == nil {
-		l.Release()
-	}
-	return errors.Is(err, ErrLocked)
-}

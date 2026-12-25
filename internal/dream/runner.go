@@ -139,7 +139,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 			// Another dream is running: skip silently. Zero-count report, no error
 			// → caller exits 0, leaves last_status unchanged (SPEC §5.5 / §6.1). We
 			// have opened nothing and created no files, honoring the skip contract.
-			return Report{DryRun: opts.DryRun}, nil
+			return Report{Locked: true, DryRun: opts.DryRun}, nil
 		}
 		return Report{}, fmt.Errorf("dream: acquire lock: %w", err)
 	}

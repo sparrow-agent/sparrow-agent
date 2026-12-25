@@ -102,7 +102,7 @@ func TestRunLockedSkips(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run under held lock should not error, got %v", err)
 	}
-	if rep.FilesBefore != 0 || rep.Deduped != 0 {
+	if !rep.Locked || rep.FilesBefore != 0 || rep.Deduped != 0 {
 		t.Fatalf("skipped run should have zero report, got %+v", rep)
 	}
 	// State untouched (never ran).
