@@ -90,20 +90,16 @@ func TestDetectRoutableIPSkipsDownInterface(t *testing.T) {
 	}
 }
 
-// With no private address, a routable public address is used as a fallback.
-func TestDetectRoutableIPFallsBackToPublic(t *testing.T) {
+func TestDetectRoutableIPRejectsPublicAndMulticast(t *testing.T) {
 	withIfaceLister(t, func() ([]ifaceInfo, error) {
 		return []ifaceInfo{{
 			flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
-			addrs: ipnets("203.0.113.7"),
+			addrs: ipnets("203.0.113.7", "239.1.2.3"),
 		}}, nil
 	})
 	ip, err := DetectRoutableIP()
-	if err != nil {
-		t.Fatalf("DetectRoutableIP: %v", err)
-	}
-	if ip != "203.0.113.7" {
-		t.Fatalf("ip = %q, want 203.0.113.7 (public fallback)", ip)
+	if err != ErrNoLAN || ip != "" {
+		t.Fatal(ip, err)
 	}
 }
 

@@ -372,8 +372,9 @@ func TestReconnectReplay(t *testing.T) {
 	if err := wsjson.Read(ctx, conn2, &connected); err != nil {
 		t.Fatalf("read connected 2: %v", err)
 	}
-	if out := readOutput(t, ctx, conn2); out != "scrollback" {
-		t.Fatalf("replay output = %q, want scrollback", out)
+	var replay Frame
+	if err := wsjson.Read(ctx, conn2, &replay); err != nil || !replay.Replay || replay.Text != "scrollback" {
+		t.Fatal(replay, err)
 	}
 }
 
@@ -460,5 +461,98 @@ func TestWSSingleClient(t *testing.T) {
 	}
 	if resp != nil && resp.StatusCode != http.StatusConflict {
 		t.Fatalf("second-client status = %d, want 409", resp.StatusCode)
+	}
+}
+
+func TestPairHeadPreservesToken(t *testing.T) {
+	_, pairURL := startTestServer(t, nil)
+	resp, err := http.Head(pairURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 405 || resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal(resp.Status, resp.Header)
+	}
+	sessionCred(t, pairURL)
+}
+
+func TestConfirmConnectionLifetime(t *testing.T) {
+	for _, disconnect := range []bool{true, false} {
+		timeout := 100 * time.Millisecond
+		if disconnect {
+			timeout = time.Minute
+		}
+		s := NewServer(Config{Host: "127.0.0.1", ConfirmTimeout: timeout}, nil)
+		b := NewBridge(s)
+		s.SetHandler(b)
+		pair, err := s.Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Stop(context.Background()) })
+		base, cred := sessionCred(t, pair)
+		conn, _, err := dialWS(t, base, cred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		var f Frame
+		if err := wsjson.Read(ctx, conn, &f); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		result := make(chan bool, 2)
+		for range 2 {
+			go func() { _, answered := b.Confirm(context.Background(), "write", "confirm"); result <- answered }()
+		}
+		for range 2 {
+			var f Frame
+			if err := wsjson.Read(ctx, conn, &f); err != nil || f.Type != FrameConfirm {
+				cancel()
+				t.Fatal(f, err)
+			}
+		}
+		if disconnect {
+			conn.CloseNow()
+		}
+		for range 2 {
+			select {
+			case ok := <-result:
+				if ok {
+					t.Error("spurious decision")
+				}
+			case <-ctx.Done():
+				cancel()
+				t.Fatal("stuck confirmation")
+			}
+		}
+		cancel()
+		conn.CloseNow()
+		if err := s.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		b.OnInput("late")
+		if _, ok := <-b.RemoteInput(); ok {
+			t.Fatal("listener not closed")
+		}
+	}
+}
+func TestSendOutputWithoutConsumer(t *testing.T) {
+	s := NewServer(Config{}, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 5 {
+			s.SendOutput(strings.Repeat("x", outputQueueMax))
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("blocked producer")
+	}
+	if len(s.outPending) > outputQueueMax || !s.needReplay || len(s.ring.snapshot()) != replayRingBytes {
+		t.Fatal("unbounded queue or missing replay")
 	}
 }

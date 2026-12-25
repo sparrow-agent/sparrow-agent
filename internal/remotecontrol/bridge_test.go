@@ -24,10 +24,13 @@ func (f *fakeSink) SendOutput(text string) {
 	f.outputs = append(f.outputs, text)
 }
 
-func (f *fakeSink) SendConfirm(id, tool, summary string) {
+func (f *fakeSink) ConfirmTimeout() time.Duration { return time.Second }
+func (f *fakeSink) DismissConfirm(string)         {}
+func (f *fakeSink) SendConfirm(ctx context.Context, id, tool, summary string) <-chan struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.confirms = append(f.confirms, confirmReq{id, tool, summary})
+	return make(chan struct{})
 }
 
 func (f *fakeSink) HasClient() bool {

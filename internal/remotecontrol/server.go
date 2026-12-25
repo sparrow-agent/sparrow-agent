@@ -32,9 +32,7 @@ const (
 	// few batched frames rather than one per write, while still hitting the PRD's
 	// sub-100ms latency target (§8.2).
 	outputFlushInterval = 16 * time.Millisecond
-	// outputQueueMax bounds the pending buffer. A producer that would push it past
-	// this blocks until the pump drains, applying backpressure — the terminal
-	// mirror must not drop bytes (§5.4), so we never discard, only slow down.
+	// On overflow replace the live batch with the latest bounded snapshot.
 	outputQueueMax = 256 * 1024
 	// replayRingBytes bounds the rolling output history kept for late-join /
 	// reconnect replay so a freshly connected browser sees recent context (§8.2).
@@ -46,7 +44,7 @@ type Config struct {
 	PairTTL        time.Duration // pairing-token lifetime; 0 → defaultPairTTL
 	Host           string        // LAN IP for the printed URL; "" → auto-detect
 	Port           int           // 0 → auto-pick, fall back on conflict
-	ConfirmTimeout time.Duration // 0 → wait forever for a remote decision
+	ConfirmTimeout time.Duration // 0 → two minutes
 
 	// OnClientConnect, if set, is invoked (on the WebSocket goroutine) when a
 	// browser pairs and connects, with the client's remote address. The REPL uses
@@ -97,11 +95,7 @@ type Server struct {
 	clientCancel context.CancelFunc
 	writeMu      sync.Mutex // serializes writes to client
 
-	// Output coalescing + backpressure + replay (#445). outMu guards all of the
-	// fields below; outCond signals both the pump (new pending output) and any
-	// producer blocked by backpressure (pump drained pending). The pump is the
-	// sole sender of output frames, so replay and live output can never interleave
-	// or duplicate.
+	// outMu protects pending output and replay. Only the pump waits on outCond.
 	outMu      sync.Mutex
 	outCond    *sync.Cond
 	outPending []byte     // coalesced, not-yet-sent output
@@ -115,6 +109,9 @@ type Server struct {
 // NewServer builds a server. handler may be nil (frames from the client are
 // then ignored), which is useful for output-only smoke tests.
 func NewServer(cfg Config, handler Handler) *Server {
+	if cfg.ConfirmTimeout <= 0 {
+		cfg.ConfirmTimeout = 2 * time.Minute
+	}
 	if cfg.PairTTL <= 0 {
 		cfg.PairTTL = defaultPairTTL
 	}
@@ -210,7 +207,10 @@ func (s *Server) Stop(ctx context.Context) error {
 	pumpDone := s.pumpDone
 	s.mu.Unlock()
 
-	// Release any producer blocked on backpressure, then stop the output pump and
+	if b, ok := s.handler.(*Bridge); ok {
+		b.Close()
+	}
+	// Stop the output pump and
 	// wait for its final flush so the last buffered output reaches the client
 	// before we announce the session end.
 	s.outMu.Lock()
@@ -245,6 +245,14 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 // handlePair validates the one-time token, issues a session cookie, and
 // redirects to the SPA root. Invalid/expired/used tokens get 401.
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		return
+	}
 	if s.ended() {
 		http.Error(w, "session ended", http.StatusGone)
 		return
@@ -397,42 +405,48 @@ func (s *Server) Broadcast(f Frame) {
 	s.writeFrame(conn, f)
 }
 
-// SendOutput streams session text to the client. It never drops bytes: the text
-// is appended to the ring (for replay) and to the pending buffer that the pump
-// coalesces and flushes. If pending output has grown past outputQueueMax the
-// call blocks until the pump drains it, applying backpressure to the producer
-// rather than discarding output (§5.4, §8.4). It returns immediately once the
-// server is stopping so a shutting-down producer never wedges.
+// SendOutput never waits on network I/O. On overflow the browser replaces
+// its view with the latest ring snapshot, dropping older scrollback.
 func (s *Server) SendOutput(text string) {
 	if text == "" {
 		return
 	}
-	b := []byte(text)
-
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
-
-	// Always record into the ring so a late-joining / reconnecting client can be
-	// replayed the recent scrollback, even while a producer is momentarily blocked
-	// on backpressure below.
-	s.ring.write(b)
-
-	// Backpressure: wait until the pump has drained enough that appending stays
-	// within the bound. Bail out if the server is stopping.
-	for !s.outClosed && len(s.outPending) >= outputQueueMax {
-		s.outCond.Wait()
-	}
 	if s.outClosed {
 		return
 	}
-	s.outPending = append(s.outPending, b...)
+	if len(text) > replayRingBytes {
+		text = text[len(text)-replayRingBytes:]
+		s.needReplay = true
+	}
+	s.ring.write([]byte(text))
+	if s.needReplay || len(s.outPending)+len(text) > outputQueueMax {
+		s.needReplay = true
+		s.outPending = nil
+	} else {
+		s.outPending = append(s.outPending, text...)
+	}
 	s.outCond.Signal()
 }
 
-// SendConfirm asks the client to approve a risky tool call.
-func (s *Server) SendConfirm(confirmID, tool, summary string) {
-	s.Broadcast(Frame{Type: FrameConfirm, ConfirmID: confirmID, Tool: tool, Summary: summary})
+func (s *Server) ConfirmTimeout() time.Duration { return s.cfg.ConfirmTimeout }
+
+// Return the exact connection lifetime, or nil on failed delivery. The
+// websocket implementation serializes concurrent writes and honors ctx.
+func (s *Server) SendConfirm(ctx context.Context, id, tool, summary string) <-chan struct{} {
+	s.mu.Lock()
+	conn, lifetime, active := s.client, s.clientCtx, s.state == stateListening
+	s.mu.Unlock()
+	if !active || conn == nil || lifetime == nil {
+		return nil
+	}
+	if err := wsjson.Write(ctx, conn, Frame{Type: FrameConfirm, ConfirmID: id, Tool: tool, Summary: summary}); err != nil {
+		return nil
+	}
+	return lifetime.Done()
 }
+func (s *Server) DismissConfirm(id string) { s.Broadcast(Frame{Type: FrameDismiss, ConfirmID: id}) }
 
 // HasClient reports whether a controlling client is currently connected.
 func (s *Server) HasClient() bool {
@@ -514,8 +528,7 @@ func (s *Server) outputPump(ctx context.Context, done chan<- struct{}) {
 		// Coalesce: take everything buffered so far as one batch.
 		pending := s.outPending
 		s.outPending = nil
-		// Wake any producer blocked on backpressure now that pending is drained.
-		s.outCond.Broadcast()
+
 		stopping := ctx.Err() != nil
 		s.outMu.Unlock()
 
@@ -529,7 +542,7 @@ func (s *Server) outputPump(ctx context.Context, done chan<- struct{}) {
 			// SendOutput, so on a fresh connection the snapshot covers pending too;
 			// avoid double-sending by preferring the snapshot when it is present.
 			if len(snapshot) > 0 {
-				s.writeFrame(conn, Frame{Type: FrameOutput, Text: string(snapshot)})
+				s.writeFrame(conn, Frame{Type: FrameOutput, Replay: true, Text: string(snapshot)})
 			} else if len(pending) > 0 {
 				s.writeFrame(conn, Frame{Type: FrameOutput, Text: string(pending)})
 			}
@@ -557,6 +570,10 @@ func (s *Server) outputPump(ctx context.Context, done chan<- struct{}) {
 func (s *Server) finalFlush() {
 	s.outMu.Lock()
 	pending := s.outPending
+	replay := s.needReplay
+	if replay {
+		pending = s.ring.snapshot()
+	}
 	s.outPending = nil
 	s.outCond.Broadcast()
 	s.outMu.Unlock()
@@ -567,7 +584,7 @@ func (s *Server) finalFlush() {
 	conn := s.client
 	s.mu.Unlock()
 	if conn != nil {
-		s.writeFrame(conn, Frame{Type: FrameOutput, Text: string(pending)})
+		s.writeFrame(conn, Frame{Type: FrameOutput, Replay: replay, Text: string(pending)})
 	}
 }
 

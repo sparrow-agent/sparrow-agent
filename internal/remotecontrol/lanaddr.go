@@ -44,18 +44,14 @@ func defaultIfaceLister() ([]ifaceInfo, error) {
 //
 // It iterates interfaces (not bare addresses) so it can skip the ones that would
 // yield an unreachable URL: interfaces that are down, loopback, or point-to-point
-// (VPN utun / tunnel links, whose address the phone cannot route to). Among the
-// rest it prefers a private LAN address (RFC1918: 10/8, 172.16/12, 192.168/16),
-// which is what home/office Wi-Fi hands out; a non-private routable address is
-// used only as a fallback when no private one exists. Callers that need a specific
-// interface should override via Config.Host. It returns ErrNoLAN when nothing
-// routable exists.
+// (VPN utun / tunnel links, whose address the phone cannot route to). Only
+// private LAN addresses are selected automatically. Config.Host is explicit.
 func DetectRoutableIP() (string, error) {
 	ifaces, err := ifaceLister()
 	if err != nil {
 		return "", fmt.Errorf("remotecontrol: list interfaces: %w", err)
 	}
-	var fallback string
+
 	for _, ifi := range ifaces {
 		if ifi.flags&net.FlagUp == 0 {
 			continue // interface is down
@@ -80,19 +76,10 @@ func DetectRoutableIP() (string, error) {
 			if v4 == nil {
 				continue // skip IPv6 for the LAN URL
 			}
-			if v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsUnspecified() {
-				continue
-			}
 			if v4.IsPrivate() {
 				return v4.String(), nil
 			}
-			if fallback == "" {
-				fallback = v4.String()
-			}
 		}
-	}
-	if fallback != "" {
-		return fallback, nil
 	}
 	return "", ErrNoLAN
 }
