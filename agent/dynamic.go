@@ -198,11 +198,16 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 			})
 		}
 		if len(toAppend) > 0 {
+			if seed, ok := s.rootToolSetEntryLocked(now); ok {
+				toAppend[0].ParentID = seed.ID
+				toAppend = append([]session.Entry{seed}, toAppend...)
+			}
 			appended, aErr := s.store.Append(s.id, toAppend...)
 			if aErr != nil {
 				s.persistMu.Unlock()
 				return aErr
 			}
+			s.pendingRootTools = false
 			s.leafID = appended[len(appended)-1].ID
 		}
 	}
@@ -263,20 +268,27 @@ func (s *Session) SetThinkingLevel(level string) error {
 		return nil
 	}
 	if s.store != nil {
+		now := time.Now().UTC()
 		entry := session.Entry{
 			ID:        session.NewEntryID(),
 			ParentID:  s.leafID,
-			Timestamp: time.Now().UTC(),
+			Timestamp: now,
 			Type:      session.EntryTypeThinkingLevelChange,
 			ThinkingLevelChange: &session.ThinkingLevelChangeData{
 				Level: string(resolved),
 			},
 		}
-		appended, aErr := s.store.Append(s.id, entry)
+		toAppend := []session.Entry{entry}
+		if seed, ok := s.rootToolSetEntryLocked(now); ok {
+			entry.ParentID = seed.ID
+			toAppend = []session.Entry{seed, entry}
+		}
+		appended, aErr := s.store.Append(s.id, toAppend...)
 		if aErr != nil {
 			s.persistMu.Unlock()
 			return aErr
 		}
+		s.pendingRootTools = false
 		s.leafID = appended[len(appended)-1].ID
 	}
 	s.runCfg.ThinkingLevel = resolved
@@ -342,6 +354,7 @@ func (s *Session) SetTools(rules ...string) error {
 			s.persistMu.Unlock()
 			return aErr
 		}
+		s.pendingRootTools = false
 		s.leafID = appended[len(appended)-1].ID
 	}
 	s.applyActiveToolsLocked(nextTools)
@@ -357,19 +370,26 @@ func (s *Session) applyActiveToolsLocked(tools []agentcore.AgentTool) {
 }
 
 func (s *Session) restoreToolsByNamesLocked(names []string) {
+	s.restoreToolsWithCustomLocked(names, nil)
+}
+
+func (s *Session) restoreToolsWithCustomLocked(names []string, customNames map[string]bool) {
 	if len(s.allTools) == 0 {
 		s.applyActiveToolsLocked(nil)
 		return
 	}
-	if len(names) == 0 {
-		s.applyActiveToolsLocked([]agentcore.AgentTool{})
-		return
-	}
-	want := make(map[string]bool, len(names))
+	want := make(map[string]bool, len(names)+len(customNames))
 	for _, n := range names {
 		want[strings.ToLower(strings.TrimSpace(n))] = true
 	}
-	selected := make([]agentcore.AgentTool, 0, len(names))
+	for n := range customNames {
+		want[n] = true
+	}
+	if len(want) == 0 {
+		s.applyActiveToolsLocked([]agentcore.AgentTool{})
+		return
+	}
+	selected := make([]agentcore.AgentTool, 0, len(want))
 	for _, t := range s.allTools {
 		if want[strings.ToLower(t.Name())] {
 			selected = append(selected, t)
@@ -614,10 +634,11 @@ func (s *Session) appendUsage(rec UsageRecord, allowClosing bool) error {
 			}
 			rawMeta = b
 		}
+		now := time.Now().UTC()
 		entry := session.Entry{
 			ID:        session.NewEntryID(),
 			ParentID:  s.leafID,
-			Timestamp: time.Now().UTC(),
+			Timestamp: now,
 			Type:      session.EntryTypeUsage,
 			Usage: &session.UsageEntryData{
 				Source:           rec.Source,
@@ -631,11 +652,17 @@ func (s *Session) appendUsage(rec UsageRecord, allowClosing bool) error {
 				Metadata:         rawMeta,
 			},
 		}
-		appended, err := s.store.Append(s.id, entry)
+		toAppend := []session.Entry{entry}
+		if seed, ok := s.rootToolSetEntryLocked(now); ok {
+			entry.ParentID = seed.ID
+			toAppend = []session.Entry{seed, entry}
+		}
+		appended, err := s.store.Append(s.id, toAppend...)
 		if err != nil {
 			s.persistMu.Unlock()
 			return err
 		}
+		s.pendingRootTools = false
 		s.leafID = appended[len(appended)-1].ID
 	}
 	s.persistMu.Unlock()

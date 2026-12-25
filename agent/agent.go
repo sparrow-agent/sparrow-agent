@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,12 +88,13 @@ type Session struct {
 	steerQueue    []agentcore.AgentMessage
 	followUpQueue []agentcore.AgentMessage
 
-	persistMu   sync.Mutex
-	store       session.Store
-	id          string
-	leafID      string
-	msgEntryIDs []string
-	persistErr  error
+	persistMu        sync.Mutex
+	store            session.Store
+	id               string
+	leafID           string
+	msgEntryIDs      []string
+	persistErr       error
+	pendingRootTools bool
 
 	hooks           []Hooks
 	trustMgr        *trust.Manager
@@ -379,6 +381,16 @@ func New(opts ...Option) (*Session, error) {
 // active conversation branch. Options may override the working directory
 // (subject to [WithMissingCwdPolicy]), model, provider, thinking level, target
 // leaf ID ([WithLeafID]), system prompt, tools, or context window.
+//
+// Tool option override semantics on Resume:
+//   - Without tool options: restores the branch's persisted active tool set.
+//   - [WithDisallowedTools] alone: narrows (subtracts from) the persisted
+//     active tool set without widening it to default built-ins.
+//   - [WithCustomTools] / extensions alone (or with [WithDisallowedTools]):
+//     preserves the persisted built-in tool set (minus any denied names) and
+//     adds the caller-supplied custom tools.
+//   - [WithTools] or [WithoutTools]: explicitly replaces the built-in tool
+//     policy and sets an upper bound for subsequent [Session.SwitchLeaf] calls.
 func Resume(ctx context.Context, store session.Store, id string, opts ...Option) (*Session, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -757,16 +769,22 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		bashJobs:           bashJobs,
 	}
-	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
-	if c.noTools || len(c.allowedTools) > 0 {
+	explicitBuiltinOverride := c.noTools || len(c.allowedTools) > 0
+	if explicitBuiltinOverride {
 		s.hasResumeUpperBound = true
 		s.resumeToolUpperBound = make(map[string]bool, len(env.Tools))
 		for _, t := range env.Tools {
 			s.resumeToolUpperBound[strings.ToLower(t.Name())] = true
 		}
-	}
-	if res.HasActiveTools && !explicitToolOpts {
-		s.restoreToolsByNamesLocked(res.ActiveTools)
+	} else if res.HasActiveTools {
+		var customNames map[string]bool
+		if len(combinedCustomTools) > 0 {
+			customNames = make(map[string]bool, len(combinedCustomTools))
+			for _, ct := range combinedCustomTools {
+				customNames[strings.ToLower(ct.Name)] = true
+			}
+		}
+		s.restoreToolsWithCustomLocked(res.ActiveTools, customNames)
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -1321,6 +1339,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
+	s.pendingRootTools = false
 	s.persistMu.Unlock()
 	return nil
 }
@@ -1664,8 +1683,14 @@ func (s *Session) persistMessagesLocked(msgs agentcore.MessageList) error {
 		return nil
 	}
 	now := time.Now().UTC()
-	entries := make([]session.Entry, 0, len(msgs))
+	entries := make([]session.Entry, 0, len(msgs)+1)
 	parent := s.leafID
+	seeded := false
+	if seed, ok := s.rootToolSetEntryLocked(now); ok {
+		entries = append(entries, seed)
+		parent = seed.ID
+		seeded = true
+	}
 	for _, m := range msgs {
 		id := session.NewEntryID()
 		entries = append(entries, intsession.MessageToPubEntry(m, id, parent, now))
@@ -1675,7 +1700,12 @@ func (s *Session) persistMessagesLocked(msgs agentcore.MessageList) error {
 	if err != nil {
 		return err
 	}
-	for _, ae := range appended {
+	msgEntries := appended
+	if seeded {
+		s.pendingRootTools = false
+		msgEntries = appended[1:]
+	}
+	for _, ae := range msgEntries {
 		s.msgEntryIDs = append(s.msgEntryIDs, ae.ID)
 	}
 	if len(appended) > 0 {
@@ -1757,9 +1787,13 @@ func (s *Session) Reset() {
 	var (
 		hasPlan bool
 		plan    branchConfigPlan
+		header  session.Header
+		hasHdr  bool
 	)
 	if s.store != nil && s.id != "" {
 		if tr, err := s.store.Get(s.id); err == nil {
+			header = tr.Header
+			hasHdr = true
 			if p, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.ModelAlias, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
 				plan = p
 				hasPlan = true
@@ -1771,6 +1805,12 @@ func (s *Session) Reset() {
 	s.agentCtx.Messages = nil
 	s.msgEntryIDs = nil
 	s.leafID = ""
+	if s.store != nil {
+		curNames := s.toolNamesLocked()
+		s.pendingRootTools = !hasHdr || !(header.HasActiveTools || header.ActiveTools != nil) || !slices.Equal(header.ActiveTools, curNames)
+	} else {
+		s.pendingRootTools = false
+	}
 	if hasPlan {
 		s.applyBranchConfig(plan)
 	} else if s.baseProv != nil || s.baseModel != "" || s.baseProvName != "" {
@@ -1803,11 +1843,37 @@ func (s *Session) Reset() {
 func (s *Session) ToolNames() []string {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	return s.toolNamesLocked()
+}
+
+func (s *Session) toolNamesLocked() []string {
 	names := make([]string, len(s.env.Tools))
 	for i, t := range s.env.Tools {
 		names[i] = t.Name()
 	}
 	return names
+}
+
+func (s *Session) rootToolSetEntryLocked(now time.Time) (session.Entry, bool) {
+	if !s.pendingRootTools || s.leafID != "" {
+		return session.Entry{}, false
+	}
+	payload, err := json.Marshal(struct {
+		Tools []string `json:"tools"`
+	}{Tools: s.toolNamesLocked()})
+	if err != nil {
+		return session.Entry{}, false
+	}
+	return session.Entry{
+		ID:        session.NewEntryID(),
+		ParentID:  "",
+		Timestamp: now,
+		Type:      session.EntryTypeCustom,
+		Custom: &session.CustomData{
+			CustomType: session.ToolSetCustomType,
+			Data:       payload,
+		},
+	}, true
 }
 
 // Model returns the active model id for this session.
