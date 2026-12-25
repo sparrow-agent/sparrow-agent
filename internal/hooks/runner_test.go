@@ -128,3 +128,13 @@ func TestRunnerOutputCap(t *testing.T) {
 		t.Fatal("expected truncated to be true")
 	}
 }
+
+func TestEnvAllowlist(t *testing.T) {
+	for _, key := range []string{"PROVIDER_API_KEY", "SPARROW_HOME", "SPARROW_SESSION_ID", "CUSTOM_TOKEN", "BASH_ENV"} {
+		t.Setenv(key, "do-not-forward")
+	}
+	env := strings.Join((&Runner{}).env(HookInput{SessionID: "test"}), "\n")
+	if strings.Contains(env, "do-not-forward") || !strings.Contains(env, "SPARROW_SESSION_ID=test") || !strings.Contains(env, "PATH=") {
+		t.Fatal("unexpected hook environment")
+	}
+}

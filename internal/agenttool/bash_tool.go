@@ -5,7 +5,6 @@
 package agenttool
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
 )
 
 // bashDefaultTimeout bounds a command that does not specify one.
@@ -320,7 +320,7 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 
 	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
 	cmd := exec.CommandContext(runCtx, shell, flag, a.Command)
-	configureProcessGroup(cmd)
+	procgroup.Configure(cmd)
 	if t.Dir != "" {
 		cmd.Dir = t.Dir
 	}
@@ -396,7 +396,7 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 
 	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
 	cmd := exec.CommandContext(jobCtx, shell, flag, a.Command)
-	configureProcessGroup(cmd)
+	procgroup.Configure(cmd)
 	if t.Dir != "" {
 		cmd.Dir = t.Dir
 	}
@@ -444,25 +444,23 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 // ShellCommandResult summarizes a user-initiated shell command execution (! / !!).
 type ShellCommandResult struct {
 	Command  string
-	Output   string // combined stdout+stderr, truncated via truncateBashOutput
+	Output   string // bounded head and tail of combined stdout+stderr
 	ExitCode int    // 0 on success, non-zero exit code, -1 on start error / cancel / timeout
 	Canceled bool
 	TimedOut bool
 	Err      error // nil on exit 0; non-nil on start failure, cancel, timeout, or non-zero exit
 }
 
-// chunkStreamWriter appends written bytes to buf under mu and invokes onChunk
-// outside the lock so slow consumers never stall concurrent stdout/stderr writes.
+// Keep a bounded preview while forwarding each chunk to the live consumer.
 type chunkStreamWriter struct {
-	mu      *sync.Mutex
-	buf     *bytes.Buffer
+	buf     *boundedOutput
 	onChunk func(chunk string)
 }
 
 func (w chunkStreamWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
+
 	w.buf.Write(p)
-	w.mu.Unlock()
+
 	if w.onChunk != nil && len(p) > 0 {
 		w.onChunk(string(p))
 	}
@@ -472,7 +470,7 @@ func (w chunkStreamWriter) Write(p []byte) (int, error) {
 // RunShellCommand executes a shell command directly in dir (or the current
 // working directory when dir is empty), streaming combined stdout/stderr chunks
 // to onChunk. Output in the returned ShellCommandResult is bounded by
-// truncateBashOutput.
+// boundedOutput.
 func RunShellCommand(ctx context.Context, dir, explicitShell, command string, timeout time.Duration, onChunk func(chunk string)) ShellCommandResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -489,25 +487,17 @@ func RunShellCommand(ctx context.Context, dir, explicitShell, command string, ti
 
 	shell, flag := resolveShell(explicitShell, runtime.GOOS, shellLookPath)
 	cmd := exec.CommandContext(runCtx, shell, flag, command)
-	configureProcessGroup(cmd)
+	procgroup.Configure(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 
-	var mu sync.Mutex
-	var combined bytes.Buffer
-	cw := chunkStreamWriter{mu: &mu, buf: &combined, onChunk: onChunk}
+	combined := newBoundedOutput(bashMaxOutputBytes, nil)
+	cw := &chunkStreamWriter{buf: combined, onChunk: onChunk}
 	cmd.Stdout = cw
 	cmd.Stderr = cw
-
 	err := cmd.Run()
-
-	mu.Lock()
-	output := combined.String()
-	mu.Unlock()
-
-	output = truncateBashOutput(output)
-
+	output := combined.Flush()
 	res := ShellCommandResult{
 		Command: command,
 		Output:  output,

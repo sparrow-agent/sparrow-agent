@@ -19,6 +19,12 @@ import (
 // exercising a subprocess transport without shipping a separate helper binary.
 func TestMain(m *testing.M) {
 	switch os.Getenv("JSONRPC_TEST_SERVER") {
+	case "early":
+		os.Stdout.Close()
+		time.Sleep(time.Minute)
+		return
+	case "short":
+		return
 	case "echo":
 		runEchoServer()
 		return
@@ -219,5 +225,28 @@ func TestIDRoundTrip(t *testing.T) {
 	var bad ID
 	if err := json.Unmarshal([]byte(`true`), &bad); err == nil {
 		t.Fatal("expected error for boolean id")
+	}
+}
+
+func TestConcurrentCloseAfterEOF(t *testing.T) {
+	for _, mode := range []string{"early", "short"} {
+		c := newTestClient(t, mode)
+		select {
+		case <-c.done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("missing EOF")
+		}
+		var wg sync.WaitGroup
+		for range 5 {
+			wg.Go(func() {
+				if err := c.CloseWithGrace(50 * time.Millisecond); err != nil {
+					t.Error(err)
+				}
+				if c.cmd.ProcessState == nil {
+					t.Error("Close returned before Wait")
+				}
+			})
+		}
+		wg.Wait()
 	}
 }

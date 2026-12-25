@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
 )
 
 // closeGrace bounds how long Close waits for a child to exit on its own after
@@ -42,7 +44,8 @@ type Client struct {
 	closed   bool
 	closeErr error
 
-	done chan struct{} // closed when the reader goroutine exits
+	cleanup sync.Once
+	done    chan struct{} // closed when the reader goroutine exits
 }
 
 // res carries a decoded response (or a transport-level error) to a waiter.
@@ -74,6 +77,7 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, errors.New("jsonrpc: empty command")
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
+	procgroup.Configure(cmd)
 	cmd.Env = cfg.Env
 	cmd.Dir = cfg.Dir
 	cmd.Stderr = cfg.Stderr
@@ -84,6 +88,7 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		stdin.Close()
 		return nil, fmt.Errorf("jsonrpc: stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
@@ -239,6 +244,8 @@ func (c *Client) write(msg any) error {
 
 // closedErr reports why the client is closed, defaulting to ErrClosed.
 func (c *Client) closedErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closeErr != nil {
 		return c.closeErr
 	}
@@ -254,51 +261,28 @@ func (c *Client) Close() error {
 // CloseWithGrace closes the child's stdin, waits up to grace for it to exit
 // cleanly, and kills it if it does not. It is idempotent.
 func (c *Client) CloseWithGrace(grace time.Duration) error {
-	if grace < 0 {
-		grace = 0
-	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		<-c.done
-		return nil
-	}
-	c.closed = true
-	if c.closeErr == nil {
-		c.closeErr = ErrClosed
-	}
-	c.mu.Unlock()
-
-	// Closing stdin lets a well-behaved child exit on its own.
-	_ = c.stdin.Close()
-
-	// Wait for the child; kill if it doesn't stop promptly. The grace timer
-	// bounds Close so a child that ignores stdin EOF and keeps stdout open
-	// (a hung plugin/server) cannot block us forever.
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- c.cmd.Wait() }()
-
-	if grace > 0 {
-		timer := time.NewTimer(grace)
-		defer timer.Stop()
-
-		select {
-		case <-waitErr:
-			<-c.done
-			return nil
-		case <-c.done:
-			// reader saw EOF; give Wait a brief moment, then force kill.
-		case <-timer.C:
-			// child hasn't exited within the grace period; force it.
+	// Reader EOF makes the transport unusable but never owns process cleanup.
+	c.cleanup.Do(func() {
+		c.failAll(ErrClosed)
+		// A writer may already be blocked on a full pipe. Do not wait for it
+		// before starting the grace timer.
+		closed := make(chan struct{})
+		go func() { defer close(closed); _ = c.stdin.Close() }()
+		if grace > 0 {
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-c.done:
+			case <-timer.C:
+			}
 		}
-	}
-
-	select {
-	case <-waitErr:
-	default:
-		_ = c.cmd.Process.Kill()
-		<-waitErr
-	}
-	<-c.done
+		// Signal the group before reaping the leader so its PID cannot be reused.
+		// Descendants may keep stdout open even after the leader has exited.
+		_ = procgroup.Kill(c.cmd)
+		_ = c.stdout.Close()
+		<-c.done
+		_ = c.cmd.Wait()
+		<-closed
+	})
 	return nil
 }
