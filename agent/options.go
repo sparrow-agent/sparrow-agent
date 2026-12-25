@@ -146,6 +146,10 @@ func WithTools(names ...string) Option {
 // removed even if it also appears in [WithTools]. As with WithTools, an unknown
 // built-in name makes New return an error. Explicit custom tools registered with
 // [WithCustomTools] are not filtered by this built-in denylist.
+//
+// On [Resume], passing WithDisallowedTools without [WithTools] or
+// [WithoutTools] narrows the persisted active tool set instead of resetting it
+// to the default built-in set.
 func WithDisallowedTools(names ...string) Option {
 	return func(c *sessionConfig) { c.disallowedTools = append(c.disallowedTools, names...) }
 }
@@ -162,6 +166,10 @@ func WithoutTools() Option {
 // installed after built-in policy resolution, so they remain available when
 // [WithoutTools] is used. New validates tool names, schemas, execution modes,
 // duplicate names, and collisions with any surviving built-in tool.
+//
+// On [Resume], passing WithCustomTools without [WithTools] or [WithoutTools]
+// preserves the persisted built-in tool set (minus any [WithDisallowedTools])
+// and adds the supplied custom tools.
 func WithCustomTools(tools ...Tool) Option {
 	return func(c *sessionConfig) {
 		c.customTools = append(c.customTools, tools...)
