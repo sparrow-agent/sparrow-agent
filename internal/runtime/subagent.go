@@ -389,6 +389,11 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: build system prompt: %w", t.spec.Name, err)
 	}
 	runCfg := t.spec.NewRunConfig()
+	if t.spec.Name == "task" {
+		if configure, ok := ctx.Value(taskHooksKey{}).(func(*RunConfig)); ok {
+			configure(&runCfg)
+		}
+	}
 	if runCfg.Cleanup != nil {
 		defer runCfg.Cleanup()
 	}

@@ -104,3 +104,20 @@ func TestHookConvergenceNoHooksUnchanged(t *testing.T) {
 		}
 	})
 }
+
+func TestChildSeamsUseSubagentStop(t *testing.T) {
+	deps := HookDeps{ProjectDir: t.TempDir()}
+	d := stopDispatcher(t, "SubagentStop", "exit 2")
+	var parent, inProcess, rpc runtime.RunConfig
+	InstallSeams(&parent, d, deps)
+	parent.ConfigureTaskStop(&inProcess)
+	InstallChildSeams(&rpc, d, deps)
+	for _, cfg := range []*runtime.RunConfig{&rpc, &inProcess} {
+		if dec := cfg.OnStop(t.Context(), nil); dec == nil || !dec.Block {
+			t.Fatal("missing SubagentStop")
+		}
+	}
+	if dec := parent.OnStop(t.Context(), nil); dec != nil && dec.Block {
+		t.Fatal("parent used child hook")
+	}
+}

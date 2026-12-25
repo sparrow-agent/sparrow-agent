@@ -231,3 +231,31 @@ func TestTaskAdvertisesRegistryTools(t *testing.T) {
 		t.Errorf("child tools = %v, want read+bash from the registry", names)
 	}
 }
+
+func TestTaskInheritsTurnAuthorizationAndOwnStop(t *testing.T) {
+	child := &fauxProvider{name: "child", models: []provider.Model{{Provider: "child", ID: "child"}}, turns: []fauxTurn{toolCallTurn("c", "write", "{}"), textTurn("done")}}
+	var calls, audits, stops, executed atomic.Int32
+	tool := NewTaskTool(func() RunConfig {
+		return newRunCfg(provider.StreamFnFromProvider(child), execTool{name: "write", run: func(context.Context, string, json.RawMessage, agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+			executed.Add(1)
+			return agentcore.AgentToolResult{}, nil
+		}})
+	}, nil)
+	parent := &fauxProvider{name: "parent", models: []provider.Model{{Provider: "parent", ID: "parent"}}, turns: []fauxTurn{toolCallTurn("p", "task", `{"prompt":"check"}`), textTurn("done")}}
+	cfg := newRunCfg(provider.StreamFnFromProvider(parent), tool)
+	cfg.Batch.BeforeToolCall = func(_ context.Context, c agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
+		calls.Add(1)
+		return &agentcore.BeforeToolCallDecision{Block: c.Name == "write"}
+	}
+	cfg.Batch.AfterToolCall = func(context.Context, agentcore.AgentToolCall, agentcore.AgentToolResult, bool) *agentcore.AfterToolCallResult {
+		audits.Add(1)
+		return nil
+	}
+	cfg.ConfigureTaskStop = func(ch *RunConfig) {
+		ch.OnStop = func(context.Context, *agentcore.AgentContext) *StopDecision { stops.Add(1); return nil }
+	}
+	collectStream(t, agentLoop(t.Context(), &agentcore.AgentContext{Messages: agentcore.MessageList{agentcore.UserMessage{RoleField: agentcore.RoleUser}}}, cfg))
+	if calls.Load() != 2 || audits.Load() != 2 || stops.Load() != 1 || executed.Load() != 0 {
+		t.Fatal(calls.Load(), audits.Load(), stops.Load(), executed.Load())
+	}
+}

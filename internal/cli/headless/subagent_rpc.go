@@ -144,14 +144,15 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 		Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: reg}},
 	}
 	// Wire hooks uniformly with every other driver (#425): the child sub-agent runs
-	// its own PreToolUse/PostToolUse (and Stop) hooks from the trust-gated hook set
+	// its own PreToolUse/PostToolUse (and SubagentStop) hooks from the trust-gated hook set
 	// rooted at its working directory. It has no backing session, so SessionID is
 	// empty (omitted from HookInput). A malformed hook layer disables hooks with a
 	// warning rather than failing the child run.
 	if set, herr := run.ResolveHookSet(cwd, run.Trusted(cwd)); herr != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: hooks disabled: %v\n", herr)
 	} else {
-		run.InstallHooks(&runCfg, set, run.HookDeps{ProjectDir: cwd, WarnLog: os.Stderr})
+		deps := run.HookDeps{ProjectDir: cwd, WarnLog: os.Stderr}
+		run.InstallChildSeams(&runCfg, run.BuildDispatcher(set, deps), deps)
 	}
 	text, usage, err := runtime.RunSubAgentOnceWithUsage(ctx, sysPrompt, params.Prompt, tools, runCfg)
 	if err != nil {

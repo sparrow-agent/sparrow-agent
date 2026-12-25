@@ -60,6 +60,8 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 		return finalizeToolCall(ctx, cfg, call, *prep, isError, emit)
 	}
 
+	// PostToolUse must observe exactly the validated input passed to Execute.
+	call.Arguments = args
 	// 2. execute.
 	if emit != nil {
 		if err := emit(ctx, agentcore.ToolExecutionStartEvent{ToolCallID: call.ID, ToolName: call.Name, Args: args}); err != nil {
@@ -136,7 +138,7 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 }
 
 // runToolWithRetry wraps runTool with the classified, bounded retry policy at
-// the single tool-execution seam so EVERY tool gets uniform resilience. It only
+// the single tool-execution seam for explicitly retry-safe tools. It only
 // retries when runTool surfaces a non-nil Go error (transport/agent-error path)
 // AND isRetryableToolError says that error is transient; a (result, nil) is
 // done regardless of the result's IsError flag (a tool's own terminal result is
@@ -144,7 +146,12 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 // backoff. Context cancellation short-circuits immediately: a cancelled/expired
 // outer ctx is never retried.
 func runToolWithRetry(ctx context.Context, cfg ToolExecutorConfig, tool agentcore.AgentTool, call agentcore.AgentToolCall, args json.RawMessage, emit agentcore.EmitFunc) (agentcore.AgentToolResult, bool) {
-	retryCap := toolRetryCap(cfg.MaxToolRetries)
+	retryCap := 0
+	// Only explicit read-only implementations may opt into automatic replay.
+	// Names and parallel execution mode are not statements of idempotence.
+	if safe, ok := tool.(interface{ RetrySafe() bool }); ok && safe.RetrySafe() {
+		retryCap = toolRetryCap(cfg.MaxToolRetries)
+	}
 
 	var lastResult agentcore.AgentToolResult
 	var lastIsError bool

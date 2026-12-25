@@ -64,6 +64,8 @@ type RunConfig struct {
 	// Batch holds the tool registry and the prepare/before/after hooks used to
 	// execute each assistant message's tool calls.
 	Batch agenttool.BatchConfig
+	// ConfigureTaskStop creates a fresh stop budget for each task child.
+	ConfigureTaskStop func(*RunConfig)
 
 	// GetFollowUpMessages is consulted after the inner loop settles (an assistant
 	// message with no tool calls). Returning messages continues the outer loop
@@ -274,6 +276,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			// emitFrom feeds the parent stream and is run-scoped, so a child's
 			// SubAgentProgressEvent lands on the right run's stream.
 			toolCtx := agentcore.WithProgressEmitter(ctx, emitFrom)
+			toolCtx = withTaskHooks(toolCtx, cfg)
 			toolResults, allTerminate := agenttool.ExecuteToolCalls(toolCtx, cfg.Batch, calls, emitFrom)
 			for _, tr := range toolResults {
 				agentCtx.Messages = append(agentCtx.Messages, tr)

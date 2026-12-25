@@ -84,10 +84,24 @@ func InstallSeams(cfg *runtime.RunConfig, d *hooks.Dispatcher, deps HookDeps) {
 	if d == nil {
 		return
 	}
+	installToolSeams(cfg, d, deps)
+	installStopHook(cfg, d, deps, "Stop")
+	cfg.ConfigureTaskStop = func(child *runtime.RunConfig) { InstallSubagentStop(child, d, deps) }
+}
+
+// InstallChildSeams is the RPC counterpart of in-process task inheritance.
+func InstallChildSeams(cfg *runtime.RunConfig, d *hooks.Dispatcher, deps HookDeps) {
+	if d == nil {
+		return
+	}
+	installToolSeams(cfg, d, deps)
+	InstallSubagentStop(cfg, d, deps)
+}
+
+func installToolSeams(cfg *runtime.RunConfig, d *hooks.Dispatcher, deps HookDeps) {
 	tec := &cfg.Batch.ToolExecutorConfig
 	tec.BeforeToolCall = chainBeforeToolCall(tec.BeforeToolCall, preToolCallHook(d, deps))
 	tec.AfterToolCall = chainAfterToolCall(tec.AfterToolCall, postToolCallHook(d, deps))
-	installStopHook(cfg, d, deps, "Stop")
 }
 
 // preToolCallHook adapts the dispatcher's PreToolUse event to the BeforeToolCall

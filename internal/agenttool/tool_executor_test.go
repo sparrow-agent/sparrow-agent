@@ -295,9 +295,12 @@ func (s *retryStub) run(ctx context.Context, id string, args json.RawMessage, on
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("ok")}}, nil
 }
 
+type retrySafeStub struct{ execTool }
+
+func (retrySafeStub) RetrySafe() bool { return true }
 func newRetryCfg(t *testing.T, name string, s *retryStub) ToolExecutorConfig {
 	t.Helper()
-	return newExecCfg(t, execTool{name: name, run: s.run})
+	return newExecCfg(t, retrySafeStub{execTool{name: name, run: s.run}})
 }
 
 func TestExecutorRetryTransientThenSuccess(t *testing.T) {
@@ -394,7 +397,7 @@ func TestExecutorRetryStopsWhenOuterCtxCanceled(t *testing.T) {
 		cancel() // outer ctx dies after the first attempt
 		return agentcore.AgentToolResult{}, syscall.ECONNRESET
 	}}
-	cfg := newExecCfg(t, tool)
+	cfg := newExecCfg(t, retrySafeStub{tool})
 	msg, _ := executeToolCall(ctx, cfg, agentcore.AgentToolCall{ID: "1", Name: "abortmid"}, nil)
 	if !msg.IsError {
 		t.Fatalf("expected error result: %+v", msg)
@@ -460,5 +463,24 @@ func TestExecutorRetrySuccessResultWithIsErrorNotRetried(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&attempts); got != 1 {
 		t.Fatalf("(result,nil) must not be retried: got %d attempts", got)
+	}
+}
+
+func TestSideEffectsNeverRetriedAndAuditReceivesExecutedArguments(t *testing.T) {
+	for _, name := range []string{"bash", "write", "task", "read"} {
+		stub := &retryStub{failN: -1, err: errors.New("connection refused")}
+		cfg := newExecCfg(t, execTool{name: name, run: stub.run})
+		cfg.BeforeToolCall = func(context.Context, agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
+			return &agentcore.BeforeToolCallDecision{UpdatedInput: json.RawMessage(`{"x":2}`)}
+		}
+		var audited string
+		cfg.AfterToolCall = func(_ context.Context, c agentcore.AgentToolCall, _ agentcore.AgentToolResult, _ bool) *agentcore.AfterToolCallResult {
+			audited = string(c.Arguments)
+			return nil
+		}
+		executeToolCall(t.Context(), cfg, agentcore.AgentToolCall{ID: "1", Name: name, Arguments: json.RawMessage(`{"x":1}`)}, nil)
+		if stub.attempts != 1 || audited != `{"x":2}` {
+			t.Fatal(name, stub.attempts, audited)
+		}
 	}
 }
