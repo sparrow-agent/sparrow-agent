@@ -76,6 +76,9 @@ func Classify(pkgDir string) (name, version string, types []PackageType, err err
 		return "", "", nil, fmt.Errorf("pkgmgr: parse package.json: %w", err)
 	}
 
+	if err := validateNPMName(pj.Name); err != nil {
+		return "", "", nil, err
+	}
 	set := map[PackageType]bool{}
 
 	// 1. Explicit pi metadata wins.

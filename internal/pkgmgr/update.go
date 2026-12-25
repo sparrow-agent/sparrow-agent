@@ -56,6 +56,9 @@ func Update(name, lockfilePath string, logw io.Writer) (UpdateResult, error) {
 	if err != nil {
 		return UpdateResult{}, fmt.Errorf("pkgmgr: bad recorded source for %s: %w", name, err)
 	}
+	if ref.Name != name {
+		return UpdateResult{}, fmt.Errorf("pkgmgr: source mismatch for %q", name)
+	}
 	ref.Version = ""
 
 	logf("Fetching %s ...\n", ref.String())
@@ -65,7 +68,7 @@ func Update(name, lockfilePath string, logw io.Writer) (UpdateResult, error) {
 	}
 	defer fetched.Cleanup()
 
-	_, newVersion, _, err := Classify(fetched.Dir)
+	_, newVersion, _, err := validateFetched(fetched.Dir, ref)
 	if err != nil {
 		return UpdateResult{}, err // old install untouched
 	}

@@ -13,6 +13,8 @@ package pkgmgr
 
 import (
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -61,6 +63,9 @@ func ParsePackageRef(ref string) (PackageRef, error) {
 	}
 
 	name, version := splitNameVersion(rest)
+	if strings.HasSuffix(rest, "@") || !validVersion(version) {
+		return PackageRef{}, fmt.Errorf("invalid npm version %q", version)
+	}
 	if err := validateNPMName(name); err != nil {
 		return PackageRef{}, err
 	}
@@ -89,60 +94,26 @@ func splitNameVersion(s string) (name, version string) {
 	return s, ""
 }
 
-// validateNPMName checks a bare npm package name against the parts of the npm
-// naming rules that matter for safely handing the name to the npm CLI: non-empty,
-// no whitespace or control characters, no shell-hostile characters, reasonable
-// length, and — for scoped names — a well-formed "@scope/name" shape. It does not
-// aim to replicate every nuance of npm's validate-npm-package-name; it rejects
-// the classes of input that would be unsafe or clearly wrong.
-func validateNPMName(name string) error {
-	if name == "" {
-		return fmt.Errorf("invalid npm package name: empty")
-	}
-	if len(name) > 214 {
-		return fmt.Errorf("invalid npm package name %q: exceeds 214 characters", name)
-	}
-	if name != strings.ToLower(name) {
-		return fmt.Errorf("invalid npm package name %q: must be lowercase", name)
-	}
-	for _, r := range name {
-		if r <= ' ' || r == '\x7f' {
-			return fmt.Errorf("invalid npm package name %q: contains whitespace or control character", name)
-		}
-		switch r {
-		case '"', '\'', '\\', '`', '$', '(', ')', '<', '>', '|', ';', '&', '*', '?', '#', '%', '^', '{', '}', '[', ']', ',', '!', '~', '=', '+', ':':
-			return fmt.Errorf("invalid npm package name %q: contains illegal character %q", name, string(r))
-		}
-	}
+var (
+	npmName    = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$`)
+	npmVersion = regexp.MustCompile(`^[~^]?[A-Za-z0-9*][A-Za-z0-9._+*-]*$`)
+)
 
-	if strings.HasPrefix(name, "@") {
-		return validateScopedName(name)
-	}
-	// Unscoped names may not start with '.' or '_'.
-	if name[0] == '.' || name[0] == '_' {
-		return fmt.Errorf("invalid npm package name %q: may not start with '.' or '_'", name)
-	}
-	if strings.Contains(name, "/") {
-		return fmt.Errorf("invalid npm package name %q: only scoped names may contain '/'", name)
+func validVersion(v string) bool {
+	return v == "" || len(v) <= 214 && npmVersion.MatchString(v)
+}
+
+func validateNPMName(name string) error {
+	if len(name) > 214 || !npmName.MatchString(name) || !filepath.IsLocal(name) || strings.HasSuffix(name, ".") {
+		return fmt.Errorf("invalid npm package name %q", name)
 	}
 	return nil
 }
 
-// validateScopedName validates the "@scope/name" shape for a scoped package.
-func validateScopedName(name string) error {
-	rest := strings.TrimPrefix(name, "@")
-	scope, pkg, found := strings.Cut(rest, "/")
-	if !found {
-		return fmt.Errorf("invalid scoped package name %q: expected @scope/name", name)
+// '+' cannot appear in a validated component, so flattening is reversible.
+func packageLeaf(name string) (string, error) {
+	if err := validateNPMName(name); err != nil {
+		return "", err
 	}
-	if scope == "" || pkg == "" {
-		return fmt.Errorf("invalid scoped package name %q: empty scope or name", name)
-	}
-	if strings.Contains(pkg, "/") {
-		return fmt.Errorf("invalid scoped package name %q: too many '/' separators", name)
-	}
-	if pkg[0] == '.' || pkg[0] == '_' {
-		return fmt.Errorf("invalid scoped package name %q: name may not start with '.' or '_'", name)
-	}
-	return nil
+	return strings.Replace(name, "/", "+", 1), nil
 }
