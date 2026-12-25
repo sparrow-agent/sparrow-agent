@@ -425,13 +425,19 @@ func applyDedupe(memoryRoot, projectDir string, plan Plan) (map[string]struct{},
 // Every rewrite target is guarded by withinScope.
 func applyPathClean(memoryRoot, projectDir string, plan Plan, deleted map[string]struct{}) (int, error) {
 	// Group refs by file so each file is read/written at most once.
-	byFile := make(map[string][]string)
+	byFile := make(map[string]map[string]bool)
 	for _, r := range plan.InvalidPathRefs {
 		clean := filepath.Clean(r.File)
 		if _, gone := deleted[clean]; gone {
 			continue
 		}
-		byFile[clean] = append(byFile[clean], r.Ref)
+		if isMemoryIndex(clean) {
+			continue
+		}
+		if byFile[clean] == nil {
+			byFile[clean] = map[string]bool{}
+		}
+		byFile[clean][r.Ref] = false
 	}
 
 	count := 0
@@ -446,13 +452,17 @@ func applyPathClean(memoryRoot, projectDir string, plan Plan, deleted map[string
 			}
 			return 0, err
 		}
-		body := string(raw)
-		for _, ref := range refs {
-			if strings.Contains(body, ref) {
-				body = strings.ReplaceAll(body, ref, "")
-				count++
+		body := pathTokens.ReplaceAllStringFunc(string(raw), func(tok string) string {
+			counted, ok := refs[tok]
+			if !ok {
+				return tok
 			}
-		}
+			if !counted {
+				count++
+				refs[tok] = true
+			}
+			return tok[len(pathReference(tok)):]
+		})
 		if body != string(raw) {
 			if err := atomicWrite(file, []byte(body)); err != nil {
 				return 0, err

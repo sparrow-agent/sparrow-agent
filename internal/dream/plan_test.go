@@ -97,14 +97,14 @@ func TestPathValidation(t *testing.T) {
 	projectDir := t.TempDir()
 
 	// A real file the memory references (relative to projectDir).
-	existingRel := "src/main.go"
+	existingRel := "./src/main.go"
 	writeMemFile(t, projectDir, existingRel, "package main\n") // reuse helper; writes under projectDir
 
-	body := "See `src/main.go` for the entrypoint.\n" +
-		"Old helper lived at `src/gone/removed.go` but was deleted.\n" +
+	body := "See `./src/main.go` for the entrypoint.\n" +
+		"Old helper lived at `./src/gone/removed.go` but was deleted.\n" +
 		"Reference: https://example.com/docs and [site](https://pkg.go.dev/net/http).\n" +
 		"Email me at mailto:dev@example.com.\n"
-	writeMemFile(t, root, "global/project/notes.md", body)
+	writeMemFile(t, root, "projects/"+projectID(projectDir)+"/project/notes.md", body)
 
 	plan, err := BuildPlan(root, projectDir)
 	if err != nil {
@@ -117,11 +117,11 @@ func TestPathValidation(t *testing.T) {
 	}
 
 	// Missing local path must be flagged.
-	if !containsRef(flagged, "src/gone/removed.go") {
-		t.Errorf("missing path src/gone/removed.go not flagged; flagged=%v", flagged)
+	if !containsRef(flagged, "./src/gone/removed.go") {
+		t.Errorf("missing path ./src/gone/removed.go not flagged; flagged=%v", flagged)
 	}
 	// Existing local path must NOT be flagged.
-	if containsRef(flagged, "src/main.go") {
+	if containsRef(flagged, "./src/main.go") {
 		t.Errorf("existing path src/main.go wrongly flagged; flagged=%v", flagged)
 	}
 	// URLs / external refs must NEVER be flagged.

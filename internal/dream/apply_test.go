@@ -141,3 +141,62 @@ func TestRunEndToEndWithMerge(t *testing.T) {
 		t.Fatalf("merged-away fragment still searchable: %+v", hits)
 	}
 }
+
+func TestDreamProtectsIndexesAndProse(t *testing.T) {
+	root, project, other := t.TempDir(), t.TempDir(), t.TempDir()
+	index := "- [Prefs](user/prefs.md)\n"
+	global := writeMemFile(t, root, "global/MEMORY.md", index)
+	scope := "projects/" + projectID(project) + "/"
+	local := writeMemFile(t, root, scope+"MEMORY.md", index)
+	foreign := writeMemFile(t, root, "projects/"+projectID(other)+"/MEMORY.md", index)
+	prose := "/dream /api/v1 /api/v2/foo.json https://example.org/x(./gone.go) gopkg.in/yaml.v3 a/b.ext https://example.org/./gone.go ./gone.go.bak"
+	writeMemFile(t, project, "gone.go.bak", "ok")
+	note := writeMemFile(t, root, scope+"user/prefs.md", prose+" ./gone.go ./gone.go")
+	shared := writeMemFile(t, root, "global/user/prefs.md", "./gone.go")
+	rep, err := (&Runner{MemoryRoot: root}).Run(context.Background(), RunOptions{ProjectDir: project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Deduped != 0 || rep.PathsCleaned != 1 {
+		t.Fatalf("unexpected report %+v", rep)
+	}
+	for path, want := range map[string]string{global: index, local: index, foreign: index, note: prose + "  ", shared: "./gone.go"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, want %q (%v)", path, got, want, err)
+		}
+	}
+}
+
+func TestIndexPathsScopedAndExact(t *testing.T) {
+	root, project := t.TempDir(), t.TempDir()
+	scope := "projects/" + projectID(project) + "/"
+	shared := "- [alive](user/prefs.md)\n"
+	global := writeMemFile(t, root, "global/MEMORY.md", shared)
+	keep := "- [other](project/prefs.md)\n- [long](user/prefs.md.bak)\n- [link](https://example.org/user/prefs.md)\n"
+	local := writeMemFile(t, root, scope+"MEMORY.md", shared+keep+"- [old](./user/prefs.md) [live](user/ok.md)\n")
+	deleted := map[string]struct{}{filepath.Join(root, scope, "user/prefs.md"): {}, filepath.Join(root, "global/project/prefs.md"): {}}
+	if err := updateScopeIndexes(root, project, deleted); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{global: shared, local: keep + "-  [live](user/ok.md)\n"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, want %q (%v)", path, got, want, err)
+		}
+	}
+}
+
+func TestCleanSentencePunctuation(t *testing.T) {
+	root, project := t.TempDir(), t.TempDir()
+	writeMemFile(t, project, "real.go,", "valid")
+	note := writeMemFile(t, root, "projects/"+projectID(project)+"/user/a.md", "./lost.go, ./also.go. ./real.go, https://example.org/./lost.go,")
+	plan, err := BuildPlan(root, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := applyPathClean(root, project, plan, nil); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if got, err := os.ReadFile(note); err != nil || string(got) != ", . ./real.go, https://example.org/./lost.go," {
+		t.Fatal(string(got), err)
+	}
+}
