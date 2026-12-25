@@ -857,3 +857,87 @@ func TestREPLStreamRunModelParamsAndImageLimits(t *testing.T) {
 		t.Fatalf("compaction MaxContext = %d, want 80000", cs.MaxContext)
 	}
 }
+
+func TestRebuildPreservesTreeAndPublishesAfterSave(t *testing.T) {
+	d, store := newTestDeps(t, &replProvider{})
+	d.memoryRoot = t.TempDir()
+	d.curLeaf = "old"
+	d.msgEntryIDs = []string{"old"}
+	d.persisted = 1
+	d.agentCtx.Messages = agentcore.MessageList{agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("old")}}}
+	if err := store.SaveEntries(d.header, []session.Entry{{ID: "old", Message: d.agentCtx.Messages[0]}, {ID: "other", Message: d.agentCtx.Messages[0]}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.Dir(), pubsession.FileName(d.header.ID))
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	runManualRebuild(&out, &d)
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, original) || d.curLeaf != "old" || !strings.Contains(out.String(), "nothing to rebuild") {
+		t.Fatal(err, out.String())
+	}
+	if err := runtime.WriteCheckpoint(d.header.ID, d.memoryRoot, runtime.Checkpoint{Watermark: 1, Summary: "rebuilt summary", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	d.live.Model = "other-model"
+	bad, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(bad.Dir(), pubsession.FileName(d.header.ID)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	d.store = bad
+	runManualRebuild(&out, &d)
+	if d.curLeaf != "old" || d.header.Model != "faux" || d.msgEntryIDs[0] != "old" || d.persisted != 1 || !strings.Contains(out.String(), "session save failed") {
+		t.Fatal(out.String())
+	}
+	d.store = store
+	runManualRebuild(&out, &d)
+	tr, err := store.Public().Get(d.header.ID)
+	if err != nil || len(tr.Entries) != 3 || tr.Entries[0].ID != "old" || tr.Entries[1].ID != "other" || tr.LeafID != d.curLeaf || d.msgEntryIDs[0] != d.curLeaf || tr.Header.Model != "other-model" {
+		t.Fatal(tr, err, out.String())
+	}
+}
+func TestActivateSessionDropsOldState(t *testing.T) {
+	d, _ := newTestDeps(t, &replProvider{})
+	d.lastResumeIDs = []string{"old"}
+	d.snap = agenttool.NewFileSnapshotRecorder()
+	d.snap.Record(filepath.Join(t.TempDir(), "new"))
+	d.snap.Commit("old", "before")
+	d.goal = agenttool.NewGoalState()
+	d.goal.Start("old", "objective", 10)
+	activateSession(&d, session.SessionHeader{ID: "new", SystemPrompt: "imported"}, nil, nil, "")
+	if d.hookDeps.SessionID != "new" || d.agentCtx.SystemPrompt != "imported" || len(d.lastResumeIDs) != 0 || len(d.snap.Points()) != 0 || d.goal.Snapshot().Objective != "" {
+		t.Fatal("stale session state")
+	}
+}
+
+type goalSnapshotProvider struct {
+	replProvider
+	record func()
+}
+
+func (p *goalSnapshotProvider) StreamCompletion(ctx context.Context, req provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
+	p.record()
+	return p.replProvider.StreamCompletion(ctx, req)
+}
+
+func TestGoalOwnsSnapshot(t *testing.T) {
+	p := &goalSnapshotProvider{}
+	p.reply = "no changes"
+	d, _ := newTestDeps(t, p)
+	d.goal = agenttool.NewGoalState()
+	d.snap = agenttool.NewFileSnapshotRecorder()
+	path := filepath.Join(t.TempDir(), "file")
+	p.record = func() { d.snap.Record(path) }
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("/goal review\n/exit\n"), &out, d); err != nil {
+		t.Fatal(err)
+	}
+	if points := d.snap.Points(); len(points) != 1 || !strings.Contains(points[0].Label, "/goal") || d.snap.Commit("next", "later") {
+		t.Fatal(points, out.String())
+	}
+}

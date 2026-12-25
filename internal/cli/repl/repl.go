@@ -416,18 +416,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// tail) and mutates the shared context, which a slash Action closure
 			// cannot do. It reloads a persisted checkpoint when present, else falls
 			// back to lossy compaction.
-			runManualRebuild(out, deps)
-			deps.header.UpdatedAt = time.Now().UTC()
-			if err := deps.store.Save(deps.header, deps.agentCtx.Messages); err != nil {
-				fmt.Fprintf(out, "sparrow: session save failed: %v\n", err)
-			}
-			deps.persisted = len(deps.agentCtx.Messages)
-			deps.curLeaf = ""
-			deps.msgEntryIDs = nil
-			if _, _, ids, leaf, err := deps.store.LoadActiveBranchWithIDs(deps.header.ID, ""); err == nil {
-				deps.curLeaf = leaf
-				deps.msgEntryIDs = ids
-			}
+			runManualRebuild(out, &deps)
 			continue
 		}
 		if line == "/clone" || line == "/fork" || strings.HasPrefix(line, "/fork ") {
@@ -518,7 +507,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// which a slash Action closure (string→string) can do. It drives the
 			// autonomous goal loop, reusing the same SIGINT cancel plumbing as a
 			// normal turn via setCancel.
+			preGoalLeaf := deps.curLeaf
 			goal.RunGoal(setCancel, out, &deps, line)
+			deps.snap.Commit(preGoalLeaf, rewindLabel(line))
 			continue
 		}
 		if line == "/btw" || strings.HasPrefix(line, "/btw ") {
@@ -934,23 +925,7 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 			}
 		}
 	}
-	deps.header = newHeader
-	deps.agentCtx.Messages = msgs
-	deps.msgEntryIDs = entryIDs
-	// The new file already holds the copied path verbatim, so mark it all
-	// persisted and set the active leaf to the copied tip.
-	deps.persisted = len(msgs)
-	deps.curLeaf = curLeaf
-	// A side thread branched from the old conversation is meaningless against the
-	// new branch, so drop it (#281).
-	deps.lastBtw = nil
-	deps.lastBtwBase = 0
-	// Reset telemetry for the new session, since cumulative stats should not bleed
-	// across conversations.
-	if deps.telemetry != nil {
-		deps.telemetry.Reset()
-	}
-
+	activateSession(deps, newHeader, msgs, entryIDs, curLeaf)
 	action := "cloned"
 	if cmd == "/fork" {
 		action = "forked"
@@ -1213,45 +1188,7 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 		fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
 		return
 	}
-	deps.header = h
-	if deps.agentCtx != nil {
-		deps.agentCtx.Messages = msgs
-		if h.SystemPrompt != "" {
-			deps.agentCtx.SystemPrompt = h.SystemPrompt
-		} else {
-			deps.agentCtx.SystemPrompt = deps.baseSysPrompt
-		}
-	}
-	deps.curLeaf = leaf
-	deps.msgEntryIDs = ids
-	deps.persisted = len(msgs)
-	deps.lastBtw = nil
-	deps.lastBtwBase = 0
-	if deps.telemetry != nil {
-		deps.telemetry.Reset()
-	}
-	if deps.snap != nil {
-		deps.snap.Reset()
-	}
-	if deps.goal != nil {
-		deps.goal.Clear()
-	}
-	if deps.schedule != nil {
-		deps.schedule.Reset()
-	}
-	if deps.reminders != nil {
-		deps.reminders.DropOneShots()
-	}
-	deps.lastResumeIDs = nil
-	deps.hookDeps.SessionID = h.ID
-	if deps.dispatcher != nil {
-		if deps.reminders == nil {
-			deps.reminders = runtime.NewReminderRegistry()
-		}
-		ssCfg := runtime.RunConfig{Reminders: deps.reminders}
-		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "resume")
-		deps.reminders = ssCfg.Reminders
-	}
+	activateSession(deps, h, msgs, ids, leaf)
 	fmt.Fprintf(out, "resumed session %s (%d messages)\n", h.ID, len(msgs))
 	if len(msgs) > 0 {
 		replayTranscript(out, msgs)
@@ -1327,20 +1264,7 @@ func runImport(out io.Writer, deps *replDeps, line string) {
 			curLeaf = entries[len(entries)-1].ID
 		}
 	}
-	deps.header = newHeader
-	deps.agentCtx.Messages = msgs
-	deps.msgEntryIDs = entryIDs
-	deps.persisted = len(msgs)
-	deps.curLeaf = curLeaf
-	// A side thread branched from the previous conversation no longer applies to
-	// the imported one, so drop it (#281).
-	deps.lastBtw = nil
-	deps.lastBtwBase = 0
-	// Reset telemetry for the imported session, since cumulative stats should not
-	// bleed across conversations.
-	if deps.telemetry != nil {
-		deps.telemetry.Reset()
-	}
+	activateSession(deps, newHeader, msgs, entryIDs, curLeaf)
 	fmt.Fprintf(out, "imported %d entries from %s → session %s\n", len(entries), path, newHeader.ID)
 }
 
@@ -1461,7 +1385,7 @@ func runManualCompact(out io.Writer, deps *replDeps) {
 // no checkpoint exists it falls back to the same lossy compaction /compact runs.
 // It prints the before/after token counts; a failure is reported but non-fatal
 // (the original context is kept unchanged).
-func runManualRebuild(out io.Writer, deps replDeps) {
+func runManualRebuild(out io.Writer, deps *replDeps) {
 	msgs := deps.agentCtx.Messages
 	before := compaction.EstimateContextTokens(msgs).Tokens
 
@@ -1497,7 +1421,19 @@ func runManualRebuild(out io.Writer, deps replDeps) {
 		fmt.Fprintf(out, "nothing to rebuild (%d tokens, %d messages)\n", before, len(msgs))
 		return
 	}
+	header := deps.header
+	header.UpdatedAt = time.Now().UTC()
+	cli.SyncHeaderModel(&header, deps.live.Model, deps.live.ProviderName)
+	ids, err := deps.store.SaveRebuild(header, res.Messages)
+	if err != nil {
+		fmt.Fprintf(out, "sparrow: session save failed: %v (context left unchanged)\n", err)
+		return
+	}
+	deps.header = header
 	deps.agentCtx.Messages = res.Messages
+	deps.persisted = len(res.Messages)
+	deps.curLeaf = ids[len(ids)-1]
+	deps.msgEntryIDs = ids
 	source := "checkpoint"
 	if !res.FromCheckpoint {
 		source = "compaction (no checkpoint)"
@@ -1535,3 +1471,46 @@ func replayTranscript(out io.Writer, messages []agentcore.AgentMessage) {
 
 // (Compact tool-activity renderers moved to internal/cli/ui: ui.RenderToolResult,
 // ui.ToolCallLabel, ui.OneLine — shared by the REPL, /btw and /goal.)
+
+// activateSession rebinds all session-local state after a successful switch.
+func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.MessageList, ids []string, leaf string) {
+	deps.header = h
+	if deps.agentCtx != nil {
+		deps.agentCtx.Messages = msgs
+		if h.SystemPrompt != "" {
+			deps.agentCtx.SystemPrompt = h.SystemPrompt
+		} else {
+			deps.agentCtx.SystemPrompt = deps.baseSysPrompt
+		}
+	}
+	deps.curLeaf = leaf
+	deps.msgEntryIDs = ids
+	deps.persisted = len(msgs)
+	deps.lastBtw = nil
+	deps.lastBtwBase = 0
+	if deps.telemetry != nil {
+		deps.telemetry.Reset()
+	}
+	if deps.snap != nil {
+		deps.snap.Reset()
+	}
+	if deps.goal != nil {
+		deps.goal.Clear()
+	}
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
+	deps.hookDeps.SessionID = h.ID
+	if deps.dispatcher != nil {
+		if deps.reminders == nil {
+			deps.reminders = runtime.NewReminderRegistry()
+		}
+		ssCfg := runtime.RunConfig{Reminders: deps.reminders}
+		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "resume")
+		deps.reminders = ssCfg.Reminders
+	}
+}
