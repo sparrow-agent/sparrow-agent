@@ -11,6 +11,7 @@ const (
 	FrameInput FrameType = "input"
 	// FrameConfirm asks the client to approve/reject a risky tool call.
 	FrameConfirm FrameType = "confirm"
+	FrameDismiss FrameType = "dismiss"
 	// FrameDecide carries the client's approval decision back to the server.
 	FrameDecide FrameType = "decide"
 	// FrameStatus reports session lifecycle changes to the client.
@@ -30,7 +31,8 @@ type Frame struct {
 	Type FrameType `json:"type"`
 
 	// Output
-	Text string `json:"text,omitempty"`
+	Replay bool   `json:"replay,omitempty"`
+	Text   string `json:"text,omitempty"`
 
 	// Confirm
 	ConfirmID string `json:"confirmId,omitempty"`

@@ -23,6 +23,8 @@
   var ws = null;
   var backoff = 500; // ms, exponential up to 10s
   var pendingConfirmId = null;
+  var queue = [];
+  var ended = false;
 
   // Strip ANSI escape sequences so terminal color codes don't clutter mobile.
   var ansi = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -72,6 +74,7 @@
     if (pendingConfirmId == null) return;
     send({ type: "decide", confirmId: pendingConfirmId, approve: approve, always: confirmAlways.checked });
     hideConfirm();
+    if (queue.length) showConfirm(queue.shift());
   }
   btnApprove.addEventListener("click", function () { decide(true); });
   btnReject.addEventListener("click", function () { decide(false); });
@@ -79,15 +82,27 @@
   function handleFrame(frame) {
     switch (frame.type) {
       case "output":
+        if (frame.replay) out.textContent = "";
         appendOutput(frame.text || "");
         break;
       case "confirm":
-        showConfirm(frame);
+        if (pendingConfirmId == null) showConfirm(frame);
+        else queue.push(frame);
+        break;
+      case "dismiss":
+        queue = queue.filter(function (item) { return item.confirmId !== frame.confirmId; });
+        if (pendingConfirmId === frame.confirmId) {
+          hideConfirm();
+          if (queue.length) showConfirm(queue.shift());
+        }
         break;
       case "status":
         if (frame.state === "connected") {
           setStatus("on", "connected");
         } else if (frame.state === "ended") {
+          ended = true;
+          hideConfirm();
+          queue = [];
           setStatus("off", "session ended");
         } else if (frame.state === "disconnected") {
           setStatus("off", frame.reason || "disconnected");
@@ -109,7 +124,13 @@
       try { frame = JSON.parse(ev.data); } catch (e) { return; }
       handleFrame(frame);
     };
-    ws.onclose = function () {
+    ws.onclose = function (event) {
+      queue = [];
+      if (ended || event.reason === "session ended") {
+        hideConfirm();
+        setStatus("off", "session ended");
+        return;
+      }
       setStatus("off", "reconnecting…");
       hideConfirm();
       scheduleReconnect();

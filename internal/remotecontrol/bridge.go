@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 )
 
 // Sink is the subset of the server the bridge needs. *Server satisfies it. It
@@ -11,7 +12,9 @@ import (
 // without importing the HTTP layer directly (and makes the seam unit-testable).
 type Sink interface {
 	SendOutput(text string)
-	SendConfirm(confirmID, tool, summary string)
+	SendConfirm(ctx context.Context, confirmID, tool, summary string) <-chan struct{}
+	ConfirmTimeout() time.Duration
+	DismissConfirm(id string)
 	HasClient() bool
 }
 
@@ -42,7 +45,9 @@ const remoteInputBuffer = 32
 type Bridge struct {
 	sink Sink
 
-	inputs chan string
+	inputs   chan string
+	lifetime context.Context
+	cancel   context.CancelFunc
 
 	mu      sync.Mutex
 	pending map[string]chan Decision
@@ -51,8 +56,9 @@ type Bridge struct {
 
 // NewBridge builds a bridge over sink.
 func NewBridge(sink Sink) *Bridge {
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &Bridge{
-		sink:    sink,
+		sink: sink, lifetime: lifetime, cancel: cancel,
 		inputs:  make(chan string, remoteInputBuffer),
 		pending: make(map[string]chan Decision),
 	}
@@ -60,7 +66,15 @@ func NewBridge(sink Sink) *Bridge {
 
 // Enabled reports whether remote control is active with a connected client.
 func (b *Bridge) Enabled() bool {
-	return b != nil && b.sink != nil && b.sink.HasClient()
+	if b == nil || b.sink == nil {
+		return false
+	}
+	select {
+	case <-b.lifetime.Done():
+		return false
+	default:
+		return b.sink.HasClient()
+	}
 }
 
 // OutputWriter returns an io.Writer that streams everything written to it to the
@@ -89,6 +103,13 @@ func (b *Bridge) RemoteInput() <-chan string { return b.inputs }
 // read goroutine is never stalled; if the buffer is full the oldest queued
 // prompt is dropped to make room (refined in #445).
 func (b *Bridge) OnInput(text string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-b.lifetime.Done():
+		return
+	default:
+	}
 	for {
 		select {
 		case b.inputs <- text:
@@ -103,27 +124,57 @@ func (b *Bridge) OnInput(text string) {
 	}
 }
 
-// Confirm requests approval for a risky tool call from the remote client and
-// blocks until the client decides, the context is cancelled (e.g. answered
-// locally instead), or a deadline in ctx fires. The returned bool is true only
-// when the decision came from the remote client; on ctx cancellation it is
-// false and the caller should fall back to the local answer.
+// Close wakes pending confirmations and input listeners. Serialize input
+// shutdown with OnInput so no producer can send on a closed channel.
+func (b *Bridge) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-b.lifetime.Done():
+		return
+	default:
+	}
+	b.cancel()
+	for len(b.inputs) > 0 {
+		select {
+		case <-b.inputs:
+		default:
+		}
+	}
+	close(b.inputs)
+}
+
+// Confirm binds each request to the connection that received it. A timeout,
+// disconnect or shutdown never grants permission.
 func (b *Bridge) Confirm(ctx context.Context, tool, summary string) (Decision, bool) {
+	if !b.Enabled() || ctx.Err() != nil {
+		return Decision{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.sink.ConfirmTimeout())
+	defer cancel()
+	stop := context.AfterFunc(b.lifetime, cancel)
+	defer stop()
 	id := b.register()
 	defer b.unregister(id)
-
-	b.sink.SendConfirm(id, tool, summary)
-
 	b.mu.Lock()
 	ch := b.pending[id]
 	b.mu.Unlock()
-
-	select {
-	case d := <-ch:
-		return d, true
-	case <-ctx.Done():
+	disconnected := b.sink.SendConfirm(ctx, id, tool, summary)
+	if disconnected == nil {
 		return Decision{}, false
 	}
+	select {
+	case d := <-ch:
+		if ctx.Err() != nil {
+			return Decision{}, false
+		}
+		return d, true
+	case <-ctx.Done():
+		go b.sink.DismissConfirm(id)
+	case <-disconnected:
+	case <-b.lifetime.Done():
+	}
+	return Decision{}, false
 }
 
 // OnDecide implements Handler: the remote client's answer to a confirmation.
@@ -137,12 +188,13 @@ func (b *Bridge) OnDecide(confirmID string, approve, always bool) {
 func (b *Bridge) ResolveConfirm(confirmID string, approve, always bool) bool {
 	b.mu.Lock()
 	ch, ok := b.pending[confirmID]
+	delete(b.pending, confirmID)
 	b.mu.Unlock()
 	if !ok {
 		return false
 	}
 	select {
-	case ch <- Decision{Approve: approve, Always: always}:
+	case ch <- Decision{Approve: approve, Always: approve && always}:
 		return true
 	default:
 		return false // already resolved
