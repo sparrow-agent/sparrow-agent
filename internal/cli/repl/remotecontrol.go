@@ -168,45 +168,27 @@ func remoteControlStatus(out io.Writer, deps *replDeps) {
 	fmt.Fprintf(out, "remote control: on (%s)\n  %s\n", state, deps.remote.url)
 }
 
-// beforeToolCall builds the tool-call confirmation seam for a turn. It always
-// constructs the local stdin prompt (trust.BeforeToolCall) and, when a remote
-// session exists, wraps it with bridgeBeforeToolCall so confirmations route to a
-// paired browser while one is connected. When deps.remote is nil the wrapper is
-// skipped entirely, so the returned func is exactly the local seam — the
-// non-remote path is byte-identical to before (#443).
-func beforeToolCall(deps replDeps, out io.Writer) agentcore.BeforeToolCallFunc {
-	local := trust.BeforeToolCall(deps.trust, deps.cwd, deps.in, out, deps.confirmMu)
-	if deps.remote == nil {
+// Remember who submitted the turn even if the browser disconnects before
+// the first tool call. A remote turn must never fall back to local stdin.
+func beforeToolCall(deps replDeps, out io.Writer, fromRemote bool) agentcore.BeforeToolCallFunc {
+	mgr, cwd, mu, rs := deps.trust, deps.cwd, deps.confirmMu, deps.remote
+	local := trust.BeforeToolCall(mgr, cwd, deps.in, out, mu)
+	if rs == nil && !fromRemote {
 		return local
 	}
-	return bridgeBeforeToolCall(deps.trust, deps.cwd, deps.remote, out, deps.confirmMu, local)
-}
-
-// bridgeBeforeToolCall wraps the local stdin confirmation seam so that while a
-// browser is connected, side-effect tool-call confirmations are routed to the
-// browser instead of blocking on the local terminal. When no browser is
-// connected it delegates to the local prompt so behavior is unchanged.
-//
-// This mirrors trust.BeforeToolCall's gating (side-effect tools only, honoring
-// session trust) but delegates the allow/always decision to the remote client
-// via Bridge.Confirm. A ctx cancellation (e.g. SIGINT) makes Confirm return
-// remote=false, which we treat as a denial so an interrupted run does not
-// silently proceed. Refinements (local-answer race, timeouts) are the hardening
-// node's job (#445).
-func bridgeBeforeToolCall(mgr *trust.Manager, cwd string, rs *remoteSession, out io.Writer, mu *sync.Mutex, local agentcore.BeforeToolCallFunc) agentcore.BeforeToolCallFunc {
+	paired := fromRemote || rs.hasClient()
 	return func(ctx context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
-		connected := rs.hasClient()
-		if connected && mgr == nil && trust.SideEffectTools[call.Name] {
-			return blockToolCall(call, cwd)
+		if !trust.SideEffectTools[call.Name] {
+			return nil
 		}
-		if !connected || mgr == nil {
+		if !paired && !rs.hasClient() {
 			if local != nil {
 				return local(ctx, call)
 			}
 			return nil
 		}
-		if !trust.SideEffectTools[call.Name] {
-			return nil
+		if mgr == nil {
+			return blockToolCall(call, cwd)
 		}
 		if mu != nil {
 			mu.Lock()
@@ -214,6 +196,9 @@ func bridgeBeforeToolCall(mgr *trust.Manager, cwd string, rs *remoteSession, out
 		}
 		if mgr.IsTrusted(cwd) {
 			return nil
+		}
+		if !rs.hasClient() {
+			return blockToolCall(call, cwd)
 		}
 		summary := trust.ToolCallSummary(call)
 		fmt.Fprintf(out, "\nsparrow wants to run %q — approve on the paired device…\n", call.Name)

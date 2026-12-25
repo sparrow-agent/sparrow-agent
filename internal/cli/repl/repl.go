@@ -591,7 +591,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
-		streamRun(runCtx, out, &deps, prompt)
+		streamRun(runCtx, out, &deps, prompt, fromRemote)
 		cancel()
 		setCancel(nil)
 
@@ -609,7 +609,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // prints the streamed assistant text and tool activity to out. It blocks until
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
-func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
+func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string, fromRemote bool) {
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
@@ -660,7 +660,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry:       deps.reg,
-				BeforeToolCall: beforeToolCall(*deps, out),
+				BeforeToolCall: beforeToolCall(*deps, out, fromRemote),
 			},
 		},
 		Reminders:   deps.reminders,
