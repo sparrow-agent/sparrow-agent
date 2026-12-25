@@ -173,6 +173,9 @@ func RegisterCommand(reg *runtime.SlashRegistry, mgr *Manager, cwd string) {
 				return fmt.Sprintf("trusted %s for this session only (not saved)", cwd)
 			case "status":
 				res := mgr.NearestTrustDecision(cwd)
+				if mgr.IsTrusted(cwd) && res.Decision != Trusted {
+					return fmt.Sprintf("%s: trusted (this session only)", cwd)
+				}
 				if !res.Found {
 					return fmt.Sprintf("%s: undecided (no saved decision)", cwd)
 				}
