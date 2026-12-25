@@ -401,7 +401,11 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 		cmd.Dir = t.Dir
 	}
 
-	job := t.Jobs.create(a.Command, cancel)
+	job, ok := t.Jobs.create(a.Command, cancel)
+	if !ok {
+		cancel()
+		return errorResult("bash: background job store is closed"), nil
+	}
 	w := job.writer()
 	cmd.Stdout = w
 	cmd.Stderr = w
@@ -409,10 +413,10 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 	if err := cmd.Start(); err != nil {
 		cancel()
 		job.finish(-1, err.Error())
+		t.Jobs.trackDone()
 		return errorResult(fmt.Sprintf("bash: could not start background command: %v", err)), nil
 	}
 
-	t.Jobs.trackStart()
 	go func() {
 		defer t.Jobs.trackDone()
 		err := cmd.Wait()
