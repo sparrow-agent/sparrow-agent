@@ -217,6 +217,8 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 	activeModel := ms.header.Model
 	activeModelAlias := ms.header.ModelAlias
 	activeProvider := ms.header.Provider
+	activeTools := ms.header.ActiveTools
+	hasActiveTools := ms.header.HasActiveTools || activeTools != nil
 	activeThinking := ms.header.ThinkingLevel
 	if fromEntryID != "" {
 		res, err := ResolveBranchEntries(ms.header, ms.entries, fromEntryID)
@@ -224,6 +226,7 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 			return nil, err
 		}
 		copied = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		activeModel = res.ActiveModel
 		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
@@ -252,8 +255,8 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		Provider:       activeProvider,
 		ThinkingLevel:  activeThinking,
 		SystemPrompt:   ms.header.SystemPrompt,
-		ActiveTools:    slices.Clone(ms.header.ActiveTools),
-		HasActiveTools: ms.header.HasActiveTools || ms.header.ActiveTools != nil,
+		ActiveTools:    slices.Clone(activeTools),
+		HasActiveTools: hasActiveTools,
 		ParentSession:  sessionID,
 	}
 	copied = cloneEntries(copied)

@@ -360,7 +360,7 @@ func TestShareCredentialShapes(t *testing.T) {
 			t.Errorf("redaction failed for %q: %s", s, got)
 		}
 	}
-	entries := []session.Entry{{Type: session.EntryTypeMessage, Message: &session.Message{Role: session.RoleAssistant, Content: []session.ContentBlock{{Type: session.ContentTypeToolCall, Name: "test", Arguments: json.RawMessage(`{"nested":[{"apiKey":"sensitive","password":"sensitive","input_tokens":42}]}`)}}}}}
+	entries := []session.Entry{{Type: session.EntryTypeMessage, Message: &session.Message{Role: session.RoleAssistant, Content: []session.ContentBlock{{Type: session.ContentTypeToolCall, Name: "test", Arguments: json.RawMessage(`{"nested":[{"secretKey":"sensitive","secret_key":"sensitive","access_key_id":"sensitive","secret_key_base":"sensitive","apiKey":"sensitive","password":"sensitive","input_tokens":42}]}`)}}}}}
 	for _, write := range []func(io.Writer, session.Header, []session.Entry, session.ExportOptions) error{session.WriteJSON, session.WriteHTML, session.WriteMarkdown} {
 		var b bytes.Buffer
 		if err := write(&b, session.Header{}, entries, session.ExportOptions{Redact: true}); err != nil {
@@ -377,6 +377,10 @@ func TestCredentialAssignmentBoundaries(t *testing.T) {
 		{`password := "private value"`, "[REDACTED]"},
 		{`cfg.APIKey := "private value"`, "[REDACTED]"},
 		{`https://example.org/?api_key=private&page=2`, `https://example.org/?[REDACTED]&page=2`},
+		{`SECRET_KEY=hidden`, "[REDACTED]"},
+		{`secretKey = "hidden value"`, "[REDACTED]"},
+		{`ACCESS_KEY_ID=hidden`, "[REDACTED]"},
+		{`SECRET_KEY_BASE=hidden`, "[REDACTED]"},
 		{`PASSWORD=a&b`, "[REDACTED]"},
 		{`TOKEN='a&b' other`, "[REDACTED] other"},
 	} {

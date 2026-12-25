@@ -640,6 +640,8 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 	activeModel := src.Header.Model
 	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
+	activeTools := src.Header.ActiveTools
+	hasActiveTools := src.Header.HasActiveTools || activeTools != nil
 	activeThinking := src.Header.ThinkingLevel
 	if fromEntryID != "" {
 		res, err := ResolveBranchEntries(src.Header, src.Entries, fromEntryID)
@@ -647,6 +649,7 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			return nil, err
 		}
 		copied = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		activeModel = res.ActiveModel
 		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
@@ -685,8 +688,8 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			Provider:       activeProvider,
 			ThinkingLevel:  activeThinking,
 			SystemPrompt:   src.Header.SystemPrompt,
-			ActiveTools:    slices.Clone(src.Header.ActiveTools),
-			HasActiveTools: src.Header.HasActiveTools || src.Header.ActiveTools != nil,
+			ActiveTools:    slices.Clone(activeTools),
+			HasActiveTools: hasActiveTools,
 			ParentSession:  sessionID,
 		}
 

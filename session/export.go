@@ -16,8 +16,10 @@ import (
 const redactPlaceholder = "[REDACTED]"
 
 // Use the same credential names for free text and structured tool data.
-// Requiring a suffix keeps usage counters such as input_tokens intact.
-const credentialName = `[a-z0-9_.-]*(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization|private[_-]?key)`
+// Match complete credential words plus common compound forms (secretKey,
+// SECRET_KEY_BASE, ACCESS_KEY_ID), without treating token counts as secrets.
+const credentialName = `[a-z0-9_.-]*(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization|private[_-]?key)` +
+	`(?:[_-]?(?:key|id|base|value|[0-9]+))*`
 
 // Query values end at the next parameter. In free text an ampersand can
 // instead be part of a password.

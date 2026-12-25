@@ -686,6 +686,8 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 	activeModel := src.Header.Model
 	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
+	activeTools := src.Header.ActiveTools
+	hasActiveTools := src.Header.HasActiveTools || activeTools != nil
 	activeThinking := src.Header.ThinkingLevel
 	if leafID != "" {
 		res, err := pubsession.ResolveBranchEntries(src.Header, src.Entries, leafID)
@@ -693,6 +695,7 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 			return SessionHeader{}, nil, err
 		}
 		copiedPub = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		if res.ActiveModel != "" {
 			activeModel = res.ActiveModel
 			activeModelAlias = res.ActiveModelAlias
@@ -715,8 +718,8 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		Provider:       activeProvider,
 		ThinkingLevel:  activeThinking,
 		SystemPrompt:   src.Header.SystemPrompt,
-		ActiveTools:    slices.Clone(src.Header.ActiveTools),
-		HasActiveTools: src.Header.HasActiveTools || src.Header.ActiveTools != nil,
+		ActiveTools:    slices.Clone(activeTools),
+		HasActiveTools: hasActiveTools,
 		ParentSession:  sourceID,
 		Cwd:            src.Header.Cwd,
 	}
