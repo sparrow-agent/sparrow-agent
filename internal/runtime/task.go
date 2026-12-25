@@ -161,3 +161,26 @@ func estimateTokens(chars int) int {
 	}
 	return chars / 4
 }
+
+type taskHooksKey struct{}
+
+// Bind the final per-turn authorization and audit callbacks to this dispatch.
+// No mutation of a shared tool or Env. SDK factories can supply their own
+// callbacks and must not run the same gate twice.
+func withTaskHooks(ctx context.Context, parent RunConfig) context.Context {
+	before, after, stop := parent.Batch.BeforeToolCall, parent.Batch.AfterToolCall, parent.ConfigureTaskStop
+	if before == nil && after == nil && stop == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, taskHooksKey{}, func(child *RunConfig) {
+		if child.Batch.BeforeToolCall == nil {
+			child.Batch.BeforeToolCall = before
+		}
+		if child.Batch.AfterToolCall == nil {
+			child.Batch.AfterToolCall = after
+		}
+		if stop != nil {
+			stop(child)
+		}
+	})
+}

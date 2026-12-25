@@ -40,7 +40,7 @@ func (p toolPanic) Error() string { return "panic" }
 // IO/network/timeout condition that may succeed on a fresh attempt:
 //
 //   - syscall.ETIMEDOUT / ECONNRESET / EAGAIN
-//   - a net.Error whose Timeout() or Temporary() is true
+//   - a net.Error whose Timeout() is true
 //   - context.DeadlineExceeded (a per-attempt/inner deadline; the caller
 //     separately refuses to retry when the OUTER ctx is already done)
 //   - os.ErrDeadlineExceeded (i/o deadline)
@@ -73,10 +73,10 @@ func isRetryableToolError(err error) bool {
 	if errors.Is(err, syscall.ETIMEDOUT) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EAGAIN) {
 		return true
 	}
-	// net.Error temporary/timeout conditions.
+	// net.Error timeout conditions.
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		if netErr.Timeout() || netErr.Temporary() {
+		if netErr.Timeout() {
 			return true
 		}
 	}
@@ -122,3 +122,10 @@ func waitToolRetryBackoff(ctx context.Context, attempt int) bool {
 		return true
 	}
 }
+
+// Read-only builtins that are safe to execute again after a transient failure.
+func (*ReadTool) RetrySafe() bool     { return true }
+func (*FindTool) RetrySafe() bool     { return true }
+func (*LsTool) RetrySafe() bool       { return true }
+func (*GrepTool) RetrySafe() bool     { return true }
+func (*WebFetchTool) RetrySafe() bool { return true }
