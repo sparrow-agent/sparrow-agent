@@ -82,7 +82,7 @@ func FetchRemoteModels(ctx context.Context, baseURL, protocol, apiKey string) ([
 		auth(req, apiKey)
 	}
 
-	resp, err := (&http.Client{Timeout: remoteModelListTimeout}).Do(req)
+	resp, err := providerClient(&http.Client{Timeout: remoteModelListTimeout}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("model discovery request failed: %w", err)
 	}

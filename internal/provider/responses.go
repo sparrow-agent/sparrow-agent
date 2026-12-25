@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/openai/openai-go"
@@ -45,9 +46,7 @@ type responsesDriver struct {
 	// requiresAuth reports whether an API key must be present. Public OpenAI /
 	// Azure require it; a local gateway may not.
 	requiresAuth bool
-	// clientOpts are extra SDK options; tests inject option.WithHTTPClient here
-	// to stub the transport.
-	clientOpts []option.RequestOption
+	client       *http.Client
 }
 
 // NewOpenAIResponsesProvider builds a Responses API provider targeting baseURL.
@@ -74,15 +73,16 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 		return nil, fmt.Errorf("%s: missing API key (set %s)", d.name, APIKeyEnvHint(d.name))
 	}
 
-	opts := make([]option.RequestOption, 0, len(d.clientOpts)+2)
+	// NewClient imports credentials and endpoint settings from OPENAI_*.
+	// Construct just the service with explicit options instead.
+	opts := []option.RequestOption{option.WithEnvironmentProduction(), option.WithHTTPClient(providerClient(d.client))}
 	if d.baseURL != "" {
 		opts = append(opts, option.WithBaseURL(d.baseURL))
 	}
 	if key := strings.TrimSpace(req.Config.APIKey); key != "" {
 		opts = append(opts, option.WithAPIKey(key))
 	}
-	opts = append(opts, d.clientOpts...)
-	client := openai.NewClient(opts...)
+	client := responses.NewResponseService(opts...)
 
 	params := buildResponsesParamsFor(req, supportsPromptCacheKey(d.name, d.baseURL))
 
@@ -102,14 +102,14 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 // the final aggregation matches the non-streamed result exactly. If no completed
 // event arrives (a truncated stream that still ended cleanly), the accumulated
 // delta text is used as a fallback.
-func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEventStream, client *openai.Client, params responses.ResponseNewParams) {
+func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEventStream, client *responses.ResponseService, params responses.ResponseNewParams) {
 	defer stream.Close()
 
 	if err := stream.Emit(ctx, StreamStartEvent{Partial: d.newPartial()}); err != nil {
 		return
 	}
 
-	sse := client.Responses.NewStreaming(ctx, params)
+	sse := client.NewStreaming(ctx, params)
 	defer sse.Close()
 
 	var text strings.Builder
