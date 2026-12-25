@@ -27,7 +27,7 @@
 // See docs/superpowers/specs/2026-07-24-pi-extension-host-design.md (§1-§3).
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -324,11 +324,22 @@ async function loadPackage(sdk, dir, pkg) {
     if (typeof name !== "string" || !name || path.isAbsolute(name)) {
       throw new Error("invalid extension entry");
     }
-    const entry = realpathSync(path.resolve(dir, name));
-    // Pi normalizes non-ASCII space characters in paths before loading.
-    if (!entry.startsWith(dir + path.sep) || /[^\S ]/u.test(entry) || !statSync(entry).isFile()) {
-      throw new Error(`invalid extension path: ${name}`);
+    // Pi normalizes non-ASCII space characters before loading. Check the
+    // directory and the selected index independently, including symlinks.
+    const checked = (file) => {
+      const real = realpathSync(file);
+      if (!real.startsWith(dir + path.sep) || /[^\S ]/u.test(real)) {
+        throw new Error(`invalid extension path: ${name}`);
+      }
+      return real;
+    };
+    let entry = checked(path.resolve(dir, name));
+    if (statSync(entry).isDirectory()) {
+      const index = ["index.ts", "index.js"].map((file) => path.join(entry, file)).find(existsSync);
+      if (!index) throw new Error(`extension directory requires index.ts or index.js: ${name}`);
+      entry = checked(index);
     }
+    if (!statSync(entry).isFile()) throw new Error(`invalid extension path: ${name}`);
     return entry;
   });
   const eventBus = typeof sdk.createEventBus === "function" ? sdk.createEventBus() : undefined;

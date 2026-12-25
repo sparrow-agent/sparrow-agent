@@ -69,7 +69,7 @@ func piHostAvailable() (ok bool, reason string) {
 }
 
 // writeFixtureExtension writes a minimal pi extension package into dir: a
-// package.json declaring index.js as its sole pi extension, and an index.js
+// package.json declaring commands/index.js as its sole pi extension, and an index.js
 // that registers a single "e2e" command whose handler emits a known string via
 // pi.sendUserMessage. The host captures that message into the command result's
 // Prompt.
@@ -80,7 +80,7 @@ func writeFixtureExtension(t *testing.T, dir string) {
   "name": "pi-e2e-fixture",
   "version": "0.0.0",
   "type": "module",
-  "pi": { "extensions": ["index.js"] }
+  "pi": { "extensions": ["commands"] }
 }
 `
 	indexJS := `export default (pi) => {
@@ -107,7 +107,10 @@ func writeFixtureExtension(t *testing.T, dir string) {
 	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o644); err != nil {
 		t.Fatalf("write package.json: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(indexJS), 0o644); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "commands"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commands", "index.js"), []byte(indexJS), 0o644); err != nil {
 		t.Fatalf("write index.js: %v", err)
 	}
 }
@@ -200,7 +203,7 @@ func TestPiHostExtensionE2E(t *testing.T) {
 	}
 	wg.Wait()
 	// The package must not be able to route the loader back to the project.
-	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"pi":{"extensions":["index.js","link.js"]}}`), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"pi":{"extensions":["commands","link.js"]}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(project, ".pi", "extensions", "probe.js"), filepath.Join(pkgDir, "link.js")); err != nil {
