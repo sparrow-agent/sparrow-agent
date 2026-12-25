@@ -369,10 +369,6 @@ func (s *Session) applyActiveToolsLocked(tools []agentcore.AgentTool) {
 	s.env.SetSubagentTools(tools)
 }
 
-func (s *Session) restoreToolsByNamesLocked(names []string) {
-	s.restoreToolsWithCustomLocked(names, nil)
-}
-
 func (s *Session) restoreToolsWithCustomLocked(names []string, customNames map[string]bool) {
 	if len(s.allTools) == 0 {
 		s.applyActiveToolsLocked(nil)

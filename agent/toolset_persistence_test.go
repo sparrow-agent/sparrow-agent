@@ -67,12 +67,17 @@ func TestResumeToolOptionCombinationsAndSubagentInheritance(t *testing.T) {
 	assertToolSet(t, "SwitchLeaf after WithDisallowedTools", rDeny.ToolNames(), []string{"read", "task"})
 	_ = rDeny.Close()
 
-	// 2. WithCustomTools alone preserves persisted [read, grep] and adds custom tool.
+	// 2. WithCustomTools alone preserves persisted [read, grep] and adds custom tool,
+	// including across SwitchLeaf onto branches that did not record custom_echo.
 	rCustom, err := agent.Resume(context.Background(), store, sessID, agent.WithCustomTools(publicEchoTool("custom_echo")))
 	if err != nil {
 		t.Fatalf("Resume(WithCustomTools): %v", err)
 	}
 	assertToolSet(t, "Resume(WithCustomTools)", rCustom.ToolNames(), []string{"read", "grep", "custom_echo"})
+	if err := rCustom.SwitchLeaf(context.Background(), leafWithAll); err != nil {
+		t.Fatalf("SwitchLeaf on custom session: %v", err)
+	}
+	assertToolSet(t, "SwitchLeaf after WithCustomTools", rCustom.ToolNames(), []string{"read", "grep", "task", "custom_echo"})
 	_ = rCustom.Close()
 
 	// 3. WithDisallowedTools + WithCustomTools narrows persisted built-ins and keeps custom tool.

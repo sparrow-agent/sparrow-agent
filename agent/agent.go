@@ -108,6 +108,7 @@ type Session struct {
 	bashJobs             *agenttool.BashJobStore
 	resumeToolUpperBound map[string]bool
 	hasResumeUpperBound  bool
+	resumeCustomTools    map[string]bool
 
 	subMu      sync.RWMutex
 	nextSubID  uint64
@@ -776,15 +777,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		for _, t := range env.Tools {
 			s.resumeToolUpperBound[strings.ToLower(t.Name())] = true
 		}
-	} else if res.HasActiveTools {
-		var customNames map[string]bool
+	} else {
 		if len(combinedCustomTools) > 0 {
-			customNames = make(map[string]bool, len(combinedCustomTools))
+			customNames := make(map[string]bool, len(combinedCustomTools))
 			for _, ct := range combinedCustomTools {
 				customNames[strings.ToLower(ct.Name)] = true
 			}
+			s.resumeCustomTools = customNames
 		}
-		s.restoreToolsWithCustomLocked(res.ActiveTools, customNames)
+		if res.HasActiveTools {
+			s.restoreToolsWithCustomLocked(res.ActiveTools, s.resumeCustomTools)
+		}
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -1334,7 +1337,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 			}
 			targetTools = bounded
 		}
-		s.restoreToolsByNamesLocked(targetTools)
+		s.restoreToolsWithCustomLocked(targetTools, s.resumeCustomTools)
 	}
 	s.agentCtx.Messages = targetMsgs
 	s.msgEntryIDs = targetIDs
