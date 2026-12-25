@@ -16,6 +16,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
 )
 
 // MaxOutputBytes caps the bytes captured from a hook's stdout and stderr each
@@ -31,7 +33,7 @@ const blockExitCode = 2
 // Runner executes hook commands. Shell defaults to "sh" with a "-c" flag; it is
 // a field so tests can substitute a shell and future platforms can override it.
 // ProjectDir is the working directory hook commands run in (the project root).
-// ExtraEnv is appended to the process environment (SPARROW_* variables).
+
 type Runner struct {
 	Shell      string
 	ProjectDir string
@@ -43,7 +45,7 @@ type Runner struct {
 // for an execution *failure* (could not start, timed out, or exited non-zero
 // and non-2). A clean exit 0 or a block (exit 2) both return err == nil; the
 // caller distinguishes a block via HookOutput.blocks(). The SPARROW_* environment
-// variables are injected on top of the current process environment.
+// variables are injected alongside an allowlist of shell and locale variables.
 func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOutput, error) {
 	payload, err := json.Marshal(input)
 	if err != nil {
@@ -62,12 +64,7 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	cmd.Dir = r.ProjectDir
 	cmd.Env = r.env(input)
 	cmd.Stdin = bytes.NewReader(payload)
-	// On timeout, CommandContext kills the shell, but a grandchild it spawned
-	// (e.g. `sh -c "sleep 5"` forking sleep) can inherit the stdout/stderr pipes
-	// and keep them open, blocking cmd.Run until that grandchild exits on its own
-	// — so Run would return only after the full command duration, not the timeout.
-	// WaitDelay bounds that wait: after the process is killed, Go force-closes the
-	// I/O pipes so Run returns promptly.
+	procgroup.Configure(cmd)
 	cmd.WaitDelay = time.Second
 
 	var stdout, stderr cappedBuffer
@@ -118,10 +115,14 @@ func (r *Runner) Run(ctx context.Context, h HookConfig, input HookInput) (HookOu
 	}
 }
 
-// env builds the command environment: the current process environment plus the
-// SPARROW_* variables derived from the input.
+// Pass basic shell settings and only the three documented event variables.
 func (r *Runner) env(input HookInput) []string {
-	env := append([]string(nil), os.Environ()...)
+	var env []string
+	for _, key := range []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE"} {
+		if v, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+v)
+		}
+	}
 	env = append(env,
 		"SPARROW_SESSION_ID="+input.SessionID,
 		"SPARROW_PROJECT_DIR="+r.ProjectDir,
