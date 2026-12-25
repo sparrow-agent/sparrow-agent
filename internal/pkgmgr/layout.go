@@ -99,7 +99,7 @@ func DirForType(t PackageType) string {
 	case TypeExtension:
 		return PluginsDir()
 	case TypePrompt:
-		return CommandsDir()
+		return PromptsDir()
 	case TypeTheme:
 		return ThemesDir()
 	case TypeSkill:

@@ -32,7 +32,14 @@ func DistributeSkill(pkgDir, name string) ([]string, error) {
 		return nil, fmt.Errorf("pkgmgr: skill %q has no SKILL.md", name)
 	}
 
-	dest := filepath.Join(skillsDir, name)
+	leaf, err := packageLeaf(name)
+	if err != nil {
+		return nil, err
+	}
+	dest, err := safeJoin(skillsDir, leaf)
+	if err != nil {
+		return nil, err
+	}
 	// A stale skill from a prior install must not linger alongside the new one.
 	if err := os.RemoveAll(dest); err != nil {
 		return nil, fmt.Errorf("pkgmgr: clear old skill %q: %w", dest, err)

@@ -157,9 +157,12 @@ jobs:
         # 用 PR 自带的审查逻辑跑一次带 secrets 的审查——和 pull_request 触发
         # 同样的洞。强制只能从默认分支触发。
         if: github.event_name == 'workflow_dispatch'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
-            echo "::error::手动复审必须从默认分支 ${{ github.event.repository.default_branch }} 触发（当前 ref：${{ github.ref_name }}）——否则执行的是 PR 自带的工作流定义。"
+          if [ "$GITHUB_REF_TYPE" != branch ] || [ -z "$DEFAULT_BRANCH" ] || [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::手动复审必须从默认分支触发。"
             exit 1
           fi
 
@@ -338,7 +341,7 @@ jobs:
             # 超限降级：公开 SDK + Go 核心包 + 依赖清单 + CI/AI 审查配置与构建/发布脚本——
             # 对审查器而言这是最该覆盖的供应链面，超限 PR 不能靠凑行数躲开
             # 对它们的改动。
-            git diff "$BASE" "$HEAD" -- agent internal cmd go.mod go.sum .github/workflows .github/ai-review .github/ai-review-prompt.md scripts install.sh .goreleaser.yaml > pr.diff || true
+            git diff "$BASE" "$HEAD" -- agent internal cmd config session trust schedule go.mod go.sum .github/workflows .github/ai-review .github/ai-review-prompt.md scripts install.sh install.ps1 .goreleaser.yaml > pr.diff
             core_total=$(wc -l < pr.diff | tr -d ' ')
             if [ "$core_total" -eq 0 ]; then
               # PR 完全不碰核心目录 → 退回审完整 diff（下面统一按行数截断）。
@@ -502,7 +505,7 @@ jobs:
             }' > "$PI_CODING_AGENT_DIR/models.json"
           # 防线自校验：models.json 损坏会让 pi 启动即失败，与其留一个
           # 难懂的报错不如在这里显式拦住
-          jq -e '.providers["ai-review"].models[0].id == "'"$AI_REVIEW_MODEL"'"' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
+          jq -e --arg model "$AI_REVIEW_MODEL" '.providers["ai-review"].models[0].id == $model' "$PI_CODING_AGENT_DIR/models.json" > /dev/null || {
             echo "::error::models.json generation failed validation"
             exit 1
           }
@@ -650,7 +653,7 @@ jobs:
               echo
             fi
             if [ "$MODE" = "core-only" ]; then
-              echo "> ⚠️ 本次仅审查核心目录（agent、internal、cmd、依赖清单、CI/AI 审查配置与发布/构建脚本），其余变更未覆盖。"
+              echo "> ⚠️ 本次仅审查核心目录（agent、internal、cmd、config、session、trust、schedule、install.sh、install.ps1、依赖清单、CI/AI 审查配置与发布/构建脚本），其余变更未覆盖。"
               echo
             elif [ "$MODE" = "fallback-full" ]; then
               echo "> ℹ️ 本次改动不涉及核心目录，已改为审查完整 diff（仍受 ${MAX_DIFF_LINES} 行上限约束）。"

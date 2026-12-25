@@ -93,7 +93,7 @@ func TestFetchWithFakeNPM(t *testing.T) {
 	})
 	fakeNPM := filepath.Join(binDir, "npm")
 	script := `#!/bin/sh
-# args: pack <spec> --pack-destination <dir> --ignore-scripts --loglevel error
+[ "$7" = "--" ] && [ "$8" = "pi-demo" ] || exit 2
 dest=""
 prev=""
 for a in "$@"; do
