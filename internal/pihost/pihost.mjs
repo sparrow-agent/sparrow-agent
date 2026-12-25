@@ -26,6 +26,9 @@
 //
 // See docs/superpowers/specs/2026-07-24-pi-extension-host-design.md (§1-§3).
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import * as path from "node:path";
@@ -181,9 +184,10 @@ function contentToText(content) {
 // captured into the *current* capture. Outside a command call, ui.notify is
 // forwarded to stderr and sendUserMessage is dropped (there is no turn to feed).
 // ---------------------------------------------------------------------------
-let currentCapture = null; // { prompts: string[], notifications: [{message,type}] }
+const commandCapture = new AsyncLocalStorage();
 
 function captureUserMessage(content) {
+  const currentCapture = commandCapture.getStore();
   if (!currentCapture) return;
   currentCapture.prompts.push(contentToText(content));
 }
@@ -191,6 +195,7 @@ function captureUserMessage(content) {
 function captureNotify(message, type) {
   const msg = typeof message === "string" ? message : String(message ?? "");
   const t = typeof type === "string" && type ? type : "info";
+  const currentCapture = commandCapture.getStore();
   if (currentCapture) {
     currentCapture.notifications.push({ message: msg, type: t });
   } else {
@@ -265,7 +270,7 @@ function makeContextActions() {
   return {
     getModel: () => undefined,
     isIdle: () => true,
-    isProjectTrusted: () => true,
+    isProjectTrusted: () => false,
     getSignal: () => undefined,
     abort: () => {},
     hasPendingMessages: () => false,
@@ -306,12 +311,42 @@ function writeError(id, code, message) {
 // ---------------------------------------------------------------------------
 // Host
 // ---------------------------------------------------------------------------
+// Validate the entire list before the SDK can import any module. The public
+// Pi loader also discovers extensions under cwd and the agent directory, so
+// give both discovery roots an empty private directory, never the session cwd.
+async function loadPackage(sdk, dir, pkg) {
+  const bin = typeof pkg.bin === "string" ? pkg.bin :
+    pkg.bin?.[pkg.name] ?? pkg.bin?.[path.basename(pkg.name || "")] ?? Object.values(pkg.bin || {})[0];
+  const declared = pkg.pi?.extensions;
+  if (declared != null && !Array.isArray(declared)) throw new Error("invalid pi.extensions");
+  const names = declared?.length ? declared : [bin || pkg.main || "index.js"];
+  const entries = names.map((name) => {
+    if (typeof name !== "string" || !name || path.isAbsolute(name)) {
+      throw new Error("invalid extension entry");
+    }
+    const entry = realpathSync(path.resolve(dir, name));
+    // Pi normalizes non-ASCII space characters in paths before loading.
+    if (!entry.startsWith(dir + path.sep) || /[^\S ]/u.test(entry) || !statSync(entry).isFile()) {
+      throw new Error(`invalid extension path: ${name}`);
+    }
+    return entry;
+  });
+  const eventBus = typeof sdk.createEventBus === "function" ? sdk.createEventBus() : undefined;
+  const empty = mkdtempSync(path.join(tmpdir(), "sparrow-pi-"));
+  try {
+    return await sdk.discoverAndLoadExtensions(entries, empty, empty, eventBus);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const pkgDir = process.argv[2];
   if (!pkgDir) {
     fatal("usage: node pihost.mjs <pkgDir> [extra args...]");
   }
-  const absPkgDir = path.resolve(pkgDir);
+  const absPkgDir = realpathSync(pkgDir);
+  const pkg = JSON.parse(readFileSync(path.join(absPkgDir, "package.json"), "utf-8"));
   const cwd = process.cwd();
 
   // --- Resolve the SDK (exits non-zero before initialize on failure). ---
@@ -331,13 +366,9 @@ async function main() {
     );
   }
 
-  // --- Load the extension(s) from the package dir via the public loader. ---
-  // discoverAndLoadExtensions reads the package's pi.extensions and loads the
-  // declared entrypoints. Pass an event bus so the runtime is fully wired.
-  const eventBus = typeof createEventBus === "function" ? createEventBus() : undefined;
   let loadResult;
   try {
-    loadResult = await discoverAndLoadExtensions([absPkgDir], cwd, undefined, eventBus);
+    loadResult = await loadPackage(sdk, absPkgDir, pkg);
   } catch (err) {
     fatal(
       `failed to load extension from ${absPkgDir}: ` +
@@ -350,15 +381,7 @@ async function main() {
     }
   }
 
-  // discoverAndLoadExtensions ALSO scans standard locations (cwd/.pi/extensions
-  // and the global agent dir), which would merge unrelated extensions into this
-  // package's manifest. This host re-exposes exactly one installed package, so
-  // keep only the extensions that live under the target package directory.
-  const pkgPrefix = absPkgDir + path.sep;
-  const extensions = (loadResult.extensions || []).filter((ext) => {
-    const rp = ext && typeof ext.resolvedPath === "string" ? path.resolve(ext.resolvedPath) : "";
-    return rp === absPkgDir || rp.startsWith(pkgPrefix);
-  });
+  const extensions = loadResult.extensions || [];
   if (extensions.length === 0) {
     fatal(`no pi extensions loaded from ${absPkgDir}`);
   }
@@ -392,18 +415,8 @@ async function main() {
     );
   }
 
-  // --- Derive the manifest name from the package.json (fallback: dir name). ---
-  let pkgName = path.basename(absPkgDir);
-  let pkgVersion = "";
-  try {
-    const { readFileSync } = await import("node:fs");
-    const pkg = JSON.parse(readFileSync(path.join(absPkgDir, "package.json"), "utf-8"));
-    if (pkg && typeof pkg.name === "string" && pkg.name) pkgName = pkg.name;
-    if (pkg && typeof pkg.version === "string") pkgVersion = pkg.version;
-  } catch {
-    // no package.json / unreadable — keep the directory-name fallback.
-  }
-
+  const pkgName = typeof pkg.name === "string" && pkg.name ? pkg.name : path.basename(absPkgDir);
+  const pkgVersion = typeof pkg.version === "string" ? pkg.version : "";
   buildManifestAndServe(runner, pkgName, pkgVersion);
 }
 
@@ -599,19 +612,17 @@ async function callCommand(runner, commandsByName, params) {
   }
 
   const capture = { prompts: [], notifications: [] };
-  const previous = currentCapture;
-  currentCapture = capture;
-  const ctx = safeCall(() => runner.createCommandContext(), undefined);
-  try {
-    await rc.handler(argStr, ctx);
-  } catch (err) {
-    capture.notifications.push({
-      message: `${name}: ${err instanceof Error ? err.message : String(err)}`,
-      type: "error",
-    });
-  } finally {
-    currentCapture = previous;
-  }
+  await commandCapture.run(capture, async () => {
+    const ctx = safeCall(() => runner.createCommandContext(), undefined);
+    try {
+      await rc.handler(argStr, ctx);
+    } catch (err) {
+      capture.notifications.push({
+        message: `${name}: ${err instanceof Error ? err.message : String(err)}`,
+        type: "error",
+      });
+    }
+  });
 
   return {
     prompt: capture.prompts.join(""),
