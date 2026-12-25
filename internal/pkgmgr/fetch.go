@@ -62,6 +62,12 @@ func EnsureNPM() error {
 // npm's own error output (unknown package, network failure, auth) is included
 // in the returned error so the user sees why the fetch failed.
 func Fetch(ref PackageRef) (FetchResult, error) {
+	if err := validateNPMName(ref.Name); err != nil {
+		return FetchResult{}, err
+	}
+	if !validVersion(ref.Version) {
+		return FetchResult{}, fmt.Errorf("invalid npm version %q", ref.Version)
+	}
 	if err := EnsureNPM(); err != nil {
 		return FetchResult{}, err
 	}
@@ -83,10 +89,11 @@ func Fetch(ref PackageRef) (FetchResult, error) {
 
 	// `npm pack <spec>` writes a .tgz into --pack-destination and prints its
 	// filename. --ignore-scripts guards against packing-time script execution.
-	cmd := exec.Command(npmExecutable, "pack", spec,
+	cmd := exec.Command(npmExecutable, "pack",
 		"--pack-destination", tmp,
 		"--ignore-scripts",
-		"--loglevel", "error")
+		"--loglevel", "error", "--", spec)
+	cmd.Dir = tmp
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -161,15 +168,30 @@ func extractTarGz(tarball, dest string) error {
 		return fmt.Errorf("pkgmgr: create extract dir: %w", err)
 	}
 
-	tr := tar.NewReader(gz)
+	return extractEntries(gz, dest, 64<<20, 256<<20, 10000)
+}
+
+// Limit both logical files (including sparse files) and the decompressed tar
+// stream, which may also contain metadata records hidden by tar.Reader.
+func extractEntries(gz io.Reader, dest string, maxFile, total int64, entries int) error {
+	stream := &io.LimitedReader{R: gz, N: total + int64(entries)*2048}
+	tr := tar.NewReader(stream)
 	for {
 		hdr, err := tr.Next()
+		if stream.N == 0 {
+			return fmt.Errorf("pkgmgr: tar stream exceeds limit")
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return fmt.Errorf("pkgmgr: read tar: %w", err)
 		}
+		if entries <= 0 || hdr.Size < 0 || hdr.Size > maxFile || hdr.Size > total {
+			return fmt.Errorf("pkgmgr: archive exceeds size or entry limit")
+		}
+		entries--
+		total -= hdr.Size
 		target, err := safeJoin(dest, hdr.Name)
 		if err != nil {
 			return err
@@ -183,7 +205,11 @@ func extractTarGz(tarball, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return fmt.Errorf("pkgmgr: mkdir parent of %q: %w", target, err)
 			}
-			if err := writeFile(target, tr, os.FileMode(hdr.Mode)); err != nil {
+			mode := os.FileMode(0o644)
+			if hdr.Mode&0o111 != 0 {
+				mode = 0o755
+			}
+			if err := writeFile(target, tr, mode); err != nil {
 				return err
 			}
 		default:
@@ -196,23 +222,22 @@ func extractTarGz(tarball, dest string) error {
 // safeJoin joins name onto base, rejecting any result that escapes base (a
 // tarball path-traversal guard).
 func safeJoin(base, name string) (string, error) {
-	target := filepath.Join(base, name)
-	cleanBase := filepath.Clean(base) + string(os.PathSeparator)
-	if target != filepath.Clean(base) && !strings.HasPrefix(target, cleanBase) {
-		return "", fmt.Errorf("pkgmgr: tarball entry %q escapes extract dir", name)
+	if !filepath.IsLocal(name) || strings.ContainsAny(name, `\:`) || filepath.Clean(name) == "." {
+		return "", fmt.Errorf("pkgmgr: unsafe path %q", name)
 	}
-	return target, nil
+	return filepath.Join(base, name), nil
 }
 
 // writeFile writes the tar entry body to target with the given mode.
 func writeFile(target string, r io.Reader, mode os.FileMode) error {
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 	if err != nil {
 		return fmt.Errorf("pkgmgr: create %q: %w", target, err)
 	}
-	defer out.Close()
+
 	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
 		return fmt.Errorf("pkgmgr: write %q: %w", target, err)
 	}
-	return nil
+	return out.Close()
 }

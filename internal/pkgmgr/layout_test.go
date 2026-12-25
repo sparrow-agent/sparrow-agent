@@ -13,13 +13,13 @@ func TestHomeHonorsSPARROWHOME(t *testing.T) {
 	}
 }
 
-// TestTypeDirsUnderHome verifies the plugins/commands/themes dirs nest under
+// TestTypeDirsUnderHome verifies the plugins/prompts/themes dirs nest under
 // $SPARROW_HOME.
 func TestTypeDirsUnderHome(t *testing.T) {
 	t.Setenv("SPARROW_HOME", "/custom/sparrow")
 	cases := map[PackageType]string{
 		TypeExtension: "/custom/sparrow/plugins",
-		TypePrompt:    "/custom/sparrow/commands",
+		TypePrompt:    "/custom/sparrow/prompts",
 		TypeTheme:     "/custom/sparrow/themes",
 	}
 	for typ, want := range cases {

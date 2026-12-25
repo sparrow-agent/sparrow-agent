@@ -71,7 +71,10 @@ func DistributePrompt(pkgDir, name string) ([]string, error) {
 	created := make([]string, 0, len(mds))
 	for _, md := range mds {
 		src := filepath.Join(srcDir, md)
-		dst := filepath.Join(promptsDir, md)
+		dst, err := safeJoin(promptsDir, md)
+		if err != nil {
+			return created, err
+		}
 		info, statErr := os.Stat(src)
 		if statErr != nil {
 			return created, fmt.Errorf("pkgmgr: stat command %q: %w", src, statErr)

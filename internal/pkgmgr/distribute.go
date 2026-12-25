@@ -44,6 +44,29 @@ func DistributeExtension(pkgDir, name string) ([]string, error) {
 		return nil, fmt.Errorf("pkgmgr: cannot resolve plugins dir (SPARROW_HOME/home unavailable)")
 	}
 
+	leaf, err := packageLeaf(name)
+	if err != nil {
+		return nil, err
+	}
+	launcher, err := safeJoin(pluginsDir, leaf)
+	if err != nil {
+		return nil, err
+	}
+	payloadDir, err := safeJoin(pluginsDir, leaf+".pkg")
+	if err != nil {
+		return nil, err
+	}
+	// A different package's launcher can have the same name as a payload.
+	if info, err := os.Lstat(payloadDir); err == nil && !info.IsDir() {
+		return nil, fmt.Errorf("pkgmgr: occupied payload %q", payloadDir)
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if info, err := os.Lstat(launcher); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("pkgmgr: occupied launcher %q", launcher)
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	binRel, err := extensionBin(pkgDir, name)
 	if err != nil {
 		return nil, err
@@ -53,7 +76,6 @@ func DistributeExtension(pkgDir, name string) ([]string, error) {
 		return nil, fmt.Errorf("pkgmgr: create plugins dir: %w", err)
 	}
 
-	payloadDir := filepath.Join(pluginsDir, name+".pkg")
 	// A stale payload from a prior install must not shadow the new one.
 	if err := os.RemoveAll(payloadDir); err != nil {
 		return nil, fmt.Errorf("pkgmgr: clear old payload %q: %w", payloadDir, err)
@@ -64,12 +86,13 @@ func DistributeExtension(pkgDir, name string) ([]string, error) {
 	}
 
 	// Make the bin entrypoint executable; it carries its own shebang.
-	binAbs := filepath.Join(payloadDir, filepath.FromSlash(binRel))
+	binAbs, err := safeJoin(payloadDir, binRel)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.Chmod(binAbs, 0o755); err != nil {
 		return nil, fmt.Errorf("pkgmgr: chmod bin %q: %w", binAbs, err)
 	}
-
-	launcher := filepath.Join(pluginsDir, name)
 
 	// A pi extension is a JS module loaded by pi's runtime, not a native binary
 	// or JSON-RPC server, so it cannot be exec'd directly. Instead we drop the
@@ -82,11 +105,11 @@ func DistributeExtension(pkgDir, name string) ([]string, error) {
 		}
 		script := fmt.Sprintf(
 			"#!/bin/sh\n"+
-				"command -v node >/dev/null 2>&1 || { echo \"sparrow: node not found on PATH; pi extension %s skipped\" >&2; exit 127; }\n"+
+				"command -v node >/dev/null 2>&1 || { echo %s >&2; exit 127; }\n"+
 				"exec node %s %s \"$@\"\n",
-			name, shellQuote(hostAbs), shellQuote(payloadDir),
+			shellQuote("sparrow: node not found on PATH; pi extension "+name+" skipped"), shellQuote(hostAbs), shellQuote(payloadDir),
 		)
-		if err := os.WriteFile(launcher, []byte(script), 0o755); err != nil {
+		if err := replaceFile(launcher, strings.NewReader(script), 0o755); err != nil {
 			return nil, fmt.Errorf("pkgmgr: write launcher %q: %w", launcher, err)
 		}
 		created = append(created, payloadDir, hostAbs, launcher)
@@ -94,7 +117,7 @@ func DistributeExtension(pkgDir, name string) ([]string, error) {
 	}
 
 	script := fmt.Sprintf("#!/bin/sh\nexec %s \"$@\"\n", shellQuote(binAbs))
-	if err := os.WriteFile(launcher, []byte(script), 0o755); err != nil {
+	if err := replaceFile(launcher, strings.NewReader(script), 0o755); err != nil {
 		return nil, fmt.Errorf("pkgmgr: write launcher %q: %w", launcher, err)
 	}
 
@@ -136,6 +159,26 @@ func isPiExtension(pkgDir, binRel string) bool {
 // entrypoint in the pi metadata rather than as an npm bin — it falls back to the
 // first path listed in "pi.extensions", then to "main".
 func extensionBin(pkgDir, name string) (string, error) {
+	entry, err := resolveEntry(pkgDir, name)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(pkgDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	info, err := root.Lstat(entry)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("pkgmgr: invalid entry %q", entry)
+	}
+	return filepath.Clean(entry), nil
+}
+
+func resolveEntry(pkgDir, name string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(pkgDir, "package.json"))
 	if err != nil {
 		return "", fmt.Errorf("pkgmgr: read package.json: %w", err)
@@ -151,14 +194,34 @@ func extensionBin(pkgDir, name string) (string, error) {
 		return "", fmt.Errorf("pkgmgr: parse package.json: %w", err)
 	}
 
-	// 1. npm "bin": string form.
+	// Check every declared path before selecting one. The Pi host may load
+	// multiple extensions even when npm also declares a bin.
 	var s string
-	if err := json.Unmarshal(pj.Bin, &s); err == nil && s != "" {
+	var m map[string]string
+	if len(pj.Bin) > 0 && json.Unmarshal(pj.Bin, &s) != nil {
+		if err := json.Unmarshal(pj.Bin, &m); err != nil {
+			return "", fmt.Errorf("pkgmgr: invalid bin: %w", err)
+		}
+	}
+	paths := append([]string{s, pj.Main}, pj.Pi.Extensions...)
+	for _, p := range m {
+		paths = append(paths, p)
+	}
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, err := safeJoin(pkgDir, p); err != nil {
+			return "", err
+		}
+		if strings.ContainsAny(p, "$;&|`<>\"'()\r\n") {
+			return "", fmt.Errorf("pkgmgr: unsafe entry %q", p)
+		}
+	}
+	if s != "" {
 		return s, nil
 	}
-	// npm "bin": object form {command: path}.
-	var m map[string]string
-	if err := json.Unmarshal(pj.Bin, &m); err == nil && len(m) > 0 {
+	if len(m) > 0 {
 		if p, ok := m[name]; ok && p != "" {
 			return p, nil
 		}
@@ -232,19 +295,31 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	return replaceFile(dst, in, mode.Perm())
+}
+
+// Replace the directory entry without following existing links.
+func replaceFile(dst string, in io.Reader, mode os.FileMode) error {
+	out, err := os.CreateTemp(filepath.Dir(dst), ".install-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(out.Name())
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dst)
 }
 
-// shellQuote wraps s in single quotes for safe embedding in a /bin/sh script,
-// escaping any embedded single quotes.
+// shellQuote escapes embedded single quotes for /bin/sh.
 func shellQuote(s string) string {
 	quoted := make([]byte, 0, len(s)+2)
 	quoted = append(quoted, '\'')

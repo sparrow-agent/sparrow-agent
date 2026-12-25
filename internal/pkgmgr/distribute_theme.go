@@ -9,7 +9,6 @@ package pkgmgr
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 // DistributeTheme copies the theme package at pkgDir into the themes directory
@@ -22,7 +21,14 @@ func DistributeTheme(pkgDir, name string) ([]string, error) {
 	if themesDir == "" {
 		return nil, fmt.Errorf("pkgmgr: cannot resolve themes dir (SPARROW_HOME/home unavailable)")
 	}
-	dest := filepath.Join(themesDir, name)
+	leaf, err := packageLeaf(name)
+	if err != nil {
+		return nil, err
+	}
+	dest, err := safeJoin(themesDir, leaf)
+	if err != nil {
+		return nil, err
+	}
 	// A stale theme from a prior install must not linger alongside the new one.
 	if err := os.RemoveAll(dest); err != nil {
 		return nil, fmt.Errorf("pkgmgr: clear old theme %q: %w", dest, err)

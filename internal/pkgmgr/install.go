@@ -12,6 +12,7 @@ package pkgmgr
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -61,7 +62,7 @@ func Install(rawRef, lockfilePath string, logw io.Writer) (InstallResult, error)
 // the lockfile. It is shared by Install (#162) and Update (#164) so both go
 // through the same classify→distribute→lockfile path.
 func installFetched(pkgDir string, ref PackageRef, lockfilePath string, logf func(string, ...any)) (InstallResult, error) {
-	name, version, types, err := Classify(pkgDir)
+	name, version, types, err := validateFetched(pkgDir, ref)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -119,4 +120,21 @@ func joinTypes(types []PackageType) string {
 		parts[i] = string(t)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// Validate the full identity and extension paths before replacing an existing install.
+func validateFetched(dir string, ref PackageRef) (string, string, []PackageType, error) {
+	name, version, types, err := Classify(dir)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if name != ref.Name {
+		return "", "", nil, fmt.Errorf("pkgmgr: received %q, expected %q", name, ref.Name)
+	}
+	if slices.Contains(types, TypeExtension) {
+		if _, err := extensionBin(dir, name); err != nil {
+			return "", "", nil, err
+		}
+	}
+	return name, version, types, nil
 }
