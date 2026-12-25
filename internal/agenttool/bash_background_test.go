@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,5 +131,39 @@ func TestBashBackgroundNoStore(t *testing.T) {
 	}
 	if !strings.Contains(resultText(r), "not available") {
 		t.Errorf("expected unavailable message when no store is wired, got %q", resultText(r))
+	}
+}
+
+func TestBashBackgroundKillAllConcurrentStartNoRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	for iter := 0; iter < 10; iter++ {
+		jobs := NewBashJobStore()
+		bash := &BashTool{Jobs: jobs}
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = runBGTool(t, bash, map[string]any{"command": "sleep 15", "run_in_background": true, "timeout_ms": 15000})
+			}()
+		}
+		jobs.KillAll()
+		wg.Wait()
+
+		r, err := runBGTool(t, bash, map[string]any{"command": "sleep 15", "run_in_background": true})
+		if err != nil {
+			t.Fatalf("post-KillAll Execute error: %v", err)
+		}
+		if !strings.Contains(resultText(r), "closed") {
+			t.Fatalf("post-KillAll result = %q, want closed error", resultText(r))
+		}
+		for _, j := range jobs.List() {
+			status, _, _ := j.snapshot()
+			if status != BashExited {
+				t.Fatalf("job %s still %s after KillAll", j.ID, status)
+			}
+		}
 	}
 }

@@ -721,6 +721,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				return cli.WrapStreamWithImageLimits(base, imgLimits)
 			})
 		}
+		if env.BashJobs != nil {
+			defer env.BashJobs.KillAll()
+		}
 		if env.Plugins != nil {
 			defer env.Plugins.Close()
 		}
@@ -845,6 +848,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
+	if env.BashJobs != nil {
+		defer env.BashJobs.KillAll()
+	}
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}

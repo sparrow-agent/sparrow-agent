@@ -581,8 +581,12 @@ type UsageRecord struct {
 // notifies EventUsage subscribers. Safe to call concurrently, including while a
 // run is active.
 func (s *Session) AppendUsage(rec UsageRecord) error {
+	return s.appendUsage(rec, false)
+}
+
+func (s *Session) appendUsage(rec UsageRecord, allowClosing bool) error {
 	s.stateMu.Lock()
-	if s.state == stateClosed || s.closing {
+	if s.state == stateClosed || (!allowClosing && s.closing) {
 		s.stateMu.Unlock()
 		return ErrSessionClosed
 	}

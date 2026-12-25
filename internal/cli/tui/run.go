@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 )
 
 // RunResult reports the session left behind by a clean TUI exit so the CLI can
@@ -39,6 +40,9 @@ func Run(opts Options) (RunResult, error) {
 	s, history, err := newRunSession(opts)
 	if err != nil {
 		return RunResult{}, err
+	}
+	if jobs := run.BashJobStoreFromTools(opts.Tools); jobs != nil {
+		defer jobs.KillAll()
 	}
 	p := tea.NewProgram(newModelWithSession(opts, s, history))
 	_, err = p.Run()

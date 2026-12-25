@@ -13,6 +13,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -102,6 +103,7 @@ type Session struct {
 
 	allTools             []agentcore.AgentTool
 	baseTools            []agentcore.AgentTool
+	bashJobs             *agenttool.BashJobStore
 	resumeToolUpperBound map[string]bool
 	hasResumeUpperBound  bool
 
@@ -299,6 +301,10 @@ func New(opts ...Option) (*Session, error) {
 	runCfg.Temperature = resolved.temperature
 	runCfg.TopP = resolved.topP
 
+	bashJobs := env.BashJobs
+	if bashJobs == nil {
+		bashJobs = run.BashJobStoreFromTools(allPool)
+	}
 	s := &Session{
 		env:    env,
 		runCfg: runCfg,
@@ -338,6 +344,7 @@ func New(opts ...Option) (*Session, error) {
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
+		bashJobs:           bashJobs,
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -701,6 +708,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	// existing on-disk lines. Keep entryIDs and effectiveLeafID strictly aligned
 	// with the repaired message list.
 	msgs, entryIDs, effectiveLeafID = repairResumedMessages(msgs, entryIDs, effectiveLeafID, time.Now().UnixMilli())
+	bashJobs := env.BashJobs
+	if bashJobs == nil {
+		bashJobs = run.BashJobStoreFromTools(allPool)
+	}
 	s := &Session{
 		env:    env,
 		runCfg: runCfg,
@@ -744,6 +755,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
+		bashJobs:           bashJobs,
 	}
 	explicitToolOpts := c.noTools || len(c.allowedTools) > 0 || len(c.disallowedTools) > 0 || len(combinedCustomTools) > 0
 	if c.noTools || len(c.allowedTools) > 0 {
@@ -1107,7 +1119,7 @@ func (s *Session) wireSubagentHooks() {
 				status = "error"
 			}
 		}
-		if err := s.AppendUsage(UsageRecord{
+		if err := s.appendUsage(UsageRecord{
 			Source:           "subagent",
 			Provider:         u.Provider,
 			Model:            u.Model,
@@ -1123,7 +1135,7 @@ func (s *Session) wireSubagentHooks() {
 				"status":      status,
 				"workingDir":  s.WorkingDir(),
 			},
-		}); err != nil && !errors.Is(err, ErrSessionClosed) {
+		}, true); err != nil && !errors.Is(err, ErrSessionClosed) {
 			s.emitEvent(ErrorEvent{
 				TurnID:      s.currentTurnID(),
 				Code:        "subagent_usage_persist_failed",
@@ -1557,6 +1569,12 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 			runErr = runCtx.Err()
 		case final != nil && final.StopReason == agentcore.StopReasonAborted:
 			runErr = context.Canceled
+		case final != nil && final.StopReason == agentcore.StopReasonError:
+			msg := strings.TrimSpace(final.ErrorMessage)
+			if msg == "" {
+				msg = "provider error"
+			}
+			runErr = errors.New(msg)
 		}
 	}
 
@@ -1736,21 +1754,26 @@ func (s *Session) Reset() {
 		s.stateMu.Unlock()
 	}()
 
+	var (
+		hasPlan bool
+		plan    branchConfigPlan
+	)
+	if s.store != nil && s.id != "" {
+		if tr, err := s.store.Get(s.id); err == nil {
+			if p, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.ModelAlias, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
+				plan = p
+				hasPlan = true
+			}
+		}
+	}
+
 	s.persistMu.Lock()
 	s.agentCtx.Messages = nil
 	s.msgEntryIDs = nil
 	s.leafID = ""
-	s.persistMu.Unlock()
-
-	if s.store != nil && s.id != "" {
-		if tr, err := s.store.Get(s.id); err == nil {
-			if plan, pErr := s.planBranchConfig(tr.Header.Model, tr.Header.ModelAlias, tr.Header.Provider, tr.Header.ThinkingLevel); pErr == nil {
-				s.applyBranchConfig(plan)
-				return
-			}
-		}
-	}
-	if s.baseProv != nil || s.baseModel != "" || s.baseProvName != "" {
+	if hasPlan {
+		s.applyBranchConfig(plan)
+	} else if s.baseProv != nil || s.baseModel != "" || s.baseProvName != "" {
 		s.applyBranchConfig(branchConfigPlan{
 			nextProv:         s.baseProv,
 			nextProvName:     s.baseProvName,
@@ -1770,6 +1793,7 @@ func (s *Session) Reset() {
 				s.runCfg.ContextWindow != s.baseWindow,
 		})
 	}
+	s.persistMu.Unlock()
 }
 
 // ToolNames returns the names of the tools available to this session, in the
@@ -1855,6 +1879,9 @@ func (s *Session) Close() error {
 	s.stateMu.Unlock()
 
 	var firstErr error
+	if s.bashJobs != nil {
+		s.bashJobs.KillAll()
+	}
 	if s.env.Plugins != nil {
 		if err := s.env.Plugins.Close(); err != nil && firstErr == nil {
 			firstErr = err

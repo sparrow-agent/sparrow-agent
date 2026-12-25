@@ -126,10 +126,14 @@ func (j *BashJob) snapshot() (status BashJobStatus, exitCode int, errMsg string)
 // the bash, bash_output and kill_bash tools so a job launched by one is visible to
 // the others. It is safe for concurrent use.
 type BashJobStore struct {
-	mu   sync.Mutex
-	jobs map[string]*BashJob
-	seq  int
+	mu     sync.Mutex
+	jobs   map[string]*BashJob
+	seq    int
+	closed bool
+	wg     sync.WaitGroup
 }
+
+func (s *BashJobStore) trackDone() { s.wg.Done() }
 
 // NewBashJobStore returns an empty store.
 func NewBashJobStore() *BashJobStore {
@@ -137,10 +141,14 @@ func NewBashJobStore() *BashJobStore {
 }
 
 // create registers a new running job for command with its cancel func, assigning
-// a readable sequential id.
-func (s *BashJobStore) create(command string, cancel context.CancelFunc) *BashJob {
+// a readable sequential id and incrementing the wait group atomically under mu.
+// Returns (nil, false) once KillAll has closed the store.
+func (s *BashJobStore) create(command string, cancel context.CancelFunc) (*BashJob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false
+	}
 	s.seq++
 	job := &BashJob{
 		ID:        fmt.Sprintf("bash_%d", s.seq),
@@ -150,7 +158,8 @@ func (s *BashJobStore) create(command string, cancel context.CancelFunc) *BashJo
 		cancel:    cancel,
 	}
 	s.jobs[job.ID] = job
-	return job
+	s.wg.Add(1)
+	return job, true
 }
 
 // Get returns the job with the given id, or (nil, false).
@@ -174,10 +183,21 @@ func (s *BashJobStore) List() []*BashJob {
 	return out
 }
 
-// KillAll cancels every still-running job. It is intended for session shutdown so
-// background processes are not orphaned.
+// KillAll closes the store against new jobs, cancels every still-running job,
+// and waits for tracked background command goroutines to finish. It is safe to
+// call concurrently with startBackground and multiple times.
 func (s *BashJobStore) KillAll() {
-	for _, j := range s.List() {
+	s.mu.Lock()
+	s.closed = true
+	jobs := make([]*BashJob, 0, len(s.jobs))
+	for i := 1; i <= s.seq; i++ {
+		if j, ok := s.jobs[fmt.Sprintf("bash_%d", i)]; ok {
+			jobs = append(jobs, j)
+		}
+	}
+	s.mu.Unlock()
+	for _, j := range jobs {
 		j.kill()
 	}
+	s.wg.Wait()
 }
