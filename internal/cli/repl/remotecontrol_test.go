@@ -2,12 +2,15 @@ package repl
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/remotecontrol"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
@@ -50,5 +53,35 @@ func TestLocalTurnWhileWaitingForBrowser(t *testing.T) {
 	}
 	if d := check(t.Context(), call); d == nil || !d.Block {
 		t.Fatal("local rejection ignored")
+	}
+}
+
+func TestRemoteInteractiveCommandsRequireLocalInput(t *testing.T) {
+	p := &replProvider{reply: "hi"}
+	deps, _ := newTestDeps(t, p)
+	deps.goal = agenttool.NewGoalState()
+	srv := remotecontrol.NewServer(remotecontrol.Config{}, nil)
+	b := remotecontrol.NewBridge(srv)
+	srv.SetHandler(b)
+	deps.remote = &remoteSession{server: srv, bridge: b}
+	for _, cmd := range []string{"/goal resume", "/goal test", "/btw test", "/exit"} {
+		b.OnInput(cmd)
+	}
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader(""), &out, deps); err != nil {
+		t.Fatal(err)
+	}
+	if p.calls != 0 || strings.Count(out.String(), "/goal requires local terminal input") != 2 || !strings.Contains(out.String(), "/btw requires local terminal input") {
+		t.Fatalf("calls=%d, output=%s", p.calls, out.String())
+	}
+}
+
+func TestPlainPromptRestoresDraftOnce(t *testing.T) {
+	ed := newREPLLineEditor(nil, bufio.NewReader(strings.NewReader("稿\nnext\n")), io.Discard, nil, nil)
+	ed.draft = "草"
+	for _, want := range []string{"草稿\n", "next\n"} {
+		if got, err := ed.ReadLine("> "); err != nil || got != want {
+			t.Fatalf("got %q, %v; want %q", got, err, want)
+		}
 	}
 }

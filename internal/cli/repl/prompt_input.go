@@ -58,10 +58,7 @@ func (e *replLineEditor) nextPrompt(prompt string, source *promptSource, remote 
 		reader.Cancel()
 		r := <-local
 		if errors.Is(r.err, cancelreader.ErrCanceled) {
-			if r.raw != "" {
-				e.draft = newMLBuffer()
-				e.draft.setString(r.raw)
-			}
+			e.draft = r.raw
 		} else {
 			// Preserve a submission racing with the remote prompt.
 			e.queued = &r

@@ -510,8 +510,10 @@ type rebuildDoneMsg struct {
 // yields a rebuildDoneMsg the model folds into the transcript. It mirrors the
 // REPL's runManualRebuild.
 func (s *runSession) rebuildCmd() tea.Cmd {
+	// Snapshot remote dispatch and confirmation state on the UI goroutine.
+	cfg := s.buildConfig()
 	return func() tea.Msg {
-		summary, err := s.rebuild()
+		summary, err := s.rebuild(cfg)
 		return rebuildDoneMsg{summary: summary, err: err}
 	}
 }
@@ -521,14 +523,13 @@ func (s *runSession) rebuildCmd() tea.Cmd {
 // the recent tail verbatim), falling back to lossy compaction when no checkpoint
 // exists. It replaces agentCtx.Messages in place on success and flags compacted
 // so persist() re-saves the flattened context linearly (as after a /compact).
-func (s *runSession) rebuild() (string, error) {
+func (s *runSession) rebuild(cfg runtime.RunConfig) (string, error) {
 	msgs := s.agentCtx.Messages
 	before := compaction.EstimateContextTokens(msgs).Tokens
 	// Checkpoints live under <memoryRoot>/sessions/<id>/; recover from the same
 	// root the loop writes to. Empty when memory is disabled — RebuildFromCheckpoint
 	// then falls back to lossy compaction.
 	memoryRoot := s.memoryRoot
-	cfg := s.buildConfig()
 	res, err := runtime.RebuildFromCheckpoint(context.Background(), msgs, s.header.ID, memoryRoot, &cfg, nil)
 	if err != nil {
 		return "", err

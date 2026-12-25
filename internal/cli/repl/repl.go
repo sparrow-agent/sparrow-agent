@@ -474,6 +474,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			continue
 		}
 		if line == "/goal" || strings.HasPrefix(line, "/goal ") {
+			if fromRemote {
+				fmt.Fprintln(out, "/goal requires local terminal input")
+				continue
+			}
 			// /goal is intercepted here (like /compact) because it must run one or
 			// more agent streams and mutate the shared context/goal state — none of
 			// which a slash Action closure (string→string) can do. It drives the

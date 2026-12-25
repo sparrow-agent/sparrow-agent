@@ -265,7 +265,7 @@ func runeOffset(s string, col int) int {
 // best completion in dim text as the user types. Pipes and tests keep using the
 // ordinary buffered reader.
 type replLineEditor struct {
-	draft    *mlBuffer
+	draft    string
 	queued   *promptResult
 	in       *bufio.Reader
 	terminal *os.File
@@ -419,23 +419,29 @@ func atoiDefault(s string, def int) int {
 	return def
 }
 
+// A cancelled ReadString may already have consumed a partial line.
+func (e *replLineEditor) readPlainLine(prompt string) (string, error) {
+	fmt.Fprint(e.out, prompt)
+	prefix := e.draft
+	e.draft = ""
+	line, err := e.in.ReadString('\n')
+	return prefix + line, err
+}
+
 func (e *replLineEditor) ReadLine(prompt string) (string, error) {
 	if e.terminal == nil {
-		fmt.Fprint(e.out, prompt)
-		return e.in.ReadString('\n')
+		return e.readPlainLine(prompt)
 	}
 	probe := exec.Command("stty", "-g")
 	probe.Stdin = e.terminal
 	state, err := probe.CombinedOutput()
 	if err != nil {
-		fmt.Fprint(e.out, prompt)
-		return e.in.ReadString('\n')
+		return e.readPlainLine(prompt)
 	}
 	raw := exec.Command("stty", "raw", "-echo")
 	raw.Stdin = e.terminal
 	if err := raw.Run(); err != nil {
-		fmt.Fprint(e.out, prompt)
-		return e.in.ReadString('\n')
+		return e.readPlainLine(prompt)
 	}
 	// Ask the terminal to report modified keys so Shift+Enter is distinguishable
 	// from a bare Enter: enable xterm modifyOtherKeys level 1 and push a CSI-u
@@ -466,9 +472,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 	// so buf behaves exactly like the former input string; the buffer model is
 	// what later cross-line editing/rendering is built on.
 	buf := newMLBuffer()
-	if e.draft != nil {
-		buf = e.draft
-		e.draft = nil
+	if e.draft != "" {
+		buf.setString(e.draft)
+		e.draft = ""
 	}
 	// selected indexes into the current candidate list. It advances with the
 	// up/down arrows so the user can cycle through suggestions; it resets to 0
