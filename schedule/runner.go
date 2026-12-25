@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -167,7 +168,7 @@ func (r *Runner) launch(ctx context.Context, job Job, startedAt time.Time) {
 	if err := r.store.RecordRun(job.ID, RunRecord{
 		StartedAt: startedAt,
 		Status:    RunStatusRunning,
-	}); err != nil && r.onError != nil {
+	}); err != nil && !errors.Is(err, ErrJobNotFound) && r.onError != nil {
 		r.onError(job, err)
 	}
 
@@ -192,7 +193,7 @@ func (r *Runner) launch(ctx context.Context, job Job, startedAt time.Time) {
 			rec.Status = RunStatusFailed
 			rec.Error = outcome.Err.Error()
 		}
-		if err := r.store.RecordRun(j.ID, rec); err != nil && r.onError != nil {
+		if err := r.store.RecordRun(j.ID, rec); err != nil && !errors.Is(err, ErrJobNotFound) && r.onError != nil {
 			r.onError(j, err)
 		}
 		if outcome.Err != nil && r.onError != nil {

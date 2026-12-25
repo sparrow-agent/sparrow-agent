@@ -1,7 +1,9 @@
 package schedule
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -273,4 +275,103 @@ func TestFileStore_ConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestStore_IntervalBounds(t *testing.T) {
+	t0 := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+	s := NewMemoryStore()
+	s.Now = func() time.Time { return t0 }
+
+	// Minimum and maximum valid values succeed.
+	minJob, err := s.Create(CreateJobInput{Prompt: "min", Kind: KindInterval, IntervalSeconds: MinIntervalSeconds})
+	if err != nil {
+		t.Fatalf("Create min: %v", err)
+	}
+	if !minJob.NextFireAt.Equal(t0.Add(time.Duration(MinIntervalSeconds) * time.Second)) {
+		t.Fatalf("min NextFireAt = %s", minJob.NextFireAt)
+	}
+	maxJob, err := s.Create(CreateJobInput{Prompt: "max", Kind: KindInterval, IntervalSeconds: MaxIntervalSeconds})
+	if err != nil {
+		t.Fatalf("Create max: %v", err)
+	}
+	if !maxJob.NextFireAt.After(t0) {
+		t.Fatalf("max NextFireAt = %s, want after %s", maxJob.NextFireAt, t0)
+	}
+
+	// Overflow values fail on Create and Update.
+	for _, invalid := range []int64{MinIntervalSeconds - 1, MaxIntervalSeconds + 1, math.MaxInt64} {
+		if _, err := s.Create(CreateJobInput{Prompt: "bad", Kind: KindInterval, IntervalSeconds: invalid}); err == nil {
+			t.Fatalf("Create(%d) expected error, got nil", invalid)
+		}
+		if _, err := s.Update(minJob.ID, func(j *Job) error {
+			j.IntervalSeconds = invalid
+			return nil
+		}); err == nil {
+			t.Fatalf("Update(%d) expected error, got nil", invalid)
+		}
+	}
+
+	// Unknown ID wraps ErrJobNotFound.
+	if err := s.RecordRun("sched-999", RunRecord{Status: RunStatusSucceeded}); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("RecordRun unknown err = %v, want ErrJobNotFound", err)
+	}
+}
+
+func TestFileStore_ResetMonotonicIDAndReloadValidation(t *testing.T) {
+	t0 := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "schedules.json")
+
+	fs, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Now = func() time.Time { return t0 }
+	at := t0.Add(time.Hour)
+	j1, err := fs.Create(CreateJobInput{Prompt: "first", Kind: KindOneShot, At: &at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Reset()
+
+	// Reopen after Reset: ID sequence must remain monotonic.
+	reopened, err := NewFileStore(path)
+	if err != nil {
+		t.Fatalf("reopen after Reset: %v", err)
+	}
+	reopened.Now = func() time.Time { return t0 }
+	j2, err := reopened.Create(CreateJobInput{Prompt: "second", Kind: KindOneShot, At: &at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j2.ID == j1.ID || j2.ID != "sched-2" {
+		t.Fatalf("reopened ID after Reset = %q (prev %q), want sched-2", j2.ID, j1.ID)
+	}
+
+	// Stale nextId in JSON file must advance past max existing sched-N ID.
+	stalePath := filepath.Join(t.TempDir(), "stale.json")
+	staleJSON := `{"version":1,"nextId":0,"jobs":[{"id":"sched-7","prompt":"p","kind":"interval","intervalSeconds":300,"enabled":true}]}`
+	if err := os.WriteFile(stalePath, []byte(staleJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleFS, err := NewFileStore(stalePath)
+	if err != nil {
+		t.Fatalf("NewFileStore(stale): %v", err)
+	}
+	j8, err := staleFS.Create(CreateJobInput{Prompt: "after-stale", Kind: KindOneShot, At: &at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j8.ID != "sched-8" {
+		t.Fatalf("stale nextId produced %q, want sched-8", j8.ID)
+	}
+
+	// Persisted job with overflowing intervalSeconds must fail on load.
+	overPath := filepath.Join(t.TempDir(), "over.json")
+	overJSON := fmt.Sprintf(`{"version":1,"nextId":1,"jobs":[{"id":"sched-1","prompt":"p","kind":"interval","intervalSeconds":%d,"enabled":true}]}`, int64(math.MaxInt64))
+	if err := os.WriteFile(overPath, []byte(overJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileStore(overPath); err == nil {
+		t.Fatal("expected NewFileStore to reject overflowing intervalSeconds")
+	}
 }

@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,4 +160,92 @@ func TestRunner_OverlapPrevention(t *testing.T) {
 	close(release)
 	cancel()
 	runner.wg.Wait()
+}
+
+func TestRunner_ResetDoesNotReuseIDOrPolluteNewJob(t *testing.T) {
+	t0 := time.Date(2026, 9, 12, 12, 0, 0, 0, time.UTC)
+
+	stores := []struct {
+		name  string
+		build func(t *testing.T) Store
+	}{
+		{"MemoryStore", func(t *testing.T) Store {
+			s := NewMemoryStore()
+			s.Now = func() time.Time { return t0 }
+			return s
+		}},
+		{"FileStore", func(t *testing.T) Store {
+			fs, err := NewFileStore(filepath.Join(t.TempDir(), "schedules.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs.Now = func() time.Time { return t0 }
+			return fs
+		}},
+	}
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.build(t)
+			at := t0
+			jobA, err := store.Create(CreateJobInput{Prompt: "old", Kind: KindOneShot, At: &at})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var onErrCount atomic.Int32
+
+			runner, err := NewRunner(RunnerOptions{
+				Store:         store,
+				TickInterval:  time.Second,
+				MisfirePolicy: MisfireCatchUpOnce,
+				Now:           func() time.Time { return t0 },
+				Dispatch: func(_ context.Context, _ Job) RunOutcome {
+					close(started)
+					<-release
+					return RunOutcome{SessionID: "old-session"}
+				},
+				OnError: func(_ Job, _ error) {
+					onErrCount.Add(1)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner.tick(ctx)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for jobA dispatch start")
+			}
+
+			store.Reset()
+			jobB, err := store.Create(CreateJobInput{Prompt: "new", Kind: KindOneShot, At: &at})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if jobB.ID == jobA.ID {
+				t.Fatalf("Reset reused job ID %q", jobB.ID)
+			}
+
+			close(release)
+			runner.wg.Wait()
+
+			gotB, ok := store.Get(jobB.ID)
+			if !ok {
+				t.Fatalf("jobB %q missing", jobB.ID)
+			}
+			if gotB.RunCount != 0 || gotB.LastStatus != RunStatusNone || gotB.LastSessionID != "" || len(gotB.History) != 0 {
+				t.Fatalf("jobB polluted by old in-flight run: %+v", gotB)
+			}
+			if onErrCount.Load() != 0 {
+				t.Fatalf("expected 0 OnError calls when old in-flight job was reset, got %d", onErrCount.Load())
+			}
+		})
+	}
 }
