@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -639,6 +640,8 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 	activeModel := src.Header.Model
 	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
+	activeTools := src.Header.ActiveTools
+	hasActiveTools := src.Header.HasActiveTools || activeTools != nil
 	activeThinking := src.Header.ThinkingLevel
 	if fromEntryID != "" {
 		res, err := ResolveBranchEntries(src.Header, src.Entries, fromEntryID)
@@ -646,6 +649,7 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			return nil, err
 		}
 		copied = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		activeModel = res.ActiveModel
 		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
@@ -673,18 +677,20 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			newID = baseID + "-" + NewEntryID()
 		}
 		newHeader := Header{
-			Version:       SchemaVersion,
-			ID:            newID,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-			Title:         title,
-			Cwd:           cwd,
-			Model:         activeModel,
-			ModelAlias:    activeModelAlias,
-			Provider:      activeProvider,
-			ThinkingLevel: activeThinking,
-			SystemPrompt:  src.Header.SystemPrompt,
-			ParentSession: sessionID,
+			Version:        SchemaVersion,
+			ID:             newID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Title:          title,
+			Cwd:            cwd,
+			Model:          activeModel,
+			ModelAlias:     activeModelAlias,
+			Provider:       activeProvider,
+			ThinkingLevel:  activeThinking,
+			SystemPrompt:   src.Header.SystemPrompt,
+			ActiveTools:    slices.Clone(activeTools),
+			HasActiveTools: hasActiveTools,
+			ParentSession:  sessionID,
 		}
 
 		mu := s.sessionLock(newID)

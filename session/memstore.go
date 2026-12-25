@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 )
@@ -190,7 +191,7 @@ func (s *MemoryStore) UpdateHeader(id string, mutate func(*Header) error) error 
 	}
 	h.ID = id
 	h.Version = SchemaVersion
-	ms.header = h
+	ms.header = cloneHeader(h)
 	return nil
 }
 
@@ -216,6 +217,8 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 	activeModel := ms.header.Model
 	activeModelAlias := ms.header.ModelAlias
 	activeProvider := ms.header.Provider
+	activeTools := ms.header.ActiveTools
+	hasActiveTools := ms.header.HasActiveTools || activeTools != nil
 	activeThinking := ms.header.ThinkingLevel
 	if fromEntryID != "" {
 		res, err := ResolveBranchEntries(ms.header, ms.entries, fromEntryID)
@@ -223,6 +226,7 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 			return nil, err
 		}
 		copied = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		activeModel = res.ActiveModel
 		activeModelAlias = res.ActiveModelAlias
 		activeProvider = res.ActiveProvider
@@ -240,18 +244,20 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		title = ms.header.Title
 	}
 	newHeader := Header{
-		Version:       SchemaVersion,
-		ID:            newID,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		Title:         title,
-		Cwd:           cwd,
-		Model:         activeModel,
-		ModelAlias:    activeModelAlias,
-		Provider:      activeProvider,
-		ThinkingLevel: activeThinking,
-		SystemPrompt:  ms.header.SystemPrompt,
-		ParentSession: sessionID,
+		Version:        SchemaVersion,
+		ID:             newID,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Title:          title,
+		Cwd:            cwd,
+		Model:          activeModel,
+		ModelAlias:     activeModelAlias,
+		Provider:       activeProvider,
+		ThinkingLevel:  activeThinking,
+		SystemPrompt:   ms.header.SystemPrompt,
+		ActiveTools:    slices.Clone(activeTools),
+		HasActiveTools: hasActiveTools,
+		ParentSession:  sessionID,
 	}
 	copied = cloneEntries(copied)
 	s.sessions[newID] = &memSession{

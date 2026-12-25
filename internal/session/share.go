@@ -3,7 +3,6 @@ package session
 import (
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
@@ -58,21 +57,10 @@ func (s *Store) ExportShare(id, outPath, format string, opts ShareOptions) (int,
 		return 0, fmt.Errorf("unknown share format %q (want md, json, or html)", format)
 	}
 
-	f, err := os.Create(outPath)
-	if err != nil {
-		return 0, fmt.Errorf("session: create share export %s: %w", outPath, err)
-	}
-	defer f.Close()
-
-	if err := s.pub.Export(id, f, pubsession.ExportOptions{
-		Format:              pubFormat,
-		Redact:              opts.Redact,
-		IncludeSystemPrompt: opts.IncludeSystemPrompt,
+	if err := s.writeExport(id, outPath, pubsession.ExportOptions{
+		Format: pubFormat, Redact: opts.Redact, IncludeSystemPrompt: opts.IncludeSystemPrompt,
 	}); err != nil {
 		return 0, err
-	}
-	if err := f.Close(); err != nil {
-		return 0, fmt.Errorf("session: close share export %s: %w", outPath, err)
 	}
 	return len(tr.Entries), nil
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -313,5 +314,6 @@ func cloneEntries(es []Entry) []Entry {
 }
 
 func cloneHeader(h Header) Header {
+	h.ActiveTools = slices.Clone(h.ActiveTools)
 	return h
 }

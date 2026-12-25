@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ type SessionHeader struct {
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
+	ActiveTools      []string  `json:"activeTools,omitempty"`
+	HasActiveTools   bool      `json:"hasActiveTools,omitempty"`
 	ParentSession    string    `json:"parentSession,omitempty"`
 	Cwd              string    `json:"cwd,omitempty"`
 	ContextFrom      string    `json:"contextFrom,omitempty"`
@@ -683,6 +686,8 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 	activeModel := src.Header.Model
 	activeModelAlias := src.Header.ModelAlias
 	activeProvider := src.Header.Provider
+	activeTools := src.Header.ActiveTools
+	hasActiveTools := src.Header.HasActiveTools || activeTools != nil
 	activeThinking := src.Header.ThinkingLevel
 	if leafID != "" {
 		res, err := pubsession.ResolveBranchEntries(src.Header, src.Entries, leafID)
@@ -690,6 +695,7 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 			return SessionHeader{}, nil, err
 		}
 		copiedPub = res.Path
+		activeTools, hasActiveTools = res.ActiveTools, res.HasActiveTools
 		if res.ActiveModel != "" {
 			activeModel = res.ActiveModel
 			activeModelAlias = res.ActiveModelAlias
@@ -703,17 +709,19 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 	}
 
 	newPubHeader := pubsession.Header{
-		Version:       SchemaVersion,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		Title:         src.Header.Title,
-		Model:         activeModel,
-		ModelAlias:    activeModelAlias,
-		Provider:      activeProvider,
-		ThinkingLevel: activeThinking,
-		SystemPrompt:  src.Header.SystemPrompt,
-		ParentSession: sourceID,
-		Cwd:           src.Header.Cwd,
+		Version:        SchemaVersion,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Title:          src.Header.Title,
+		Model:          activeModel,
+		ModelAlias:     activeModelAlias,
+		Provider:       activeProvider,
+		ThinkingLevel:  activeThinking,
+		SystemPrompt:   src.Header.SystemPrompt,
+		ActiveTools:    slices.Clone(activeTools),
+		HasActiveTools: hasActiveTools,
+		ParentSession:  sourceID,
+		Cwd:            src.Header.Cwd,
 	}
 
 	s.mu.Lock()
@@ -745,6 +753,8 @@ func toPubHeader(h SessionHeader) pubsession.Header {
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
+		ActiveTools:      slices.Clone(h.ActiveTools),
+		HasActiveTools:   h.HasActiveTools || h.ActiveTools != nil,
 		ParentSession:    h.ParentSession,
 		ContextFrom:      h.ContextFrom,
 		ContextWatermark: h.ContextWatermark,
@@ -763,6 +773,8 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
+		ActiveTools:      slices.Clone(h.ActiveTools),
+		HasActiveTools:   h.HasActiveTools || h.ActiveTools != nil,
 		ParentSession:    h.ParentSession,
 		Cwd:              h.Cwd,
 		ContextFrom:      h.ContextFrom,

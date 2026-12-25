@@ -9,6 +9,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -182,5 +183,33 @@ func TestExportShareFormatValidation(t *testing.T) {
 	}
 	if _, err := store.ExportShare(header.ID, filepath.Join(t.TempDir(), "o.xyz"), "xyz", ShareOptions{}); err == nil {
 		t.Fatal("unknown format succeeded, want an error")
+	}
+}
+
+func TestPrivateExportPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions")
+	}
+	store, h, _ := shareFixture(t)
+	for _, share := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "export.md")
+		for range 2 {
+			var err error
+			if share {
+				_, err = store.ExportShare(h.ID, path, "md", ShareOptions{Redact: true})
+			} else {
+				_, err = store.Export(h.ID, path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("export permissions %v %v", info, err)
+			}
+			if err := os.Chmod(path, 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

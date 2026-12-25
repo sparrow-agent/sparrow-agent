@@ -15,16 +15,34 @@ import (
 
 const redactPlaceholder = "[REDACTED]"
 
+// Use the same credential names for free text and structured tool data.
+// Match complete credential words plus common compound forms (secretKey,
+// SECRET_KEY_BASE, ACCESS_KEY_ID), without treating token counts as secrets.
+const credentialName = `[a-z0-9_.-]*(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization|private[_-]?key)` +
+	`(?:[_-]?(?:key|id|base|value|[0-9]+))*`
+
+// Query values end at the next parameter. In free text an ampersand can
+// instead be part of a password.
+var credentialParam = regexp.MustCompile(`(?i)([?&])` + credentialName + `=[^&\s"']+`)
+
+var sensitiveKey = regexp.MustCompile(`(?i)^` + credentialName + `$`)
+
 var redactionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+	regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#@]+@`),
+	regexp.MustCompile(`(?i)["']?\b` + credentialName + `["']?\s*(?::=|=|:)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic)\s+[^\s"',;]+|[^\s"',;]+)`),
+	regexp.MustCompile(`(?i)\bBearer[ \t]+[a-z0-9._~+/-]+=*`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{16,}`),
+	regexp.MustCompile(`AIza[A-Za-z0-9_-]{30,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`),
 	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`),
 	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
 	regexp.MustCompile(`xox[abprs]-[A-Za-z0-9-]{10,}`),
-	regexp.MustCompile(`(?i)\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET)[A-Z0-9_]*\s*=\s*[^\s"']+`),
 }
 
 // RedactText replaces credential-shaped substrings with [REDACTED].
 func RedactText(s string) string {
+	s = credentialParam.ReplaceAllString(s, "${1}"+redactPlaceholder)
 	for _, re := range redactionPatterns {
 		s = re.ReplaceAllString(s, redactPlaceholder)
 	}
@@ -114,19 +132,19 @@ func WriteMarkdown(w io.Writer, header Header, entries []Entry, opts ExportOptio
 		return s
 	}
 
-	if _, err := fmt.Fprintf(w, "# Session %s\n\n", header.ID); err != nil {
+	if _, err := fmt.Fprintf(w, "# Session %s\n\n", redact(header.ID)); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(w, "- Created: %s\n", header.CreatedAt.UTC().Format(time.RFC3339)); err != nil {
 		return err
 	}
 	if header.Model != "" {
-		if _, err := fmt.Fprintf(w, "- Model: %s\n", header.Model); err != nil {
+		if _, err := fmt.Fprintf(w, "- Model: %s\n", redact(header.Model)); err != nil {
 			return err
 		}
 	}
 	if header.Provider != "" {
-		if _, err := fmt.Fprintf(w, "- Provider: %s\n", header.Provider); err != nil {
+		if _, err := fmt.Fprintf(w, "- Provider: %s\n", redact(header.Provider)); err != nil {
 			return err
 		}
 	}
@@ -154,7 +172,7 @@ func WriteMarkdown(w io.Writer, header Header, entries []Entry, opts ExportOptio
 				role = "assistant"
 				text = e.Message.Text()
 				for _, call := range e.Message.ToolCalls() {
-					text += fmt.Sprintf("\n\n> tool call: `%s`(%s)", call.Name, strings.TrimSpace(string(call.Arguments)))
+					text += fmt.Sprintf("\n\n> tool call: `%s`(%s)", call.Name, formatRawPayload(call.Arguments, opts.Redact, redact))
 				}
 			case RoleToolResult:
 				role = "tool result (" + e.Message.ToolName + ")"
@@ -214,7 +232,7 @@ func WriteMarkdown(w io.Writer, header Header, entries []Entry, opts ExportOptio
 		if text == "" {
 			text = "_(no text)_"
 		}
-		if _, err := fmt.Fprintf(w, "## %s\n\n%s\n\n", role, redact(text)); err != nil {
+		if _, err := fmt.Fprintf(w, "## %s\n\n%s\n\n", redact(role), redact(text)); err != nil {
 			return err
 		}
 	}
@@ -229,6 +247,12 @@ func WriteJSON(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 		h.SystemPrompt = ""
 	}
 	if opts.Redact {
+		h.ID = RedactText(h.ID)
+		h.ParentSession = RedactText(h.ParentSession)
+		h.Model = RedactText(h.Model)
+		h.ModelAlias = RedactText(h.ModelAlias)
+		h.Provider = RedactText(h.Provider)
+		h.Cwd = RedactText(h.Cwd)
 		if h.Title != "" {
 			h.Title = RedactText(h.Title)
 		}
@@ -255,7 +279,9 @@ func WriteJSON(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 
 func redactEntry(e *Entry) {
 	if e.Message != nil {
+		e.Message.ToolName = RedactText(e.Message.ToolName)
 		for i := range e.Message.Content {
+			e.Message.Content[i].Name = RedactText(e.Message.Content[i].Name)
 			if e.Message.Content[i].Text != "" {
 				e.Message.Content[i].Text = RedactText(e.Message.Content[i].Text)
 			}
@@ -331,6 +357,10 @@ func redactJSONValue(v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, elem := range val {
+			if sensitiveKey.MatchString(k) {
+				out[RedactText(k)] = redactPlaceholder
+				continue
+			}
 			out[RedactText(k)] = redactJSONValue(elem)
 		}
 		return out
@@ -360,7 +390,7 @@ func WriteHTML(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 }
 
 func htmlHead(header Header, includeSys bool, redact func(string) string) string {
-	title := header.ID
+	title := redact(header.ID)
 	if header.Title != "" {
 		title = redact(header.Title)
 	}
@@ -369,10 +399,10 @@ func htmlHead(header Header, includeSys bool, redact func(string) string) string
 	}
 	meta := []string{}
 	if header.Model != "" {
-		meta = append(meta, "model: "+html.EscapeString(header.Model))
+		meta = append(meta, "model: "+html.EscapeString(redact(header.Model)))
 	}
 	if header.Provider != "" {
-		meta = append(meta, "provider: "+html.EscapeString(header.Provider))
+		meta = append(meta, "provider: "+html.EscapeString(redact(header.Provider)))
 	}
 	if !header.UpdatedAt.IsZero() {
 		meta = append(meta, "updated: "+html.EscapeString(header.UpdatedAt.Format(time.RFC3339)))
@@ -438,9 +468,9 @@ func renderEntryHTML(e Entry, doRedact bool, redact func(string) string) string 
 		case RoleAssistant:
 			var tools strings.Builder
 			for _, c := range e.Message.ToolCalls() {
-				args := redact(strings.TrimSpace(string(c.Arguments)))
+				args := formatRawPayload(c.Arguments, doRedact, redact)
 				tools.WriteString(fmt.Sprintf(`<div class="toolcall"><span class="tname">→ %s</span> %s</div>`,
-					html.EscapeString(c.Name), html.EscapeString(args)))
+					html.EscapeString(redact(c.Name)), html.EscapeString(args)))
 			}
 			return msgBlock("assistant", "Assistant", html.EscapeString(redact(e.Message.Text())), tools.String())
 		case RoleToolResult:
@@ -448,7 +478,7 @@ func renderEntryHTML(e Entry, doRedact bool, redact func(string) string) string 
 			if e.Message.ToolName != "" {
 				label = "Tool Result: " + e.Message.ToolName
 			}
-			return msgBlock("tool", html.EscapeString(label), html.EscapeString(redact(e.Message.Text())), "")
+			return msgBlock("tool", html.EscapeString(redact(label)), html.EscapeString(redact(e.Message.Text())), "")
 		default:
 			return msgBlock("assistant", html.EscapeString(string(e.Message.Role)), "", "")
 		}
