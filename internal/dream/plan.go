@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -100,12 +101,16 @@ func BuildPlan(memoryRoot, projectDir string) (Plan, error) {
 		files = append(files, projFiles...)
 	}
 
-	plan.Files = files
 	plan.FilesBefore = len(files)
 	for _, f := range files {
 		plan.BytesBefore += f.Size
+		// Keep index files in the disk usage report only.
+		if !isMemoryIndex(f.Path) {
+			plan.Files = append(plan.Files, f)
+		}
 	}
 
+	files = plan.Files
 	plan.DedupeGroups = dedupeGroups(files)
 	plan.InvalidPathRefs = invalidPathRefs(files, projectDir)
 	plan.NearDupPairs = nearDupPairs(files)
@@ -126,7 +131,7 @@ func enumerateScope(scopeRoot, scope string) ([]MemoryFile, error) {
 			}
 			return err
 		}
-		if d.IsDir() || !strings.EqualFold(filepath.Ext(d.Name()), ".md") {
+		if !d.Type().IsRegular() || !strings.EqualFold(filepath.Ext(d.Name()), ".md") {
 			return nil
 		}
 		rel, relErr := filepath.Rel(scopeRoot, path)
@@ -190,12 +195,15 @@ func dedupeGroups(files []MemoryFile) []DedupeGroup {
 // invalidPathRefs scans each file's body for local filesystem path references
 // and records the ones that no longer exist. Relative references are resolved
 // against projectDir; "~/" against the user home dir. URLs and other external
-// references are never considered (see extractLocalPathRefs).
+// references are never considered (see isLocalPathRef).
 func invalidPathRefs(files []MemoryFile, projectDir string) []InvalidPathRef {
 	var out []InvalidPathRef
 	for _, f := range files {
 		seen := make(map[string]struct{})
-		for _, ref := range extractLocalPathRefs(f.Body) {
+		for _, ref := range pathTokens.FindAllString(f.Body, -1) {
+			if !isLocalPathRef(ref) {
+				continue
+			}
 			if _, dup := seen[ref]; dup {
 				continue
 			}
@@ -204,10 +212,16 @@ func invalidPathRefs(files []MemoryFile, projectDir string) []InvalidPathRef {
 			// base. Without one (global-only plan) skip it rather than
 			// resolving against an arbitrary cwd and flagging spuriously.
 			isRelative := !filepath.IsAbs(ref) && !strings.HasPrefix(ref, "~/")
-			if isRelative && projectDir == "" {
+			if isRelative && (f.Scope != "projects" || projectDir == "") {
 				continue
 			}
 			resolved := resolveRef(ref, projectDir)
+			if filepath.IsAbs(ref) && !knownLocalRoot(resolved, projectDir) {
+				continue
+			}
+			if strings.HasPrefix(ref, "~/") && !filepath.IsAbs(resolved) {
+				continue
+			}
 			if _, err := os.Stat(resolved); err != nil && os.IsNotExist(err) {
 				out = append(out, InvalidPathRef{File: f.Path, Ref: ref})
 			}
@@ -252,63 +266,35 @@ func projectID(projectDir string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// extractLocalPathRefs returns the local filesystem path references found in
-// body. It splits on whitespace and common Markdown/code delimiters (so
-// `path`, [text](path) and bare tokens are all captured), then keeps only
-// tokens that look like a local path while rejecting URLs and other external
-// references.
-func extractLocalPathRefs(body string) []string {
-	fields := strings.FieldsFunc(body, func(r rune) bool {
-		switch r {
-		case ' ', '\t', '\n', '\r', '`', '(', ')', '[', ']', '{', '}', '"', '\'', '<', '>', ',', ';', '|':
-			return true
-		}
-		return false
-	})
-	var out []string
-	for _, tok := range fields {
-		// Trim trailing sentence punctuation that commonly abuts a path.
-		tok = strings.TrimRight(tok, ".:!?")
-		if isLocalPathRef(tok) {
-			out = append(out, tok)
-		}
-	}
-	return out
-}
+// Use identical token boundaries for planning and rewriting. Keep URL
+// punctuation inside the token so a path fragment cannot match on its own.
+var pathTokens = regexp.MustCompile("(?i)[a-z][a-z0-9+.-]*://[^\\s`<>]+|[^\\s`\\[\\]()<>\"']+")
 
-// isLocalPathRef reports whether tok looks like a local filesystem path rather
-// than a URL or other external reference. It accepts absolute ("/..."),
-// explicitly relative ("./", "../") and home-relative ("~/") tokens outright;
-// a bare relative token (no leading marker) must contain a separator AND a file
-// extension in its last segment, so ordinary prose like "TCP/IP", "read/write"
-// or "and/or" is not mistaken for a path. URL-schemed tokens are rejected.
+// Bare module names, slash commands and API routes are ambiguous. Only
+// explicit relative references and absolute file paths are candidates.
 func isLocalPathRef(tok string) bool {
-	if tok == "" {
+	if strings.ContainsAny(tok, "?#,:;!") || strings.Contains(tok, "//") || strings.HasSuffix(tok, ".") {
 		return false
 	}
-	if strings.Contains(tok, "://") {
-		return false
-	}
-	lower := strings.ToLower(tok)
-	for _, scheme := range []string{"http:", "https:", "ftp:", "ftps:", "file:", "mailto:", "ssh:", "git:", "www."} {
-		if strings.HasPrefix(lower, scheme) {
-			return false
-		}
-	}
-	switch {
-	case strings.HasPrefix(tok, "/"),
-		strings.HasPrefix(tok, "./"),
-		strings.HasPrefix(tok, "../"),
-		strings.HasPrefix(tok, "~/"):
+	if strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") || strings.HasPrefix(tok, "~/") {
 		return true
 	}
-	// A bare relative token needs both a separator and an extension on its last
-	// segment to be treated as a path (avoids flagging prose like "TCP/IP").
-	if !strings.Contains(tok, "/") {
-		return false
+	return filepath.IsAbs(tok) && strings.Count(tok, "/") >= 2 && len(filepath.Ext(tok)) > 1
+}
+
+// A leading slash alone is also common in HTTP routes. Avoid guessing
+// outside the project, home and temporary directories.
+func knownLocalRoot(ref, projectDir string) bool {
+	home, _ := os.UserHomeDir()
+	for _, root := range []string{projectDir, home, os.TempDir()} {
+		if root == "" || filepath.Dir(root) == root {
+			continue
+		}
+		if rel, err := filepath.Rel(root, ref); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
 	}
-	last := tok[strings.LastIndex(tok, "/")+1:]
-	return strings.Contains(last, ".") && !strings.HasSuffix(last, ".")
+	return false
 }
 
 // resolveRef turns a reference into an absolute path for existence checking:
@@ -319,6 +305,7 @@ func resolveRef(ref, projectDir string) string {
 		if home, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(home, ref[2:])
 		}
+		return ""
 	}
 	if filepath.IsAbs(ref) {
 		return filepath.Clean(ref)

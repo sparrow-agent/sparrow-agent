@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -145,103 +146,55 @@ func updateScopeIndexes(memoryRoot, projectDir string, deleted map[string]struct
 	return nil
 }
 
-// indexRefTokens is the set of substrings that identify a deleted file inside a
-// MEMORY.md index line: its absolute path, its path relative to the memory root
-// and to the scope root, and its bare basename. A line containing any of these
-// is treated as a link/reference to the removed entry. MEMORY.md itself is never
-// a token (it is never a consolidation deletion target).
+// Match only full paths for this scope. A basename in another type or
+// project may be identical.
 func indexRefTokens(memoryRoot, scope string, deleted map[string]struct{}) map[string]struct{} {
-	tokens := make(map[string]struct{})
+	tokens := map[string]struct{}{}
 	for p := range deleted {
-		clean := filepath.Clean(p)
-		add := func(s string) {
-			if s != "" && s != "." {
-				tokens[filepath.ToSlash(s)] = struct{}{}
-			}
+		rel, err := filepath.Rel(scope, p)
+		if err != nil || !filepath.IsLocal(rel) || rel == "." || isMemoryIndex(p) {
+			continue
 		}
-		add(clean)
-		if rel, err := filepath.Rel(memoryRoot, clean); err == nil && !strings.HasPrefix(rel, "..") {
-			add(rel)
+		tokens[filepath.ToSlash(filepath.Clean(p))] = struct{}{}
+		tokens[filepath.ToSlash(rel)] = struct{}{}
+		if fromRoot, err := filepath.Rel(memoryRoot, p); err == nil {
+			tokens[filepath.ToSlash(fromRoot)] = struct{}{}
 		}
-		if rel, err := filepath.Rel(scope, clean); err == nil && !strings.HasPrefix(rel, "..") {
-			add(rel)
-		}
-		add(filepath.Base(clean))
 	}
 	return tokens
 }
 
-// stripDanglingIndexLines removes every line of body that references any of the
-// reference tokens, returning the rewritten body and whether anything changed.
-// It matches on the forward-slash form of each line so Windows-style separators
-// in the index still match the slash tokens. Matching is boundary-aware: a token
-// (e.g. the basename "b.md") only matches when it is not embedded inside a longer
-// filename token (so "club.md" or "b.mdx" is not mistaken for "b.md"), avoiding
-// dropping unrelated index lines.
+var indexLink = regexp.MustCompile(`\[[^\]]*\]\(([^()]+)\)`)
+
+// Remove a stale link without dropping adjacent live links or prose. A
+// standalone index entry can disappear together with its list marker.
 func stripDanglingIndexLines(body string, tokens map[string]struct{}) (string, bool) {
+	matches := func(ref string) bool {
+		ref = strings.ReplaceAll(ref, `\`, "/")
+		_, ok := tokens[strings.TrimPrefix(ref, "./")]
+		return ok
+	}
 	lines := strings.Split(body, "\n")
-	kept := make([]string, 0, len(lines))
-	changed := false
+	kept := lines[:0]
 	for _, line := range lines {
-		probe := filepath.ToSlash(line)
-		drop := false
-		for tok := range tokens {
-			if containsRefToken(probe, tok) {
-				drop = true
-				break
+		clean := indexLink.ReplaceAllStringFunc(line, func(link string) string {
+			if matches(indexLink.FindStringSubmatch(link)[1]) {
+				return ""
 			}
+			return link
+		})
+		entry := strings.TrimSpace(clean)
+		if len(entry) > 1 && strings.ContainsAny(entry[:1], "-*+") && entry[1] == ' ' {
+			entry = strings.TrimSpace(entry[2:])
 		}
-		if drop {
-			changed = true
+		if clean != line && (entry == "" || entry == "-" || entry == "*" || entry == "+") {
 			continue
 		}
-		kept = append(kept, line)
-	}
-	if !changed {
-		return body, false
-	}
-	return strings.Join(kept, "\n"), true
-}
-
-// containsRefToken reports whether tok occurs in line at a filename boundary:
-// the characters immediately before and after the match must not be filename
-// continuation characters ([A-Za-z0-9_-]). This lets "b.md" match "user/b.md",
-// "(b.md)" and "- b.md" while rejecting "club.md" and "b.mdx".
-func containsRefToken(line, tok string) bool {
-	if tok == "" {
-		return false
-	}
-	from := 0
-	for {
-		i := strings.Index(line[from:], tok)
-		if i < 0 {
-			return false
+		if matches(strings.Trim(entry, "`")) {
+			continue
 		}
-		start := from + i
-		end := start + len(tok)
-		if !isFilenameChar(byteAt(line, start-1)) && !isFilenameChar(byteAt(line, end)) {
-			return true
-		}
-		from = start + 1
+		kept = append(kept, clean)
 	}
-}
-
-// byteAt returns line[i], or 0 when i is out of range (treated as a boundary).
-func byteAt(line string, i int) byte {
-	if i < 0 || i >= len(line) {
-		return 0
-	}
-	return line[i]
-}
-
-// isFilenameChar reports whether b can appear inside a bare filename token, used
-// to detect whether a reference-token match is embedded in a longer name.
-func isFilenameChar(b byte) bool {
-	switch {
-	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
-		return true
-	case b == '_' || b == '-':
-		return true
-	}
-	return false
+	result := strings.Join(kept, "\n")
+	return result, result != body
 }
