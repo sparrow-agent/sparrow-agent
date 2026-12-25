@@ -350,6 +350,50 @@ else
   fail "core-only 白名单缺少 .github/ai-review 或 .github/ai-review-prompt.md"
 fi
 
+ref_step=$(extract_step "Require trusted workflow ref")
+if [[ -z "$ref_step" || "$ref_step" == *'${{'* ]] ||
+   ! grep -Fq 'REF_NAME: ${{ github.ref_name }}' "$workflow" ||
+   ! grep -Fq 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}' "$workflow"; then
+  fail "ref 必须经环境变量传入"
+fi
+check_ref() {
+  GITHUB_REF_TYPE="$1" REF_NAME="$2" DEFAULT_BRANCH=main bash -eu -c "$ref_step" >/dev/null
+}
+if check_ref branch main && ! check_ref tag main && ! check_ref branch 'topic/"$name'; then
+  pass "只允许默认分支手动复审"
+else
+  fail "手动复审 ref 校验"
+fi
+model='test"model\v2'
+if models=$(gen_models "$model" "https://api.minimaxi.com/anthropic" ""); then
+  jq_check "$models" '.providers["ai-review"].models[0].id' "$model" "模型名按字面值传入 jq"
+else
+  fail "模型名的引号和反斜杠应原样保留"
+fi
+
+# 用临时仓库执行真实的超限降级步骤，避免只匹配到了注释或横幅。
+(
+  export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.org
+  export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.org
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  git init -q "$tmp/repo"
+  cd "$tmp/repo"
+  mkdir .github config session trust schedule
+  echo test > .github/ai-review-prompt.md
+  git add .
+  git commit -qm base
+  for f in config/a session/b trust/c schedule/d install.ps1; do echo test > "$f"; done
+  awk 'BEGIN { for (i=0; i<100; i++) print i }' > notes.txt
+  git add .
+  git commit -qm head
+  BASE=HEAD~1 BASE_TIP=HEAD~1 HEAD=HEAD MAX_DIFF_LINES=60 GITHUB_OUTPUT=out bash -eu -c "$diff_step"
+)
+grep -qx mode=core-only "$tmp/repo/out" || fail "应触发 core-only"
+for f in config/a session/b trust/c schedule/d install.ps1; do
+  grep -Fqx "+++ b/$f" "$tmp/repo/pr.diff" || fail "core-only 遗漏 $f"
+done
+if grep -q notes.txt "$tmp/repo/pr.diff"; then fail "core-only 未过滤非核心路径"; fi
+
 if [ "$failures" -gt 0 ]; then
   printf '\ncheck-ai-review-workflow: %s 项检查未通过\n' "$failures" >&2
   exit 1
