@@ -819,7 +819,7 @@ func TestREPLStreamRunModelParamsAndImageLimits(t *testing.T) {
 	cli.PersistTurn(&bytes.Buffer{}, &deps)
 
 	var out bytes.Buffer
-	streamRun(context.Background(), &out, &deps, "turn 1")
+	streamRun(context.Background(), &out, &deps, "turn 1", false)
 	if len(prov.reqs) != 1 {
 		t.Fatalf("reqs = %d, want 1", len(prov.reqs))
 	}
@@ -846,7 +846,7 @@ func TestREPLStreamRunModelParamsAndImageLimits(t *testing.T) {
 	if _, err := slash.ResolveOutcome("/think high"); err != nil {
 		t.Fatal(err)
 	}
-	streamRun(context.Background(), &out, &deps, "turn 2")
+	streamRun(context.Background(), &out, &deps, "turn 2", false)
 	if len(prov.reqs) != 2 {
 		t.Fatalf("reqs = %d, want 2", len(prov.reqs))
 	}

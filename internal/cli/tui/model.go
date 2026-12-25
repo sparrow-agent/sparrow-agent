@@ -744,6 +744,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(focus, fetchGitCmd(m.cwd))
 
 	case remoteInputMsg:
+		if msg.source != nil {
+			if m.session == nil || m.session.remote != msg.source {
+				return m, nil
+			}
+			if !msg.source.hasClient() {
+				return m, m.waitRemoteInput()
+			}
+			msg.source.dispatching = true
+			defer func() { msg.source.dispatching = false }()
+		}
+		if m.hasModalPicker() {
+			return m, m.waitRemoteInput()
+		}
 		// A prompt arrived from the paired browser (remote-control). Always re-issue
 		// the listener so successive remote prompts keep arriving. While a run is in
 		// flight the prompt is refused with a note (mirroring the local single-run
@@ -765,7 +778,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		var next tea.Model = m
 		if strings.HasPrefix(text, "/") {
-			next, cmd = m.runSlash(text)
+			next, cmd = m.execSlash(text, false)
 		} else {
 			m.transcript.addUser(text)
 			m.remoteEcho("\n> " + text + "\n")

@@ -84,7 +84,8 @@ type replDeps struct {
 	// confirmation prompt both read from it so input typed ahead is never split
 	// between them. It is created by Run (wrapping os.Stdin) or, for
 	// direct test callers, lazily from the in argument at the top of runREPL.
-	in *bufio.Reader
+	in     *bufio.Reader
+	source *promptSource
 	// confirmMu serializes tool-call confirmation prompts so concurrent
 	// parallel side-effect tool calls do not interleave on the shared
 	// stdin/stdout. It is a pointer so every value copy of replDeps (passed to
@@ -221,7 +222,8 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// parameter is only a fallback for direct callers (tests) that do not set
 	// deps.in, and is ignored once deps.in is populated.
 	if deps.in == nil {
-		deps.in = bufio.NewReaderSize(in, replScanBufInit)
+		deps.source = &promptSource{Reader: in}
+		deps.in = bufio.NewReaderSize(deps.source, replScanBufInit)
 	}
 
 	// Mirror all REPL output to the remote browser while a /remote-control
@@ -315,52 +317,11 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		}
 	}()
 
-	// Input is acquired by a dedicated reader goroutine so the main loop can
-	// select between a locally-typed line and a line submitted from the paired
-	// browser (#443). The goroutine reads one line per request sent on promptReq
-	// and returns it on localCh; the loop only issues a new request when the
-	// reader is idle (readerBusy == false), so a browser-submitted line that
-	// arrives while a local ReadLine is still blocked does not deadlock or
-	// double-prompt. When remote control is off, remoteCh is nil (blocks
-	// forever), so the select degenerates to a plain local read — behavior is
-	// identical to before.
-	type lineResult struct {
-		raw string
-		err error
-	}
-	promptReq := make(chan string)
-	localCh := make(chan lineResult, 1)
-	go func() {
-		for p := range promptReq {
-			raw, err := editor.ReadLine(p)
-			localCh <- lineResult{raw: raw, err: err}
-		}
-	}()
-	defer close(promptReq)
-	readerBusy := false
-
 	for {
 		replPrompt := fmt.Sprintf("sparrow(%s)> ", deps.live.Model)
-		if !readerBusy {
-			fmt.Fprintln(out)
-			promptReq <- replPrompt
-			readerBusy = true
-		}
-		var (
-			raw        string
-			err        error
-			fromRemote bool
-		)
-		select {
-		case res := <-localCh:
-			readerBusy = false
-			raw, err = res.raw, res.err
-		case rl := <-deps.remote.inputChan():
-			// A browser-submitted line. The pending local ReadLine stays blocked
-			// (readerBusy remains true) and will be consumed on a later iteration.
-			raw, fromRemote = rl, true
-			// Echo the remote line locally so the terminal (and, via the tee, the
-			// browser) shows what was submitted, mirroring a typed prompt.
+		fmt.Fprintln(out)
+		raw, fromRemote, err := editor.nextPrompt(replPrompt, deps.source, deps.remote.inputChan())
+		if fromRemote {
 			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
 		}
 		if errors.Is(err, errLineInterrupted) {
@@ -502,6 +463,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			continue
 		}
 		if line == "/goal" || strings.HasPrefix(line, "/goal ") {
+			if fromRemote {
+				fmt.Fprintln(out, "/goal requires local terminal input")
+				continue
+			}
 			// /goal is intercepted here (like /compact) because it must run one or
 			// more agent streams and mutate the shared context/goal state — none of
 			// which a slash Action closure (string→string) can do. It drives the
@@ -513,6 +478,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			continue
 		}
 		if line == "/btw" || strings.HasPrefix(line, "/btw ") {
+			if fromRemote {
+				fmt.Fprintln(out, "/btw requires local terminal input")
+				continue
+			}
 			// /btw is intercepted here (like /goal) because it must run an agent
 			// stream against a COPY of the main context and must NOT mutate or
 			// persist the main conversation — none of which a slash Action closure
@@ -617,7 +586,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
-		streamRun(runCtx, out, &deps, prompt)
+		streamRun(runCtx, out, &deps, prompt, fromRemote)
 		cancel()
 		setCancel(nil)
 
@@ -635,7 +604,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // prints the streamed assistant text and tool activity to out. It blocks until
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
-func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string) {
+func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string, fromRemote bool) {
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
@@ -686,7 +655,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		Batch: agenttool.BatchConfig{
 			ToolExecutorConfig: agenttool.ToolExecutorConfig{
 				Registry:       deps.reg,
-				BeforeToolCall: beforeToolCall(*deps, out),
+				BeforeToolCall: beforeToolCall(*deps, out, fromRemote),
 			},
 		},
 		Reminders:   deps.reminders,

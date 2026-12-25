@@ -1,8 +1,13 @@
 package tui
 
 import (
+	"context"
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
+	"github.com/sparrow-agent/sparrow-agent/internal/remotecontrol"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -142,4 +147,68 @@ func hasSystemBlockContaining(t transcript, sub string) bool {
 		}
 	}
 	return false
+}
+
+type confirmSink struct {
+	b        *remotecontrol.Bridge
+	approve  bool
+	requests int
+}
+
+func (f *confirmSink) HasClient() bool               { return true }
+func (f *confirmSink) SendOutput(string)             {}
+func (f *confirmSink) DismissConfirm(string)         {}
+func (f *confirmSink) ConfirmTimeout() time.Duration { return time.Second }
+func (f *confirmSink) SendConfirm(_ context.Context, id, _, _ string) <-chan struct{} {
+	f.requests++
+	f.b.OnDecide(id, f.approve, true)
+	return make(chan struct{})
+}
+
+func TestRemoteGateChainsAndSharesTrust(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	s := newRemoteTestSession(t)
+	sink := &confirmSink{}
+	sink.b = remotecontrol.NewBridge(sink)
+	defer sink.b.Close()
+	s.remote = &remoteSession{bridge: sink.b}
+	s.dispatcher = hooks.NewDispatcher(hooks.HookSet{"PreToolUse": {{Matcher: "*", Hooks: []hooks.HookConfig{{Command: "exit 2"}}}}}, s.cwd, nil)
+	call := agentcore.AgentToolCall{Name: "bash"}
+	check := func() {
+		t.Helper()
+		if d := s.buildConfig().Batch.BeforeToolCall(t.Context(), call); d == nil || !d.Block {
+			t.Fatal("authorization lost")
+		}
+	}
+	check()
+	if s.trust.IsTrusted(s.cwd) {
+		t.Fatal("denial granted trust")
+	}
+	sink.approve = true
+	check()
+	check()
+	if sink.requests != 2 || !s.trust.IsTrusted(s.cwd) {
+		t.Fatal("Always did not survive turn")
+	}
+}
+
+func TestRemoteSlashPreservesDraftAndRespectsPicker(t *testing.T) {
+	m := NewModel(Options{})
+	m.session = newRemoteTestSession(t)
+	m.input.SetValue("local draft")
+	m.picker.active = true
+	updated, _ := m.Update(remoteInputMsg{text: "/remote-control status"})
+	m = updated.(Model)
+	if len(m.transcript.blocks) != 0 || m.input.Value() != "local draft" {
+		t.Fatal("picker bypassed")
+	}
+	m.picker.active = false
+	updated, _ = m.Update(remoteInputMsg{text: "/remote-control status"})
+	m = updated.(Model)
+	if len(m.transcript.blocks) == 0 || m.input.Value() != "local draft" {
+		t.Fatal("lost composer")
+	}
 }

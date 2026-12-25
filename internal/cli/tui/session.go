@@ -438,6 +438,10 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		MemoryRoot:  s.memoryRoot,
 		OnCompacted: s.handleCompacted,
 	}
+	// Install confirmation first so InstallSeams chains PreToolUse after it.
+	if s.remote != nil {
+		cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
+	}
 	// Per-turn wiring of the tool-execution + Stop seams; nil dispatcher is a
 	// no-op so the hot path pays nothing when no hooks are configured (FR-18).
 	if s.dispatcher != nil {
@@ -447,15 +451,6 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 	// scheduler (no schedule_* tools) leaves the seam unwired.
 	if s.schedule != nil {
 		cfg.GetFollowUpMessages = s.schedule.FollowUpMessages
-	}
-	// When remote control is active, route side-effect tool-call confirmations to
-	// the paired browser (no-op when no client is connected or the cwd is trusted,
-	// so the non-remote path is unchanged). The trust manager is read from the
-	// shared store; a nil manager disables the seam.
-	if s.remote != nil {
-		if mgr, err := trust.NewManager(trust.DefaultPath()); err == nil {
-			cfg.Batch.ToolExecutorConfig.BeforeToolCall = remoteConfirmSeam(s.remote, mgr, s.hookDeps.ProjectDir)
-		}
 	}
 	return cfg
 }
@@ -515,8 +510,10 @@ type rebuildDoneMsg struct {
 // yields a rebuildDoneMsg the model folds into the transcript. It mirrors the
 // REPL's runManualRebuild.
 func (s *runSession) rebuildCmd() tea.Cmd {
+	// Snapshot remote dispatch and confirmation state on the UI goroutine.
+	cfg := s.buildConfig()
 	return func() tea.Msg {
-		summary, err := s.rebuild()
+		summary, err := s.rebuild(cfg)
 		return rebuildDoneMsg{summary: summary, err: err}
 	}
 }
@@ -526,14 +523,13 @@ func (s *runSession) rebuildCmd() tea.Cmd {
 // the recent tail verbatim), falling back to lossy compaction when no checkpoint
 // exists. It replaces agentCtx.Messages in place on success and flags compacted
 // so persist() re-saves the flattened context linearly (as after a /compact).
-func (s *runSession) rebuild() (string, error) {
+func (s *runSession) rebuild(cfg runtime.RunConfig) (string, error) {
 	msgs := s.agentCtx.Messages
 	before := compaction.EstimateContextTokens(msgs).Tokens
 	// Checkpoints live under <memoryRoot>/sessions/<id>/; recover from the same
 	// root the loop writes to. Empty when memory is disabled — RebuildFromCheckpoint
 	// then falls back to lossy compaction.
 	memoryRoot := s.memoryRoot
-	cfg := s.buildConfig()
 	res, err := runtime.RebuildFromCheckpoint(context.Background(), msgs, s.header.ID, memoryRoot, &cfg, nil)
 	if err != nil {
 		return "", err
