@@ -580,7 +580,11 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 	// provider.ScrubEnv with an allow entry.
 	env := cfg.Env
 	if env == nil {
-		env = provider.ScrubEnv(os.Environ(), nil)
+		var err error
+		env, err = defaultChildEnv(cfg.Command == "")
+		if err != nil {
+			return SubAgentRunResult{}, err
+		}
 	}
 	client, err := jsonrpc.NewClient(jsonrpc.Config{
 		Command: command,
@@ -677,4 +681,18 @@ func subAgentErrorText(text string, final *agentcore.AssistantMessage) string {
 		return string(final.StopReason)
 	}
 	return text
+}
+
+// Only a child launched via our own executable needs the same config and
+// trust root. Resolve it before switching to the child's working directory.
+func defaultChildEnv(self bool) ([]string, error) {
+	var allow map[string]string
+	if home := os.Getenv("SPARROW_HOME"); self && home != "" {
+		abs, err := filepath.Abs(home)
+		if err != nil {
+			return nil, fmt.Errorf("resolve child config root: %w", err)
+		}
+		allow = map[string]string{"SPARROW_HOME": abs}
+	}
+	return provider.ScrubEnv(os.Environ(), allow), nil
 }

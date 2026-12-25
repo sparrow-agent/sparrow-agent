@@ -417,3 +417,30 @@ func main() {
 	}
 }
 `
+
+func TestDefaultChildEnvPreservesOnlyOwnTrustRoot(t *testing.T) {
+	t.Setenv("SPARROW_HOME", "relative-home")
+	t.Setenv("SPARROW_SECRET", "hidden")
+	abs, err := filepath.Abs("relative-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, self := range []bool{true, false} {
+		env, err := defaultChildEnv(self)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, e := range env {
+			if strings.HasPrefix(e, "SPARROW_") {
+				if e != "SPARROW_HOME="+abs {
+					t.Fatal("unexpected internal variable")
+				}
+				found = true
+			}
+		}
+		if found != self {
+			t.Fatal("wrong trust root", self)
+		}
+	}
+}
