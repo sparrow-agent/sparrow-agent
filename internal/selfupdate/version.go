@@ -64,7 +64,7 @@ func LatestTag(ctx context.Context, client *http.Client, repo string) (string, e
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := releaseClient(client, true).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("selfupdate: query latest release: %w", err)
 	}
@@ -74,13 +74,17 @@ func LatestTag(ctx context.Context, client *http.Client, repo string) (string, e
 		return "", fmt.Errorf("selfupdate: GitHub API returned %s", resp.Status)
 	}
 
+	body, err := readLimited(resp.Body, maxMetadataBytes)
+	if err != nil {
+		return "", err
+	}
 	var rel release
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.Unmarshal(body, &rel); err != nil {
 		return "", fmt.Errorf("selfupdate: decode release JSON: %w", err)
 	}
-	tag := strings.TrimSpace(rel.TagName)
-	if tag == "" {
-		return "", fmt.Errorf("selfupdate: latest release has empty tag_name")
+	tag := rel.TagName
+	if !validTag(tag) {
+		return "", fmt.Errorf("selfupdate: latest release has invalid tag_name")
 	}
 	return tag, nil
 }

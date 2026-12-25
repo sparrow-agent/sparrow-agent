@@ -58,7 +58,8 @@ func CachedLatest() (latest string, fresh bool) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return "", false
 	}
-	return c.Latest, time.Since(c.CheckedAt) < checkTTL
+	age := time.Since(c.CheckedAt)
+	return c.Latest, age >= 0 && age < checkTTL
 }
 
 // StartBackgroundCheck refreshes the cache off the hot path when it is stale
@@ -98,5 +99,14 @@ func writeCache(latest string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(p, data, 0o644)
+	f, err := os.CreateTemp(filepath.Dir(p), ".update-*.tmp")
+	if err != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if closeErr := f.Close(); writeErr != nil || closeErr != nil {
+		return
+	}
+	_ = os.Rename(f.Name(), p)
 }
