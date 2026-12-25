@@ -770,6 +770,13 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		bashJobs:           bashJobs,
 	}
+	if len(combinedCustomTools) > 0 {
+		customNames := make(map[string]bool, len(combinedCustomTools))
+		for _, ct := range combinedCustomTools {
+			customNames[strings.ToLower(ct.Name)] = true
+		}
+		s.resumeCustomTools = customNames
+	}
 	explicitBuiltinOverride := c.noTools || len(c.allowedTools) > 0
 	if explicitBuiltinOverride {
 		s.hasResumeUpperBound = true
@@ -777,17 +784,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		for _, t := range env.Tools {
 			s.resumeToolUpperBound[strings.ToLower(t.Name())] = true
 		}
-	} else {
-		if len(combinedCustomTools) > 0 {
-			customNames := make(map[string]bool, len(combinedCustomTools))
-			for _, ct := range combinedCustomTools {
-				customNames[strings.ToLower(ct.Name)] = true
-			}
-			s.resumeCustomTools = customNames
-		}
-		if res.HasActiveTools {
-			s.restoreToolsWithCustomLocked(res.ActiveTools, s.resumeCustomTools)
-		}
+	} else if res.HasActiveTools {
+		s.restoreToolsWithCustomLocked(res.ActiveTools, s.resumeCustomTools)
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()

@@ -91,7 +91,8 @@ func TestResumeToolOptionCombinationsAndSubagentInheritance(t *testing.T) {
 	assertToolSet(t, "Resume(deny+custom)", rBoth.ToolNames(), []string{"read", "custom_echo"})
 	_ = rBoth.Close()
 
-	// 4. WithoutTools + WithCustomTools replaces built-ins with custom-only set.
+	// 4. WithoutTools + WithCustomTools replaces built-ins with custom-only set
+	// and keeps the custom tool across SwitchLeaf.
 	rCustomOnly, err := agent.Resume(context.Background(), store, sessID,
 		agent.WithoutTools(),
 		agent.WithCustomTools(publicEchoTool("custom_echo")),
@@ -100,6 +101,10 @@ func TestResumeToolOptionCombinationsAndSubagentInheritance(t *testing.T) {
 		t.Fatalf("Resume(without+custom): %v", err)
 	}
 	assertToolSet(t, "Resume(without+custom)", rCustomOnly.ToolNames(), []string{"custom_echo"})
+	if err := rCustomOnly.SwitchLeaf(context.Background(), leafWithAll); err != nil {
+		t.Fatalf("SwitchLeaf on custom-only session: %v", err)
+	}
+	assertToolSet(t, "SwitchLeaf after without+custom", rCustomOnly.ToolNames(), []string{"custom_echo"})
 	_ = rCustomOnly.Close()
 
 	// 5. WithTools + WithDisallowedTools: deny wins and upper bound holds across SwitchLeaf.
