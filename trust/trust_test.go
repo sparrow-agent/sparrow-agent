@@ -163,3 +163,29 @@ func TestMemoryManagerZeroDiskIO(t *testing.T) {
 		t.Fatal("expected /tmp/project-a to be forgotten")
 	}
 }
+
+func TestFailedSavePreservesDecisions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trust.json")
+	m, err := trust.NewManager(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.SetDecision("blocked", trust.Untrusted); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if m.SetDecision("new", trust.Trusted) == nil || m.SetDecision("blocked", trust.Trusted) == nil || m.Forget("blocked") == nil {
+		t.Fatal("expected save failure")
+	}
+	if _, ok := m.DecisionFor("new"); ok {
+		t.Fatal("failed grant became visible")
+	}
+	if d, ok := m.DecisionFor("blocked"); !ok || d != trust.Untrusted {
+		t.Fatal(d, ok)
+	}
+}

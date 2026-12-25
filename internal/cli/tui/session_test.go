@@ -541,3 +541,17 @@ func TestTUIBuildConfigModelParamsAndImageLimits(t *testing.T) {
 		t.Fatalf("after heuristic switch reserve = %d, want global 20000", cfg3.Compaction.ReserveTokens)
 	}
 }
+
+func TestApproveIsSessionOnly(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	for _, approve := range []bool{true, false} {
+		s, _, err := newRunSessionWithStore(newTestStore(t), Options{Model: "m", ProviderName: "p", Approve: approve})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd, ok := s.slash.Lookup("trust")
+		if !ok || s.trust.IsTrusted(s.cwd) != approve || strings.Contains(cmd.Action("status"), "trusted (this session only)") != approve {
+			t.Fatal("inconsistent trust", approve)
+		}
+	}
+}

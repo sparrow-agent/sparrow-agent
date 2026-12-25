@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -181,8 +182,9 @@ func (m *Manager) SetDecision(dir string, dec Decision) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	dir = filepath.Clean(dir)
-	m.data[dir] = boolFromDecision(dec)
-	return m.saveLocked()
+	next := maps.Clone(m.data)
+	next[dir] = boolFromDecision(dec)
+	return m.saveLocked(next)
 }
 
 // Forget removes any persisted entry for cleaned dir and atomically saves.
@@ -190,8 +192,9 @@ func (m *Manager) Forget(dir string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	dir = filepath.Clean(dir)
-	delete(m.data, dir)
-	return m.saveLocked()
+	next := maps.Clone(m.data)
+	delete(next, dir)
+	return m.saveLocked(next)
 }
 
 // List returns all saved entries sorted by Path in ascending order.
@@ -211,14 +214,15 @@ func (m *Manager) List() []Entry {
 	return out
 }
 
-func (m *Manager) saveLocked() error {
+func (m *Manager) saveLocked(next map[string]*bool) error {
 	if m.path == "" {
+		m.data = next
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(m.path), 0o700); err != nil {
 		return fmt.Errorf("trust: create dir: %w", err)
 	}
-	b, err := json.Marshal(m.data)
+	b, err := json.Marshal(next)
 	if err != nil {
 		return fmt.Errorf("trust: marshal: %w", err)
 	}
@@ -243,6 +247,7 @@ func (m *Manager) saveLocked() error {
 		cleanup()
 		return fmt.Errorf("trust: rename %s: %w", m.path, err)
 	}
+	m.data = next
 	return nil
 }
 

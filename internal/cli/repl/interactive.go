@@ -8,6 +8,7 @@ package repl
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -209,30 +210,11 @@ func Run(opts Options) error {
 	// read from the same buffer.
 	reader := bufio.NewReaderSize(os.Stdin, replScanBufInit)
 
-	// Wire slash-commands: built-ins (compile-time) plus any user templates under
-	// ~/.sparrow/commands (mirrors the commands/*.md convention) plus skills under
-	// ~/.agents/skills. A load error is non-fatal — the REPL still runs with the
-	// built-ins. Instance built-ins that need live state (/model, /help) are
-	// registered against `live`.
-	slash, err := prompts.BuildSlashRegistry(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
-		Settings:       opts.ConfigPrompts,
-		CLI:            opts.CliPrompts,
-		Disable:        opts.NoPromptTemplates,
-		ProjectDir:     filepath.Join(cwd, ".sparrow", "prompts"),
-		ProjectTrusted: mgr != nil && mgr.IsTrusted(cwd),
-	})
+	slash, err := startupRegistry(os.Stdout, reader, mgr, cwd, opts, live, creds)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: slash-commands: %v\n", err)
 	}
 	trust.RegisterCommand(slash, mgr, cwd)
-
-	// --approve grants the launch directory session trust up front (mirrors pi's
-	// --approve/-a), so the first-launch prompt is skipped and side-effect tools
-	// run without per-call confirmation. Otherwise, on the first launch in an
-	// undecided directory, ask the user how much to trust it before any tool
-	// runs. This happens before replay so the trust question is the first thing
-	// the user sees, not their prior history.
-	trust.EstablishTrust(os.Stdout, reader, mgr, cwd, opts.Approve)
 
 	// Replay the resumed conversation so the user sees history before re-prompting.
 	if len(history) > 0 {
@@ -290,4 +272,16 @@ func formatHelpLine(c runtime.SlashCommand) string {
 	}
 	s += " (source: " + c.Tier.String() + ")"
 	return s
+}
+
+// Resolve the first-run choice before discovering project-local templates.
+func startupRegistry(out io.Writer, reader *bufio.Reader, mgr *trust.Manager, cwd string, opts Options, live *cli.LiveConfig, creds *provider.CredentialStore) (*runtime.SlashRegistry, error) {
+	trust.EstablishTrust(out, reader, mgr, cwd, opts.Approve)
+	return prompts.BuildSlashRegistry(live, creds, opts.Skills, opts.Plugins, prompts.PromptTemplateSources{
+		Settings:       opts.ConfigPrompts,
+		CLI:            opts.CliPrompts,
+		Disable:        opts.NoPromptTemplates,
+		ProjectDir:     filepath.Join(cwd, ".sparrow", "prompts"),
+		ProjectTrusted: mgr != nil && mgr.IsTrusted(cwd),
+	})
 }

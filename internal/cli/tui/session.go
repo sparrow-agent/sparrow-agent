@@ -221,6 +221,9 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		mgr = nil
 	}
 
+	if opts.Approve && mgr != nil && cwd != "" {
+		mgr.SetSessionTrust(cwd)
+	}
 	slash, slashWarnings := newSlashRegistryWithWarnings(opts, live, creds)
 	s := &runSession{
 		store:           store,
@@ -255,7 +258,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// only apply when trusted (FR-14). A malformed hook layer disables hooks with a
 	// warning rather than failing the TUI launch.
 	s.hookDeps = run.HookDeps{SessionID: header.ID, ProjectDir: cwd, WarnLog: os.Stderr}
-	trusted := opts.Approve || (mgr != nil && mgr.IsTrusted(cwd))
+	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
 		s.baseOnEvent = n.Handle
 	}
