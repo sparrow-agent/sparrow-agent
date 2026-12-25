@@ -208,7 +208,8 @@ func Run(opts Options) error {
 	// in is the shared input reader for the main loop and the tool-call
 	// confirmation prompt (see repl.go). Wrapping os.Stdin once here means both
 	// read from the same buffer.
-	reader := bufio.NewReaderSize(os.Stdin, replScanBufInit)
+	source := &promptSource{Reader: os.Stdin}
+	reader := bufio.NewReaderSize(source, replScanBufInit)
 
 	slash, err := startupRegistry(os.Stdout, reader, mgr, cwd, opts, live, creds)
 	if err != nil {
@@ -243,6 +244,7 @@ func Run(opts Options) error {
 		trust:         mgr,
 		cwd:           cwd,
 		in:            reader,
+		source:        source,
 		confirmMu:     &sync.Mutex{},
 		persistMu:     &sync.Mutex{},
 		curLeaf:       curLeaf,

@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -27,9 +28,11 @@ import (
 // activation. It is stored on runSession (so buildConfig can reach it to install
 // the confirm seam) and is nil until the command starts a session.
 type remoteSession struct {
-	server *remotecontrol.Server
-	bridge *remotecontrol.Bridge
-	url    string
+	dispatching bool // read on the UI goroutine while building the run config
+	confirmMu   sync.Mutex
+	server      *remotecontrol.Server
+	bridge      *remotecontrol.Bridge
+	url         string
 }
 
 // hasClient reports whether a browser is currently paired and connected.
@@ -86,12 +89,15 @@ func (s *runSession) stopRemote() {
 // A ctx cancellation (interrupt) makes Confirm return remote=false, which is
 // treated as a denial so an interrupted run does not silently proceed.
 func remoteConfirmSeam(rs *remoteSession, mgr *trust.Manager, cwd string) agentcore.BeforeToolCallFunc {
+	paired := rs.dispatching || rs.hasClient()
 	return func(ctx context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
-		if !rs.hasClient() || mgr == nil {
+		if !trust.SideEffectTools[call.Name] || (!paired && !rs.hasClient()) {
 			return nil
 		}
-		if !trust.SideEffectTools[call.Name] {
-			return nil
+		rs.confirmMu.Lock()
+		defer rs.confirmMu.Unlock()
+		if mgr == nil {
+			return blockRemoteToolCall(call, cwd)
 		}
 		if mgr.IsTrusted(cwd) {
 			return nil
@@ -101,7 +107,7 @@ func remoteConfirmSeam(rs *remoteSession, mgr *trust.Manager, cwd string) agentc
 		if !remote {
 			return blockRemoteToolCall(call, cwd)
 		}
-		if d.Always {
+		if d.Approve && d.Always {
 			mgr.SetSessionTrust(cwd)
 		}
 		if !d.Approve {
@@ -201,12 +207,13 @@ func (m Model) waitRemoteInput() tea.Cmd {
 	if m.session == nil || m.session.remote == nil || m.session.remote.bridge == nil {
 		return nil
 	}
-	ch := m.session.remote.bridge.RemoteInput()
+	source := m.session.remote
+	ch := source.bridge.RemoteInput()
 	return func() tea.Msg {
 		text, ok := <-ch
 		if !ok {
 			return nil
 		}
-		return remoteInputMsg{text: text}
+		return remoteInputMsg{text: text, source: source}
 	}
 }

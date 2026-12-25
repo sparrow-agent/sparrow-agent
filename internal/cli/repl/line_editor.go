@@ -265,6 +265,8 @@ func runeOffset(s string, col int) int {
 // best completion in dim text as the user types. Pipes and tests keep using the
 // ordinary buffered reader.
 type replLineEditor struct {
+	draft    *mlBuffer
+	queued   *promptResult
 	in       *bufio.Reader
 	terminal *os.File
 	out      io.Writer
@@ -464,6 +466,10 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 	// so buf behaves exactly like the former input string; the buffer model is
 	// what later cross-line editing/rendering is built on.
 	buf := newMLBuffer()
+	if e.draft != nil {
+		buf = e.draft
+		e.draft = nil
+	}
 	// selected indexes into the current candidate list. It advances with the
 	// up/down arrows so the user can cycle through suggestions; it resets to 0
 	// (the best match) whenever the input text changes, since the candidate list

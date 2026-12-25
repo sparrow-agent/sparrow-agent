@@ -438,6 +438,10 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		MemoryRoot:  s.memoryRoot,
 		OnCompacted: s.handleCompacted,
 	}
+	// Install confirmation first so InstallSeams chains PreToolUse after it.
+	if s.remote != nil {
+		cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
+	}
 	// Per-turn wiring of the tool-execution + Stop seams; nil dispatcher is a
 	// no-op so the hot path pays nothing when no hooks are configured (FR-18).
 	if s.dispatcher != nil {
@@ -447,15 +451,6 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 	// scheduler (no schedule_* tools) leaves the seam unwired.
 	if s.schedule != nil {
 		cfg.GetFollowUpMessages = s.schedule.FollowUpMessages
-	}
-	// When remote control is active, route side-effect tool-call confirmations to
-	// the paired browser (no-op when no client is connected or the cwd is trusted,
-	// so the non-remote path is unchanged). The trust manager is read from the
-	// shared store; a nil manager disables the seam.
-	if s.remote != nil {
-		if mgr, err := trust.NewManager(trust.DefaultPath()); err == nil {
-			cfg.Batch.ToolExecutorConfig.BeforeToolCall = remoteConfirmSeam(s.remote, mgr, s.hookDeps.ProjectDir)
-		}
 	}
 	return cfg
 }

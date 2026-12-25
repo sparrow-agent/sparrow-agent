@@ -46,8 +46,8 @@ func (t *teeWriter) setSecondary(w io.Writer) {
 func (t *teeWriter) Write(p []byte) (int, error) {
 	// The primary write is authoritative for the returned count/err so terminal
 	// behavior is unchanged; a mirror failure never breaks the local session.
-	n, err := t.primary.Write(p)
 	t.mu.Lock()
+	n, err := t.primary.Write(p)
 	second := t.second
 	t.mu.Unlock()
 	if second != nil {
@@ -195,7 +195,11 @@ func beforeToolCall(deps replDeps, out io.Writer) agentcore.BeforeToolCallFunc {
 // node's job (#445).
 func bridgeBeforeToolCall(mgr *trust.Manager, cwd string, rs *remoteSession, out io.Writer, mu *sync.Mutex, local agentcore.BeforeToolCallFunc) agentcore.BeforeToolCallFunc {
 	return func(ctx context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
-		if !rs.hasClient() || mgr == nil {
+		connected := rs.hasClient()
+		if connected && mgr == nil && trust.SideEffectTools[call.Name] {
+			return blockToolCall(call, cwd)
+		}
+		if !connected || mgr == nil {
 			if local != nil {
 				return local(ctx, call)
 			}
@@ -218,7 +222,7 @@ func bridgeBeforeToolCall(mgr *trust.Manager, cwd string, rs *remoteSession, out
 			// Interrupted / cancelled before the browser answered: deny.
 			return blockToolCall(call, cwd)
 		}
-		if d.Always {
+		if d.Approve && d.Always {
 			mgr.SetSessionTrust(cwd)
 		}
 		if !d.Approve {

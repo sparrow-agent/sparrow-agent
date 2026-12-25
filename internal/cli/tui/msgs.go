@@ -85,7 +85,10 @@ type runEndMsg struct{ err error }
 // (remote-control, #443). The listener Cmd (Model.waitRemoteInput) blocks on the
 // bridge's RemoteInput channel and emits one per submission, re-issued after each
 // so successive remote prompts keep arriving.
-type remoteInputMsg struct{ text string }
+type remoteInputMsg struct {
+	text   string
+	source *remoteSession
+}
 
 // quitArmExpireMsg is emitted by tea.Tick when the double-Ctrl+C confirmation
 // window expires. Its sequence number prevents a stale timer from disarming a
