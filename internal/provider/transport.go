@@ -89,6 +89,31 @@ type TransportConfig struct {
 	MaxConnectRetries int
 }
 
+// providerClient keeps credentials and request bodies on the configured
+// origin, even on redirects that would normally preserve custom auth headers.
+// Clone the client so concurrent callers retain their own redirect policy.
+func providerClient(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	c := *base
+	policy := c.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("provider: stopped after 10 redirects")
+		}
+		origin := via[0].URL
+		if req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) || req.URL.User != nil {
+			return errors.New("provider: refused cross-origin redirect or URL credentials")
+		}
+		if policy != nil {
+			return policy(req, via)
+		}
+		return nil
+	}
+	return &c
+}
+
 // StreamRequest runs cfg as a transport stream. Per the dual failure model it
 // returns an error only when the very first request cannot be built or the
 // initial connection can never be established; every runtime failure once
@@ -100,10 +125,7 @@ func StreamRequest(ctx context.Context, cfg TransportConfig) (*AssistantMessageE
 	if cfg.Decoder == nil {
 		return nil, errors.New("transport: Decoder is required")
 	}
-	client := cfg.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
+	client := providerClient(cfg.Client)
 	maxRetries := cfg.MaxConnectRetries
 	if maxRetries == 0 {
 		maxRetries = defaultMaxConnectRetries

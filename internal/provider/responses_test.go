@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openai/openai-go/option"
-
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
 
@@ -25,9 +23,7 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 // the given stub round-tripper, capturing the request path the SDK targets.
 func newResponsesTestDriver(baseURL string, rt roundTripFunc) *responsesDriver {
 	d := NewOpenAIResponsesProvider("openai", baseURL, nil)
-	d.clientOpts = []option.RequestOption{
-		option.WithHTTPClient(&http.Client{Transport: rt}),
-	}
+	d.client = &http.Client{Transport: rt}
 	return d
 }
 
