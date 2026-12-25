@@ -19,12 +19,16 @@ const redactPlaceholder = "[REDACTED]"
 // Requiring a suffix keeps usage counters such as input_tokens intact.
 const credentialName = `[a-z0-9_.-]*(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|authorization|private[_-]?key)`
 
+// Query values end at the next parameter. In free text an ampersand can
+// instead be part of a password.
+var credentialParam = regexp.MustCompile(`(?i)([?&])` + credentialName + `=[^&\s"']+`)
+
 var sensitiveKey = regexp.MustCompile(`(?i)^` + credentialName + `$`)
 
 var redactionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
 	regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#@]+@`),
-	regexp.MustCompile(`(?i)["']?\b` + credentialName + `(?:[a-z0-9_]*["']?\s*=|["']?\s*:)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic)\s+[^\s"',;]+|[^\s"',;]+)`),
+	regexp.MustCompile(`(?i)["']?\b` + credentialName + `["']?\s*(?::=|=|:)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic)\s+[^\s"',;]+|[^\s"',;]+)`),
 	regexp.MustCompile(`(?i)\bBearer[ \t]+[a-z0-9._~+/-]+=*`),
 	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{16,}`),
 	regexp.MustCompile(`AIza[A-Za-z0-9_-]{30,}`),
@@ -36,6 +40,7 @@ var redactionPatterns = []*regexp.Regexp{
 
 // RedactText replaces credential-shaped substrings with [REDACTED].
 func RedactText(s string) string {
+	s = credentialParam.ReplaceAllString(s, "${1}"+redactPlaceholder)
 	for _, re := range redactionPatterns {
 		s = re.ReplaceAllString(s, redactPlaceholder)
 	}

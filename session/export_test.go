@@ -371,3 +371,21 @@ func TestShareCredentialShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialAssignmentBoundaries(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`password := "private value"`, "[REDACTED]"},
+		{`cfg.APIKey := "private value"`, "[REDACTED]"},
+		{`https://example.org/?api_key=private&page=2`, `https://example.org/?[REDACTED]&page=2`},
+		{`PASSWORD=a&b`, "[REDACTED]"},
+		{`TOKEN='a&b' other`, "[REDACTED] other"},
+	} {
+		if got := session.RedactText(tc.input); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.input, got, tc.want)
+		}
+	}
+	const ordinary = `max_tokens = 4096 input_tokens=42 tokenizer = fast secretary = "Jane"`
+	if got := session.RedactText(ordinary); got != ordinary {
+		t.Errorf("ordinary options changed: %q", got)
+	}
+}
