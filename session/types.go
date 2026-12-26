@@ -49,6 +49,10 @@ const (
 
 // Header is the first line of a session JSONL file.
 type Header struct {
+	// A selection is valid until another entry is appended. SelectedAt is the
+	// physical tail at selection time, allowing an explicitly empty ActiveLeaf.
+	SelectedAt       string    `json:"selectedAt,omitempty"`
+	ActiveLeaf       string    `json:"activeLeaf,omitempty"`
 	Version          int       `json:"version"`
 	ID               string    `json:"id"`
 	CreatedAt        time.Time `json:"createdAt"`
@@ -57,6 +61,9 @@ type Header struct {
 	Cwd              string    `json:"cwd,omitempty"`
 	Model            string    `json:"model,omitempty"`
 	ModelAlias       string    `json:"modelAlias,omitempty"`
+	Connection       string    `json:"connection,omitempty"`
+	Protocol         string    `json:"protocol,omitempty"`
+	BaseURL          string    `json:"baseUrl,omitempty"`
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`

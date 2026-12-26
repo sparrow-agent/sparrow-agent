@@ -34,7 +34,9 @@ model = "claude-opus-4-8"
 # Output format: text | stream-json
 output_format = "text"
 
-# Trust the working directory for this run: skip the first-launch trust prompt.
+# Trust the working directory for this run. The TUI blocks unapproved side
+# effects without a paired browser. Prefer /trust once for one session.
+# Approval never expands allowed_tools or overrides disallowed_tools.
 approve = false
 
 # Disable the built-in file/shell tools.

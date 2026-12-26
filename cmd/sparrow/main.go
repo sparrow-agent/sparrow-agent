@@ -66,11 +66,13 @@ var (
 // dispatch. Separating parse from dispatch makes the dispatch logic testable
 // without touching the global flag set.
 type cliOptions struct {
-	prompt   string
-	model    string
-	baseURL  string
-	apiKey   string
-	protocol string
+	changed           func(string) bool
+	configuredBaseURL string
+	prompt            string
+	model             string
+	baseURL           string
+	apiKey            string
+	protocol          string
 	// provider, when non-empty, selects a built-in provider by name from the
 	// registry (mirrors pi's provider selection): provider.ResolveProvider then builds the
 	// matching wire driver using the provider's default base URL, protocol, and
@@ -248,7 +250,7 @@ func main() {
 	flag.StringArrayVar(&opts.disallowedTools, "disallowed-tools", nil, "remove these tools from the model's set (repeatable, comma-separated, case-insensitive); takes precedence over --allowed-tools")
 	flag.BoolVarP(&opts.listSessions, "list-sessions", "l", false, "list stored interactive sessions and exit")
 	flag.StringVarP(&opts.resumeID, "resume", "r", "", "resume the interactive session with this id")
-	flag.BoolVarP(&opts.continueLast, "continue", "c", false, "resume the most recent interactive session")
+	flag.BoolVarP(&opts.continueLast, "continue", "c", false, "resume the most recent session in this project")
 	flag.BoolVarP(&opts.approve, "approve", "a", false, "trust the working directory for this run: skip the first-launch trust prompt and run side-effect tools without per-call confirmation")
 	flag.BoolVar(&opts.noSkills, "no-skills", false, "disable skill discovery (do not load skills under ~/.agents/skills as /skill-name commands)")
 	flag.BoolVar(&opts.noPromptTemplates, "no-prompt-templates", false, "disable prompt-template discovery (do not load ~/.sparrow/{commands,prompts}, .sparrow/prompts, config prompts, or --prompt-template); built-in slash commands are unaffected")
@@ -300,19 +302,11 @@ func main() {
 		applyFileConfig(&opts, cfg, flag.CommandLine.Changed)
 	}
 
-	// If the selected startup model matches a configured [[models]] entry,
-	// apply its provider/base_url/protocol/credential overrides (CLI flags win).
-	applySelectedModelConfig(&opts, flag.CommandLine.Changed, os.Getenv)
-
-	// Note: bare provider names ("zai", "minimax-cn") and "<provider>/<model>"
-	// shorthands are resolved directly inside run.SetupEnv / dream.NewLLMConsolidator
-	// so provider identity is preserved before canonicalizing the wire model id.
-
-	// Resolve credential references into an API key (issue #568 & #9): the
-	// config carries only a NAME; the literal secret lives in
-	// $SPARROW_HOME/.credentials.yaml (0600). A missing reference warns rather
-	// than aborts — the provider may authenticate from the ambient environment.
-	resolveStartupCredentials(&opts, flag.CommandLine.Changed, os.Stderr)
+	opts.changed = flag.CommandLine.Changed
+	if opts.dream || opts.githubReview {
+		applySelectedModelConfig(&opts, opts.changed, os.Getenv)
+		resolveStartupCredentials(&opts, opts.changed, os.Stderr)
+	}
 
 	// --version is a standalone action: print build metadata and exit.
 	if opts.showVersion {
@@ -352,6 +346,7 @@ func dispatchWithSignals(opts cliOptions) int {
 // explicitly passed). This yields the precedence: CLI flag > config file >
 // default. Zero-valued config fields never override.
 func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(string) bool) {
+	opts.configuredBaseURL = cfg.BaseURL
 	opts.models = config.NormalizeModels(cfg.Models)
 	opts.defaultModel = cfg.DefaultModelID()
 	if cfg.Model != "" && !changed("model") {
@@ -691,11 +686,35 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		}
 		if id == "" {
 			writeStartupWarnings(errOut, opts.startupWarnings)
-			fmt.Fprintln(errOut, "sparrow: no sessions to continue")
+			fmt.Fprintln(errOut, "sparrow: no sessions to continue in the current project")
 			return 1
 		}
 		resumeID = id
 	}
+
+	var header session.SessionHeader
+	if resumeID != "" {
+		store, err := headless.SessionStore()
+		if err == nil {
+			header, _, _, err = store.LoadActiveBranch(resumeID, "")
+		}
+		if err != nil {
+			fmt.Fprintf(errOut, "sparrow: resume failed: %v\n", err)
+			return 1
+		}
+	}
+	changed := opts.changed
+	if changed == nil {
+		changed = func(string) bool { return false }
+	}
+	restore := resumeLive(opts, changed, errOut)
+	overridePrompt := changed("system-prompt") || changed("append-system-prompt")
+	resolved, resolveErr := resolveSessionOptions(opts, header, changed, errOut)
+	if resolveErr != nil {
+		fmt.Fprintf(errOut, "sparrow: resume failed: %v\n", resolveErr)
+		return 1
+	}
+	opts = resolved
 
 	// No prompt + an interactive terminal → start the interactive UI. By default
 	// this is the full-screen TUI (US-001); --no-tui (or a non-terminal stdout)
@@ -755,6 +774,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
 			res, err := tui.Run(tui.Options{
+				ResumeConfig:          restore,
+				OverridePrompt:        overridePrompt,
+				SetSubagentHooks:      env.SetSubagentToolHooks,
 				Model:                 opts.model,
 				ProviderName:          env.ProviderName,
 				Provider:              env.Provider,
@@ -803,6 +825,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		writeStartupWarnings(errOut, opts.startupWarnings)
 		run.WriteSkillWarnings(errOut, env.SkillWarnings)
 		if err := repl.Run(repl.Options{
+			ResumeConfig:          restore,
+			OverridePrompt:        overridePrompt,
 			Model:                 opts.model,
 			ProviderName:          env.ProviderName,
 			Provider:              env.Provider,
@@ -870,6 +894,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
+		BaseURL:             opts.baseURL,
+		Protocol:            opts.protocol,
+		OverridePrompt:      overridePrompt,
 		Mode:                mode,
 		Env:                 env,
 		Prompt:              opts.prompt,

@@ -6,9 +6,7 @@
 // as a tea.Msg, and routes side-effect tool-call confirmations to the browser
 // while a client is connected.
 //
-// The non-remote path is unchanged: when no session is active the mirror is a
-// no-op, waitRemoteInput returns a nil Cmd, and buildConfig installs no
-// BeforeToolCall (tools run under the up-front trust the TUI already grants).
+// Without a paired client, untrusted tool calls fail closed.
 package tui
 
 import (
@@ -28,11 +26,10 @@ import (
 // activation. It is stored on runSession (so buildConfig can reach it to install
 // the confirm seam) and is nil until the command starts a session.
 type remoteSession struct {
-	dispatching bool // read on the UI goroutine while building the run config
-	confirmMu   sync.Mutex
-	server      *remotecontrol.Server
-	bridge      *remotecontrol.Bridge
-	url         string
+	confirmMu sync.Mutex
+	server    *remotecontrol.Server
+	bridge    *remotecontrol.Bridge
+	url       string
 }
 
 // hasClient reports whether a browser is currently paired and connected.
@@ -80,31 +77,29 @@ func (s *runSession) stopRemote() {
 	s.remote = nil
 }
 
-// remoteConfirmSeam builds the BeforeToolCall seam that routes side-effect
-// tool-call confirmations to the paired browser while one is connected. When no
-// browser is connected (or the tool is not side-effecting, or the cwd is
-// trusted) it returns nil so the tool runs under the up-front trust the TUI
-// grants — the non-remote behavior is unchanged.
-//
-// A ctx cancellation (interrupt) makes Confirm return remote=false, which is
-// treated as a denial so an interrupted run does not silently proceed.
+// remoteConfirmSeam also guards local turns. The TUI has no stdin confirmation
+// prompt. Only existing trust or a live browser approval permits side effects.
 func remoteConfirmSeam(rs *remoteSession, mgr *trust.Manager, cwd string) agentcore.BeforeToolCallFunc {
-	paired := rs.dispatching || rs.hasClient()
 	return func(ctx context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
-		if !trust.SideEffectTools[call.Name] || (!paired && !rs.hasClient()) {
+		if !trust.SideEffectTools[call.Name] {
 			return nil
 		}
-		rs.confirmMu.Lock()
-		defer rs.confirmMu.Unlock()
-		if mgr == nil {
+		if rs != nil {
+			rs.confirmMu.Lock()
+			defer rs.confirmMu.Unlock()
+		}
+		if ctx.Err() != nil || mgr == nil || cwd == "" {
 			return blockRemoteToolCall(call, cwd)
 		}
 		if mgr.IsTrusted(cwd) {
 			return nil
 		}
+		if !rs.hasClient() {
+			return blockRemoteToolCall(call, cwd)
+		}
 		summary := trust.ToolCallSummary(call)
 		d, remote := rs.bridge.Confirm(ctx, call.Name, summary)
-		if !remote {
+		if !remote || ctx.Err() != nil {
 			return blockRemoteToolCall(call, cwd)
 		}
 		if d.Approve && d.Always {
@@ -118,7 +113,7 @@ func remoteConfirmSeam(rs *remoteSession, mgr *trust.Manager, cwd string) agentc
 }
 
 func blockRemoteToolCall(call agentcore.AgentToolCall, cwd string) *agentcore.BeforeToolCallDecision {
-	msg := fmt.Sprintf("tool %q blocked: %s is not trusted (use /trust to trust this project)", call.Name, cwd)
+	msg := fmt.Sprintf("tool %q blocked: %s was not approved (use /trust or restart with --approve)", call.Name, cwd)
 	return &agentcore.BeforeToolCallDecision{
 		Block:   true,
 		Content: &agentcore.ContentList{agentcore.NewTextContent(msg)},

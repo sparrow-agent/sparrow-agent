@@ -39,6 +39,8 @@ func sessionStore() (*session.Store, error) {
 // Options carries the resolved run configuration plus optional
 // resume state into Run.
 type Options struct {
+	ResumeConfig          cli.ResumeFunc
+	OverridePrompt        bool
 	Model                 string
 	ProviderName          string
 	Provider              provider.Provider
@@ -143,7 +145,7 @@ func Run(opts Options) error {
 		header = h
 		agentCtx = &agentcore.AgentContext{SystemPrompt: h.SystemPrompt, Messages: msgs, Tools: opts.Tools}
 		history = msgs
-		if agentCtx.SystemPrompt == "" {
+		if opts.OverridePrompt || agentCtx.SystemPrompt == "" {
 			agentCtx.SystemPrompt = opts.SysPrompt
 		}
 	} else {
@@ -231,32 +233,34 @@ func Run(opts Options) error {
 	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream)
 
 	return runREPL(os.Stdin, os.Stdout, replDeps{
-		store:         store,
-		header:        header,
-		agentCtx:      agentCtx,
-		baseSysPrompt: opts.SysPrompt,
-		live:          live,
-		reg:           reg,
-		reminders:     run.TodoReminders(opts.Tools),
-		schedule:      agenttool.ScheduleFromTools(opts.Tools),
-		slash:         slash,
-		creds:         creds,
-		trust:         mgr,
-		cwd:           cwd,
-		in:            reader,
-		source:        source,
-		confirmMu:     &sync.Mutex{},
-		persistMu:     &sync.Mutex{},
-		curLeaf:       curLeaf,
-		persisted:     len(history),
-		msgEntryIDs:   msgEntryIDs,
-		memoryRoot:    run.MemoryRootFromTools(opts.Tools),
-		memstore:      run.MemoryStoreFromTools(opts.Tools),
-		snap:          run.SnapshotRecorderFromTools(opts.Tools),
-		jobs:          run.BashJobStoreFromTools(opts.Tools),
-		notifier:      plugin.NewEventNotifier(opts.Plugins, os.Stderr),
-		goal:          agenttool.NewGoalState(),
-		telemetry:     cli.NewTelemetryHolder(),
+		store:          store,
+		header:         header,
+		agentCtx:       agentCtx,
+		baseSysPrompt:  opts.SysPrompt,
+		resumeConfig:   opts.ResumeConfig,
+		overridePrompt: opts.OverridePrompt,
+		live:           live,
+		reg:            reg,
+		reminders:      run.TodoReminders(opts.Tools),
+		schedule:       agenttool.ScheduleFromTools(opts.Tools),
+		slash:          slash,
+		creds:          creds,
+		trust:          mgr,
+		cwd:            cwd,
+		in:             reader,
+		source:         source,
+		confirmMu:      &sync.Mutex{},
+		persistMu:      &sync.Mutex{},
+		curLeaf:        curLeaf,
+		persisted:      len(history),
+		msgEntryIDs:    msgEntryIDs,
+		memoryRoot:     run.MemoryRootFromTools(opts.Tools),
+		memstore:       run.MemoryStoreFromTools(opts.Tools),
+		snap:           run.SnapshotRecorderFromTools(opts.Tools),
+		jobs:           run.BashJobStoreFromTools(opts.Tools),
+		notifier:       plugin.NewEventNotifier(opts.Plugins, os.Stderr),
+		goal:           agenttool.NewGoalState(),
+		telemetry:      cli.NewTelemetryHolder(),
 	})
 }
 

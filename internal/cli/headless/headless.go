@@ -30,6 +30,8 @@ import (
 // run.SetupEnv — so their distinct exit codes stay at the call site; Run owns
 // the rest of the run lifecycle.
 type RunParams struct {
+	BaseURL, Protocol   string
+	OverridePrompt      bool
 	Mode                runtime.HeadlessMode
 	Env                 run.Env
 	Prompt              string
@@ -80,6 +82,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 1
 	}
+	if p.OverridePrompt {
+		hs.header.SystemPrompt = env.SysPrompt
+	}
 	messages := append(priorMsgs, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: promptContent})
 	agentCtx := &agentcore.AgentContext{
 		SystemPrompt: hs.header.SystemPrompt,
@@ -94,6 +99,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 2
 	}
+	cli.SyncSession(&hs.header, &cli.LiveConfig{Model: p.Model, ProviderName: env.ProviderName, BaseURL: p.BaseURL, Protocol: p.Protocol, ThinkingLevel: thinking, ActiveModelEntry: p.ActiveModelEntry}, agentCtx.SystemPrompt)
 	env.SetSubagentThinkingLevel(thinking)
 
 	// Resolve the API key by provider name from the environment (never logged).

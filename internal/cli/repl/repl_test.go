@@ -941,3 +941,23 @@ func TestGoalOwnsSnapshot(t *testing.T) {
 		t.Fatal(points, out.String())
 	}
 }
+
+func TestTreeSwitchSurvivesImmediateResumeAndNextAppend(t *testing.T) {
+	deps, store := newTestDeps(t, &replProvider{})
+	msg := agentcore.UserMessage{RoleField: agentcore.RoleUser}
+	deps.agentCtx.Messages = agentcore.MessageList{msg, msg}
+	var out bytes.Buffer
+	runTree(&out, &deps, "/tree 1")
+	_, msgs, leaf, err := store.LoadActiveBranch(deps.header.ID, "")
+	if err != nil || len(msgs) != 1 || leaf != deps.curLeaf {
+		t.Fatal(leaf, err, out.String())
+	}
+	next, err := store.AppendBranch(deps.header, leaf, agentcore.MessageList{msg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msgs, leaf, err = store.LoadActiveBranch(deps.header.ID, "")
+	if err != nil || len(msgs) != 2 || leaf != next {
+		t.Fatal(leaf, err)
+	}
+}

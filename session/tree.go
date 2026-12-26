@@ -45,8 +45,19 @@ func PathToLeaf(entries []Entry, leafID string) []Entry {
 	return rev
 }
 
+func activeLeaf(header Header, entries []Entry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	tip := entries[len(entries)-1].ID
+	if header.SelectedAt != "" && header.SelectedAt == tip {
+		return header.ActiveLeaf
+	}
+	return tip
+}
+
 // ResolveBranchEntries reconstructs the linear branch ending at leafEntryID
-// (defaulting to the last entry when leafEntryID == ""), computes the active
+// (defaulting to the selected leaf or last entry when leafEntryID == ""), computes the active
 // model/provider/thinking configuration, and applies non-destructive compaction
 // cutoff from the last compaction entry along the branch.
 func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*BranchResolution, error) {
@@ -66,8 +77,9 @@ func ResolveBranchEntries(header Header, entries []Entry, leafEntryID string) (*
 
 	targetLeaf := leafEntryID
 	if targetLeaf == "" {
-		targetLeaf = entries[len(entries)-1].ID
-	} else {
+		targetLeaf = activeLeaf(header, entries)
+	}
+	if targetLeaf != "" {
 		found := false
 		for _, e := range entries {
 			if e.ID == targetLeaf {
@@ -300,10 +312,7 @@ func deriveSummary(header Header, entries []Entry, fileModTime time.Time) Summar
 		}
 	}
 
-	leafID := ""
-	if len(entries) > 0 {
-		leafID = entries[len(entries)-1].ID
-	}
+	leafID := activeLeaf(header, entries)
 
 	model := header.Model
 	prov := header.Provider

@@ -49,12 +49,14 @@ import (
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
 // by Run and reused across every prompt in the session.
 type replDeps struct {
-	store         *session.Store
-	header        session.SessionHeader
-	agentCtx      *agentcore.AgentContext
-	baseSysPrompt string
-	live          *cli.LiveConfig
-	reg           *agenttool.ToolRegistry
+	resumeConfig   cli.ResumeFunc
+	overridePrompt bool
+	store          *session.Store
+	header         session.SessionHeader
+	agentCtx       *agentcore.AgentContext
+	baseSysPrompt  string
+	live           *cli.LiveConfig
+	reg            *agenttool.ToolRegistry
 	// reminders holds the per-turn system-reminder providers (US-002). It is nil
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.
@@ -548,7 +550,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			if !exclude {
 				deps.agentCtx.Messages = append(deps.agentCtx.Messages, cli.ShellContextUserMessage(res))
-				cli.SyncHeaderModel(&deps.header, deps.live.Model, deps.live.ProviderName)
+				cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
 				cli.PersistTurn(out, &deps)
 			}
 			continue
@@ -599,7 +601,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Persist the turn as a branch descending from the active leaf, so a
 		// prior /tree leaf-switch produces a real sibling branch on disk rather
 		// than a truncated linear rewrite.
-		cli.SyncHeaderModel(&deps.header, deps.live.Model, deps.live.ProviderName)
+		cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
 		cli.PersistTurn(out, &deps)
 		// Group this turn's file mutations (if any) into a rewind restore point.
 		deps.snap.Commit(preTurnLeaf, rewindLabel(prompt))
@@ -813,6 +815,10 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 	// without flattening any existing branches (a plain Save would rewrite the
 	// file linearly and drop siblings).
 	cli.PersistTurn(out, deps)
+	if deps.persisted != len(deps.agentCtx.Messages) {
+		fmt.Fprintln(out, "cannot switch branch: unsaved messages")
+		return
+	}
 	_, entries, err := deps.store.LoadEntries(deps.header.ID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(out, "sparrow: cannot read session tree: %v\n", err)
@@ -922,6 +928,10 @@ func runForkClone(out io.Writer, deps *replDeps, line string) {
 func runTree(out io.Writer, deps *replDeps, line string) {
 	// Persist any un-saved turn first so the tree reflects the live conversation.
 	cli.PersistTurn(out, deps)
+	if deps.persisted != len(deps.agentCtx.Messages) {
+		fmt.Fprintln(out, "cannot switch branch: unsaved messages")
+		return
+	}
 	_, entries, err := deps.store.LoadEntries(deps.header.ID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(out, "sparrow: cannot read session tree: %v\n", err)
@@ -969,6 +979,10 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 	_, msgs, entryIDs, resolvedLeaf, bErr := deps.store.LoadActiveBranchWithIDs(deps.header.ID, target.ID)
 	if bErr != nil {
 		fmt.Fprintf(out, "sparrow: cannot switch branch: %v\n", bErr)
+		return
+	}
+	if err := deps.store.Public().SelectLeaf(deps.header.ID, resolvedLeaf); err != nil {
+		fmt.Fprintf(out, "sparrow: cannot save branch: %v\n", err)
 		return
 	}
 	deps.agentCtx.Messages = msgs
@@ -1162,6 +1176,12 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
 		return
+	}
+	if deps.resumeConfig != nil {
+		if err := deps.resumeConfig(h, deps.live, deps.creds); err != nil {
+			fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
+			return
+		}
 	}
 	activateSession(deps, h, msgs, ids, leaf)
 	fmt.Fprintf(out, "resumed session %s (%d messages)\n", h.ID, len(msgs))
@@ -1398,7 +1418,7 @@ func runManualRebuild(out io.Writer, deps *replDeps) {
 	}
 	header := deps.header
 	header.UpdatedAt = time.Now().UTC()
-	cli.SyncHeaderModel(&header, deps.live.Model, deps.live.ProviderName)
+	cli.SyncSession(&header, deps.live, deps.agentCtx.SystemPrompt)
 	ids, err := deps.store.SaveRebuild(header, res.Messages)
 	if err != nil {
 		fmt.Fprintf(out, "sparrow: session save failed: %v (context left unchanged)\n", err)
@@ -1452,7 +1472,7 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 	deps.header = h
 	if deps.agentCtx != nil {
 		deps.agentCtx.Messages = msgs
-		if h.SystemPrompt != "" {
+		if !deps.overridePrompt && h.SystemPrompt != "" {
 			deps.agentCtx.SystemPrompt = h.SystemPrompt
 		} else {
 			deps.agentCtx.SystemPrompt = deps.baseSysPrompt

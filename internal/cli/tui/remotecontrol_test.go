@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 )
 
 // newRemoteTestSession builds a fresh run session over a temp-dir store for the
@@ -74,40 +75,49 @@ func TestStartStopRemote(t *testing.T) {
 	s.stopRemote()
 }
 
-// TestBuildConfigInstallsRemoteSeam asserts buildConfig only installs the
-// BeforeToolCall confirm seam while a remote session is present: off by default
-// (up-front trust unchanged), wired once /remote-control is running.
-func TestBuildConfigInstallsRemoteSeam(t *testing.T) {
-	s := newRemoteTestSession(t)
-
-	if cfg := s.buildConfig(); cfg.Batch.ToolExecutorConfig.BeforeToolCall != nil {
-		t.Error("BeforeToolCall should be nil when remote control is off")
-	}
-
-	if _, err := s.startRemote(); err != nil {
-		t.Fatalf("startRemote: %v", err)
-	}
-	defer s.stopRemote()
-
-	if cfg := s.buildConfig(); cfg.Batch.ToolExecutorConfig.BeforeToolCall == nil {
-		t.Error("BeforeToolCall should be installed when remote control is on")
-	}
-}
-
-// TestRemoteConfirmSeamAllowsWhenNoClient verifies the confirm seam is a no-op
-// (returns nil = allow under up-front trust) when no browser is connected, so a
-// running-but-unpaired server never blocks tool calls.
-func TestRemoteConfirmSeamAllowsWhenNoClient(t *testing.T) {
-	s := newRemoteTestSession(t)
-	if _, err := s.startRemote(); err != nil {
-		t.Fatalf("startRemote: %v", err)
-	}
-	defer s.stopRemote()
-
-	// No client is paired, so hasClient() is false and the seam must allow.
-	seam := remoteConfirmSeam(s.remote, nil, "/tmp/project")
-	if d := seam(t.Context(), agentcore.AgentToolCall{Name: "bash"}); d != nil {
-		t.Errorf("seam should allow (nil) with no client, got %+v", d)
+func TestLocalAndUnpairedApproval(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	var child agentcore.BeforeToolCallFunc
+	for _, approve := range []bool{false, true} {
+		tools := run.ApplyToolPolicy(run.BuiltinTools(t.TempDir(), false), run.NewToolPolicy([]string{"read"}, nil))
+		s, _, err := newRunSessionWithStore(newTestStore(t), Options{
+			Tools:            tools,
+			Approve:          approve,
+			SetSubagentHooks: func(before agentcore.BeforeToolCallFunc, _ agentcore.AfterToolCallFunc) { child = before },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, remote := range []bool{false, true} {
+			if remote {
+				if _, err := s.startRemote(); err != nil {
+					t.Fatal(err)
+				}
+				defer s.stopRemote()
+			}
+			batch := s.buildConfig().Batch
+			if _, ok := batch.Registry.Get("write"); ok {
+				t.Fatal("approval expanded allowlist")
+			}
+			parent := batch.BeforeToolCall
+			for _, gate := range []agentcore.BeforeToolCallFunc{parent, child} {
+				if gate == nil {
+					t.Fatal("missing approval gate")
+				}
+				for _, name := range []string{"read", "grep", "write", "edit", "task", "bash", "kill_bash", "schedule_create", "schedule_delete"} {
+					d := gate(t.Context(), agentcore.AgentToolCall{Name: name})
+					want := !approve && name != "read" && name != "grep"
+					if (d != nil && d.Block) != want {
+						t.Errorf("approve=%v remote=%v tool=%s decision=%v", approve, remote, name, d)
+					}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				if d := gate(ctx, agentcore.AgentToolCall{Name: "bash"}); d == nil || !d.Block {
+					t.Error("cancelled call allowed")
+				}
+			}
+		}
 	}
 }
 

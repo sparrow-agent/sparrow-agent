@@ -144,10 +144,7 @@ func (s *MemoryStore) Get(id string) (*Transcript, error) {
 	if !exists {
 		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
-	leafID := ""
-	if len(ms.entries) > 0 {
-		leafID = ms.entries[len(ms.entries)-1].ID
-	}
+	leafID := activeLeaf(ms.header, ms.entries)
 	return &Transcript{
 		Header:  cloneHeader(ms.header),
 		Entries: cloneEntries(ms.entries),

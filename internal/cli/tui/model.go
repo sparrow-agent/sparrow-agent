@@ -757,8 +757,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !msg.source.hasClient() {
 				return m, m.waitRemoteInput()
 			}
-			msg.source.dispatching = true
-			defer func() { msg.source.dispatching = false }()
 		}
 		if m.hasModalPicker() {
 			return m, m.waitRemoteInput()
@@ -1736,6 +1734,7 @@ func (m Model) applyResumeSession(targetID string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.resetTranscriptForSession()
+	m.syncLiveAfterSlash(0)
 	seedTranscript(&m.transcript, msgs)
 	if m.live != nil && m.live.ContextWindow > 0 && len(msgs) > 0 {
 		tokens := compaction.EstimateContextTokens(msgs).Tokens

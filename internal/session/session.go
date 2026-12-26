@@ -31,6 +31,9 @@ type SessionHeader struct {
 	Title            string    `json:"title,omitempty"`
 	Model            string    `json:"model,omitempty"`
 	ModelAlias       string    `json:"modelAlias,omitempty"`
+	Connection       string    `json:"connection,omitempty"`
+	Protocol         string    `json:"protocol,omitempty"`
+	BaseURL          string    `json:"baseUrl,omitempty"`
 	Provider         string    `json:"provider,omitempty"`
 	ThinkingLevel    string    `json:"thinkingLevel,omitempty"`
 	SystemPrompt     string    `json:"systemPrompt,omitempty"`
@@ -536,6 +539,42 @@ func (s *Store) Append(id string, updatedAt time.Time, messages agentcore.Messag
 	return nil
 }
 
+// refreshRoute keeps branch appends and compaction metadata in sync. Skip
+// rewriting the transcript on ordinary turns when the route is unchanged.
+func (s *Store) refreshRoute(header SessionHeader, old pubsession.Header, now time.Time, touch bool) error {
+	hasModel := header.Model != "" || header.Provider != "" || header.ModelAlias != ""
+	changed := (header.Model != "" && header.Model != old.Model) ||
+		(header.Provider != "" && header.Provider != old.Provider) ||
+		(header.ThinkingLevel != "" && header.ThinkingLevel != old.ThinkingLevel) ||
+		(header.SystemPrompt != "" && header.SystemPrompt != old.SystemPrompt) ||
+		(hasModel && (header.ModelAlias != old.ModelAlias || header.Connection != old.Connection || header.Protocol != old.Protocol || header.BaseURL != old.BaseURL))
+	if !changed && !(touch && now.After(old.UpdatedAt)) {
+		return nil
+	}
+	return s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
+		if header.Model != "" {
+			h.Model = header.Model
+		}
+		if header.Provider != "" {
+			h.Provider = header.Provider
+		}
+		if header.ThinkingLevel != "" {
+			h.ThinkingLevel = header.ThinkingLevel
+		}
+		if header.SystemPrompt != "" {
+			h.SystemPrompt = header.SystemPrompt
+		}
+		if hasModel {
+			h.Connection, h.Protocol, h.BaseURL = header.Connection, header.Protocol, header.BaseURL
+			h.ModelAlias = header.ModelAlias
+		}
+		if now.After(h.UpdatedAt) {
+			h.UpdatedAt = now
+		}
+		return nil
+	})
+}
+
 // AppendBranch appends messages as a chain descending from parentLeafID,
 // preserving every existing entry in the session file.
 func (s *Store) AppendBranch(header SessionHeader, parentLeafID string, messages agentcore.MessageList) (string, error) {
@@ -592,31 +631,10 @@ func (s *Store) AppendBranchWithIDs(header SessionHeader, parentLeafID string, m
 	}
 
 	if !isNew {
-		hasModelMeta := header.Model != "" || header.Provider != "" || header.ModelAlias != ""
-		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
-			(header.Provider != "" && header.Provider != existingTr.Header.Provider) ||
-			(hasModelMeta && header.ModelAlias != existingTr.Header.ModelAlias)
-		if modelChanged || (len(messages) == 0 && now.After(existingTr.Header.UpdatedAt)) {
-			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
-				if header.Model != "" {
-					h.Model = header.Model
-				}
-				if header.Provider != "" {
-					h.Provider = header.Provider
-				}
-				if hasModelMeta {
-					h.ModelAlias = header.ModelAlias
-				}
-				if now.After(h.UpdatedAt) {
-					h.UpdatedAt = now
-				}
-				return nil
-			}); err != nil {
-				return nil, "", err
-			}
+		if err := s.refreshRoute(header, existingTr.Header, now, len(messages) == 0); err != nil {
+			return nil, "", err
 		}
 	}
-
 	return ids, leaf, nil
 }
 
@@ -665,28 +683,10 @@ func (s *Store) AppendCompaction(header SessionHeader, parentLeafID, firstKeptEn
 	}
 
 	if !isNew {
-		hasModelMeta := header.Model != "" || header.Provider != "" || header.ModelAlias != ""
-		modelChanged := (header.Model != "" && header.Model != existingTr.Header.Model) ||
-			(header.Provider != "" && header.Provider != existingTr.Header.Provider) ||
-			(hasModelMeta && header.ModelAlias != existingTr.Header.ModelAlias)
-		if modelChanged {
-			if err := s.pub.UpdateHeader(header.ID, func(h *pubsession.Header) error {
-				if header.Model != "" {
-					h.Model = header.Model
-				}
-				if header.Provider != "" {
-					h.Provider = header.Provider
-				}
-				if hasModelMeta {
-					h.ModelAlias = header.ModelAlias
-				}
-				return nil
-			}); err != nil {
-				return "", err
-			}
+		if err := s.refreshRoute(header, existingTr.Header, now, false); err != nil {
+			return "", err
 		}
 	}
-
 	return appended[0].ID, nil
 }
 
@@ -733,6 +733,9 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		Provider:       activeProvider,
 		ThinkingLevel:  activeThinking,
 		SystemPrompt:   src.Header.SystemPrompt,
+		Connection:     src.Header.Connection,
+		Protocol:       src.Header.Protocol,
+		BaseURL:        src.Header.BaseURL,
 		ActiveTools:    slices.Clone(activeTools),
 		HasActiveTools: hasActiveTools,
 		ParentSession:  sourceID,
@@ -765,6 +768,9 @@ func toPubHeader(h SessionHeader) pubsession.Header {
 		Cwd:              h.Cwd,
 		Model:            h.Model,
 		ModelAlias:       h.ModelAlias,
+		Connection:       h.Connection,
+		Protocol:         h.Protocol,
+		BaseURL:          h.BaseURL,
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
@@ -785,6 +791,9 @@ func fromPubHeader(h pubsession.Header) SessionHeader {
 		Title:            h.Title,
 		Model:            h.Model,
 		ModelAlias:       h.ModelAlias,
+		Connection:       h.Connection,
+		Protocol:         h.Protocol,
+		BaseURL:          h.BaseURL,
 		Provider:         h.Provider,
 		ThinkingLevel:    h.ThinkingLevel,
 		SystemPrompt:     h.SystemPrompt,
