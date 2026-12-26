@@ -55,7 +55,7 @@ type responsesDriver struct {
 func NewOpenAIResponsesProvider(name, baseURL string, models []Model) *responsesDriver {
 	return &responsesDriver{
 		name:         name,
-		baseURL:      baseURL,
+		baseURL:      cleanBaseURL(baseURL),
 		models:       models,
 		requiresAuth: true,
 	}

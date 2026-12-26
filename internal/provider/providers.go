@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -64,9 +65,11 @@ const (
 // auth scheme; StreamCompletion builds the chat-completions request and hands
 // it to the transport with a fresh OpenAIDecoder.
 type openAICompatDriver struct {
-	name    string
-	baseURL string
-	models  []Model
+	azureVersion string
+	adcFile      string
+	name         string
+	baseURL      string
+	models       []Model
 	// requiresAuth reports whether an Authorization: Bearer header is sent.
 	// Ollama (local) needs none; OpenRouter does.
 	requiresAuth bool
@@ -79,7 +82,15 @@ func (d *openAICompatDriver) Models() []Model { return d.models }
 
 // StreamCompletion builds the OpenAI Chat Completions request and streams it.
 func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req CompletionRequest) (*AssistantMessageEventStream, error) {
-	if d.requiresAuth && strings.TrimSpace(req.Config.APIKey) == "" {
+	key := strings.TrimSpace(req.Config.APIKey)
+	if key == "" && d.adcFile != "" {
+		token, err := vertexToken(ctx, d.adcFile)
+		if err != nil {
+			return nil, err
+		}
+		key = token
+	}
+	if d.requiresAuth && key == "" {
 		// Early "cannot build the stream": reference the provider, never a value.
 		return nil, fmt.Errorf("%s: missing API key (set %s)", d.name, APIKeyEnvHint(d.name))
 	}
@@ -98,7 +109,16 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 		if d.requiresAuth {
-			httpReq.Header.Set("Authorization", "Bearer "+req.Config.APIKey)
+			if d.name == "azure-openai-responses" {
+				httpReq.Header.Set("api-key", key)
+				if d.azureVersion != "" {
+					q := httpReq.URL.Query()
+					q.Set("api-version", d.azureVersion)
+					httpReq.URL.RawQuery = q.Encode()
+				}
+			} else {
+				httpReq.Header.Set("Authorization", "Bearer "+key)
+			}
 		}
 		for k, v := range d.extraHeaders {
 			httpReq.Header.Set(k, v)
@@ -375,7 +395,12 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 		if d.authHeader != nil {
-			d.authHeader(httpReq, req.Config.APIKey)
+			key := strings.TrimSpace(req.Config.APIKey)
+			if d.name == "anthropic" && req.Config.OAuth {
+				anthropicAuthHeaderFor(AuthBearer)(httpReq, key)
+			} else {
+				d.authHeader(httpReq, key)
+			}
 		}
 		return httpReq, nil
 	}
@@ -841,9 +866,12 @@ type openAICompatPreset struct {
 	extraHeaders map[string]string
 }
 
+func cleanBaseURL(raw string) string { return strings.TrimRight(strings.TrimSpace(raw), "/") }
+
 // newOpenAICompat builds an OpenAI-compatible driver from a preset, falling back
 // to the preset's default endpoint when baseURL is empty.
 func newOpenAICompat(p openAICompatPreset, baseURL string, models []Model) Provider {
+	baseURL = cleanBaseURL(baseURL)
 	if baseURL == "" {
 		baseURL = p.defaultURL
 	}
@@ -922,6 +950,7 @@ func NewNamedOpenAICompatibleProvider(name, baseURL string, models []Model) Prov
 // Anthropic-wire constructors, which differ only in name, default endpoint, and
 // auth header.
 func newAnthropicCompat(name, defaultURL, baseURL string, models []Model, authHeader func(*http.Request, string)) Provider {
+	baseURL = cleanBaseURL(baseURL)
 	if baseURL == "" {
 		baseURL = defaultURL
 	}
@@ -949,14 +978,14 @@ func newAnthropicCompat(name, defaultURL, baseURL string, models []Model, authHe
 // bespoke auth for those is layered by a later node. The returned func never
 // logs the secret value.
 func anthropicAuthHeaderFor(authScheme string) func(*http.Request, string) {
-	if authScheme == AuthBearer {
-		return func(req *http.Request, apiKey string) {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	}
 	return func(req *http.Request, apiKey string) {
-		req.Header.Set("x-api-key", apiKey)
+		apiKey = strings.TrimSpace(apiKey)
 		req.Header.Set("anthropic-version", anthropicAPIVersion)
+		if authScheme == AuthBearer || strings.HasPrefix(apiKey, "sk-ant-oat") || (apiKey != "" && apiKey == strings.TrimSpace(os.Getenv("ANTHROPIC_OAUTH_TOKEN"))) {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		} else {
+			req.Header.Set("x-api-key", apiKey)
+		}
 	}
 }
 
@@ -991,8 +1020,7 @@ func NewAnthropicProtocolProvider(name, baseURL, authScheme string, models []Mod
 // the region-specific URL. Auth is a Bearer token (Bedrock API keys); SigV4
 // signing, when required, is layered by the caller's HTTP client.
 func NewBedrockProvider(baseURL string, models []Model) Provider {
-	return newAnthropicCompat("bedrock", bedrockBaseURL, baseURL, models,
-		func(req *http.Request, apiKey string) {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		})
+	d := newAnthropicCompat("bedrock", bedrockBaseURL, baseURL, models, anthropicAuthHeaderFor(AuthBearer)).(*anthropicCompatDriver)
+	d.pathFor = func(string) string { return "/anthropic/v1/messages" }
+	return d
 }
