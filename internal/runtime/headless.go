@@ -79,6 +79,9 @@ func RunHeadless(ctx context.Context, agentCtx *agentcore.AgentContext, cfg Head
 	if cfg.Out == nil {
 		return fmt.Errorf("headless: nil output writer")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stream := agentLoop(ctx, agentCtx, cfg.Run)
 
 	// writeErr holds the first stream-json write failure. We keep draining after
@@ -154,7 +157,7 @@ func RunHeadless(ctx context.Context, agentCtx *agentcore.AgentContext, cfg Head
 			return &ErrRunFailed{Reason: "aborted"}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // writeProgressLine renders one SubAgentProgressEvent as a human-readable line

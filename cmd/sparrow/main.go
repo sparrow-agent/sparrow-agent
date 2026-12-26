@@ -26,8 +26,10 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	flag "github.com/spf13/pflag"
@@ -325,7 +327,26 @@ func main() {
 		opts.prompt = strings.TrimSpace(strings.Join(flag.Args(), " "))
 	}
 
-	os.Exit(dispatch(context.Background(), opts, os.Stdout, os.Stderr))
+	os.Exit(dispatchWithSignals(opts))
+}
+
+// Interactive modes own their interrupt handling. Let non-interactive
+// drivers unwind their cleanup defers before main calls os.Exit.
+func dispatchWithSignals(opts cliOptions) int {
+	ctx := context.Background()
+	if opts.prompt != "" || opts.githubReview || opts.dream || opts.subagentRPC {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		// Restore default handling so a second interrupt can force exit.
+		context.AfterFunc(ctx, stop)
+		if opts.subagentRPC {
+			// The RPC scanner can be waiting for the next request.
+			unblock := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
+			defer unblock()
+		}
+	}
+	return dispatch(ctx, opts, os.Stdout, os.Stderr)
 }
 
 // applyFileConfig overlays config.toml values onto opts, but only for flags the
@@ -967,7 +988,13 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 			return 1
 		}
 	case <-ctx.Done():
-		_ = httpSrv.Shutdown(context.Background())
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdown); err != nil {
+			_ = httpSrv.Close()
+			fmt.Fprintf(errOut, "sparrow: webhook shutdown: %v\n", err)
+			return 1
+		}
 	}
 	return 0
 }

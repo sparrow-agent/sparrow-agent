@@ -290,3 +290,20 @@ func as(err error, target **ErrRunFailed) bool {
 	}
 	return false
 }
+
+func TestEarlyCancelAndOneShotCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := newRunCfg(scriptedStream(nil))
+	if err := RunHeadless(ctx, &agentcore.AgentContext{}, HeadlessConfig{Run: cfg, Out: new(bytes.Buffer)}); err == nil {
+		t.Error("early cancellation succeeded")
+	}
+	calls := 0
+	cfg.Cleanup = func() { calls++ }
+	for _, c := range []context.Context{ctx, t.Context()} {
+		_, _, _ = RunSubAgentOnceWithUsage(c, "", "prompt", nil, cfg)
+	}
+	if calls != 2 {
+		t.Fatalf("cleanup calls=%d", calls)
+	}
+}
