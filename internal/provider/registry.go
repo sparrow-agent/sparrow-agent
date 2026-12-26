@@ -104,7 +104,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "google",
 		EnvVars:        []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
-		DefaultBaseURL: "https://generativelanguage.googleapis.com/v1beta",
+		DefaultBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},
@@ -139,7 +139,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "vercel-ai-gateway",
 		EnvVars:        []string{"AI_GATEWAY_API_KEY"},
-		DefaultBaseURL: "https://ai-gateway.vercel.sh",
+		DefaultBaseURL: "https://ai-gateway.vercel.sh/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},
@@ -160,7 +160,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "mistral",
 		EnvVars:        []string{"MISTRAL_API_KEY"},
-		DefaultBaseURL: "https://api.mistral.ai",
+		DefaultBaseURL: "https://api.mistral.ai/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},
@@ -202,7 +202,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "fireworks",
 		EnvVars:        []string{"FIREWORKS_API_KEY"},
-		DefaultBaseURL: "https://api.fireworks.ai/inference",
+		DefaultBaseURL: "https://api.fireworks.ai/inference/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},
@@ -223,7 +223,7 @@ var providerRegistry = []ProviderSpec{
 	{
 		Name:           "opencode",
 		EnvVars:        []string{"OPENCODE_API_KEY"},
-		DefaultBaseURL: "https://opencode.ai/zen",
+		DefaultBaseURL: "https://opencode.ai/zen/v1",
 		Protocol:       ProtocolOpenAI,
 		AuthScheme:     AuthBearer,
 	},

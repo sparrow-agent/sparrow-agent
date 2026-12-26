@@ -97,12 +97,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 		Tools:        agentCtx.Tools,
 	}
 	// 4. resolve API key dynamically, fall back to static.
-	key := cfg.APIKey
-	if cfg.GetAPIKey != nil {
-		if dyn := cfg.GetAPIKey(ctx, cfg.Provider); dyn != "" {
-			key = dyn
-		}
-	}
+	key, oauth := provider.StreamKey(ctx, cfg.Provider, cfg.APIKey, cfg.GetAPIKey)
 	// 4b. Attach the session id as prompt_cache_key. A copy is used rather
 	// than mutating cfg.Extra, which callers share across runs and sessions.
 	// Tag it as auto-injected so drivers only send it to endpoints known to
@@ -122,6 +117,7 @@ func streamAssistantResponse(ctx context.Context, agentCtx *agentcore.AgentConte
 	defer cancelStream()
 	stream, err := cfg.Stream(streamCtx, cfg.Model, llm, provider.StreamConfig{
 		APIKey:        key,
+		OAuth:         oauth,
 		ThinkingLevel: cfg.ThinkingLevel,
 		Temperature:   cfg.Temperature,
 		TopP:          cfg.TopP,

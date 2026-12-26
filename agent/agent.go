@@ -1257,17 +1257,12 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 						ID:            s.model,
 						ContextWindow: s.runCfg.ContextWindow,
 					}
-					key := s.runCfg.APIKey
-					if s.runCfg.GetAPIKey != nil {
-						if dyn := s.runCfg.GetAPIKey(ctx, s.env.ProviderName); dyn != "" {
-							key = dyn
-						}
-					}
+					key, oauth := provider.StreamKey(ctx, s.env.ProviderName, s.runCfg.APIKey, s.runCfg.GetAPIKey)
 					reserveTokens := s.runCfg.Compaction.ReserveTokens
 					if reserveTokens <= 0 {
 						reserveTokens = compaction.DefaultCompactionSettings.ReserveTokens
 					}
-					scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: s.runCfg.ThinkingLevel}
+					scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: s.runCfg.ThinkingLevel}
 					summary, usage, err = compaction.GenerateSummaryWithUsage(
 						ctx, s.runCfg.Stream, sumModel, abandonedMsgs, reserveTokens, "", scfg,
 					)

@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,14 +70,14 @@ func envAPIKeyWithSource(provider string, env func(string) string) (val, varName
 	}
 	if spec, ok := LookupProviderSpec(provider); ok {
 		for _, name := range spec.EnvVars {
-			if v := env(name); v != "" {
+			if v := strings.TrimSpace(env(name)); v != "" {
 				return v, name
 			}
 		}
 	}
 	// Generic fallback for unknown providers or when no registered var is set.
 	generic := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(provider), "-", "_")) + "_API_KEY"
-	if v := env(generic); v != "" {
+	if v := strings.TrimSpace(env(generic)); v != "" {
 		return v, generic
 	}
 	return "", ""
@@ -239,6 +240,7 @@ func (c *CredentialStore) SetOverride(provider, key string) {
 // with a non-secret source label (e.g. "cli --api-key", "config api_key"). An
 // empty key is ignored.
 func (c *CredentialStore) SetOverrideWithSource(provider, key, source string) {
+	key = strings.TrimSpace(key)
 	if key == "" {
 		return
 	}
@@ -259,6 +261,7 @@ func (c *CredentialStore) SetOverrideWithSource(provider, key, source string) {
 // another entry replaces or clears it so keys never leak across models sharing
 // the same provider name (such as multiple "openai" custom gateways).
 func (c *CredentialStore) SetActiveOverride(provider, key, source string) {
+	key = strings.TrimSpace(key)
 	if key == "" {
 		c.ClearActiveOverride()
 		return
@@ -325,8 +328,14 @@ func (c *CredentialStore) GetAPIKey(ctx context.Context, provider string) string
 	c.mu.RUnlock()
 
 	if src != nil {
-		if tok, err := src.Token(ctx); err == nil && tok != "" {
-			return tok
+		if tok, err := src.Token(ctx); err == nil && strings.TrimSpace(tok) != "" {
+			if ctx != nil && provider == "anthropic" {
+				if mark, ok := ctx.Value(oauthMarker{}).(*atomic.Pointer[string]); ok {
+					trimmed := strings.TrimSpace(tok)
+					mark.Store(&trimmed)
+				}
+			}
+			return strings.TrimSpace(tok)
 		}
 		// Refresh failed → fall through to static layers.
 	}
@@ -339,7 +348,7 @@ func (c *CredentialStore) GetAPIKey(ctx context.Context, provider string) string
 	if env := envAPIKey(provider); env != "" {
 		return env
 	}
-	return cfgKey
+	return strings.TrimSpace(cfgKey)
 }
 
 // HasCredential reports whether any credential (OAuth/env/config) is available
@@ -478,3 +487,22 @@ func InspectNamedCredential(path, name string) CredentialInfo {
 		}
 	}
 }
+
+// StreamKey retains OAuth provenance through the existing string-only
+// GetAPIKey callback without changing the returned key or sharing state
+// across requests.
+func StreamKey(ctx context.Context, name, fallback string, get func(context.Context, string) string) (string, bool) {
+	if get != nil {
+		var token atomic.Pointer[string]
+		if name == "anthropic" {
+			ctx = context.WithValue(ctx, oauthMarker{}, &token)
+		}
+		if key := strings.TrimSpace(get(ctx, name)); key != "" {
+			marked := token.Load()
+			return key, marked != nil && key == *marked
+		}
+	}
+	return strings.TrimSpace(fallback), false
+}
+
+type oauthMarker struct{}

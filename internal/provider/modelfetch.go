@@ -54,7 +54,8 @@ func FetchRemoteModels(ctx context.Context, baseURL, protocol, apiKey string) ([
 	if err != nil {
 		return nil, err
 	}
-	base := strings.TrimRight(baseURL, "/")
+	base := cleanBaseURL(baseURL)
+	apiKey = strings.TrimSpace(apiKey)
 	path, auth := "/models", func(req *http.Request, key string) {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
@@ -65,10 +66,7 @@ func FetchRemoteModels(ctx context.Context, baseURL, protocol, apiKey string) ([
 		} else {
 			path = "/v1/models"
 		}
-		auth = func(req *http.Request, key string) {
-			req.Header.Set("x-api-key", key)
-			req.Header.Set("anthropic-version", anthropicAPIVersion)
-		}
+		auth = anthropicAuthHeaderFor(AuthXAPIKey)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, remoteModelListTimeout)

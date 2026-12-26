@@ -166,7 +166,7 @@ func ResolveCredentialValue(ctx context.Context, name, raw string, getenv func(s
 		if varName == "" {
 			return "", "env", fmt.Errorf("credential %q: empty env var name", name)
 		}
-		val := getenv(varName)
+		val := strings.TrimSpace(getenv(varName))
 		if val == "" {
 			return "", "env", fmt.Errorf("credential %q: environment variable %q is unset or empty", name, varName)
 		}
@@ -195,7 +195,7 @@ func ResolveCredentialValue(ctx context.Context, name, raw string, getenv func(s
 		return secret, "command", nil
 
 	default:
-		return raw, "file", nil
+		return strings.TrimSpace(raw), "file", nil
 	}
 }
 

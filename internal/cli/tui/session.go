@@ -483,7 +483,7 @@ func (s *runSession) compact() (string, error) {
 	model := provider.Model{Provider: s.live.ProviderName, ID: s.live.Model, ContextWindow: s.live.ContextWindow}
 	scfg := provider.StreamConfig{}
 	if s.creds != nil {
-		scfg.APIKey = s.creds.GetAPIKey(context.Background(), s.live.ProviderName)
+		scfg.APIKey, scfg.OAuth = provider.StreamKey(context.Background(), s.live.ProviderName, "", s.creds.GetAPIKey)
 	}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
 	res, err := compaction.Compact(context.Background(), stream, model, msgs, settings, prevIdx, prevDetails, prevSummary, scfg)
