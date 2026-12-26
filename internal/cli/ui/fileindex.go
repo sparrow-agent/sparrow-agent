@@ -2,8 +2,8 @@ package ui
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -71,52 +71,73 @@ func listFilesViaGit(ctx context.Context, root string, maxEntries int) ([]FileEn
 	defer cancel()
 
 	cmd := exec.CommandContext(gitCtx, "git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, false
+	}
 
-	dirSet := make(map[string]bool)
-	fileSet := make(map[string]bool)
-	entries := make([]FileEntry, 0, 256)
-
-	for _, raw := range bytes.Split(out, []byte{0}) {
-		if len(raw) == 0 {
-			continue
-		}
-		rel := filepath.ToSlash(string(raw))
-		rel = strings.TrimPrefix(rel, "./")
-		if rel == "" || fileSet[rel] {
-			continue
-		}
-		fileSet[rel] = true
-		if len(entries) < maxEntries {
-			entries = append(entries, FileEntry{Path: rel, IsDir: false})
-		}
-		for dir := pathDirSlash(rel); dir != ""; dir = pathDirSlash(strings.TrimSuffix(dir, "/")) {
-			if !dirSet[dir] {
-				dirSet[dir] = true
+	// Keep at most one budget of each type. Continue looking for directories
+	// even when lexically earlier top-level files fill the file budget.
+	files := make(map[string]bool)
+	dirs := make(map[string]bool)
+	entries := make([]FileEntry, 0, min(256, maxEntries))
+	reserve := directoryReserve(maxEntries)
+	reader := bufio.NewReaderSize(stdout, 64<<10)
+	full := false
+	for {
+		raw, readErr := reader.ReadSlice(0)
+		if readErr != nil {
+			if readErr != io.EOF {
+				cancel()
+				_ = cmd.Wait()
+				return nil, false
 			}
+			break
 		}
-		if len(entries) >= maxEntries {
+		rel := strings.TrimPrefix(filepath.ToSlash(string(raw[:len(raw)-1])), "./")
+		if rel == "" || files[rel] {
+			continue
+		}
+		if len(entries) < maxEntries {
+			files[rel] = true
+			entries = append(entries, FileEntry{Path: rel})
+		}
+		for dir := pathDirSlash(rel); dir != "" && len(dirs) < maxEntries; dir = pathDirSlash(strings.TrimSuffix(dir, "/")) {
+			if dirs[dir] {
+				break
+			}
+			dirs[dir] = true
+		}
+		if len(entries) >= maxEntries && len(dirs) >= reserve {
+			full = true
+			cancel()
 			break
 		}
 	}
-
-	dirs := make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		dirs = append(dirs, d)
+	if err := cmd.Wait(); ctx.Err() != nil || err != nil && !full {
+		return nil, false
 	}
-	sort.Strings(dirs)
-	for _, d := range dirs {
-		if len(entries) >= maxEntries {
-			break
-		}
-		entries = append(entries, FileEntry{Path: d, IsDir: true})
+	names := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		names = append(names, dir)
 	}
+	sort.Strings(names)
+	return combineEntries(entries, names, maxEntries), true
+}
 
+// Reserve 20% for directories when available. Keep at least one file.
+func directoryReserve(limit int) int { return min(limit-1, max(1, limit/5)) }
+
+func combineEntries(files []FileEntry, dirs []string, limit int) []FileEntry {
+	entries := files[:min(len(files), limit-min(directoryReserve(limit), len(dirs)))]
+	for _, dir := range dirs[:min(len(dirs), limit-len(entries))] {
+		entries = append(entries, FileEntry{Path: dir, IsDir: true})
+	}
 	sortFileEntries(entries)
-	return entries, true
+	return entries
 }
 
 func pathDirSlash(p string) string {
@@ -266,26 +287,38 @@ func HomeDirEntry() (FileEntry, bool) {
 // or ~/ @-path completion, retaining dotfiles and resolving symlinks to
 // directories (e.g. macOS /tmp -> private/tmp).
 func ListDirectoryEntries(dir string) ([]FileEntry, error) {
-	dirEntries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]FileEntry, 0, len(dirEntries))
-	for _, d := range dirEntries {
-		isDir := d.IsDir()
-		if !isDir && d.Type()&os.ModeSymlink != 0 {
-			if fi, statErr := os.Stat(filepath.Join(dir, d.Name())); statErr == nil && fi.IsDir() {
-				isDir = true
+	defer f.Close()
+	const limit = defaultMaxFileIndexEntries
+	var files []FileEntry
+	var dirs []string
+	for len(files) < limit || len(dirs) < directoryReserve(limit) {
+		batch, err := f.ReadDir(256)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		for _, d := range batch {
+			isDir := d.IsDir()
+			if d.Type()&os.ModeSymlink != 0 {
+				fi, statErr := os.Stat(filepath.Join(dir, d.Name()))
+				isDir = statErr == nil && fi.IsDir()
+			}
+			if isDir {
+				if len(dirs) < limit {
+					dirs = append(dirs, d.Name()+"/")
+				}
+			} else if len(files) < limit {
+				files = append(files, FileEntry{Path: d.Name()})
 			}
 		}
-		name := d.Name()
-		if isDir {
-			name += "/"
+		if err == io.EOF || len(dirs) == limit {
+			break
 		}
-		entries = append(entries, FileEntry{Path: name, IsDir: isDir})
 	}
-	sortFileEntries(entries)
-	return entries, nil
+	return combineEntries(files, dirs, limit), nil
 }
 
 // MatchDirectoryEntries filters and ranks raw single-directory entries strictly

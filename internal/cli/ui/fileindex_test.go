@@ -300,3 +300,30 @@ func TestListDirectoryEntriesAndMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestGitCompletionReservesDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := exec.Command("git", "init", "-q", dir).Run(); err != nil {
+		t.Skip(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "z"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"a", "b", "c", "z/a", "z/b", "z/with space"} {
+		if err := os.WriteFile(filepath.Join(dir, p), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, limit := range []int{2, 4, 20} {
+		entries, ok := listFilesViaGit(t.Context(), dir, limit)
+		dirs := 0
+		for _, e := range entries {
+			if e.IsDir && e.Path == "z/" {
+				dirs++
+			}
+		}
+		if !ok || dirs != 1 || len(entries) != min(7, limit) {
+			t.Errorf("limit %d: %v", limit, entries)
+		}
+	}
+}
