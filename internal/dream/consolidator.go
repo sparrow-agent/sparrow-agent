@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -32,6 +33,9 @@ type completeFn func(ctx context.Context, systemPrompt, userPrompt string) (stri
 // still sees the leading, usually most salient, content.
 const defaultBodyBudget = 6000
 
+// Limit each model request, including the system prompt, headers and hints.
+const promptBudget = 64 << 10
+
 // llmConsolidator is the production Consolidator: it drives the main-session
 // model through complete and parses the response. bodyBudget (0 → default)
 // bounds per-entry body size in the prompt.
@@ -40,7 +44,7 @@ type llmConsolidator struct {
 	bodyBudget int
 }
 
-// Consolidate builds the prompt from the plan, runs one model completion, and
+// Consolidate builds the prompt from the plan, runs a completion per batch, and
 // parses the response into merge/prune decisions. A hard model/transport error
 // is returned (the Runner maps it to a failed run, SPEC §5.5). A well-formed
 // call whose text cannot be parsed is NOT an error: it yields an empty result
@@ -53,23 +57,39 @@ func (c *llmConsolidator) Consolidate(ctx context.Context, in ConsolidateInput) 
 
 	var res ConsolidateResult
 	eligible := eligibleFiles(in.Plan)
-	if len(eligible) > 0 {
+	for len(eligible) > 0 {
 		budget := c.bodyBudget
 		if budget <= 0 {
 			budget = defaultBodyBudget
 		}
-		prompt := buildConsolidatePrompt(in, eligible, budget)
+		prompt, count := buildConsolidatePrompt(in, eligible, budget)
+		if count == 0 {
+			return ConsolidateResult{}, fmt.Errorf("dream: entry metadata exceeds prompt budget")
+		}
+		batch := eligible[:count]
+		eligible = eligible[count:]
 
 		raw, err := c.complete(ctx, dreamSystemPrompt, prompt)
 		if err != nil {
 			return ConsolidateResult{}, fmt.Errorf("dream: model completion: %w", err)
 		}
 
-		allowed := make(map[string]struct{}, len(eligible))
-		for _, f := range eligible {
+		allowed := make(map[string]struct{}, len(batch))
+		for _, f := range batch {
 			allowed[filepath.Clean(f.Path)] = struct{}{}
 		}
-		res = parseConsolidateResponse(raw, allowed)
+		// The parser can only modify entries shown in this disjoint batch.
+		part := parseConsolidateResponse(raw, allowed)
+		if len(part.MergedBodies) > 0 {
+			if res.MergedBodies == nil {
+				res.MergedBodies = make(map[string]string)
+			}
+			maps.Copy(res.MergedBodies, part.MergedBodies)
+		}
+		res.Deletions = append(res.Deletions, part.Deletions...)
+		res.Notes = append(res.Notes, part.Notes...)
+		res.Merged += part.Merged
+		res.Pruned += part.Pruned
 	}
 
 	// Distillation pass (SPEC §5.3, PRD US-005/FR-13): a SEPARATE model call over
@@ -116,25 +136,27 @@ func buildDistillPrompt(in ConsolidateInput) string {
 	b.WriteString("# Memory distillation request\n\n")
 	if in.ProjectDir != "" {
 		b.WriteString("Current project: ")
-		b.WriteString(in.ProjectDir)
+		b.WriteString(clip(in.ProjectDir, 4096))
 		b.WriteByte('\n')
 	} else {
 		b.WriteString("Scope: global only\n")
 	}
 
+	// Reserve the transcript before spending the remaining space on hints.
+	tail := "\n## Recent session transcripts\n\n" + clip(in.Transcripts, defaultTranscriptBudget+64) + "\n\nReturn the JSON object described in your instructions. Extract only genuinely new, durable facts. When in doubt, return no entries.\n"
+	limit := promptBudget - len(dreamDistillSystemPrompt) - len(tail)
 	existing := eligibleFiles(in.Plan)
 	if len(existing) > 0 {
 		b.WriteString(fmt.Sprintf("\n## Existing memories (%d) — do NOT re-propose these\n\n", len(existing)))
 		for _, f := range existing {
-			b.WriteString("- ")
-			b.WriteString(clip(strings.TrimSpace(firstNonEmptyLine(f.Body)), 120))
-			b.WriteByte('\n')
+			line := "- " + clip(firstNonEmptyLine(f.Body), 120) + "\n"
+			if b.Len()+len(line) > limit {
+				break
+			}
+			b.WriteString(line)
 		}
 	}
-
-	b.WriteString("\n## Recent session transcripts\n\n")
-	b.WriteString(in.Transcripts)
-	b.WriteString("\n\nReturn the JSON object described in your instructions. Extract only genuinely new, durable facts. When in doubt, return no entries.\n")
+	b.WriteString(tail)
 	return b.String()
 }
 
@@ -186,51 +208,58 @@ func isMemoryIndex(path string) bool {
 // hints (near-dup candidate pairs, dead local-path references). It only lists
 // paths that are eligible, so the model is naturally steered away from MEMORY.md
 // and duplicate paths.
-func buildConsolidatePrompt(in ConsolidateInput, eligible []MemoryFile, budget int) string {
+func buildConsolidatePrompt(in ConsolidateInput, eligible []MemoryFile, budget int) (string, int) {
 	var b strings.Builder
 	b.WriteString("# Memory consolidation request\n\n")
 	b.WriteString("Memory root: ")
-	b.WriteString(in.MemoryRoot)
+	b.WriteString(clip(in.MemoryRoot, 4096))
 	b.WriteByte('\n')
 	if in.ProjectDir != "" {
 		b.WriteString("Active project scope: ")
-		b.WriteString(in.ProjectDir)
+		b.WriteString(clip(in.ProjectDir, 4096))
 		b.WriteByte('\n')
 	} else {
 		b.WriteString("Scope: global only\n")
 	}
-	b.WriteString(fmt.Sprintf("\n## Entries (%d)\n\n", len(eligible)))
+	const tail = "Return the JSON object described in your instructions. When in doubt, KEEP.\n"
+	limit := promptBudget - len(dreamSystemPrompt) - len(tail)
+	appendIfFits := func(text string) bool {
+		if b.Len()+len(text) > limit {
+			return false
+		}
+		b.WriteString(text)
+		return true
+	}
+	b.WriteString("\n## Entries\n\n")
+	count := 0
 	for i, f := range eligible {
 		typ := f.Type
 		if typ == "" {
 			typ = "(root)"
 		}
-		b.WriteString(fmt.Sprintf("### [%d] %s\n", i+1, f.Path))
-		b.WriteString(fmt.Sprintf("scope=%s type=%s bytes=%d\n\n", f.Scope, typ, f.Size))
-		b.WriteString("```\n")
-		b.WriteString(truncateBody(f.Body, budget))
-		b.WriteString("\n```\n\n")
+		entry := fmt.Sprintf("### [%d] %s\nscope=%s type=%s bytes=%d\n\n```\n%s\n```\n\n", i+1, f.Path, f.Scope, typ, f.Size, truncateBody(f.Body, budget))
+		if !appendIfFits(entry) {
+			break
+		}
+		count++
 	}
-
-	if pairs := eligiblePairs(in.Plan, eligible); len(pairs) > 0 {
-		b.WriteString("## Near-duplicate candidate pairs (merge only if truly overlapping)\n\n")
+	eligible = eligible[:count]
+	if pairs := eligiblePairs(in.Plan, eligible); len(pairs) > 0 && appendIfFits("## Near-duplicate candidate pairs (merge only if truly overlapping)\n\n") {
 		for _, p := range pairs {
-			b.WriteString(fmt.Sprintf("- %s  <->  %s  (similarity %.2f)\n", p.A, p.B, p.Similarity))
+			if !appendIfFits(fmt.Sprintf("- %s  <->  %s  (similarity %.2f)\n", p.A, p.B, p.Similarity)) {
+				break
+			}
 		}
-		b.WriteByte('\n')
 	}
-
-	if refs := eligibleInvalidRefs(in.Plan, eligible); len(refs) > 0 {
-		b.WriteString("## Entries referencing local files that no longer exist\n")
-		b.WriteString("(the dead reference text is cleaned automatically; only PRUNE an entry if losing that reference leaves it meaningless)\n\n")
+	if refs := eligibleInvalidRefs(in.Plan, eligible); len(refs) > 0 && appendIfFits("## Entries referencing local files that no longer exist\n(the dead reference text is cleaned automatically; only PRUNE an entry if losing that reference leaves it meaningless)\n\n") {
 		for _, r := range refs {
-			b.WriteString(fmt.Sprintf("- %s references missing %s\n", r.File, r.Ref))
+			if !appendIfFits(fmt.Sprintf("- %s references missing %s\n", r.File, r.Ref)) {
+				break
+			}
 		}
-		b.WriteByte('\n')
 	}
-
-	b.WriteString("Return the JSON object described in your instructions. When in doubt, KEEP.\n")
-	return b.String()
+	b.WriteString(tail)
+	return b.String(), count
 }
 
 // truncateBody trims body to at most budget bytes on a rune boundary, appending

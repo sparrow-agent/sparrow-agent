@@ -124,7 +124,7 @@ type RunOptions struct {
 // A held lock is not a failure: Run returns a zero-count Report and a nil error
 // so the caller exits 0 ("skipped"). Genuine errors (I/O, plan, apply) are
 // returned for the caller to map to exit 1 / status "failed".
-func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
+func (r *Runner) Run(ctx context.Context, opts RunOptions) (report Report, runErr error) {
 	memoryRoot := r.MemoryRoot
 	if memoryRoot == "" {
 		memoryRoot = ResolveMemoryRoot()
@@ -144,6 +144,16 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 		return Report{}, fmt.Errorf("dream: acquire lock: %w", err)
 	}
 	defer lock.Release()
+	started := time.Now().UTC()
+	state, _ := LoadState(memoryRoot)
+	defer func() {
+		if !opts.DryRun && runErr != nil {
+			state.record(opts.ProjectDir, time.Now().UTC(), nil)
+			if err := SaveState(memoryRoot, state); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("dream: save failure: %w", err))
+			}
+		}
+	}()
 
 	plan, err := BuildPlan(memoryRoot, opts.ProjectDir)
 	if err != nil {
@@ -172,8 +182,8 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 			src = resolved
 		}
 	}
-	state, _ := LoadState(memoryRoot)
-	transcripts := collectTranscripts(src, state, opts.ProjectDir, opts.RecentSessions, defaultTranscriptBudget)
+	last := state.Projects[scopeKey(opts.ProjectDir)].Success
+	transcripts := collectTranscripts(src, State{LastRunAt: last}, opts.ProjectDir, opts.RecentSessions, defaultTranscriptBudget)
 
 	cres, err := cons.Consolidate(ctx, ConsolidateInput{
 		Plan:        plan,
@@ -182,10 +192,6 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 		Transcripts: transcripts,
 	})
 	if err != nil {
-		// The runner surfaces the error; the parent/scheduler (node #8) maps a
-		// non-zero exit to state.LastStatus="failed" (SPEC §4.2/§6.1). The runner
-		// itself only ever persists "ok", so it never opens/creates the store on a
-		// failing or dry-run path.
 		return Report{}, fmt.Errorf("dream: consolidate: %w", err)
 	}
 
@@ -269,12 +275,11 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (Report, error) {
 	rep.BytesAfter = after.BytesBefore
 	rep.FilesAfter = after.FilesBefore
 
-	repCopy := rep
-	if err := SaveState(memoryRoot, State{
-		LastRunAt:  time.Now().UTC(),
-		LastStatus: "ok",
-		LastReport: &repCopy,
-	}); err != nil {
+	// Reload the previous state on a failed save: a failed attempt must
+	// never advance the distillation watermark.
+	state.record(opts.ProjectDir, started, &rep)
+	if err := SaveState(memoryRoot, state); err != nil {
+		state, _ = LoadState(memoryRoot)
 		return Report{}, fmt.Errorf("dream: save state: %w", err)
 	}
 

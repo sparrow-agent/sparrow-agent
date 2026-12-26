@@ -41,21 +41,20 @@ type BackgroundDeps struct {
 // Scheduler owns the startup auto-trigger decision (SPEC §2.1 Scheduler
 // component). It is stateless: Due reads state.json on demand and
 // MaybeRunBackground spawns at most one background run per call. The
-// single-instance guarantee is enforced by the subprocess's O_EXCL lock, not
+// single-instance guarantee is enforced by the subprocess's file lock, not
 // here — a second trigger simply results in a skipped child.
 type Scheduler struct{}
 
-// Due reports whether an auto-triggered consolidation is warranted now. It is
+// Due reports whether the project is due for background consolidation. It is
 // cheap by design (SPEC §8.2 zero-startup-overhead): when dream is disabled it
 // returns immediately without touching the filesystem; otherwise it reads
-// state.json once and defers to State.Due (which also returns false for a
-// never-run zero LastRunAt, so the first-ever run is never auto-triggered).
-func (Scheduler) Due(memoryRoot string, cfg Config, now time.Time) bool {
+// state.json once and uses the same schedule as MaybeRunBackground.
+func (Scheduler) Due(memoryRoot, projectDir string, cfg Config, now time.Time) bool {
 	if !cfg.Enabled {
 		return false
 	}
 	st, _ := LoadState(memoryRoot)
-	return st.Due(cfg, now)
+	return st.dueFor(projectDir, cfg, now)
 }
 
 // MaybeRunBackground checks (cheaply) whether a consolidation is due and, if so,
@@ -76,14 +75,19 @@ func (s Scheduler) MaybeRunBackground(ctx context.Context, deps BackgroundDeps) 
 	if deps.Now != nil {
 		now = deps.Now
 	}
-	if !s.Due(deps.MemoryRoot, deps.Config, now()) {
+	if !deps.Config.Enabled {
+		return false
+	}
+	before, _ := LoadState(deps.MemoryRoot)
+	if !before.dueFor(deps.ProjectDir, deps.Config, now()) {
 		return false
 	}
 	go func() {
 		rep, err := deps.Spawn(ctx, deps.ProjectDir)
 		if err != nil {
-			// Background failure: silent. The subprocess already recorded
-			// last_status="failed"; we do not interrupt the user with an error.
+			// The child may fail before reaching Runner (e.g. provider setup).
+			// Do not overwrite a newer result or race an active writer.
+			recordSpawnFailure(deps.MemoryRoot, deps.ProjectDir, before, now().UTC())
 			return
 		}
 		if deps.OnReport != nil && reportHasChanges(rep) {
@@ -100,4 +104,19 @@ func reportHasChanges(r Report) bool {
 	return r.Merged > 0 || r.Deduped > 0 || r.PathsCleaned > 0 ||
 		r.Pruned > 0 || r.Distilled > 0 ||
 		r.Reconciled.Indexed > 0 || r.Reconciled.Pruned > 0
+}
+
+func recordSpawnFailure(root, dir string, before State, now time.Time) {
+	lock, err := AcquireLock(root)
+	if err != nil {
+		return
+	}
+	defer lock.Release()
+	state, _ := LoadState(root)
+	key := scopeKey(dir)
+	if state.Projects[key] != before.Projects[key] {
+		return
+	}
+	state.record(dir, now, nil)
+	_ = SaveState(root, state)
 }
