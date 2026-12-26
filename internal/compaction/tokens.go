@@ -11,6 +11,7 @@ package compaction
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -101,11 +102,10 @@ func EstimateTokens(msg agentcore.Message) int {
 	}
 }
 
-// calculateContextTokens derives total context tokens from a provider usage
-// block. sparrow's Usage only reports input/output, so we sum them (pi additionally
-// folds cache read/write, which sparrow does not track).
+// calculateContextTokens mirrors runtime telemetry. OpenAI includes
+// cache hits in prompt_tokens, Anthropic reports them separately.
 func calculateContextTokens(u agentcore.Usage) int {
-	return u.InputTokens + u.OutputTokens
+	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
 }
 
 // assistantUsage returns a usable Usage from an assistant message, skipping
@@ -118,10 +118,14 @@ func assistantUsage(msg agentcore.Message) (agentcore.Usage, bool) {
 	if a.StopReason == agentcore.StopReasonAborted || a.StopReason == agentcore.StopReasonError {
 		return agentcore.Usage{}, false
 	}
-	if calculateContextTokens(*a.Usage) <= 0 {
+	usage := *a.Usage
+	if !(strings.EqualFold(a.API, "anthropic") || (a.API == "" && strings.EqualFold(a.Provider, "anthropic")) || usage.CacheWriteTokens > 0) {
+		usage.CacheReadTokens = 0
+	}
+	if calculateContextTokens(usage) <= 0 {
 		return agentcore.Usage{}, false
 	}
-	return *a.Usage, true
+	return usage, true
 }
 
 // ContextUsageEstimate reports the derived context-token usage for a message

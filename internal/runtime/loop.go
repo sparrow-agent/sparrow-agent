@@ -471,11 +471,21 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 	if model.ID == "" {
 		model = provider.Model{Provider: cfg.Provider, ID: cfg.Model, ContextWindow: cfg.ContextWindow}
 	}
-	// Resolve the API key the same way the primary turn does (dynamic key wins,
-	// static APIKey is the fallback) so the summarization stream authenticates
-	// against auth-requiring providers instead of failing with "missing API key".
-	key, oauth := provider.StreamKey(ctx, cfg.Provider, cfg.APIKey, cfg.GetAPIKey)
-	scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: cfg.ThinkingLevel}
+	if model.Provider == "" {
+		model.Provider = cfg.Provider
+	}
+	if stream == nil {
+		return nil, fmt.Errorf("compaction: missing summary stream")
+	}
+	key := cfg.APIKey
+	if model.Provider != cfg.Provider {
+		if cfg.SummaryStream == nil {
+			return nil, fmt.Errorf("compaction: cross-provider summary requires its own stream")
+		}
+		key = ""
+	}
+	key, oauth := provider.StreamKey(ctx, model.Provider, key, cfg.GetAPIKey)
+	scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: agentcore.ThinkingOff}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
 	return compaction.CompactWithInstructions(ctx, stream, model, msgs, cfg.Compaction, prevIdx, prevDetails, prevSummary, customInstructions, scfg)
 }

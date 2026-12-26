@@ -170,6 +170,14 @@ func FindPreviousCompaction(msgs []agentcore.Message) (int, *CompactionDetails, 
 func (r *CompactionResult) RebuildContext(msgs []agentcore.Message, now int64) agentcore.MessageList {
 	out := make(agentcore.MessageList, 0, len(msgs)-r.FirstKeptIndex+1)
 	out = append(out, r.Message(now))
-	out = append(out, msgs[r.FirstKeptIndex:]...)
+	// Historical usage measured a different prefix. Preserve it only
+	// in the original transcript, never in the rebuilt context.
+	for _, m := range msgs[r.FirstKeptIndex:] {
+		if a, ok := m.(agentcore.AssistantMessage); ok {
+			a.Usage = nil
+			m = a
+		}
+		out = append(out, m)
+	}
 	return out
 }

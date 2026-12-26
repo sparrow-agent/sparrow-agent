@@ -206,3 +206,28 @@ func TestAutoCompactionFailureIsNonFatal(t *testing.T) {
 		t.Errorf("failed compaction must not insert a checkpoint")
 	}
 }
+
+func TestSummaryIsolation(t *testing.T) {
+	cfg := newRunCfg(nil)
+	cfg.Model = "primary"
+	cfg.Provider = "primary"
+	cfg.APIKey = "primary-key"
+	cfg.ThinkingLevel = agentcore.ThinkingMax
+	cfg.SummaryModel = provider.Model{ID: "summary", Provider: "other"}
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+	cfg.GetAPIKey = func(_ context.Context, p string) string { return p + "-key" }
+	cfg.SummaryStream = func(ctx context.Context, model string, llm provider.LlmContext, sc provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		if sc.APIKey != "other-key" || sc.ThinkingLevel == agentcore.ThinkingMax {
+			t.Error("summary inherited primary settings")
+		}
+		return summaryStream("summary")(ctx, model, llm, sc)
+	}
+	msgs := bigUserMessages(10, 800)
+	if r, err := runCompaction(t.Context(), msgs, &cfg, ""); err != nil || r == nil {
+		t.Fatal(err)
+	}
+	cfg.SummaryStream = nil
+	if _, err := runCompaction(t.Context(), msgs, &cfg, ""); err == nil {
+		t.Fatal("missing summary stream accepted")
+	}
+}

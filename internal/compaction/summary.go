@@ -9,8 +9,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -204,7 +206,11 @@ func truncateForSummary(text string, maxChars int) string {
 	if len(text) <= maxChars {
 		return text
 	}
-	return fmt.Sprintf("%s\n\n[... %d more characters truncated]", text[:maxChars], len(text)-maxChars)
+	maxChars = max(0, maxChars)
+	for maxChars > 0 && !utf8.RuneStart(text[maxChars]) {
+		maxChars--
+	}
+	return fmt.Sprintf("%s\n\n[... %d more characters truncated]", text[:maxChars], utf8.RuneCountInString(text[maxChars:]))
 }
 
 // textOf concatenates the text blocks of a content list.
@@ -222,8 +228,15 @@ func textOf(content agentcore.ContentList) string {
 // summarization prompt, mirroring pi's serializeConversation: user text,
 // assistant thinking/text/tool-call lines, and truncated tool results.
 func serializeConversation(msgs []agentcore.Message) string {
-	var parts []string
-	for _, msg := range msgs {
+	return serializeRecent(msgs, 128<<10)
+}
+
+// Work backwards to bound memory and retain the latest progress at the cut.
+func serializeRecent(msgs []agentcore.Message, budget int) string {
+	var lines []string
+	const marker = "[earlier text truncated] "
+	for _, msg := range slices.Backward(msgs) {
+		var parts []string
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
 			if s := textOf(m.Content); s != "" {
@@ -259,13 +272,35 @@ func serializeConversation(msgs []agentcore.Message) string {
 				parts = append(parts, "[Prior compaction summary]: "+s)
 			}
 		}
+		for _, part := range slices.Backward(parts) {
+			if len(lines) > 0 {
+				budget -= 2
+			} // blank line between parts
+			if len(part) > budget {
+				if budget > len(marker) {
+					start := len(part) - budget + len(marker)
+					for start < len(part) && !utf8.RuneStart(part[start]) {
+						start++
+					}
+					lines = append(lines, marker+part[start:])
+				}
+				slices.Reverse(lines)
+				return strings.Join(lines, "\n\n")
+			}
+			lines = append(lines, part)
+			budget -= len(part)
+		}
 	}
-	return strings.Join(parts, "\n\n")
+	slices.Reverse(lines)
+	return strings.Join(lines, "\n\n")
 }
 
 // formatToolCall renders a tool call as name(key=value, ...) with each value
 // JSON-encoded, mirroring pi's serialization of tool-call arguments.
 func formatToolCall(c agentcore.ToolCallContent) string {
+	if len(c.Arguments) > toolResultMaxChars {
+		return c.Name + "(" + truncateForSummary(string(c.Arguments), toolResultMaxChars) + ")"
+	}
 	if len(c.Arguments) == 0 {
 		return c.Name + "()"
 	}
@@ -337,7 +372,25 @@ func GenerateSummaryWithInstructions(
 		base = updateSummarizationPrompt
 	}
 
-	conversation := serializeConversation(msgs)
+	if stream == nil {
+		return "", nil, fmt.Errorf("compaction: missing summary stream")
+	}
+	// Reserve space for the prompt, prior summary and generated output.
+	budget := 128 << 10
+	if model.ContextWindow > 0 {
+		// A small configured compaction threshold can be below the
+		// default output reserve. Leave at least half for input.
+		available := model.ContextWindow - min(reserveTokens, model.ContextWindow/2)
+		// Allow one byte per available token. The usual four-byte
+		// estimate undercounts dense multilingual text and emoji.
+		budget = min(budget, available)
+	}
+	previousSummary = truncateForSummary(previousSummary, budget/4)
+	customInstructions = truncateForSummary(customInstructions, budget/8)
+	remaining := budget - len(previousSummary) - len(customInstructions) - len(base) - len(SUMMARIZATION_SYSTEM_PROMPT) - 256
+	// The configured window can be an artificial trigger smaller
+	// than the fixed template. Still include a bounded excerpt.
+	conversation := serializeRecent(msgs, max(remaining, budget/4))
 	var b strings.Builder
 	b.WriteString("<conversation>\n")
 	b.WriteString(conversation)
@@ -360,6 +413,9 @@ func GenerateSummaryWithInstructions(
 
 	// Bound the summary output to min(0.8*reserveTokens, model max output).
 	maxTokens := (reserveTokens * 8) / 10
+	if model.ContextWindow > 0 {
+		maxTokens = min(maxTokens, max(1, model.ContextWindow/2))
+	}
 	if model.MaxOutputTokens > 0 && model.MaxOutputTokens < maxTokens {
 		maxTokens = model.MaxOutputTokens
 	}
@@ -381,6 +437,9 @@ func GenerateSummaryWithInstructions(
 		return "", nil, fmt.Errorf("compaction: build summary stream: %w", err)
 	}
 
+	if s == nil {
+		return "", nil, fmt.Errorf("compaction: nil summary stream")
+	}
 	// Drain events so the stream's result is populated, then read the final
 	// message. Failures ride the stream as a terminal message per the provider
 	// contract, so inspect StopReason rather than only the returned error.

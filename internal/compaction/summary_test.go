@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -355,5 +356,50 @@ func TestIterativeSecondCompactionPreservesPriorDetailsAndSummary(t *testing.T) 
 	}
 	if !strings.Contains(res.Summary, "legacy_read.go") || !strings.Contains(res.Summary, "legacy_mod.go") {
 		t.Errorf("second compaction lost previous file details:\n%s", res.Summary)
+	}
+}
+
+func TestCachedUsageAfterRebuild(t *testing.T) {
+	for api, want := range map[string]int{"anthropic": 1030, "openai": 30} {
+		m := assistantMsg("answer", &agentcore.Usage{InputTokens: 20, OutputTokens: 10, CacheReadTokens: 1000}, "end_turn")
+		m.API = api
+		msgs := agentcore.MessageList{m}
+		if got := EstimateContextTokens(msgs).Tokens; got != want {
+			t.Errorf("%s got %d want %d", api, got, want)
+		}
+		rebuilt := (&CompactionResult{Summary: "summary"}).RebuildContext(msgs, 1)
+		if EstimateContextTokens(rebuilt).LastUsageIndex != -1 || msgs[0].(agentcore.AssistantMessage).Usage == nil {
+			t.Error("stale usage or modified original")
+		}
+	}
+}
+func TestSummaryBudget(t *testing.T) {
+	raw := strings.Repeat("你", 100000)
+	if !utf8.ValidString(truncateForSummary(raw, 5)) {
+		t.Error("split UTF-8")
+	}
+	msg := agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewToolCallContent("1", "read", json.RawMessage(raw))}}
+	if got := serializeConversation(agentcore.MessageList{msg}); len(got) > 4096 || !utf8.ValidString(got) {
+		t.Errorf("tool args: %d", len(got))
+	}
+	if got := serializeConversation(agentcore.MessageList{assistantMsg(raw, nil, "end_turn")}); len(got) > 128<<10 || !utf8.ValidString(got) {
+		t.Errorf("transcript: %d", len(got))
+	}
+}
+
+func TestMultilingualSummaryBudget(t *testing.T) {
+	var captured provider.LlmContext
+	stream := fakeStreamFn(assistantMsg("summary", nil, "end_turn"), &captured)
+	text := strings.Repeat("你🙂", 40000)
+	_, err := GenerateSummary(t.Context(), stream, provider.Model{ContextWindow: 16384}, agentcore.MessageList{assistantMsg(text, nil, "end_turn"), assistantMsg("latest progress", nil, "end_turn")}, 4096, text, provider.StreamConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := textOf(captured.Messages[0].(agentcore.UserMessage).Content)
+	if !strings.Contains(prompt, "latest progress") {
+		t.Error("lost latest progress")
+	}
+	if !utf8.ValidString(prompt) || len(prompt)+len(captured.SystemPrompt) > 16384-4096 {
+		t.Errorf("budget exceeded: %d bytes", len(prompt))
 	}
 }
