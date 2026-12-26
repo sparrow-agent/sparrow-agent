@@ -327,3 +327,19 @@ func TestGitCompletionReservesDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectoryCompletionStableSubset(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"z", "c", "b", "a"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, name+"dir"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := listDirectoryEntries(dir, 3)
+	if err != nil || len(got) != 3 || got[0].Path != "a" || got[1].Path != "adir/" || got[2].Path != "b" {
+		t.Fatalf("subset=%v error=%v", got, err)
+	}
+}

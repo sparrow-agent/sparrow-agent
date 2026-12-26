@@ -122,7 +122,7 @@ func assertTextThenImage(t *testing.T, content agentcore.ContentList, wantText, 
 }
 
 func TestImageReferenceLimits(t *testing.T) {
-	prompt := "show ![x](https://example.com/a.png) ![y](data:image/png;base64,AAAA) @image:HTTP://example.org/image"
+	prompt := "show ![cdn](//cdn.example.org/r.png) ![x](https://example.com/a.png) ![y](data:image/png;base64,AAAA) @image:HTTP://example.org/image"
 	content, refs, err := BuildUserContentWithRefs(prompt, t.TempDir())
 	if err != nil || len(refs) != 0 || len(content) != 1 || agentcore.ContentToText(content) != prompt {
 		t.Errorf("remote references: %v %v %v", content, refs, err)

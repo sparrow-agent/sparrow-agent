@@ -119,7 +119,7 @@ func BuildUserContentWithRefs(prompt, baseDir string) (agentcore.ContentList, []
 		path = strings.TrimSpace(path)
 		// Leave network and inline references in the surrounding text block.
 		lower := strings.ToLower(strings.TrimPrefix(path, "<"))
-		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "//") {
 			continue
 		}
 		addText(prev, start)

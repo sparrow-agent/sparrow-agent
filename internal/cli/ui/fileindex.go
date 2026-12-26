@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bufio"
+	"container/heap"
 	"context"
 	"io"
 	"io/fs"
@@ -283,19 +284,44 @@ func HomeDirEntry() (FileEntry, bool) {
 	return FileEntry{Path: "~/", IsDir: true}, true
 }
 
+// nameHeap keeps the lexically smallest names regardless of filesystem
+// enumeration order. The largest retained name is the next to evict.
+type nameHeap []string
+
+func (h nameHeap) Len() int           { return len(h) }
+func (h nameHeap) Less(i, j int) bool { return h[i] > h[j] }
+func (h nameHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *nameHeap) Push(v any)        { *h = append(*h, v.(string)) }
+func (h *nameHeap) Pop() any {
+	n := len(*h) - 1
+	v := (*h)[n]
+	*h = (*h)[:n]
+	return v
+}
+func (h *nameHeap) retain(name string, limit int) {
+	if len(*h) < limit {
+		heap.Push(h, name)
+	} else if name < (*h)[0] {
+		(*h)[0] = name
+		heap.Fix(h, 0)
+	}
+}
+
 // ListDirectoryEntries lists a single directory (non-recursively) for absolute
 // or ~/ @-path completion, retaining dotfiles and resolving symlinks to
 // directories (e.g. macOS /tmp -> private/tmp).
 func ListDirectoryEntries(dir string) ([]FileEntry, error) {
+	return listDirectoryEntries(dir, defaultMaxFileIndexEntries)
+}
+
+func listDirectoryEntries(dir string, limit int) ([]FileEntry, error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	const limit = defaultMaxFileIndexEntries
-	var files []FileEntry
-	var dirs []string
-	for len(files) < limit || len(dirs) < directoryReserve(limit) {
+	var files, dirs nameHeap
+	for {
 		batch, err := f.ReadDir(256)
 		if err != nil && err != io.EOF {
 			return nil, err
@@ -307,18 +333,22 @@ func ListDirectoryEntries(dir string) ([]FileEntry, error) {
 				isDir = statErr == nil && fi.IsDir()
 			}
 			if isDir {
-				if len(dirs) < limit {
-					dirs = append(dirs, d.Name()+"/")
-				}
-			} else if len(files) < limit {
-				files = append(files, FileEntry{Path: d.Name()})
+				dirs.retain(d.Name()+"/", limit)
+			} else {
+				files.retain(d.Name(), limit)
 			}
 		}
-		if err == io.EOF || len(dirs) == limit {
+		if err == io.EOF {
 			break
 		}
 	}
-	return combineEntries(files, dirs, limit), nil
+	sort.Strings(files)
+	sort.Strings(dirs)
+	entries := make([]FileEntry, len(files))
+	for i, name := range files {
+		entries[i] = FileEntry{Path: name}
+	}
+	return combineEntries(entries, dirs, limit), nil
 }
 
 // MatchDirectoryEntries filters and ranks raw single-directory entries strictly
