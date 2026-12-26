@@ -134,10 +134,8 @@ type cliOptions struct {
 	// (when provided), so it takes precedence over [[models]].thinking_level on
 	// both startup and runtime /model switches.
 	thinkingLevelOverride string
-	// defaultThinkingLevel holds the non-entry baseline thinking level (top-level
-	// config.toml thinking_level when set, otherwise resolved from env/project/
-	// built-in default), used to restore the baseline when switching away from a
-	// model with its own thinking_level.
+	// defaultThinkingLevel is the global config.toml fallback, below the
+	// project and environment layers.
 	defaultThinkingLevel string
 	// showVersion prints build metadata (version/commit/date, injected at release
 	// time by goreleaser) and exits, without running the agent.
@@ -365,17 +363,9 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	}
 	opts.defaultBaseURL = opts.baseURL
 	opts.defaultProtocol = opts.protocol
-	cfgThinking := strings.TrimSpace(cfg.ThinkingLevel)
+	opts.defaultThinkingLevel = strings.TrimSpace(cfg.ThinkingLevel)
 	if changed("thinking-level") {
-		if v := strings.TrimSpace(opts.thinkingLevel); v != "" {
-			opts.thinkingLevelOverride = v
-		}
-		opts.defaultThinkingLevel = cfgThinking
-	} else {
-		if cfgThinking != "" {
-			opts.thinkingLevel = cfgThinking
-		}
-		opts.defaultThinkingLevel = opts.thinkingLevel
+		opts.thinkingLevelOverride = strings.TrimSpace(opts.thinkingLevel)
 	}
 	if w, err := cfg.ContextWindow.ResolveContextWindow(); err == nil && w > 0 {
 		opts.defaultContextWindow = w
@@ -859,17 +849,18 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
-		Mode:               mode,
-		Env:                env,
-		Prompt:             opts.prompt,
-		Model:              opts.model,
-		APIKey:             opts.apiKey,
-		ThinkingLevel:      opts.thinkingLevel,
-		ResumeID:           resumeID,
-		ContextWindow:      contextWindow,
-		MaxContext:         opts.memory.MaxContext,
-		CheckpointReserved: opts.memory.CheckpointReserved,
-		ActiveModelEntry:   opts.activeModelEntry,
+		Mode:                mode,
+		Env:                 env,
+		Prompt:              opts.prompt,
+		Model:               opts.model,
+		APIKey:              opts.apiKey,
+		ThinkingLevel:       opts.thinkingLevel,
+		GlobalThinkingLevel: opts.defaultThinkingLevel,
+		ResumeID:            resumeID,
+		ContextWindow:       contextWindow,
+		MaxContext:          opts.memory.MaxContext,
+		CheckpointReserved:  opts.memory.CheckpointReserved,
+		ActiveModelEntry:    opts.activeModelEntry,
 	}, out, errOut)
 }
 
@@ -879,7 +870,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 // explicit --thinking-level flag or valid [[models]].thinking_level; layer
 // file errors from run.ResolveThinkingLevel are never swallowed.
 func resolveInteractiveThinking(opts *cliOptions) (thinking, defaultThinking, thinkingOverride agentcore.ThinkingLevel, err error) {
-	thinking, err = run.ResolveThinkingLevel(opts.thinkingLevel)
+	thinking, err = run.ResolveThinkingWithGlobal(opts.thinkingLevel, opts.defaultThinkingLevel)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -888,7 +879,7 @@ func resolveInteractiveThinking(opts *cliOptions) (thinking, defaultThinking, th
 		opts.startupWarnings = append(opts.startupWarnings, fmt.Sprintf("%v (ignoring top-level thinking_level)", parseErr))
 		defaultArg = ""
 	}
-	defaultThinking, err = run.ResolveThinkingLevel(defaultArg)
+	defaultThinking, err = run.ResolveThinkingWithGlobal("", defaultArg)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -939,7 +930,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		defer env.Memory.Close()
 	}
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
-	thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
+	thinking, err := run.ResolveThinkingWithGlobal(opts.thinkingLevel, opts.defaultThinkingLevel)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 2
@@ -1019,7 +1010,7 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	// model/provider/api-key tuple cmd/sparrow already overlaid from flags+config,
 	// and inject a real LLM-backed Consolidator so `sparrow --dream` performs the
 	// semantic merge/prune step (not just the deterministic dedup/path-clean).
-	thinking, err := run.ResolveThinkingLevel(opts.thinkingLevel)
+	thinking, err := run.ResolveThinkingWithGlobal(opts.thinkingLevel, opts.defaultThinkingLevel)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
 		return 1

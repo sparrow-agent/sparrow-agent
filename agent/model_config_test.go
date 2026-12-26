@@ -990,3 +990,15 @@ func TestWithConfig_SubagentInheritsSamplingAndImageLimits(t *testing.T) {
 		t.Fatalf("after SetModel(sa-m2) subagent = (model=%s, temp=%v, topP=%v), want (sa-m2, 0.45, 0.7)", r3.Model, r3.Temp, r3.TopP)
 	}
 }
+
+func TestWithModelConfigAloneSelectsEntry(t *testing.T) {
+	entry := config.ModelEntry{ID: "entry-model", Provider: "openai", ContextWindow: config.IntVal(89000)}
+	s, err := New(WithModelConfig(entry), WithAPIKey("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.model != entry.ID || s.env.ProviderName != entry.Provider || s.runCfg.ContextWindow != 89000 {
+		t.Errorf("got %s/%s window %d", s.env.ProviderName, s.model, s.runCfg.ContextWindow)
+	}
+}

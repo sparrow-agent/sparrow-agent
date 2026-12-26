@@ -132,6 +132,13 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 		}
 	}
 
+	// Choose the explicit entry before matching it against the default ID.
+	if !c.modelSet && c.modelEntry != nil {
+		if id := strings.TrimSpace(c.modelEntry.ID); id != "" {
+			c.model = id
+		}
+	}
+
 	// Determine the initial routing entry ONLY from explicit WithModelConfig,
 	// user-declared appCfg.Models, or catalog entries with custom endpoints.
 	// Built-in presets and discovered entries must never override top-level

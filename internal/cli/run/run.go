@@ -818,6 +818,12 @@ func ConfigDir() string {
 // caller for exit-code mapping. cliLevel is the raw --thinking-level flag ("" =
 // unset, so lower layers show through).
 func ResolveThinkingLevel(cliLevel string) (agentcore.ThinkingLevel, error) {
+	return ResolveThinkingWithGlobal(cliLevel, "")
+}
+
+// ResolveThinkingWithGlobal puts config.toml above the legacy global
+// config.json and below the project, environment and model/CLI layers.
+func ResolveThinkingWithGlobal(cliLevel, globalLevel string) (agentcore.ThinkingLevel, error) {
 	def := runtime.DefaultConfigLayer()
 	layers := []*runtime.ConfigLayer{&def}
 
@@ -827,6 +833,9 @@ func ResolveThinkingLevel(cliLevel string) (agentcore.ThinkingLevel, error) {
 			return "", err
 		}
 		layers = append(layers, global)
+	}
+	if value := strings.TrimSpace(globalLevel); value != "" {
+		layers = append(layers, &runtime.ConfigLayer{ThinkingLevel: &value})
 	}
 	project, err := runtime.LoadConfigLayer(filepath.Join(".sparrow", "config.json"))
 	if err != nil {

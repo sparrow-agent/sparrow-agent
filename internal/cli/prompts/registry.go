@@ -488,6 +488,10 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			creds.ClearActiveOverride()
 		}
 		live.Model = res.ModelID
+		if live.ProviderName != res.ProviderName || live.BaseURL != res.BaseURL || live.Protocol != res.Protocol {
+			live.FetchedModels = nil
+			live.FetchedAt = time.Time{}
+		}
 		live.ProviderName = res.ProviderName
 		live.Provider = res.Provider
 		live.BaseURL = res.BaseURL
@@ -522,6 +526,10 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
 		}
 		live.Model = id
+		if live.ProviderName != name {
+			live.FetchedModels = nil
+			live.FetchedAt = time.Time{}
+		}
 		live.ProviderName = name
 		live.Provider = prov
 		live.ActiveModelEntry = nil
@@ -549,6 +557,10 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 	}
 	model := provider.ResolvedModelID(prov, providerName, provider.CanonicalizeModel(id))
 	live.Model = model
+	if live.ProviderName != providerName || live.BaseURL != baseURL || live.Protocol != protocol {
+		live.FetchedModels = nil
+		live.FetchedAt = time.Time{}
+	}
 	live.ProviderName = providerName
 	live.Provider = prov
 	live.BaseURL = baseURL

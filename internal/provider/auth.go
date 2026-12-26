@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -226,6 +227,17 @@ func NewCredentialStore(config *APIKeyConfig) *CredentialStore {
 		overrides:       make(map[string]string),
 		overrideSources: make(map[string]string),
 	}
+}
+
+// ForSideRun shares refreshable token sources and copies startup keys
+// without inheriting the main session's active model credential.
+func (c *CredentialStore) ForSideRun() *CredentialStore {
+	if c == nil {
+		return NewCredentialStore(nil)
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return &CredentialStore{config: c.config, sources: maps.Clone(c.sources), overrides: maps.Clone(c.overrides), overrideSources: maps.Clone(c.overrideSources)}
 }
 
 // SetOverride records an explicit API key for a provider that wins over the

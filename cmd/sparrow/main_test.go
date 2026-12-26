@@ -282,7 +282,7 @@ func TestApplyFileConfig_FillsUnsetFlags(t *testing.T) {
 	if opts.provider != "deepseek" {
 		t.Errorf("provider = %q", opts.provider)
 	}
-	if opts.thinkingLevel != "high" {
+	if opts.thinkingLevel != "" || opts.defaultThinkingLevel != "high" {
 		t.Errorf("thinkingLevel = %q", opts.thinkingLevel)
 	}
 	if opts.outputFmt != "stream-json" {
@@ -691,16 +691,16 @@ func TestPerModelThinkingLevelPrecedence(t *testing.T) {
 	o3 := cliOptions{model: "plain-model"}
 	applyFileConfig(&o3, cfg, changedSet("model"))
 	applySelectedModelConfig(&o3, changedSet("model"), os.Getenv)
-	if o3.thinkingLevel != "low" || o3.defaultThinkingLevel != "low" {
-		t.Errorf("plain model = (%q, default=%q), want (low, low)", o3.thinkingLevel, o3.defaultThinkingLevel)
+	if o3.thinkingLevel != "" || o3.defaultThinkingLevel != "low" {
+		t.Errorf("plain model = (%q, default=%q), want (unset, low)", o3.thinkingLevel, o3.defaultThinkingLevel)
 	}
 
 	// Invalid per-model thinking_level is ignored, keeping top-level.
 	o4 := cliOptions{model: "invalid-think"}
 	applyFileConfig(&o4, cfg, changedSet("model"))
 	applySelectedModelConfig(&o4, changedSet("model"), os.Getenv)
-	if o4.thinkingLevel != "low" || o4.defaultThinkingLevel != "low" {
-		t.Errorf("invalid-think model = (%q, default=%q), want (low, low)", o4.thinkingLevel, o4.defaultThinkingLevel)
+	if o4.thinkingLevel != "" || o4.defaultThinkingLevel != "low" {
+		t.Errorf("invalid-think model = (%q, default=%q), want (unset, low)", o4.thinkingLevel, o4.defaultThinkingLevel)
 	}
 }
 
@@ -859,5 +859,25 @@ func TestNewGitHubReviewServerWiresModelParams(t *testing.T) {
 	entry.ImageLimits.MaxWidthPx = 42
 	if srv.ImageLimits.MaxWidthPx != 1024 {
 		t.Fatal("mutating entry.ImageLimits mutated srv.ImageLimits")
+	}
+}
+
+func TestThinkingGlobalLayer(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(".sparrow", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".sparrow/config.json", []byte(`{"thinkingLevel":"high"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ env, flag, want, def string }{{"", "", "high", "high"}, {"medium", "", "medium", "medium"}, {"medium", "off", "off", "medium"}} {
+		t.Setenv("SPARROW_THINKING_LEVEL", tc.env)
+		opts := cliOptions{thinkingLevel: tc.flag}
+		applyFileConfig(&opts, config.FileConfig{ThinkingLevel: "low"}, func(k string) bool { return k == "thinking-level" && tc.flag != "" })
+		got, def, _, err := resolveInteractiveThinking(&opts)
+		if err != nil || string(got) != tc.want || string(def) != tc.def {
+			t.Errorf("%+v: %s/%s, %v", tc, got, def, err)
+		}
 	}
 }
