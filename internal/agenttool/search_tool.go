@@ -165,32 +165,6 @@ func evalSymlinksPreserveMissing(path string) (string, error) {
 	return resolved, nil
 }
 
-// resolveWithinAny resolves p against the first root that contains it, trying
-// roots in order. It exists so the file tools can additionally permit trusted
-// out-of-workspace roots (the skills directory) whose absolute SKILL.md paths
-// sparrow itself advertises in the system prompt: without this, the workspace guard
-// would reject the very paths the model is instructed to read or author. Empty
-// roots are skipped; if none contain p, the standard workspace-escape error is
-// returned.
-func resolveWithinAny(roots []string, p string) (string, error) {
-	var lastErr error
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		full, err := resolveWithin(root, p)
-		if err == nil {
-			return full, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", lastErr
-	}
-	// No usable roots supplied: fall back to the default (cwd) policy.
-	return resolveWithin("", p)
-}
-
 // ReadRootAllower is implemented by read-only file/search tools that can expand
 // their allowed read roots at runtime when a user explicitly references an
 // external path via @path. Write/edit tools must never implement it.
@@ -532,6 +506,9 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if a.Pattern == "" {
 		return errorResult("grep: pattern is required"), nil
 	}
+	if _, err := filepath.Match(a.Glob, ""); err != nil {
+		return errorResult(fmt.Sprintf("grep: invalid glob: %v", err)), nil
+	}
 	re, err := regexp.Compile(a.Pattern)
 	if err != nil {
 		return errorResult(fmt.Sprintf("grep: invalid pattern: %v", err)), nil
@@ -682,6 +659,9 @@ func (t *FindTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	}
 	if a.Glob == "" {
 		return errorResult("find: glob is required"), nil
+	}
+	if _, err := filepath.Match(a.Glob, ""); err != nil {
+		return errorResult(fmt.Sprintf("find: invalid glob: %v", err)), nil
 	}
 	root, err := resolveWithin(t.Root, "")
 	if err != nil {

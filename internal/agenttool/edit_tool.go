@@ -70,10 +70,8 @@ func (t *EditTool) ExecutionMode() agentcore.ToolExecutionMode {
 // resolveWithin boundary policy, so every file tool enforces the same
 // workspace-escape guard while edits can also reach trusted extra roots.
 func (t *EditTool) resolvePath(p string) (string, error) {
-	if len(t.ExtraRoots) == 0 {
-		return resolveWithin(t.Root, p)
-	}
-	return resolveWithinAny(append([]string{t.Root}, t.ExtraRoots...), p)
+	full, _, err := resolvePathWithRoot(t.Root, t.ExtraRoots, p)
+	return full, err
 }
 
 // Execute implements AgentTool. Edit failures (no match, non-unique match,
@@ -85,6 +83,9 @@ func (t *EditTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	}
 	if a.Path == "" {
 		return errorResult("edit: path is required"), nil
+	}
+	if a.OldString == "" {
+		return errorResult("edit: old_string must not be empty"), nil
 	}
 	if a.OldString == a.NewString {
 		return errorResult("edit: old_string and new_string are identical; nothing to change"), nil
