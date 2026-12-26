@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -204,7 +205,11 @@ func truncateForSummary(text string, maxChars int) string {
 	if len(text) <= maxChars {
 		return text
 	}
-	return fmt.Sprintf("%s\n\n[... %d more characters truncated]", text[:maxChars], len(text)-maxChars)
+	maxChars = max(0, maxChars)
+	for maxChars > 0 && !utf8.RuneStart(text[maxChars]) {
+		maxChars--
+	}
+	return fmt.Sprintf("%s\n\n[... %d more characters truncated]", text[:maxChars], utf8.RuneCountInString(text[maxChars:]))
 }
 
 // textOf concatenates the text blocks of a content list.
@@ -222,8 +227,10 @@ func textOf(content agentcore.ContentList) string {
 // summarization prompt, mirroring pi's serializeConversation: user text,
 // assistant thinking/text/tool-call lines, and truncated tool results.
 func serializeConversation(msgs []agentcore.Message) string {
-	var parts []string
+	const maxTranscriptBytes = 128 << 10
+	var b strings.Builder
 	for _, msg := range msgs {
+		var parts []string
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
 			if s := textOf(m.Content); s != "" {
@@ -259,13 +266,26 @@ func serializeConversation(msgs []agentcore.Message) string {
 				parts = append(parts, "[Prior compaction summary]: "+s)
 			}
 		}
+		for _, part := range parts {
+			if b.Len() > 0 {
+				b.WriteString("\n\n")
+			}
+			if b.Len()+len(part) > maxTranscriptBytes-64 {
+				b.WriteString(truncateForSummary(part, maxTranscriptBytes-b.Len()-64))
+				return b.String()
+			}
+			b.WriteString(part)
+		}
 	}
-	return strings.Join(parts, "\n\n")
+	return b.String()
 }
 
 // formatToolCall renders a tool call as name(key=value, ...) with each value
 // JSON-encoded, mirroring pi's serialization of tool-call arguments.
 func formatToolCall(c agentcore.ToolCallContent) string {
+	if len(c.Arguments) > toolResultMaxChars {
+		return c.Name + "(" + truncateForSummary(string(c.Arguments), toolResultMaxChars) + ")"
+	}
 	if len(c.Arguments) == 0 {
 		return c.Name + "()"
 	}
@@ -337,7 +357,24 @@ func GenerateSummaryWithInstructions(
 		base = updateSummarizationPrompt
 	}
 
+	if stream == nil {
+		return "", nil, fmt.Errorf("compaction: missing summary stream")
+	}
 	conversation := serializeConversation(msgs)
+	// Reserve space for the prompt, prior summary and generated output.
+	budget := 128 << 10
+	if model.ContextWindow > 0 {
+		// A small configured compaction threshold can be below the
+		// default output reserve. Leave at least half for input.
+		available := model.ContextWindow - min(reserveTokens, model.ContextWindow/2)
+		budget = min(budget, available*charsPerToken)
+	}
+	previousSummary = truncateForSummary(previousSummary, budget/4)
+	customInstructions = truncateForSummary(customInstructions, budget/8)
+	remaining := budget - len(previousSummary) - len(customInstructions) - len(base) - len(SUMMARIZATION_SYSTEM_PROMPT) - 256
+	// The configured window can be an artificial trigger smaller
+	// than the fixed template. Still include a bounded excerpt.
+	conversation = truncateForSummary(conversation, max(remaining, budget/4))
 	var b strings.Builder
 	b.WriteString("<conversation>\n")
 	b.WriteString(conversation)
@@ -360,6 +397,9 @@ func GenerateSummaryWithInstructions(
 
 	// Bound the summary output to min(0.8*reserveTokens, model max output).
 	maxTokens := (reserveTokens * 8) / 10
+	if model.ContextWindow > 0 {
+		maxTokens = min(maxTokens, max(1, model.ContextWindow/2))
+	}
 	if model.MaxOutputTokens > 0 && model.MaxOutputTokens < maxTokens {
 		maxTokens = model.MaxOutputTokens
 	}
@@ -381,6 +421,9 @@ func GenerateSummaryWithInstructions(
 		return "", nil, fmt.Errorf("compaction: build summary stream: %w", err)
 	}
 
+	if s == nil {
+		return "", nil, fmt.Errorf("compaction: nil summary stream")
+	}
 	// Drain events so the stream's result is populated, then read the final
 	// message. Failures ride the stream as a terminal message per the provider
 	// contract, so inspect StopReason rather than only the returned error.
