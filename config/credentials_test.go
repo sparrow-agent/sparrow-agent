@@ -207,3 +207,20 @@ func TestCredentialManager_CommandEnvScrubbedAndWarningFallback(t *testing.T) {
 		t.Fatal("expected built-in provider rows from nil CredentialManager")
 	}
 }
+
+func TestSetAfterEmptyCredentialDocument(t *testing.T) {
+	for _, raw := range []string{"null", "~", "---", "", "# comment\n"} {
+		t.Run(raw, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".credentials.yaml")
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := NewCredentialManager(path).Set("testkey", "example"); err != nil {
+				t.Fatal(err)
+			}
+			if st := NewCredentialManager(path).Status("testkey"); !st.Configured || st.Source != SourceFile {
+				t.Fatalf("not persisted: %+v", st)
+			}
+		})
+	}
+}

@@ -410,6 +410,10 @@ func (m *CredentialManager) loadFileLocked() (map[string]string, error) {
 	if err := yaml.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("parse credential file %s: %w", m.path, err)
 	}
+	// A YAML null document resets even an initialized map to nil.
+	if out == nil {
+		out = make(map[string]string)
+	}
 	return out, nil
 }
 

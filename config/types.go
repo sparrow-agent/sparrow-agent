@@ -289,6 +289,8 @@ func (m MemorySettings) Resolve() ResolvedMemory {
 	if m.SearchScoreFloor != nil {
 		f := *m.SearchScoreFloor
 		switch {
+		case math.IsNaN(f) || math.IsInf(f, 0):
+			f = DefaultMemorySearchScoreFloor
 		case f < 0:
 			f = 0
 		case f > 1:
@@ -612,6 +614,9 @@ func Validate(cfg Config) []Diagnostic {
 	}
 	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
 		addErr("context_window", err.Error())
+	}
+	if f := cfg.Memory.SearchScoreFloor; f != nil && (math.IsNaN(*f) || math.IsInf(*f, 0)) {
+		addErr("memory.search_score_floor", "memory.search_score_floor must be finite")
 	}
 	if cfg.Checkpoint.Reserved.Set {
 		if _, err := ResolveTokenBudget("checkpoint.reserved", cfg.Checkpoint.Reserved); err != nil {

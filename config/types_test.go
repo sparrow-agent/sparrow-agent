@@ -232,3 +232,27 @@ func TestModelEntry_DisplayLabelAndResolveSamplingParams(t *testing.T) {
 		t.Error("expected false for unconfigured thinking level")
 	}
 }
+
+func TestMemoryScoreFloorValidation(t *testing.T) {
+	for _, tc := range []struct {
+		value, want float64
+		invalid     bool
+	}{
+		{math.NaN(), DefaultMemorySearchScoreFloor, true}, {math.Inf(1), DefaultMemorySearchScoreFloor, true}, {math.Inf(-1), DefaultMemorySearchScoreFloor, true},
+		{-0.2, 0, false}, {1.2, 1, false}, {0.7, 0.7, false},
+	} {
+		m := MemorySettings{SearchScoreFloor: &tc.value}
+		if got := m.Resolve().SearchScoreFloor; got != tc.want {
+			t.Errorf("Resolve(%v)=%v want %v", tc.value, got, tc.want)
+		}
+		invalid := false
+		for _, d := range Validate(Config{Memory: m}) {
+			if d.Field == "memory.search_score_floor" && d.Severity == SeverityError {
+				invalid = true
+			}
+		}
+		if invalid != tc.invalid {
+			t.Errorf("Validate(%v): invalid=%v", tc.value, invalid)
+		}
+	}
+}

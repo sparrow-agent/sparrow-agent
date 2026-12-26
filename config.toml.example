@@ -63,7 +63,7 @@ no_tools = false
 # Disable skill discovery (do not load skills under ~/.agents/skills as /skill-name commands).
 no_skills = false
 
-# Force wire protocol for a custom endpoint: openai | anthropic
+# Force wire protocol for a custom endpoint: openai | openai/resp_api | anthropic
 # protocol = "anthropic"
 
 # Replace the default coding-assistant system prompt.
@@ -82,16 +82,18 @@ no_skills = false
 # default to the values shown; set memory.enabled = false to fully disable it.
 # [memory]
 # enabled = true              # master switch for the memory system
-# reconcile_on_search = true  # lazily re-index memory files before each search
-# search_score_floor = 0.15   # drop search hits below this relevance score (0..1)
-# cc_index = false            # also index the Claude Code memory directory (read-only)
+# The next three settings are reserved. Sparrow parses them but does not
+# use them to change indexing or search results.
+# reconcile_on_search = true
+# search_score_floor = 0.15
+# cc_index = false
 
 # [checkpoint] controls infinite-context checkpointing.
 # [checkpoint]
-# thresholds = ["40%", "60%", "80%"]  # context-window fill levels that trigger compaction
+# thresholds = ["40%", "60%", "80%"]  # Reserved. Does not trigger compaction.
 # reserved = 4096                     # optional: tokens to reserve (int) or a percentage ("10%")
 
-# [checkpoint.push_caps] caps per-section injection token budgets.
+# The push_caps table is reserved. Its values do not limit token usage.
 # [checkpoint.push_caps]
 # memory = 800
 # recall = 1200
