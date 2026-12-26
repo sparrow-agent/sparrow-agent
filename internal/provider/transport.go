@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -50,6 +51,11 @@ type Decoder interface {
 const defaultIdleTimeout = 5 * time.Minute
 
 const (
+	maxSSELine      = 1 << 20
+	maxSSEEvent     = 4 << 20
+	maxRetryDelay   = time.Minute
+	maxRetriesLimit = 8
+
 	// defaultMaxConnectRetries bounds connect-only retries when TransportConfig
 	// leaves MaxConnectRetries at zero.
 	defaultMaxConnectRetries = 2
@@ -85,9 +91,21 @@ type TransportConfig struct {
 	NewRequest func(ctx context.Context) (*http.Request, error)
 	// Decoder converts SSE payloads to StreamEvents (required).
 	Decoder Decoder
-	// MaxConnectRetries bounds connect-only retries (default 2).
+	// MaxConnectRetries bounds connect-only retries (zero defaults to 2, negative disables retries, maximum 8).
 	MaxConnectRetries int
 }
+
+// Reuse the pool across streaming requests. A client-wide deadline would
+// also interrupt active streams after headers arrive.
+var streamTransport = func() http.RoundTripper {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	clone := tr.Clone()
+	clone.ResponseHeaderTimeout = 2 * time.Minute
+	return clone
+}()
 
 // providerClient keeps credentials and request bodies on the configured
 // origin, even on redirects that would normally preserve custom auth headers.
@@ -97,6 +115,9 @@ func providerClient(base *http.Client) *http.Client {
 		base = http.DefaultClient
 	}
 	c := *base
+	if c.Transport == nil {
+		c.Transport = streamTransport
+	}
 	policy := c.CheckRedirect
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
@@ -147,6 +168,7 @@ func StreamRequest(ctx context.Context, cfg TransportConfig) (*AssistantMessageE
 // server explicitly signals a retryable condition (429/503/529); it never
 // replays a consumed stream, so retrying at connect time is always safe.
 func connect(ctx context.Context, client *http.Client, newReq func(context.Context) (*http.Request, error), maxRetries int) (*http.Response, error) {
+	maxRetries = min(max(maxRetries, 0), maxRetriesLimit)
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		req, err := newReq(ctx)
@@ -213,6 +235,7 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 	go readLines(resp.Body, lines, readErr, done)
 
 	var dataBuf bytes.Buffer
+	var hasData bool
 	idleTimer := time.NewTimer(idle)
 	stallTimer := time.NewTimer(stall)
 	defer idleTimer.Stop()
@@ -245,6 +268,7 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 	}
 
 	flush := func() bool {
+		hasData = false
 		if dataBuf.Len() == 0 {
 			return true
 		}
@@ -258,6 +282,9 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 		if err != nil {
 			fail("decode error: "+err.Error(), err)
 			return false
+		}
+		if len(events) > 0 {
+			resetTimer(stallTimer, stall)
 		}
 		return emit(events)
 	}
@@ -293,7 +320,7 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 			if !ok {
 				continue
 			}
-			// Any byte resets the idle watchdog; a flushed event resets stall.
+			// Any byte resets the idle watchdog; only decoded progress resets stall.
 			resetTimer(idleTimer, idle)
 			line = strings.TrimRight(line, "\r\n")
 			switch {
@@ -302,11 +329,25 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 				if !flush() {
 					return
 				}
-				resetTimer(stallTimer, stall)
 			case strings.HasPrefix(line, ":"):
 				// Comment / keep-alive: ignore payload, watchdog already reset.
-			case strings.HasPrefix(line, "data:"):
-				dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			case line == "data" || strings.HasPrefix(line, "data:"):
+				_, value, _ := strings.Cut(line, ":")
+				value = strings.TrimPrefix(value, " ")
+				size := dataBuf.Len() + len(value)
+				if hasData {
+					size++
+				}
+				if size > maxSSEEvent {
+					err := errors.New("SSE event too large")
+					fail(err.Error(), err)
+					return
+				}
+				if hasData {
+					dataBuf.WriteByte('\n')
+				}
+				hasData = true
+				dataBuf.WriteString(value)
 			default:
 				// Non-data field (event:, id:, etc.) — ignored for our decoders.
 			}
@@ -318,23 +359,29 @@ func pump(ctx context.Context, stream *AssistantMessageEventStream, resp *http.R
 // error (io.EOF on clean close) onto readErr. It stops promptly when done is
 // closed so pump can return on a watchdog/abort without leaking this goroutine.
 func readLines(r io.Reader, lines chan<- string, readErr chan<- error, done <-chan struct{}) {
-	br := bufio.NewReader(r)
-	for {
-		line, err := br.ReadString('\n')
-		if line != "" {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), maxSSELine+2)
+	for scanner.Scan() {
+		if len(scanner.Bytes()) > maxSSELine {
 			select {
-			case lines <- line:
-			case <-done:
-				return
-			}
-		}
-		if err != nil {
-			select {
-			case readErr <- err:
+			case readErr <- errors.New("SSE line too large"):
 			case <-done:
 			}
 			return
 		}
+		select {
+		case lines <- scanner.Text():
+		case <-done:
+			return
+		}
+	}
+	err := scanner.Err()
+	if err == nil {
+		err = io.EOF
+	}
+	select {
+	case readErr <- err:
+	case <-done:
 	}
 }
 
@@ -362,12 +409,12 @@ func retryAfter(h http.Header) time.Duration {
 	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseUint(v, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		return time.Duration(min(secs, uint64(maxRetryDelay/time.Second))) * time.Second
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := time.Until(t); d > 0 {
-			return d
+			return min(d, maxRetryDelay)
 		}
 	}
 	return 0
@@ -376,9 +423,10 @@ func retryAfter(h http.Header) time.Duration {
 // sleepBackoff waits for the retry delay (Retry-After if given, else
 // exponential), honoring ctx cancellation. Returns false if ctx was cancelled.
 func sleepBackoff(ctx context.Context, attempt int, retryAfter time.Duration) bool {
-	d := retryAfter
-	if d == 0 {
-		d = time.Duration(1<<uint(attempt)) * time.Second
+	d := min(retryAfter, maxRetryDelay)
+	if d <= 0 {
+		ceiling := min(time.Second<<min(max(attempt, 0), 6), maxRetryDelay)
+		d = ceiling/2 + rand.N(ceiling/2)
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
