@@ -3,6 +3,9 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -66,7 +69,7 @@ func FilterSessionSummaries(items []pubsession.Summary, query string) []pubsessi
 //  1. Exact ID match across all sessions.
 //  2. "last" or "-": most recent session other than currentID (preferring cwd).
 //  3. 1-based index into the cwd-scoped list (with fallback to all when cwd has none).
-//  4. Unique case-insensitive ID prefix match across all sessions.
+//  4. Exact title within scope, then unique ID prefix across all sessions.
 //  5. Query match across scoped list, falling back to all sessions when empty.
 //
 // When matched is false and err is nil, matches holds ambiguous candidates (>1)
@@ -92,6 +95,13 @@ func ResolveSessionTarget(store *session.Store, cwd, currentID, rawArg string) (
 		}
 	}
 
+	// A managed transcript identifies its exact session. For external
+	// archives create an independent copy so the input is never overwritten.
+	if IsTranscriptPath(arg) {
+		id, err := OpenTranscript(store, arg)
+		return pubsession.Summary{ID: id}, nil, err == nil, err
+	}
+
 	// 2. "last" / "-": most recent session other than currentID.
 	if strings.EqualFold(arg, "last") || arg == "-" {
 		for _, s := range scoped {
@@ -112,6 +122,12 @@ func ResolveSessionTarget(store *session.Store, cwd, currentID, rawArg string) (
 		if n >= 1 && n <= len(scoped) {
 			return scoped[n-1], nil, true, nil
 		}
+	}
+
+	if names := exactTitles(scoped, arg); len(names) == 1 {
+		return names[0], nil, true, nil
+	} else if len(names) > 1 {
+		return target, names, false, nil
 	}
 
 	// 4. Case-insensitive ID prefix match across all sessions.
@@ -199,4 +215,102 @@ func PathCommandArg(line, cmd string) string {
 		arg = arg[1 : len(arg)-1]
 	}
 	return arg
+}
+
+// SessionStartOptions applies only to fresh sessions. Explicit IDs are
+// claimed with O_EXCL before hooks or the first prompt can run.
+type SessionStartOptions struct{ ID, Name string }
+
+var sessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+func (o SessionStartOptions) Validate() error {
+	if o.ID != "" && (!sessionIDPattern.MatchString(o.ID) || strings.HasSuffix(o.ID, ".") || IsTranscriptPath(o.ID) || !filepath.IsLocal(o.ID)) {
+		return fmt.Errorf("invalid --session-id %q", o.ID)
+	}
+	return nil
+}
+
+func (o SessionStartOptions) Apply(store *session.Store, h *session.SessionHeader) error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	h.Title = o.Name
+	if o.ID == "" {
+		return nil
+	}
+	h.ID = o.ID
+	return store.Create(*h)
+}
+
+func IsTranscriptPath(s string) bool {
+	return strings.HasSuffix(strings.ToLower(s), ".jsonl") || strings.ContainsAny(s, `/\`)
+}
+
+func OpenTranscript(store *session.Store, path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || !strings.HasSuffix(path, ".jsonl") {
+		return "", fmt.Errorf("expected a regular .jsonl transcript")
+	}
+	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	managed := filepath.Join(store.Dir(), session.FileName(id))
+	if other, err := os.Stat(managed); err == nil && os.SameFile(info, other) {
+		tr, err := store.Public().Get(id)
+		if err != nil {
+			return "", err
+		}
+		if tr.Header.ID != id {
+			return "", fmt.Errorf("transcript ID does not match filename")
+		}
+		return id, nil
+	}
+	h, _, err := store.Import(path, time.Now().UTC())
+	return h.ID, err
+}
+
+func exactTitles(items []pubsession.Summary, name string) []pubsession.Summary {
+	var matches []pubsession.Summary
+	for _, s := range items {
+		if name != "" && strings.EqualFold(s.Title, name) {
+			matches = append(matches, s)
+		}
+	}
+	return matches
+}
+
+// ResolveSavedID avoids fuzzy search, list indices and special slash command
+// aliases for non-interactive use. A typo must never select another session.
+func ResolveSavedID(store *session.Store, cwd, arg string) (string, error) {
+	if arg == "" {
+		return "", fmt.Errorf("empty session target")
+	}
+	if !strings.ContainsAny(arg, `/\`) && filepath.IsLocal(arg) {
+		if tr, err := store.Public().Get(arg); err == nil {
+			if tr.Header.ID != arg {
+				return "", fmt.Errorf("transcript ID does not match filename")
+			}
+			return arg, nil
+		} else if !errors.Is(err, pubsession.ErrSessionNotFound) {
+			return "", err
+		}
+	}
+	if IsTranscriptPath(arg) {
+		return OpenTranscript(store, arg)
+	}
+	for _, filter := range []pubsession.ListFilter{{Cwd: cwd}, {IncludeAll: true}} {
+		items, err := store.Public().List(filter)
+		if err != nil {
+			return "", err
+		}
+		matches := exactTitles(items, arg)
+		if len(matches) == 1 {
+			return matches[0].ID, nil
+		}
+		if len(matches) > 1 {
+			return "", fmt.Errorf("multiple sessions named %q; specify an ID or transcript path", arg)
+		}
+	}
+	return "", fmt.Errorf("session not found: %q", arg)
 }

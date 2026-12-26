@@ -328,6 +328,9 @@ func NewStore(dir string) (*Store, error) {
 // Dir returns the store's root directory.
 func (s *Store) Dir() string { return s.pub.Dir() }
 
+// Create atomically claims a new, explicitly named session.
+func (s *Store) Create(h SessionHeader) error { _, err := s.pub.Create(toPubHeader(h)); return err }
+
 // Public returns the underlying public *session.FileStore.
 func (s *Store) Public() *pubsession.FileStore { return s.pub }
 

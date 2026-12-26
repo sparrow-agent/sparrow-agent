@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
@@ -385,4 +386,34 @@ func (p *tuiNoopProvider) Name() string             { return "noop" }
 func (p *tuiNoopProvider) Models() []provider.Model { return nil }
 func (p *tuiNoopProvider) StreamCompletion(context.Context, provider.CompletionRequest) (*provider.AssistantMessageEventStream, error) {
 	return nil, nil
+}
+
+func TestTUIBranchClearNamed(t *testing.T) {
+	store := newTestStore(t)
+	opts := Options{Start: cli.SessionStartOptions{ID: "source", Name: "original"}}
+	s, _, err := newRunSessionWithStore(store, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := newRunSessionWithStore(store, opts); err == nil {
+		t.Fatal("duplicate ID")
+	}
+	s.agentCtx.Messages = makeUserAssistant("q", "a")
+	m := NewModel(opts).withSession(s, s.agentCtx.Messages)
+	next, _ := m.runSlash("/branch child")
+	m = next.(Model)
+	if s.header.ID == "source" || s.header.Title != "child" || len(s.agentCtx.Messages) != 2 {
+		t.Fatal(s.header)
+	}
+	child := s.header.ID
+	m.runSlash("/clear old child")
+	for id, title := range map[string]string{"source": "original", child: "old child"} {
+		h, msgs, _, err := store.LoadActiveBranch(id, "")
+		if err != nil || h.Title != title || len(msgs) != 2 {
+			t.Fatal(err, h)
+		}
+	}
+	if s.header.ID == child || len(s.agentCtx.Messages) > 0 {
+		t.Fatal(s.header)
+	}
 }
