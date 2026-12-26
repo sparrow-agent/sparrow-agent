@@ -203,6 +203,10 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 			SystemPrompt: opts.SysPrompt,
 			Cwd:          cwd,
 		}
+		if err := opts.Start.Apply(store, &header); err != nil {
+			return nil, nil, err
+		}
+		saved = opts.Start.ID != ""
 	}
 
 	live := cli.NewLiveConfig(opts.liveConfigParams())

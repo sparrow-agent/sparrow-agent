@@ -40,6 +40,7 @@ type RunParams struct {
 	ThinkingLevel       string
 	GlobalThinkingLevel string
 	ResumeID            string
+	Start               cli.SessionStartOptions
 	ContextWindow       int
 	MaxContext          config.MaxContext
 	CheckpointReserved  config.IntOrString
@@ -81,6 +82,12 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 1
+	}
+	if p.ResumeID == "" {
+		if err := p.Start.Apply(hs.store, &hs.header); err != nil {
+			fmt.Fprintf(errOut, "sparrow: %v\n", err)
+			return 1
+		}
 	}
 	if p.OverridePrompt {
 		hs.header.SystemPrompt = env.SysPrompt

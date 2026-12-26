@@ -89,6 +89,8 @@ type cliOptions struct {
 	githubWebhookAddr      string
 	githubWebhookRepo      string
 	resumeID               string
+	start                  cli.SessionStartOptions
+	forkSession            bool
 	continueLast           bool
 	// approve grants the launch directory session-level trust up front (mirrors pi's
 	// --approve/-a): the first-launch trust prompt is skipped and side-effect
@@ -249,7 +251,10 @@ func main() {
 	flag.StringArrayVar(&opts.allowedTools, "allowed-tools", nil, "restrict the model to these tools (repeatable, comma-separated, case-insensitive); empty means no restriction and --disallowed-tools wins on conflict")
 	flag.StringArrayVar(&opts.disallowedTools, "disallowed-tools", nil, "remove these tools from the model's set (repeatable, comma-separated, case-insensitive); takes precedence over --allowed-tools")
 	flag.BoolVarP(&opts.listSessions, "list-sessions", "l", false, "list stored interactive sessions and exit")
-	flag.StringVarP(&opts.resumeID, "resume", "r", "", "resume the interactive session with this id")
+	flag.StringVarP(&opts.resumeID, "resume", "r", "", "resume by ID, name or JSONL path (omit value for picker)")
+	flag.StringVar(&opts.start.ID, "session-id", "", "claim a unique ID for a new session")
+	flag.StringVar(&opts.start.Name, "name", "", "name a new or forked session")
+	flag.BoolVar(&opts.forkSession, "fork-session", false, "fork the active branch of --resume or --continue")
 	flag.BoolVarP(&opts.continueLast, "continue", "c", false, "resume the most recent session in this project")
 	flag.BoolVarP(&opts.approve, "approve", "a", false, "trust the working directory for this run: skip the first-launch trust prompt and run side-effect tools without per-call confirmation")
 	flag.BoolVar(&opts.noSkills, "no-skills", false, "disable skill discovery (do not load skills under ~/.agents/skills as /skill-name commands)")
@@ -272,7 +277,10 @@ func main() {
 	flag.Usage = func() {
 		writeUsage(flag.CommandLine.Output(), os.Args[0], flag.PrintDefaults)
 	}
-	flag.Parse()
+	if err := parseSessionFlags(flag.CommandLine, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "sparrow:", err)
+		os.Exit(2)
+	}
 
 	if err := parseCLIContextWindow(&opts); err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: --context-window: %v\n", err)
@@ -675,6 +683,10 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 0
 	}
 
+	if err := validateSessionFlags(opts); err != nil {
+		fmt.Fprintln(errOut, "sparrow:", err)
+		return 2
+	}
 	// --continue resolves to the most recently updated session id.
 	resumeID := opts.resumeID
 	if opts.continueLast && resumeID == "" {
@@ -696,7 +708,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	if resumeID != "" {
 		store, err := headless.SessionStore()
 		if err == nil {
-			header, _, _, err = store.LoadActiveBranch(resumeID, "")
+			resumeID, header, err = selectSession(store, resumeID, opts, os.Stdin, errOut)
 		}
 		if err != nil {
 			fmt.Fprintf(errOut, "sparrow: resume failed: %v\n", err)
@@ -804,6 +816,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				Tools:                 env.Tools,
 				SysPrompt:             env.SysPrompt,
 				ResumeID:              resumeID,
+				Start:                 opts.start,
 				Approve:               opts.approve,
 				Skills:                env.Skills,
 				SkillWarnings:         env.SkillWarnings,
@@ -853,6 +866,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			Tools:                 env.Tools,
 			SysPrompt:             env.SysPrompt,
 			ResumeID:              resumeID,
+			Start:                 opts.start,
 			Approve:               opts.approve,
 			Skills:                env.Skills,
 			Plugins:               env.Plugins,
@@ -905,6 +919,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		ThinkingLevel:       opts.thinkingLevel,
 		GlobalThinkingLevel: opts.defaultThinkingLevel,
 		ResumeID:            resumeID,
+		Start:               opts.start,
 		ContextWindow:       contextWindow,
 		MaxContext:          opts.memory.MaxContext,
 		CheckpointReserved:  opts.memory.CheckpointReserved,
@@ -1127,7 +1142,7 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 		{"update", "self-update the sparrow binary to the latest GitHub release"},
 		{"update <pkg>...", "update installed packages to their latest versions"},
 		{"session export <session-id>", "export a session as md, json, or html"},
-		{"session list", "list stored interactive sessions"},
+		{"session list [--project|--all]", "list stored interactive sessions"},
 	}
 	for _, c := range commands {
 		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)

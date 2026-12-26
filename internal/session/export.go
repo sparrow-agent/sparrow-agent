@@ -72,10 +72,12 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 		}
 	}
 	newPubHeader := pubsession.Header{
-		Version:        SchemaVersion,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		Title:          srcHeader.Title,
+		Version:    SchemaVersion,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		Title:      srcHeader.Title,
+		Connection: srcHeader.Connection, Protocol: srcHeader.Protocol, BaseURL: srcHeader.BaseURL,
+		ActiveLeaf: srcHeader.ActiveLeaf, SelectedAt: srcHeader.SelectedAt,
 		Cwd:            srcHeader.Cwd,
 		Model:          srcHeader.Model,
 		ModelAlias:     srcHeader.ModelAlias,
