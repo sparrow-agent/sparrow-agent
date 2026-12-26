@@ -977,6 +977,14 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		return 1
 	}
 	srv := newGitHubReviewServer(secret, opts, env, store, thinking, contextWindow, compSettings, errOut)
+	srv.BaseContext = ctx
+	defer func() {
+		drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(drain); err != nil {
+			fmt.Fprintf(errOut, "sparrow: waiting for reviews: %v\n", err)
+		}
+	}()
 	fmt.Fprintf(errOut, "sparrow: github review webhook listening on %s (repo filter: %q; TLS reverse proxy required in front)\n", opts.githubWebhookAddr, opts.githubWebhookRepo)
 	httpSrv := &http.Server{Addr: opts.githubWebhookAddr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
