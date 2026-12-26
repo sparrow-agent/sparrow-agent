@@ -81,6 +81,8 @@ type Session struct {
 	stateMu       sync.Mutex
 	state         sessionState
 	opBusy        bool
+	idleOps       sync.WaitGroup
+	closeOnce     sync.Once
 	closing       bool
 	queueOpen     bool
 	runCancel     context.CancelFunc
@@ -1171,22 +1173,11 @@ func (s *Session) wireSubagentHooks() {
 // [WithBranchSummarizer] to persist a summary of abandoned branch entries onto
 // the target branch.
 func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...SwitchLeafOption) error {
-	s.stateMu.Lock()
-	switch {
-	case s.state == stateClosed || s.closing:
-		s.stateMu.Unlock()
-		return ErrSessionClosed
-	case s.state != stateIdle || s.opBusy:
-		s.stateMu.Unlock()
-		return ErrSessionBusy
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return err
 	}
-	s.opBusy = true
-	s.stateMu.Unlock()
-	defer func() {
-		s.stateMu.Lock()
-		s.opBusy = false
-		s.stateMu.Unlock()
-	}()
+	defer release()
 
 	if s.store == nil {
 		return errors.New("agent: SwitchLeaf requires a session store")
@@ -1238,11 +1229,16 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 
 	newLeafID := entryID
 	if cfg.withSummary {
+		// Use the same source branch even if usage is appended while
+		// the summarizer runs outside the lock.
+		s.persistMu.Lock()
+		fromID := s.leafID
 		tr, err := s.store.Get(s.id)
+		s.persistMu.Unlock()
 		if err != nil {
 			return err
 		}
-		abandoned := session.CollectAbandonedBranch(tr.Entries, s.leafID, entryID)
+		abandoned := session.CollectAbandonedBranch(tr.Entries, fromID, entryID)
 		if len(abandoned) > 0 {
 			var (
 				summary string
@@ -1308,7 +1304,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 					Timestamp: ts,
 					Type:      session.EntryTypeBranchSummary,
 					BranchSummary: &session.BranchSummaryData{
-						FromID:  s.leafID,
+						FromID:  fromID,
 						Summary: summary,
 					},
 				})
@@ -1772,18 +1768,11 @@ func (s *Session) handleCompacted(preMsgs agentcore.MessageList, res *compaction
 // model/provider/thinking/context-window settings are restored to the session's
 // header/root defaults. The tool set and system prompt are unchanged.
 func (s *Session) Reset() {
-	s.stateMu.Lock()
-	if s.state != stateIdle || s.opBusy || s.closing {
-		s.stateMu.Unlock()
+	release, err := s.acquireIdleOp()
+	if err != nil {
 		return
 	}
-	s.opBusy = true
-	s.stateMu.Unlock()
-	defer func() {
-		s.stateMu.Lock()
-		s.opBusy = false
-		s.stateMu.Unlock()
-	}()
+	defer release()
 
 	var (
 		hasPlan bool
@@ -1904,10 +1893,15 @@ func (s *Session) Provider() string {
 // store when WithMemory was used). Close is idempotent; subsequent calls return
 // nil, and subsequent run/queue operations return ErrSessionClosed.
 //
-// Do not call Close from inside a running session's own callbacks (onText,
+// Do not call Close from inside the session's own callbacks (hooks, onText,
 // onEvent, or a tool's Execute); call Abort instead to avoid deadlocking on the
 // active run settling.
-func (s *Session) Close() error {
+func (s *Session) Close() (err error) {
+	s.closeOnce.Do(func() { err = s.closeResources() })
+	return err
+}
+
+func (s *Session) closeResources() error {
 	s.stateMu.Lock()
 	if s.state == stateClosed {
 		s.stateMu.Unlock()
@@ -1934,6 +1928,8 @@ func (s *Session) Close() error {
 	if waitCh != nil {
 		<-waitCh
 	}
+	// New idle operations are excluded by closing under stateMu.
+	s.idleOps.Wait()
 
 	s.stateMu.Lock()
 	if s.state == stateClosed {
