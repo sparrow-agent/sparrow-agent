@@ -39,6 +39,9 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      - name: Test release note links
+        run: bash scripts/extract-release-notes_test.sh
+
       - name: Test AI review trigger guard
         run: bash scripts/check-ai-review-trigger_test.sh
 
@@ -135,8 +138,21 @@ jobs:
           try {
             $env:SPARROW_VERSION = 'v0.9.9'
             $env:SPARROW_RELEASE_BASE_URL = "http://127.0.0.1:$port"
-            $env:SPARROW_INSTALL_DIR = $installDir
-            Get-Content -Path 'install.ps1' -Raw | Invoke-Expression
+            $installer = Get-Content -Path 'install.ps1' -Raw
+            $env:SPARROW_INSTALL_DIR = '.\install'
+            Push-Location -LiteralPath $work
+            try {
+              Invoke-Expression $installer
+            } finally {
+              Pop-Location
+            }
+            $userPaths = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+            $sessionPaths = $env:Path -split ';'
+            foreach ($paths in @($userPaths, $sessionPaths)) {
+              if ($paths -notcontains $installDir -or $paths -contains $env:SPARROW_INSTALL_DIR) {
+                throw "expected absolute install directory on PATH: $installDir"
+              }
+            }
 
             $verOut = & (Join-Path $installDir 'sparrow.exe') --version | Out-String
             if ($verOut -notmatch 'v0\.9\.9') {
