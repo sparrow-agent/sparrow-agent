@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -227,9 +228,14 @@ func textOf(content agentcore.ContentList) string {
 // summarization prompt, mirroring pi's serializeConversation: user text,
 // assistant thinking/text/tool-call lines, and truncated tool results.
 func serializeConversation(msgs []agentcore.Message) string {
-	const maxTranscriptBytes = 128 << 10
-	var b strings.Builder
-	for _, msg := range msgs {
+	return serializeRecent(msgs, 128<<10)
+}
+
+// Work backwards to bound memory and retain the latest progress at the cut.
+func serializeRecent(msgs []agentcore.Message, budget int) string {
+	var lines []string
+	const marker = "[earlier text truncated] "
+	for _, msg := range slices.Backward(msgs) {
 		var parts []string
 		switch m := msg.(type) {
 		case agentcore.UserMessage:
@@ -266,18 +272,27 @@ func serializeConversation(msgs []agentcore.Message) string {
 				parts = append(parts, "[Prior compaction summary]: "+s)
 			}
 		}
-		for _, part := range parts {
-			if b.Len() > 0 {
-				b.WriteString("\n\n")
+		for _, part := range slices.Backward(parts) {
+			if len(lines) > 0 {
+				budget -= 2
+			} // blank line between parts
+			if len(part) > budget {
+				if budget > len(marker) {
+					start := len(part) - budget + len(marker)
+					for start < len(part) && !utf8.RuneStart(part[start]) {
+						start++
+					}
+					lines = append(lines, marker+part[start:])
+				}
+				slices.Reverse(lines)
+				return strings.Join(lines, "\n\n")
 			}
-			if b.Len()+len(part) > maxTranscriptBytes-64 {
-				b.WriteString(truncateForSummary(part, maxTranscriptBytes-b.Len()-64))
-				return b.String()
-			}
-			b.WriteString(part)
+			lines = append(lines, part)
+			budget -= len(part)
 		}
 	}
-	return b.String()
+	slices.Reverse(lines)
+	return strings.Join(lines, "\n\n")
 }
 
 // formatToolCall renders a tool call as name(key=value, ...) with each value
@@ -360,7 +375,6 @@ func GenerateSummaryWithInstructions(
 	if stream == nil {
 		return "", nil, fmt.Errorf("compaction: missing summary stream")
 	}
-	conversation := serializeConversation(msgs)
 	// Reserve space for the prompt, prior summary and generated output.
 	budget := 128 << 10
 	if model.ContextWindow > 0 {
@@ -376,7 +390,7 @@ func GenerateSummaryWithInstructions(
 	remaining := budget - len(previousSummary) - len(customInstructions) - len(base) - len(SUMMARIZATION_SYSTEM_PROMPT) - 256
 	// The configured window can be an artificial trigger smaller
 	// than the fixed template. Still include a bounded excerpt.
-	conversation = truncateForSummary(conversation, max(remaining, budget/4))
+	conversation := serializeRecent(msgs, max(remaining, budget/4))
 	var b strings.Builder
 	b.WriteString("<conversation>\n")
 	b.WriteString(conversation)
