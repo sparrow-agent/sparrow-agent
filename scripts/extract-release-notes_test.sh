@@ -26,12 +26,17 @@ cat >"${tmp_dir}/CHANGELOG.md" <<'EOF'
 ## v0.2.0 - 2026-12-20
 
 - 查看 [FAQ](./docs/faq.md) 与 [外链](https://example.com/a) 和 [锚点](#top)。
+- [配置](.goreleaser.yaml) 与 [CI](././.github/workflows/ci.yml) 和 [隐藏文件](./.env.example)。
 EOF
 
 out_v020="$(PREV_TAG= GITHUB_REPOSITORY=acme/demo bash "${extractor}" v0.2.0 "${tmp_dir}/CHANGELOG.md")"
 echo "${out_v020}" | grep -q "https://github.com/acme/demo/blob/v0.2.0/docs/faq.md"
 echo "${out_v020}" | grep -q "https://example.com/a"
 echo "${out_v020}" | grep -q "(#top)"
+
+for target in .goreleaser.yaml .github/workflows/ci.yml .env.example; do
+  grep -Fq "](https://github.com/acme/demo/blob/v0.2.0/${target})" <<<"${out_v020}"
+done
 
 # 4. 缺失 tag 时应返回非 0 退出码
 if bash "${extractor}" v9.9.9 "${repo_root}/CHANGELOG.md" >/dev/null 2>&1; then

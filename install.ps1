@@ -133,6 +133,8 @@ function Install-Sparrow {
         }
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
+        # PowerShell 的当前位置可能与 .NET 进程工作目录不同。
+        $installDir = (Resolve-Path -LiteralPath $installDir).ProviderPath
         $destExe = Join-Path $installDir $binary
         $oldExe = "$destExe.old"
         if (Test-Path -Path $oldExe) {

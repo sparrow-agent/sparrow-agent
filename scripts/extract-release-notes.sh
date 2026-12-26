@@ -75,7 +75,7 @@ def rewrite_link(match: re.Match[str]) -> str:
         or "://" in target
     ):
         return match.group(0)
-    clean_path = target.lstrip("./")
+    clean_path = re.sub(r"^(?:\./)+", "", target)
     if not clean_path:
         return match.group(0)
     return f"](https://github.com/{repo}/blob/{tag}/{clean_path})"
