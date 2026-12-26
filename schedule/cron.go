@@ -287,8 +287,13 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 			if err != nil {
 				return 0, false, err
 			}
+			// Normalize the Sunday alias before deriving the step range.
+			// Explicit ranges keep 7 as their inclusive upper endpoint.
+			if isDOW && v == 7 {
+				v = 0
+			}
 			lo = v
-			if step > 1 && !strings.Contains(part, "-") {
+			if step > 1 {
 				// Standard cron extension: "N/step" steps from N through max.
 				hi = maxVal
 				if isDOW {
@@ -305,6 +310,9 @@ func parseCronField(field string, minVal, maxVal int, names map[string]int, isDO
 				bit = 0
 			}
 			mask |= 1 << uint(bit)
+			if step > hi-v {
+				break
+			} // avoid overflow for large steps
 		}
 	}
 	if mask == 0 {
