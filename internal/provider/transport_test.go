@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -281,5 +282,76 @@ func TestTransportSlowConsumerReceivesStreamErrorEvent(t *testing.T) {
 	}
 	if !sawError {
 		t.Fatal("expected terminal StreamErrorEvent on Events() even when buffer=1 was full")
+	}
+}
+
+type captureDecoder struct{ payloads []string }
+
+func (d *captureDecoder) Decode(p []byte) ([]StreamEvent, error) {
+	d.payloads = append(d.payloads, string(p))
+	return nil, nil
+}
+func (*captureDecoder) Finish() ([]StreamEvent, error) { return nil, nil }
+
+func TestTransportBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		name, body, want string
+		fail             bool
+	}{
+		{"multi", "data:  hi \r\ndata:\r\ndata:no space\r\n\r\n", " hi \n\nno space", false},
+		{"line", "data: " + strings.Repeat("x", 2<<20), "", true},
+		{"event", strings.Repeat("data: "+strings.Repeat("x", 512<<10)+"\n", 10), "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := new(captureDecoder)
+			stream := NewAssistantMessageEventStream(1)
+			pump(t.Context(), stream, &http.Response{Body: io.NopCloser(strings.NewReader(tt.body))}, dec)
+			var failed bool
+			for ev := range stream.Events() {
+				failed = ev.EventKind() == StreamEventError
+			}
+			if failed != tt.fail || (!failed && (len(dec.payloads) != 1 || dec.payloads[0] != tt.want)) {
+				t.Fatalf("failed=%t, payload count=%d", failed, len(dec.payloads))
+			}
+		})
+	}
+}
+func TestHeartbeatStalls(t *testing.T) {
+	t.Setenv("SPARROW_STREAM_IDLE_TIMEOUT", "150ms")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for {
+			fmt.Fprint(w, ": alive\n\ndata: ping\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	stream, err := StreamRequest(ctx, TransportConfig{NewRequest: newReqFn(srv.URL), Decoder: new(captureDecoder)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := stream.Result(ctx)
+	if !strings.Contains(msg.ErrorMessage, "content stall") {
+		t.Fatalf("%+v", msg)
+	}
+}
+func TestRetryBounds(t *testing.T) {
+	for _, v := range []string{"9223372036854775807", time.Now().Add(24 * time.Hour).UTC().Format(http.TimeFormat)} {
+		if d := retryAfter(http.Header{"Retry-After": {v}}); d <= 0 || d > time.Minute {
+			t.Errorf("delay %s", d)
+		}
+	}
+	if tr, ok := providerClient(nil).Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout <= 0 {
+		t.Error("missing response header timeout")
+	}
+	_, err := connect(t.Context(), http.DefaultClient, func(context.Context) (*http.Request, error) { return nil, fmt.Errorf("build failed") }, -1)
+	if err == nil {
+		t.Error("negative retries skipped initial attempt")
 	}
 }
