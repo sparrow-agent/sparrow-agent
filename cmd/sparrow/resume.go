@@ -59,8 +59,9 @@ func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed fun
 	return o, nil
 }
 
-// A named entry credential belongs to its configured endpoint. A global
-// key belongs to the launch defaults. Neither scope is defined by JSONL.
+// Compare against the selected catalog route even when the model relies
+// on an environment key. A top-level key explicitly bound to another
+// gateway must not follow the selected model.
 func scopeResumeCredentials(base cliOptions, o *cliOptions, changed func(string) bool) error {
 	_, target, err := provider.ResolveProvider(o.model, o.baseURL, o.protocol, o.provider, os.Getenv)
 	if err != nil {
@@ -71,7 +72,10 @@ func scopeResumeCredentials(base cliOptions, o *cliOptions, changed func(string)
 		configuredURL = base.configuredBaseURL
 	}
 	model, protocol, configuredProvider := base.model, base.defaultProtocol, base.provider
-	if o.activeCredential != "" && o.activeModelEntry != nil {
+	if o.activeModelEntry != nil {
+		if o.activeCredential == "" && configuredURL != "" && strings.TrimRight(configuredURL, "/") != strings.TrimRight(o.baseURL, "/") {
+			o.apiKey, o.apiKeySource, o.credentialRef = "", "", ""
+		}
 		model = o.activeModelEntry.ID
 		configuredProvider, configuredURL, protocol = cli.EffectiveEntryRouting(*o.activeModelEntry, configuredURL, protocol, os.Getenv)
 	}

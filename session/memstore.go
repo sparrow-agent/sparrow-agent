@@ -256,6 +256,9 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		HasActiveTools: hasActiveTools,
 		ParentSession:  sessionID,
 	}
+	if activeModel == ms.header.Model && activeProvider == ms.header.Provider && activeModelAlias == ms.header.ModelAlias {
+		newHeader.Connection, newHeader.BaseURL, newHeader.Protocol = ms.header.Connection, ms.header.BaseURL, ms.header.Protocol
+	}
 	copied = cloneEntries(copied)
 	s.sessions[newID] = &memSession{
 		header:  newHeader,

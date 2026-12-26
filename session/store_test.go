@@ -785,6 +785,7 @@ func TestStoreForkPreservesModelAlias(t *testing.T) {
 		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 		hdr := session.Header{
 			ID:         "alias-src",
+			Connection: "primary", BaseURL: "https://primary.example", Protocol: "anthropic",
 			Model:      "claude-fable-5-2",
 			ModelAlias: "anthropic",
 			Provider:   "anthropic",
@@ -836,6 +837,9 @@ func TestStoreForkPreservesModelAlias(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if trEmpty.Header.Connection != "primary" || trEmpty.Header.BaseURL == "" || trEmpty.Header.Protocol == "" {
+			t.Error("lost matching connection")
+		}
 		if trEmpty.Header.ModelAlias != "anthropic" {
 			t.Errorf("empty fork ModelAlias = %q, want anthropic", trEmpty.Header.ModelAlias)
 		}
@@ -848,6 +852,9 @@ func TestStoreForkPreservesModelAlias(t *testing.T) {
 		trAlias, err := s.Get(fAlias.ID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if trAlias.Header.Connection != "" || trAlias.Header.BaseURL != "" || trAlias.Header.Protocol != "" {
+			t.Error("kept stale connection")
 		}
 		if trAlias.Header.Model != "custom-m" || trAlias.Header.ModelAlias != "minimax-cn/custom-m" {
 			t.Errorf("mc1 fork = (%q, %q), want (custom-m, minimax-cn/custom-m)", trAlias.Header.Model, trAlias.Header.ModelAlias)

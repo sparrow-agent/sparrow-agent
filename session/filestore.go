@@ -728,12 +728,12 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			Provider:       activeProvider,
 			ThinkingLevel:  activeThinking,
 			SystemPrompt:   src.Header.SystemPrompt,
-			Connection:     src.Header.Connection,
-			Protocol:       src.Header.Protocol,
-			BaseURL:        src.Header.BaseURL,
 			ActiveTools:    slices.Clone(activeTools),
 			HasActiveTools: hasActiveTools,
 			ParentSession:  sessionID,
+		}
+		if activeModel == src.Header.Model && activeProvider == src.Header.Provider && activeModelAlias == src.Header.ModelAlias {
+			newHeader.Connection, newHeader.BaseURL, newHeader.Protocol = src.Header.Connection, src.Header.BaseURL, src.Header.Protocol
 		}
 
 		mu := s.sessionLock(newID)

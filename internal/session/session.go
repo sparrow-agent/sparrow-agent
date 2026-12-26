@@ -475,6 +475,9 @@ func (s *Store) LoadActiveBranchWithIDs(id, leafID string) (SessionHeader, agent
 	if res.ActiveThinkingLevel != "" {
 		h.ThinkingLevel = res.ActiveThinkingLevel
 	}
+	if h.Model != tr.Header.Model || h.Provider != tr.Header.Provider || h.ModelAlias != tr.Header.ModelAlias {
+		h.Connection, h.BaseURL, h.Protocol = "", "", ""
+	}
 	return h, msgs, ids, res.LeafID, nil
 }
 
@@ -733,13 +736,13 @@ func (s *Store) Fork(sourceID, leafID string, now time.Time) (SessionHeader, []E
 		Provider:       activeProvider,
 		ThinkingLevel:  activeThinking,
 		SystemPrompt:   src.Header.SystemPrompt,
-		Connection:     src.Header.Connection,
-		Protocol:       src.Header.Protocol,
-		BaseURL:        src.Header.BaseURL,
 		ActiveTools:    slices.Clone(activeTools),
 		HasActiveTools: hasActiveTools,
 		ParentSession:  sourceID,
 		Cwd:            src.Header.Cwd,
+	}
+	if activeModel == src.Header.Model && activeProvider == src.Header.Provider && activeModelAlias == src.Header.ModelAlias {
+		newPubHeader.Connection, newPubHeader.BaseURL, newPubHeader.Protocol = src.Header.Connection, src.Header.BaseURL, src.Header.Protocol
 	}
 
 	s.mu.Lock()
