@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -30,8 +31,8 @@ import (
 func rewindLabel(prompt string) string {
 	label := strings.Join(strings.Fields(prompt), " ")
 	const max = 60
-	if len(label) > max {
-		label = label[:max-1] + "…"
+	if utf8.RuneCountInString(label) > max {
+		label = label[:runeOffset(label, max-1)] + "…"
 	}
 	return label
 }
