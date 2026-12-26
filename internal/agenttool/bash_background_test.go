@@ -94,14 +94,9 @@ func TestBashBackgroundKill(t *testing.T) {
 		t.Errorf("expected killed=true, got %+v", kr.Details)
 	}
 
-	// After the kill, the job should report exited within a short window.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		r, _ := runBGTool(t, out, map[string]any{"bash_id": id})
-		if r.Details.(map[string]any)["status"] == string(BashExited) {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	r, _ := runBGTool(t, out, map[string]any{"bash_id": id})
+	if r.Details.(map[string]any)["status"] == string(BashExited) {
+		return
 	}
 	t.Errorf("job still running after kill")
 }

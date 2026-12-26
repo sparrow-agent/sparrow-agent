@@ -118,9 +118,7 @@ func (t *EditTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		updated = strings.Replace(original, a.OldString, a.NewString, 1)
 	}
 
-	// Snapshot the prior state before mutating so /rewind can restore it.
-	t.Snap.Record(full)
-	if err := os.WriteFile(full, []byte(updated), filePerm); err != nil {
+	if err := t.Snap.mutate(ctx, full, data, []byte(updated), true); err != nil {
 		return errorResult(fmt.Sprintf("edit: cannot write %q: %v", a.Path, err)), nil
 	}
 

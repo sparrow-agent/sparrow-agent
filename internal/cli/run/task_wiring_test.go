@@ -4,7 +4,10 @@ package run
 // BuiltinToolsExcept backs the child sub-agent registry, from which "task" is
 // removed so a child cannot spawn further sub-agents.
 
-import "testing"
+import (
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"testing"
+)
 
 // TestBuiltinToolsExceptExcludesTask verifies the child tool set produced for a
 // task sub-agent (builtins minus "task") never contains "task", and that
@@ -35,5 +38,23 @@ func TestBuiltinToolsExceptNoExcept(t *testing.T) {
 	}
 	if got := BuiltinToolsExcept("/tmp", true, "task"); got != nil {
 		t.Errorf("disabled tools should be nil, got %v", got)
+	}
+}
+
+func TestChildFileVersionsAndBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	parent := BuiltinTools(dir, false)
+	child := (&subagentRuntimeConfig{parentTools: parent}).buildRunConfig(dir, NewToolPolicy([]string{"read", "write"}, nil))
+	if child.Cleanup != nil {
+		defer child.Cleanup()
+	}
+	read, _ := child.Batch.Registry.Get("read")
+	write, _ := child.Batch.Registry.Get("write")
+	snap := SnapshotRecorderFromTools(parent)
+	if read.(*agenttool.ReadTool).Snap != snap || write.(*agenttool.WriteTool).Snap != snap {
+		t.Fatal("child has a separate journal")
+	}
+	if _, ok := child.Batch.Registry.Get("edit"); ok {
+		t.Fatal("child expanded parent tool policy")
 	}
 }

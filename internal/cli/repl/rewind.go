@@ -50,6 +50,10 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 	// and the leaf ids we switch to are on disk.
 	cli.PersistTurn(out, deps)
 
+	if deps.persisted != len(deps.agentCtx.Messages) {
+		fmt.Fprintln(out, "rewind stopped: unsaved messages")
+		return
+	}
 	points := deps.snap.Points()
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
@@ -61,13 +65,18 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 		return
 	}
 
+	force := len(fields) == 3 && fields[2] == "--force"
+	if len(fields) != 2 && !force {
+		fmt.Fprintln(out, "usage: /rewind N [--force]")
+		return
+	}
 	n, err := strconv.Atoi(fields[1])
 	if err != nil || n < 1 || n > len(points) {
 		fmt.Fprintf(out, "invalid selection %q — run /rewind to list points (1..%d)\n", fields[1], len(points))
 		return
 	}
 
-	leafID, restored, warnings, rErr := deps.snap.Restore(n - 1)
+	leafID, restored, warnings, rErr := deps.snap.RestoreFiles(n - 1)
 	if rErr != nil {
 		fmt.Fprintf(out, "sparrow: rewind failed: %v\n", rErr)
 		return
@@ -85,6 +94,10 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 		fmt.Fprintf(out, "  warning: %s\n", w)
 	}
 
+	if len(warnings) > 0 && !force {
+		fmt.Fprintf(out, "conversation unchanged; /rewind %d --force moves it despite skipped files (without overwriting them)\n", n)
+		return
+	}
 	// Move the conversation back to the leaf that preceded the turn, rebuilding the
 	// shared context from that leaf's root→leaf path (same mechanism as /tree). An
 	// empty leaf id means the turn was the first in the session: reset to an empty
@@ -92,6 +105,7 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 	if !rewindConversation(out, deps, leafID) {
 		return
 	}
+	deps.snap.DiscardFrom(n - 1)
 	fmt.Fprintf(out, "rewound to before point %d — next prompt continues from here\n", n)
 }
 
@@ -99,7 +113,17 @@ func runRewind(out io.Writer, deps *replDeps, line string) {
 // context from its path. A "" leafID resets to an empty conversation (the turn
 // was the session's first). It reports whether the switch succeeded.
 func rewindConversation(out io.Writer, deps *replDeps, leafID string) bool {
+	save := func() bool {
+		if err := deps.store.Public().SelectLeaf(deps.header.ID, leafID); err != nil {
+			fmt.Fprintf(out, "sparrow: cannot save conversation position: %v\n", err)
+			return false
+		}
+		return true
+	}
 	if leafID == "" {
+		if !save() {
+			return false
+		}
 		deps.agentCtx.Messages = nil
 		deps.msgEntryIDs = nil
 		deps.curLeaf = ""
@@ -113,6 +137,9 @@ func rewindConversation(out io.Writer, deps *replDeps, leafID string) bool {
 			return false
 		}
 		fmt.Fprintf(out, "sparrow: cannot read session tree: %v\n", err)
+		return false
+	}
+	if !save() {
 		return false
 	}
 	deps.agentCtx.Messages = msgs
@@ -129,7 +156,7 @@ func printRewindPoints(out io.Writer, points []agenttool.RestorePoint) {
 		fmt.Fprintln(out, "no restore points yet — file edits create them")
 		return
 	}
-	fmt.Fprintln(out, "restore points (run /rewind <n> to roll files + conversation back to before that point):")
+	fmt.Fprintln(out, "restore points (run /rewind <n> [--force] to roll files + conversation back to before that point):")
 	for i, p := range points {
 		files := len(p.Snapshots)
 		unit := "files"

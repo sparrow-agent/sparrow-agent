@@ -422,7 +422,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 
 > 全屏 TUI 支持 `/resume`、`/rename`、`/new`、`/clear`、`/compact`、`/copy`、`/export` 等。使用 `/tree`、`/rewind`、`/fork`、`/clone`、`/import`、`/goal`、`/btw`、`/dream` 时请加 `--no-tui` 进入行式 REPL。
 
-`/tree N` 切换分支后会立即保存对话位置，重启后仍可从所选节点继续。行式 REPL 的 `/rewind` 列出本次运行中的还原点，`/rewind N` 恢复该轮之前的文件和对话。只记录 `write` 和 `edit`，不记录 Bash。
+`read`、`write`、`edit` 共享文件版本。发现外部修改后，先重新读取文件，再决定如何修改。行式 REPL 的 `/rewind` 列出本次运行中的还原点，`/rewind N` 恢复该轮之前的文件和对话。只记录 `write` 和 `edit`，不记录 Bash。原文件超过 16 MiB、发生冲突或恢复失败时会逐项提示，已恢复的文件保留，对话位置不变。确认后可用 `/rewind N --force` 移动对话，跳过的文件仍受保护。`/tree N` 和回滚后的对话位置会立即保存，包括空根节点。
 
 其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器（`Enter` 切换当前会话、`Ctrl+S` 设为启动默认并写回 config.toml、`Esc` 取消）、在 `--no-tui` 中打印同一份清单（均会标记当前激活 `*` 与默认模型 `· default`）；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式，并同步更新 `task` 子 Agent 使用的模型与上下文窗口）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 

@@ -7,6 +7,7 @@ package agenttool
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,6 +43,7 @@ const (
 
 // ReadTool reads text files under Root. It is the first concrete AgentTool.
 type ReadTool struct {
+	Snap *FileSnapshotRecorder
 	// Root is the directory that bounds all reads. A path resolving outside Root
 	// is rejected. Empty Root defaults to the current working directory.
 	Root string
@@ -129,9 +131,13 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if err != nil {
 		return errorResult("read: " + err.Error()), nil
 	}
+	publish := t.Snap.beginRead(full)
 	info, err := os.Stat(full)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if publish != nil {
+				publish(observation{})
+			}
 			return errorResult(fmt.Sprintf("read: file %q does not exist", a.Path)), nil
 		}
 		return errorResult(fmt.Sprintf("read: cannot stat %q: %v", a.Path, err)), nil
@@ -140,15 +146,38 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		return errorResult(fmt.Sprintf("read: %q is a directory, not a file", a.Path)), nil
 	}
 
+	if !info.Mode().IsRegular() {
+		return errorResult(fmt.Sprintf("read: %q is not a regular file", a.Path)), nil
+	}
 	f, err := os.Open(full)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: cannot open %q: %v", a.Path, err)), nil
 	}
 	defer f.Close()
 
-	text, err := readNumbered(f, a.Offset, a.Limit)
+	// Preserve bounded paging for large files. Normal files get a full
+	// digest, oversized ones are checked by identity, size and timestamp.
+	var observed observation
+	var source io.Reader = f
+	hash := sha256.New()
+	if publish != nil && info.Size() <= snapshotMaxBytes {
+		source = io.TeeReader(io.LimitReader(f, info.Size()+1), hash)
+	}
+	text, err := readNumbered(source, a.Offset, a.Limit)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: cannot read %q: %v", a.Path, err)), nil
+	}
+	if publish != nil && info.Size() <= snapshotMaxBytes {
+		if _, err := io.Copy(io.Discard, source); err != nil {
+			return errorResult("read: " + err.Error()), nil
+		}
+		observed.version.exists = true
+		copy(observed.version.digest[:], hash.Sum(nil))
+	} else {
+		observed.large = info
+	}
+	if publish != nil && !publish(observed) {
+		return errorResult("read: file changed while reading; read it again"), nil
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }

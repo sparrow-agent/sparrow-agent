@@ -45,7 +45,7 @@ func TestREPLRewindRestoresFiles(t *testing.T) {
 	deps.agentCtx.Messages = agentcore.MessageList{
 		agentcore.UserMessage{RoleField: agentcore.RoleUser},
 	}
-	deps.persisted = 1
+	deps.persisted = 0
 
 	dir := t.TempDir()
 	f := filepath.Join(dir, "a.txt")
@@ -85,5 +85,44 @@ func TestREPLRewindDisabled(t *testing.T) {
 	runRewind(&out, &deps, "/rewind")
 	if !strings.Contains(out.String(), "unavailable") {
 		t.Errorf("want unavailable message, got:\n%s", out.String())
+	}
+}
+
+func TestRewindKeepsBranchOnSkippedFilesAndPersistsForcedRoot(t *testing.T) {
+	deps, store := newTestDeps(t, &replProvider{})
+	deps.snap = agenttool.NewFileSnapshotRecorder()
+	deps.agentCtx.Messages = agentcore.MessageList{agentcore.UserMessage{RoleField: agentcore.RoleUser}}
+	dir := t.TempDir()
+	w := &agenttool.WriteTool{Root: dir, Snap: deps.snap}
+	for _, name := range []string{"a", "b"} {
+		res, err := w.Execute(t.Context(), "", []byte(`{"path":"`+name+`","content":"mine"}`), nil)
+		if err != nil || res.IsError {
+			t.Fatal(res, err)
+		}
+	}
+	deps.snap.Commit("", "first")
+	b := filepath.Join(dir, "b")
+	if err := os.WriteFile(b, []byte("external"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	runRewind(&out, &deps, "/rewind 1")
+	if deps.curLeaf == "" || len(deps.snap.Points()) != 1 || !strings.Contains(out.String(), "changed externally") || !strings.Contains(out.String(), "--force") {
+		t.Fatal(out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	_, msgs, leaf, err := store.LoadActiveBranch(deps.header.ID, "")
+	if err != nil || leaf != deps.curLeaf || len(msgs) != 1 {
+		t.Fatal(leaf, err)
+	}
+	runRewind(&out, &deps, "/rewind 1 --force")
+	_, msgs, leaf, err = store.LoadActiveBranch(deps.header.ID, "")
+	if err != nil || leaf != "" || len(msgs) != 0 || len(deps.snap.Points()) != 0 {
+		t.Fatal(leaf, err, out.String())
+	}
+	if got, err := os.ReadFile(b); err != nil || string(got) != "external" {
+		t.Fatal(string(got), err)
 	}
 }

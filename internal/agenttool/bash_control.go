@@ -146,6 +146,7 @@ func (t *BashKillTool) Execute(ctx context.Context, id string, args json.RawMess
 	}
 
 	if job.kill() {
+		<-job.done
 		return agentcore.AgentToolResult{
 			Content: agentcore.ContentList{agentcore.NewTextContent(fmt.Sprintf("killed background command %s", a.BashID))},
 			Details: map[string]any{"bash_id": a.BashID, "killed": true},
