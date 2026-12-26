@@ -10,8 +10,10 @@ package memory
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver, registers the "sqlite" driver
 )
@@ -20,9 +22,10 @@ import (
 // nodes access the underlying *sql.DB via DB() and the configured roots via the
 // package-internal fields.
 type Store struct {
-	db     *sql.DB
-	root   string // memory root directory (magic layout: global/projects/sessions)
-	ccBase string // optional Claude Code base dir for the "cc" scope; "" disables
+	reconcileMu sync.Mutex
+	db          *sql.DB
+	root        string // memory root directory (magic layout: global/projects/sessions)
+	ccBase      string // optional Claude Code base dir for the "cc" scope; "" disables
 }
 
 // Open opens (creating if necessary) the SQLite database at dbPath and runs the
@@ -40,15 +43,28 @@ func Open(dbPath, root, ccBase string) (*Store, error) {
 
 	// modernc.org/sqlite understands the ":memory:" DSN; only create a parent
 	// directory for real file paths.
+	dsn := dbPath
 	if dbPath != ":memory:" {
 		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return nil, fmt.Errorf("memory: create db dir %q: %w", dir, err)
 			}
 		}
+		// Reserve the writer before reading fingerprints. A deferred read
+		// transaction cannot wait for a writer when upgrading a stale snapshot.
+		abs, err := filepath.Abs(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("memory: resolve db path: %w", err)
+		}
+		path := filepath.ToSlash(abs)
+		if path[0] != '/' {
+			path = "/" + path
+		}
+		u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"}
+		dsn = u.String()
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("memory: open db %q: %w", dbPath, err)
 	}

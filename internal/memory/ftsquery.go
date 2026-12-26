@@ -1,12 +1,14 @@
 package memory
 
-import "regexp"
+import (
+	"strings"
+	"unicode"
+)
 
-// ftsTokenRe matches contiguous runs of Unicode letters (incl. CJK), numbers,
-// and underscore. Everything else — whitespace, punctuation, FTS5 operator
-// characters — is treated as a separator. \p{L} deliberately includes CJK
-// letters so queries like "配置文件" tokenize into a single searchable run.
-var ftsTokenRe = regexp.MustCompile(`[\p{L}\p{N}_]+`)
+const (
+	maxFtsTerms     = 64
+	maxFtsTermBytes = 256
+)
 
 // buildFtsQuery builds an FTS5 MATCH expression from a free-form user query.
 //
@@ -25,38 +27,29 @@ var ftsTokenRe = regexp.MustCompile(`[\p{L}\p{N}_]+`)
 // Returns "" when no usable tokens are extracted. Callers treat that as "empty
 // query, no results" and send no SQL.
 func buildFtsQuery(raw string) string {
-	matches := ftsTokenRe.FindAllString(raw, -1)
-	if len(matches) == 0 {
-		return ""
-	}
-
-	quoted := make([]string, 0, len(matches))
-	for _, tok := range matches {
-		// Strip any embedded double quotes, then wrap the token as a phrase.
-		stripped := removeQuotes(tok)
-		if stripped == "" {
+	var out strings.Builder
+	seen := make(map[string]struct{}, maxFtsTerms)
+	for tok := range strings.FieldsFuncSeq(raw, func(r rune) bool {
+		return r != '_' && !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	}) {
+		// Skip long opaque blobs without splitting UTF-8 or matching a prefix.
+		if len(tok) > maxFtsTermBytes {
 			continue
 		}
-		quoted = append(quoted, `"`+stripped+`"`)
-	}
-	if len(quoted) == 0 {
-		return ""
-	}
-
-	out := quoted[0]
-	for _, q := range quoted[1:] {
-		out += " OR " + q
-	}
-	return out
-}
-
-// removeQuotes strips every double-quote character from s.
-func removeQuotes(s string) string {
-	out := make([]rune, 0, len(s))
-	for _, r := range s {
-		if r != '"' {
-			out = append(out, r)
+		key := strings.ToLower(tok)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if out.Len() > 0 {
+			out.WriteString(" OR ")
+		}
+		out.WriteByte('"')
+		out.WriteString(tok)
+		out.WriteByte('"')
+		if len(seen) == maxFtsTerms {
+			break
 		}
 	}
-	return string(out)
+	return out.String()
 }

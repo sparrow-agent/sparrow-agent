@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -84,6 +85,27 @@ func walkCcRoot(base string) ([]string, error) {
 // index is kept consistent by the memory_ai/ad/au triggers, so only
 // memory_index is touched here.
 func (s *Store) Reconcile() (Result, error) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+
+	// Acquire the file writer before walking so an older scan cannot
+	// prune files already indexed by a newer pass in another process.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Result{}, fmt.Errorf("memory: begin reconcile: %w", err)
+	}
+	defer tx.Rollback()
+	res, err := s.reconcile(tx)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Result{}, fmt.Errorf("memory: commit reconcile: %w", err)
+	}
+	return res, nil
+}
+
+func (s *Store) reconcile(tx *sql.Tx) (Result, error) {
 	var res Result
 
 	// Collect disk paths from BOTH roots BEFORE pruning. Pruning per-root would
@@ -110,7 +132,7 @@ func (s *Store) Reconcile() (Result, error) {
 	}
 
 	// Load existing {path -> fingerprint} from memory_index.
-	existing, err := s.loadFingerprints()
+	existing, err := loadFingerprints(tx)
 	if err != nil {
 		return res, err
 	}
@@ -120,19 +142,19 @@ func (s *Store) Reconcile() (Result, error) {
 		if _, ok := diskPaths[p]; ok {
 			continue
 		}
-		if _, err := s.db.Exec(`DELETE FROM memory_index WHERE path = ?`, p); err != nil {
+		if _, err := tx.Exec(`DELETE FROM memory_index WHERE path = ?`, p); err != nil {
 			return res, fmt.Errorf("memory: prune %q: %w", p, err)
 		}
 		res.Pruned++
 	}
 
-	// INDEX: mimo files use parsePath and keep loc.Type.
+	// INDEX: mimo files prefer their directory type.
 	for _, p := range mimoFiles {
 		loc, ok := parsePath(s.root, p)
 		if !ok {
 			continue
 		}
-		updated, err := s.indexFile(loc, loc.Type, false, existing[filepath.Clean(p)])
+		updated, err := indexFile(tx, loc, existing[filepath.Clean(p)])
 		if err != nil {
 			return res, err
 		}
@@ -147,7 +169,7 @@ func (s *Store) Reconcile() (Result, error) {
 		if !ok {
 			continue
 		}
-		updated, err := s.indexFile(loc, loc.Type, true, existing[filepath.Clean(p)])
+		updated, err := indexFile(tx, loc, existing[filepath.Clean(p)])
 		if err != nil {
 			return res, err
 		}
@@ -161,8 +183,8 @@ func (s *Store) Reconcile() (Result, error) {
 
 // loadFingerprints returns the current {path -> fingerprint} map from
 // memory_index.
-func (s *Store) loadFingerprints() (map[string]string, error) {
-	rows, err := s.db.Query(`SELECT path, fingerprint FROM memory_index`)
+func loadFingerprints(tx *sql.Tx) (map[string]string, error) {
+	rows, err := tx.Query(`SELECT path, fingerprint FROM memory_index`)
 	if err != nil {
 		return nil, fmt.Errorf("memory: load fingerprints: %w", err)
 	}
@@ -185,9 +207,9 @@ func (s *Store) loadFingerprints() (map[string]string, error) {
 // indexFile stats loc.Path, computes its size-mtime fingerprint, and upserts the
 // row when the fingerprint differs from oldFingerprint. It returns true when a
 // row was inserted or updated. A file that vanished between the walk and the
-// stat (ENOENT) is silently skipped. For cc files (isCc) the semantic type is
-// derived from the file's YAML frontmatter, falling back to defaultType.
-func (s *Store) indexFile(loc *Locator, defaultType Type, isCc bool, oldFingerprint string) (bool, error) {
+// stat (ENOENT) is silently skipped. Files without a known directory
+// type use their YAML frontmatter, including session checkpoints.
+func indexFile(tx *sql.Tx, loc *Locator, oldFingerprint string) (bool, error) {
 	info, err := os.Stat(loc.Path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -197,6 +219,10 @@ func (s *Store) indexFile(loc *Locator, defaultType Type, isCc bool, oldFingerpr
 	}
 
 	fingerprint := fmt.Sprintf("%d-%d", info.Size(), info.ModTime().UnixNano())
+	// Invalidate legacy untyped entries once, even for unchanged files.
+	if loc.Type == TypeFree && loc.Scope != ScopeCC {
+		fingerprint = "fm:" + fingerprint
+	}
 	if oldFingerprint == fingerprint {
 		return false, nil // hit: unchanged file
 	}
@@ -210,8 +236,8 @@ func (s *Store) indexFile(loc *Locator, defaultType Type, isCc bool, oldFingerpr
 	}
 	body := string(raw)
 
-	finalType := defaultType
-	if isCc {
+	finalType := loc.Type
+	if finalType == TypeFree {
 		finalType = parseCcFrontmatterType(body)
 	}
 
@@ -226,7 +252,7 @@ ON CONFLICT(path) DO UPDATE SET
   body = excluded.body,
   fingerprint = excluded.fingerprint,
   last_indexed_at = excluded.last_indexed_at`
-	if _, err := s.db.Exec(upsert,
+	if _, err := tx.Exec(upsert,
 		loc.Path, string(loc.Scope), loc.ScopeID, string(finalType), body, fingerprint, now,
 	); err != nil {
 		return false, fmt.Errorf("memory: upsert %q: %w", loc.Path, err)
