@@ -20,9 +20,13 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -36,6 +40,8 @@ type Checkpoint struct {
 	// [0, Watermark) are collapsed into Summary. A resumed run replays only the
 	// tail after Watermark, prepending Summary as the collapsed context.
 	Watermark int
+	// PrefixHash binds the watermark to the exact pre-compaction history.
+	PrefixHash string
 	// Summary is the distilled context (the Markdown body of checkpoint.md),
 	// produced by the summarization LLM call (see compaction.GenerateSummary).
 	Summary string
@@ -68,6 +74,7 @@ type checkpointFrontmatter struct {
 // it correctly.
 type checkpointMetadata struct {
 	Type            string    `yaml:"type"`
+	PrefixHash      string    `yaml:"prefixHash,omitempty"`
 	Watermark       int       `yaml:"watermark"`
 	CreatedAt       time.Time `yaml:"createdAt"`
 	CoveredMessages int       `yaml:"coveredMessages"`
@@ -81,7 +88,18 @@ const checkpointType = "checkpoint"
 // CheckpointPath returns the on-disk path of a session's checkpoint file:
 // <memoryRoot>/sessions/<sessionID>/checkpoint.md.
 func CheckpointPath(sessionID, memoryRoot string) string {
+	if strings.TrimSpace(memoryRoot) == "" || strings.TrimSpace(sessionID) == "" || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, "/\\:\x00") || !filepath.IsLocal(sessionID) {
+		return ""
+	}
 	return filepath.Join(memoryRoot, "sessions", sessionID, "checkpoint.md")
+}
+
+func checkpointPrefix(msgs []agentcore.Message) (string, error) {
+	h := sha256.New()
+	if err := json.NewEncoder(h).Encode(msgs); err != nil {
+		return "", fmt.Errorf("runtime: encode checkpoint prefix: %w", err)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
 // BuildCheckpoint distills msgs into a Checkpoint by invoking summarize, tagging
@@ -97,7 +115,12 @@ func BuildCheckpoint(ctx context.Context, msgs []agentcore.Message, watermark in
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("runtime: distill checkpoint: %w", err)
 	}
+	anchor, err := checkpointPrefix(msgs)
+	if err != nil {
+		return Checkpoint{}, err
+	}
 	return Checkpoint{
+		PrefixHash:      anchor,
 		Watermark:       watermark,
 		Summary:         summary,
 		CreatedAt:       now.UTC(),
@@ -106,33 +129,45 @@ func BuildCheckpoint(ctx context.Context, msgs []agentcore.Message, watermark in
 }
 
 // WriteCheckpoint persists cp as <memoryRoot>/sessions/<sessionID>/checkpoint.md,
-// creating parent directories (0o755). It writes to a temp file and atomically
+// creating private parent directories. It writes to a temp file and atomically
 // renames it into place so a concurrent reader never sees a half-written file.
 // The write is intended to be non-fatal to callers: on error the on-disk file is
 // left untouched and the error is returned for the caller to log-and-continue.
 func WriteCheckpoint(sessionID, memoryRoot string, cp Checkpoint) error {
-	if sessionID == "" {
-		return fmt.Errorf("runtime: WriteCheckpoint: empty sessionID")
+	if CheckpointPath(sessionID, memoryRoot) == "" {
+		return fmt.Errorf("runtime: invalid checkpoint path")
 	}
-	path := CheckpointPath(sessionID, memoryRoot)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("runtime: create checkpoint dir: %w", err)
-	}
-
 	doc, err := renderCheckpoint(cp)
 	if err != nil {
 		return err
 	}
-
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, doc, 0o644); err != nil {
-		return fmt.Errorf("runtime: write checkpoint temp: %w", err)
+	if err := os.MkdirAll(memoryRoot, 0700); err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("runtime: commit checkpoint: %w", err)
+	root, err := os.OpenRoot(memoryRoot)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer root.Close()
+	dir := filepath.Join("sessions", sessionID)
+	if err := root.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, ".checkpoint-"+rand.Text()+".tmp")
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, writeErr := f.Write(doc)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return root.Rename(tmp, filepath.Join(dir, "checkpoint.md"))
 }
 
 // renderCheckpoint serializes cp into the checkpoint.md byte form: a "---"-fenced
@@ -144,6 +179,7 @@ func renderCheckpoint(cp Checkpoint) ([]byte, error) {
 		Metadata: checkpointMetadata{
 			Type:            checkpointType,
 			Watermark:       cp.Watermark,
+			PrefixHash:      cp.PrefixHash,
 			CreatedAt:       cp.CreatedAt.UTC(),
 			CoveredMessages: cp.CoveredMessages,
 		},
@@ -165,8 +201,22 @@ func renderCheckpoint(cp Checkpoint) ([]byte, error) {
 // checkpoint is a normal "no collapsed context yet" state, not an error. A
 // present-but-malformed file yields a non-nil error.
 func LoadCheckpoint(sessionID, memoryRoot string) (*Checkpoint, bool, error) {
-	path := CheckpointPath(sessionID, memoryRoot)
-	content, err := os.ReadFile(path)
+	if strings.TrimSpace(memoryRoot) == "" {
+		return nil, false, nil
+	}
+	if CheckpointPath(sessionID, memoryRoot) == "" {
+		return nil, false, fmt.Errorf("runtime: invalid checkpoint path")
+	}
+	root, err := os.OpenRoot(memoryRoot)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	path := filepath.Join("sessions", sessionID, "checkpoint.md")
+	content, err := root.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -185,6 +235,7 @@ func LoadCheckpoint(sessionID, memoryRoot string) (*Checkpoint, bool, error) {
 
 	cp := &Checkpoint{
 		Watermark:       fm.Metadata.Watermark,
+		PrefixHash:      fm.Metadata.PrefixHash,
 		Summary:         string(bytes.TrimLeft(body, "\r\n")),
 		CreatedAt:       fm.Metadata.CreatedAt.UTC(),
 		CoveredMessages: fm.Metadata.CoveredMessages,

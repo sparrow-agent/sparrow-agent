@@ -9,7 +9,10 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,7 +90,7 @@ func TestRebuildFromCheckpoint_InsertsBoundary(t *testing.T) {
 	}
 }
 
-func TestRebuildFromCheckpoint_ClampsStaleWatermark(t *testing.T) {
+func TestRebuildFromCheckpoint_PreservesStaleWatermarkHistory(t *testing.T) {
 	root := t.TempDir()
 	const sessionID = "sess-stale"
 
@@ -103,12 +106,8 @@ func TestRebuildFromCheckpoint_ClampsStaleWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RebuildFromCheckpoint: %v", err)
 	}
-	// Clamped to len(msgs)=2: everything collapses, no verbatim tail, only the head.
-	if res.Watermark != 2 || res.KeptCount != 0 {
-		t.Fatalf("clamp: watermark=%d kept=%d, want 2/0", res.Watermark, res.KeptCount)
-	}
-	if len(res.Messages) != 1 {
-		t.Fatalf("rebuilt length: got %d, want 1 (summary only)", len(res.Messages))
+	if !res.NoOp || !reflect.DeepEqual(res.Messages, msgs) {
+		t.Fatalf("stale checkpoint replaced history: %+v", res)
 	}
 }
 
@@ -190,5 +189,76 @@ func TestRebuildFromCheckpoint_FallbackNoOpWhenNothingToCompact(t *testing.T) {
 	}
 	if len(res.Messages) != 1 || res.TokensAfter != res.TokensBefore {
 		t.Fatalf("no-op should return the original context unchanged: %+v", res)
+	}
+}
+
+func TestRepeatedCheckpointKeepsTail(t *testing.T) {
+	cfg := newRunCfg(nil)
+	cfg.SessionID = "s"
+	cfg.MemoryRoot = t.TempDir()
+	msgs := agentcore.MessageList{textUser("a"), textUser("b"), textUser("c"), textUser("d")}
+	for _, summary := range []string{"first", "second"} {
+		res := &compaction.CompactionResult{FirstKeptIndex: 3, Summary: summary}
+		writeCompactionCheckpoint(t.Context(), msgs, res, &cfg)
+		msgs = res.RebuildContext(msgs, 123)
+		msgs = append(msgs, textUser("new"), textUser("newer"))
+		got, err := RebuildFromCheckpoint(t.Context(), msgs, "s", cfg.MemoryRoot, &cfg, nil)
+		if err != nil || !reflect.DeepEqual(got.Messages, msgs) {
+			t.Fatalf("lost tail: %+v %v", got, err)
+		}
+	}
+}
+
+func TestCheckpointDoesNotSplitToolPair(t *testing.T) {
+	root := t.TempDir()
+	if err := WriteCheckpoint("s", root, Checkpoint{Watermark: 2, Summary: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	msgs := agentcore.MessageList{textUser("a"), oneToolAssistant("id", "read"), agentcore.ToolResultMessage{RoleField: agentcore.RoleToolResult, ToolCallID: "id"}, textUser("next")}
+	cfg := newRunCfg(nil)
+	res, err := RebuildFromCheckpoint(t.Context(), msgs, "s", root, &cfg, nil)
+	if err != nil || len(res.Messages) != 4 || res.Messages[1].Role() != agentcore.RoleAssistant {
+		t.Fatalf("split pair: %+v %v", res, err)
+	}
+}
+func TestCheckpointBoundaries(t *testing.T) {
+	root := t.TempDir()
+	for _, id := range []string{"", "..", "../outside", "a/b", "a\\b", "."} {
+		if CheckpointPath(id, root) != "" || WriteCheckpoint(id, root, Checkpoint{}) == nil {
+			t.Errorf("unsafe %q", id)
+		}
+	}
+	if CheckpointPath("valid", "") != "" {
+		t.Error("empty root resolved in CWD")
+	}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			if err := WriteCheckpoint("s", root, Checkpoint{Watermark: i, Summary: fmt.Sprint(i)}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	cp, ok, err := LoadCheckpoint("s", root)
+	if err != nil || !ok || cp.Summary != fmt.Sprint(cp.Watermark) {
+		t.Fatal("torn checkpoint")
+	}
+}
+
+func TestCheckpointMatchesOnlyOriginalPrefix(t *testing.T) {
+	cfg := newRunCfg(nil)
+	cfg.SessionID = "s"
+	cfg.MemoryRoot = t.TempDir()
+	msgs := agentcore.MessageList{textUser("original"), textUser("keep")}
+	writeCompactionCheckpoint(t.Context(), msgs, &compaction.CompactionResult{FirstKeptIndex: 1, Summary: "summary"}, &cfg)
+	for _, same := range []bool{true, false} {
+		if !same {
+			msgs[0] = textUser("another branch")
+		}
+		r, err := RebuildFromCheckpoint(t.Context(), msgs, "s", cfg.MemoryRoot, &cfg, nil)
+		if err != nil || r.NoOp == same {
+			t.Fatalf("same=%v result=%+v err=%v", same, r, err)
+		}
 	}
 }
