@@ -252,6 +252,11 @@ func WriteJSON(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 		h.Model = RedactText(h.Model)
 		h.ModelAlias = RedactText(h.ModelAlias)
 		h.Provider = RedactText(h.Provider)
+		// Imported or SDK headers may contain credentials anywhere in a URL,
+		// including its path. Redacted exports do not need the endpoint.
+		h.BaseURL = ""
+		h.Connection = RedactText(h.Connection)
+		h.Protocol = RedactText(h.Protocol)
 		h.Cwd = RedactText(h.Cwd)
 		if h.Title != "" {
 			h.Title = RedactText(h.Title)
@@ -263,10 +268,7 @@ func WriteJSON(w io.Writer, header Header, entries []Entry, opts ExportOptions) 
 			redactEntry(&es[i])
 		}
 	}
-	leafID := ""
-	if len(es) > 0 {
-		leafID = es[len(es)-1].ID
-	}
+	leafID := activeLeaf(h, es)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")

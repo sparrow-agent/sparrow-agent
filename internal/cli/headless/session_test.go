@@ -334,3 +334,24 @@ func TestHeadlessHandleCompactedFailureSurfacesAndRecovers(t *testing.T) {
 		}
 	})
 }
+
+func TestContinueOnlyCurrentProject(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	store, err := SessionStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := t.TempDir(), t.TempDir()
+	for i, dir := range []string{first, second, ""} {
+		_, err := store.Public().Create(pubsession.Header{ID: []string{"first", "second", "unknown"}[i], Title: "same", Cwd: dir, UpdatedAt: time.Now().Add(time.Duration(i) * time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for dir, want := range map[string]string{first: "first", second: "second", t.TempDir(): ""} {
+		t.Chdir(dir)
+		if got, err := MostRecentSessionID(); err != nil || got != want {
+			t.Errorf("cwd %s: %q, %v, want %q", dir, got, err, want)
+		}
+	}
+}

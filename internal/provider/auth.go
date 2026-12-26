@@ -518,3 +518,13 @@ func StreamKey(ctx context.Context, name, fallback string, get func(context.Cont
 }
 
 type oauthMarker struct{}
+
+// ResetOverrides drops static keys bound to a prior CLI session. Callers keep
+// the same store because model and status commands capture its address.
+func (c *CredentialStore) ResetOverrides() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.overrides)
+	clear(c.overrideSources)
+	c.activeProvider, c.activeKey, c.activeSource = "", "", ""
+}

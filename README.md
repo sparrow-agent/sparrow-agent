@@ -192,7 +192,7 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--disallowed-tools` | | `nil` | 工具黑名单：从模型的工具集中移除这些工具；同名冲突时**优先于** `--allowed-tools` |
 | `--list-sessions` | `-l` | `false` | 列出已存储的会话并退出 |
 | `--resume` | `-r` | `""` | 续跑指定 id 的会话 |
-| `--continue` | `-c` | `false` | 续跑最近一次的会话 |
+| `--continue` | `-c` | `false` | 续跑当前工作目录最近更新的会话 |
 | `--approve` | `-a` | `false` | 为本次运行信任工作目录：跳过首次信任提示，副作用工具免逐次确认 |
 | `--no-skills` | | `false` | 禁用技能发现（不加载 `~/.agents/skills` 为 `/skill-name` 命令） |
 | `--no-tui` | | `false` | 使用行式 REPL 而非全屏 TUI（非 TTY stdout 时自动回退到行式 REPL） |
@@ -376,8 +376,12 @@ sparrow
 # 会话管理
 sparrow --list-sessions              # 列出会话
 sparrow --resume 20260720-1530-abcd  # 续跑指定会话（无头/REPL 均可）
-sparrow --continue                   # 续跑最近一次会话
+sparrow --continue                   # 续跑当前项目最近更新的会话
 ```
+
+`--continue` 只匹配当前工作目录（包括 `-C` 指定的目录），找不到时会提示并退出。没有目录信息的旧会话仍可用 `--resume ID` 打开。全屏 TUI、行式 REPL 和无头模式会恢复活动分支、模型、连接、协议、端点、思考等级和系统提示。显式命令行参数优先，其次是会话、配置文件和默认值。
+
+会话通过 `[[models]]` 条目的 ID 找回连接，凭据从本机重新解析。会话不会保存 API 密钥或带用户信息、查询参数、片段的端点。如果保存的地址与当前配置不符，请核对后显式传入 `--base-url` 和对应的 `--api-key`。
 
 ### GitHub PR Review Webhook
 
@@ -416,9 +420,11 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 - **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。
 - **帮助**：`/help`。
 
-> **TUI 限制**：上述会话/上下文类命令（`/compact`、`/fork`、`/clone`、`/tree`、`/rewind`、`/export`、`/import`、`/copy`、`/goal`、`/btw`、`/dream`）目前仅在 `--no-tui` 行式 REPL 中拦截执行；在全屏 TUI 中输入这些命令会被静默忽略（无输出），如需使用请加 `--no-tui`（`/memory`、`/rebuild`、`/remote-control`、`/status`、`/model`、`/think` 等已在 TUI 中实现）。另外 `/dream` 的后台自动整合也仅在 `--no-tui` REPL 启动时触发。
+> 全屏 TUI 支持 `/resume`、`/rename`、`/new`、`/clear`、`/compact`、`/copy`、`/export` 等。使用 `/tree`、`/rewind`、`/fork`、`/clone`、`/import`、`/goal`、`/btw`、`/dream` 时请加 `--no-tui` 进入行式 REPL。
 
-其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器（`Enter` 切换当前会话、`Ctrl+S` 设为启动默认并写回 config.toml、`Esc` 取消）、在 `--no-tui` 中打印同一份清单（均会标记当前激活 `*` 与默认模型 `· default`）；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式，并同步更新 `task` 子 Agent 使用的模型与上下文窗口）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/rewind [n]` 是编辑回滚（对标 Claude Code 的 Esc-Esc）：空参列出各轮产生的还原点，`/rewind n` 会把 write/edit 工具改动的文件恢复到该轮之前的内容，并同时把对话回退到那一轮之前（暂不含 bash 改动的文件）。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
+`/tree N` 切换分支后会立即保存对话位置，重启后仍可从所选节点继续。行式 REPL 的 `/rewind` 列出本次运行中的还原点，`/rewind N` 恢复该轮之前的文件和对话。只记录 `write` 和 `edit`，不记录 Bash。
+
+其中 `/model` 无参数时（在配置了 `[[models]]` 时）会在 TUI 中打开交互式选择器（`Enter` 切换当前会话、`Ctrl+S` 设为启动默认并写回 config.toml、`Esc` 取消）、在 `--no-tui` 中打印同一份清单（均会标记当前激活 `*` 与默认模型 `· default`）；`/model <id>` 直接切换（优先命中 `[[models]]` 配置清单，其次为 `/models fetch` 缓存与内置预置/启发式，并同步更新 `task` 子 Agent 使用的模型与上下文窗口）。`/models` 默认列出各内置 Provider 的模型与凭据就绪标记（`[set]` / `[not set]`），`/models -v` 或 `/models <provider>` 会展开解析后的真实 base URL、协议与凭据来源及末 4 位掩码，`/models fetch` 从当前端点拉取在线模型列表。`/think [off|minimal|low|medium|high|xhigh|max]` 可在运行时查看或切换推理强度（reasoning effort），空参展示当前级别，切换后自下一轮生效。`/status` 一次性展示运行时模型配置（含解析后的真实 base URL 与协议）、上下文占用与压缩、项目环境（信任 / 技能 / 插件）、凭据来源与连通性，以及遥测数据（累计与最近一次 run 的轮次、工具耗时、上下文利用率）。
 
 在交互终端输入时，sparrow 会用灰色文字提示最近匹配的输入或斜杠命令；
 输入 `/model ` 时还会从最近使用的模型和内置模型目录中匹配。按 `Tab`
@@ -502,7 +508,7 @@ fmt.Println(reply)
 
 ## 项目信任
 
-副作用工具（`bash` / `write` / `edit`）在**未信任**或**未决定**的目录下需要逐次确认。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
+交互模式会检查 `bash`、`write`、`edit`、`task`、`kill_bash` 和定时提醒的创建、删除操作。全屏 TUI 在未信任的目录中会向已配对的浏览器请求确认。没有确认渠道时会阻止操作，可用 `/trust once` 授权本次会话或 `/trust on` 保存信任。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
 
 - 首次在某目录启动 REPL 时会提示是否信任。
 - `--approve` / `-a` 为本次运行一次性授予会话级信任，跳过首次提示并免逐次确认。

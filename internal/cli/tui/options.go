@@ -16,6 +16,9 @@ import (
 // the TUI without reshaping the entry seam. This skeleton node does not yet
 // consume most fields — they are here to lock the contract.
 type Options struct {
+	ResumeConfig     cli.ResumeFunc
+	OverridePrompt   bool
+	SetSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	Model            string
 	ProviderName     string
 	Provider         provider.Provider

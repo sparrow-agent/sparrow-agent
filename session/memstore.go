@@ -144,10 +144,7 @@ func (s *MemoryStore) Get(id string) (*Transcript, error) {
 	if !exists {
 		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
-	leafID := ""
-	if len(ms.entries) > 0 {
-		leafID = ms.entries[len(ms.entries)-1].ID
-	}
+	leafID := activeLeaf(ms.header, ms.entries)
 	return &Transcript{
 		Header:  cloneHeader(ms.header),
 		Entries: cloneEntries(ms.entries),
@@ -258,6 +255,9 @@ func (s *MemoryStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Su
 		ActiveTools:    slices.Clone(activeTools),
 		HasActiveTools: hasActiveTools,
 		ParentSession:  sessionID,
+	}
+	if activeModel == ms.header.Model && activeProvider == ms.header.Provider && activeModelAlias == ms.header.ModelAlias {
+		newHeader.Connection, newHeader.BaseURL, newHeader.Protocol = ms.header.Connection, ms.header.BaseURL, ms.header.Protocol
 	}
 	copied = cloneEntries(copied)
 	s.sessions[newID] = &memSession{

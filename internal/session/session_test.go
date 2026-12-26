@@ -1056,8 +1056,9 @@ func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T
 	s := newStore(t)
 	now := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
 	if _, err := s.Public().Create(pubsession.Header{
-		Version:       SchemaVersion,
-		ID:            "fork-meta-src",
+		Version:    SchemaVersion,
+		ID:         "fork-meta-src",
+		Connection: "primary", BaseURL: "https://primary.example", Protocol: "anthropic",
 		CreatedAt:     now,
 		UpdatedAt:     now,
 		Title:         "Important Refactor",
@@ -1082,6 +1083,9 @@ func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T
 	if err != nil {
 		t.Fatalf("Fork early: %v", err)
 	}
+	if hEarly.Connection != "primary" {
+		t.Error("lost matching connection")
+	}
 	if hEarly.Title != "Important Refactor" || hEarly.Model != "claude-opus-4-8" || hEarly.Provider != "anthropic" || hEarly.ThinkingLevel != "medium" {
 		t.Errorf("early fork header = %+v", hEarly)
 	}
@@ -1090,6 +1094,13 @@ func TestForkPreservesTitleThinkingAndActiveConfigBeforeModelChange(t *testing.T
 	hLate, _, err := s.Fork("fork-meta-src", "e2", now.Add(2*time.Minute))
 	if err != nil {
 		t.Fatalf("Fork late: %v", err)
+	}
+	if hLate.Connection != "" || hLate.Protocol != "" || hLate.BaseURL != "" {
+		t.Fatal("stale fork route")
+	}
+	branch, _, _, err := s.LoadActiveBranch("fork-meta-src", "e2")
+	if err != nil || branch.Connection != "" || branch.BaseURL != "" || branch.Protocol != "" {
+		t.Fatal("stale branch route", err)
 	}
 	if hLate.Title != "Important Refactor" || hLate.Model != "gpt-5.4" || hLate.Provider != "openai" || hLate.ThinkingLevel != "high" {
 		t.Errorf("late fork header = %+v", hLate)

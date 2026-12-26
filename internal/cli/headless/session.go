@@ -29,6 +29,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // SessionStore returns the session store rooted at ~/.sparrow/sessions (or under
@@ -67,13 +68,17 @@ func PrintSessions(out io.Writer) error {
 }
 
 // MostRecentSessionID returns the id of the most recently updated session, or
-// "" if there are none.
+// "" if there are none in the current project.
 func MostRecentSessionID() (string, error) {
 	store, err := SessionStore()
 	if err != nil {
 		return "", err
 	}
-	headers, err := store.List()
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	headers, err := store.Public().List(pubsession.ListFilter{Cwd: cwd})
 	if err != nil {
 		return "", err
 	}

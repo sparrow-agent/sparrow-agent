@@ -34,10 +34,13 @@ import (
 // effects that trust gates. Read-only tools (read/grep/find), in-memory tools
 // (todo), and network-read tools (webfetch) are never gated.
 var SideEffectTools = map[string]bool{
-	"bash":  true,
-	"write": true,
-	"edit":  true,
-	"task":  true,
+	"bash":            true,
+	"write":           true,
+	"edit":            true,
+	"task":            true,
+	"kill_bash":       true,
+	"schedule_create": true,
+	"schedule_delete": true,
 }
 
 // EstablishTrust decides how the launch directory's trust is established before

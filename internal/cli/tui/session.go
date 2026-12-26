@@ -93,7 +93,9 @@ type runSession struct {
 
 	// baseSysPrompt retains the launch system prompt so /clear starts fresh and
 	// /resume falls back to it when a stored header has no SystemPrompt.
-	baseSysPrompt string
+	baseSysPrompt  string
+	resumeConfig   cli.ResumeFunc
+	overridePrompt bool
 
 	// curLeaf is the id of the on-disk entry the next turn descends from; persisted
 	// is the number of agentCtx.Messages already written. persist() appends only
@@ -129,7 +131,8 @@ type runSession struct {
 	// remote owns the running remote-control server+bridge (remotecontrol.go),
 	// nil when /remote-control is off. buildConfig reads it to install the remote
 	// confirm seam so risky tool calls route to the paired browser while connected.
-	remote *remoteSession
+	remote           *remoteSession
+	setSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 
 	// startupWarnings captures non-fatal slash/session diagnostics produced while
 	// assembling the session so the TUI renders them once in the transcript.
@@ -180,7 +183,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		header = h
 		saved = true
 		sysPrompt := h.SystemPrompt
-		if sysPrompt == "" {
+		if opts.OverridePrompt || sysPrompt == "" {
 			sysPrompt = opts.SysPrompt
 		}
 		agentCtx = &agentcore.AgentContext{SystemPrompt: sysPrompt, Messages: msgs, Tools: opts.Tools}
@@ -226,26 +229,29 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	}
 	slash, slashWarnings := newSlashRegistryWithWarnings(opts, live, creds)
 	s := &runSession{
-		store:           store,
-		header:          header,
-		agentCtx:        agentCtx,
-		live:            live,
-		reg:             run.ToolRegistry(opts.Tools),
-		reminders:       run.TodoReminders(opts.Tools),
-		schedule:        agenttool.ScheduleFromTools(opts.Tools),
-		creds:           creds,
-		cwd:             cwd,
-		trust:           mgr,
-		slash:           slash,
-		telemetry:       cli.NewTelemetryHolder(),
-		curLeaf:         curLeaf,
-		persisted:       len(history),
-		msgEntryIDs:     msgEntryIDs,
-		saved:           saved,
-		memoryRoot:      run.MemoryRootFromTools(opts.Tools),
-		memstore:        run.MemoryStoreFromTools(opts.Tools),
-		baseSysPrompt:   opts.SysPrompt,
-		startupWarnings: slashWarnings,
+		store:            store,
+		setSubagentHooks: opts.SetSubagentHooks,
+		header:           header,
+		agentCtx:         agentCtx,
+		live:             live,
+		reg:              run.ToolRegistry(opts.Tools),
+		reminders:        run.TodoReminders(opts.Tools),
+		schedule:         agenttool.ScheduleFromTools(opts.Tools),
+		creds:            creds,
+		cwd:              cwd,
+		trust:            mgr,
+		slash:            slash,
+		telemetry:        cli.NewTelemetryHolder(),
+		curLeaf:          curLeaf,
+		persisted:        len(history),
+		msgEntryIDs:      msgEntryIDs,
+		saved:            saved,
+		memoryRoot:       run.MemoryRootFromTools(opts.Tools),
+		memstore:         run.MemoryStoreFromTools(opts.Tools),
+		baseSysPrompt:    opts.SysPrompt,
+		resumeConfig:     opts.ResumeConfig,
+		overridePrompt:   opts.OverridePrompt,
+		startupWarnings:  slashWarnings,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
@@ -330,6 +336,9 @@ func (s *runSession) clear() (string, error) {
 	s.saved = false
 	s.compacted = false
 	s.persistMu.Unlock()
+	if s.agentCtx != nil {
+		run.SnapshotRecorderFromTools(s.agentCtx.Tools).Reset()
+	}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -350,11 +359,19 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if err != nil {
 		return session.SessionHeader{}, nil, err
 	}
+	if s.resumeConfig != nil {
+		if err := s.resumeConfig(h, s.live, s.creds); err != nil {
+			return session.SessionHeader{}, nil, err
+		}
+	}
 	s.persistMu.Lock()
 	s.header = h
 	if s.agentCtx != nil {
 		s.agentCtx.Messages = msgs
 		s.agentCtx.SystemPrompt = firstNonEmpty(h.SystemPrompt, s.baseSysPrompt)
+		if s.overridePrompt {
+			s.agentCtx.SystemPrompt = s.baseSysPrompt
+		}
 	}
 	s.curLeaf = leaf
 	s.msgEntryIDs = ids
@@ -362,6 +379,9 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	s.saved = true
 	s.compacted = false
 	s.persistMu.Unlock()
+	if s.agentCtx != nil {
+		run.SnapshotRecorderFromTools(s.agentCtx.Tools).Reset()
+	}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -413,13 +433,7 @@ func chainTUIEvent(prev, next func(agentcore.AgentEvent)) func(agentcore.AgentEv
 	}
 }
 
-// buildConfig assembles the RunConfig for one turn from the live config and
-// collaborators. It replicates repl.streamRun's assembly (same LoopConfig fields,
-// tool registry and reminders) minus the interactive trust confirmation hook: the
-// TUI has no stdin prompt to confirm side-effect tool calls on, so tools run
-// under the trust granted up front by --approve (Options.Approve) rather than a
-// per-call BeforeToolCall prompt. The stream fn is derived from the live provider
-// and the API key resolved through the credential store, exactly as the REPL does.
+// buildConfig applies the same approval and hook chain to the parent and its tasks.
 func (s *runSession) buildConfig() runtime.RunConfig {
 	temp, topP := s.live.SamplingParams()
 	cfg := runtime.RunConfig{
@@ -445,13 +459,14 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		OnCompacted: s.handleCompacted,
 	}
 	// Install confirmation first so InstallSeams chains PreToolUse after it.
-	if s.remote != nil {
-		cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
-	}
+	cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
 	// Per-turn wiring of the tool-execution + Stop seams; nil dispatcher is a
 	// no-op so the hot path pays nothing when no hooks are configured (FR-18).
 	if s.dispatcher != nil {
 		run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
+	}
+	if s.setSubagentHooks != nil {
+		s.setSubagentHooks(cfg.Batch.BeforeToolCall, cfg.Batch.AfterToolCall)
 	}
 	// Due session-local reminders ride the follow-up seam (issue #565); a nil
 	// scheduler (no schedule_* tools) leaves the seam unwired.
@@ -703,7 +718,7 @@ func (s *runSession) persist() error {
 	// without going through handleCompacted: re-save linearly and reset cursors.
 	if s.compacted || s.persisted > len(s.agentCtx.Messages) {
 		s.header.UpdatedAt = time.Now().UTC()
-		cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
+		cli.SyncSession(&s.header, s.live, s.agentCtx.SystemPrompt)
 		if err := s.store.Save(s.header, s.agentCtx.Messages); err != nil {
 			return err
 		}
@@ -723,7 +738,7 @@ func (s *runSession) persist() error {
 		return nil
 	}
 	s.header.UpdatedAt = time.Now().UTC()
-	cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
+	cli.SyncSession(&s.header, s.live, s.agentCtx.SystemPrompt)
 	ids, leaf, err := s.store.AppendBranchWithIDs(s.header, s.curLeaf, tail)
 	if err != nil {
 		return err
@@ -752,7 +767,7 @@ func (s *runSession) handleCompacted(preMsgs agentcore.MessageList, res *compact
 	}
 	s.header.UpdatedAt = time.UnixMilli(now).UTC()
 	if s.live != nil {
-		cli.SyncHeaderModel(&s.header, s.live.Model, s.live.ProviderName)
+		cli.SyncSession(&s.header, s.live, s.agentCtx.SystemPrompt)
 	}
 
 	if s.persisted < len(preMsgs) {

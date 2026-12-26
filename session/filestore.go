@@ -539,10 +539,7 @@ func (s *FileStore) getLocked(id string) (*Transcript, error) {
 	if err != nil {
 		return nil, err
 	}
-	leafID := ""
-	if len(entries) > 0 {
-		leafID = entries[len(entries)-1].ID
-	}
+	leafID := activeLeaf(header, entries)
 	return &Transcript{
 		Header:  header,
 		Entries: entries,
@@ -579,16 +576,41 @@ func (s *FileStore) UpdateHeader(id string, mutate func(*Header) error) error {
 	if mutate == nil {
 		return fmt.Errorf("session: mutate func must not be nil")
 	}
+	return s.updateHeader(id, func(h *Header, _ []Entry) error { return mutate(h) })
+}
+
+// SelectLeaf records a branch switch without appending a synthetic message.
+// An empty id selects the root, even for a non-empty transcript.
+func (s *FileStore) SelectLeaf(id, leaf string) error {
+	if err := validateSessionID(id); err != nil {
+		return err
+	}
+	return s.updateHeader(id, func(h *Header, entries []Entry) error {
+		if leaf != "" {
+			if _, err := ResolveBranchEntries(*h, entries, leaf); err != nil {
+				return err
+			}
+		}
+		h.ActiveLeaf = leaf
+		h.SelectedAt = ""
+		if len(entries) > 0 {
+			h.SelectedAt = entries[len(entries)-1].ID
+		}
+		h.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+}
+
+func (s *FileStore) updateHeader(id string, mutate func(*Header, []Entry) error) error {
 	mu := s.sessionLock(id)
 	mu.Lock()
 	defer mu.Unlock()
-
 	tr, err := s.getLocked(id)
 	if err != nil {
 		return err
 	}
 	header := tr.Header
-	if err := mutate(&header); err != nil {
+	if err := mutate(&header, tr.Entries); err != nil {
 		return err
 	}
 	header.ID = id
@@ -709,6 +731,9 @@ func (s *FileStore) Fork(sessionID, fromEntryID string, opts ForkOptions) (*Summ
 			ActiveTools:    slices.Clone(activeTools),
 			HasActiveTools: hasActiveTools,
 			ParentSession:  sessionID,
+		}
+		if activeModel == src.Header.Model && activeProvider == src.Header.Provider && activeModelAlias == src.Header.ModelAlias {
+			newHeader.Connection, newHeader.BaseURL, newHeader.Protocol = src.Header.Connection, src.Header.BaseURL, src.Header.Protocol
 		}
 
 		mu := s.sessionLock(newID)

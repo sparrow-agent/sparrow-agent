@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
@@ -38,6 +40,7 @@ func PersistTurn(out io.Writer, h Host) {
 	// invoking OnCompacted: re-save linearly and reset tree cursors.
 	if h.Persisted() > len(agentCtx.Messages) {
 		header := h.Header()
+		SyncSession(&header, h.Live(), agentCtx.SystemPrompt)
 		header.UpdatedAt = time.Now().UTC()
 		if err := h.Store().Save(header, agentCtx.Messages); err != nil {
 			fmt.Fprintf(out, "sparrow: session save failed: %v\n", err)
@@ -57,6 +60,7 @@ func PersistTurn(out io.Writer, h Host) {
 		return
 	}
 	header := h.Header()
+	SyncSession(&header, h.Live(), agentCtx.SystemPrompt)
 	header.UpdatedAt = time.Now().UTC()
 	ids, leaf, err := h.Store().AppendBranchWithIDs(header, h.CurLeaf(), tail)
 	if err != nil {
@@ -94,7 +98,7 @@ func CompactionHook(out io.Writer, h Host) func(preMsgs agentcore.MessageList, r
 		header := h.Header()
 		header.UpdatedAt = time.UnixMilli(now).UTC()
 		if live := h.Live(); live != nil {
-			SyncHeaderModel(&header, live.Model, live.ProviderName)
+			SyncSession(&header, live, h.AgentCtx().SystemPrompt)
 		}
 
 		curLeaf := h.CurLeaf()
@@ -133,5 +137,28 @@ func CompactionHook(out io.Writer, h Host) func(preMsgs agentcore.MessageList, r
 		h.SetMsgEntryIDs(nextIDs)
 		h.SetCurLeaf(compID)
 		h.SetPersisted(len(nextIDs))
+	}
+}
+
+// ResumeFunc re-resolves launch options against a newly selected session.
+type ResumeFunc func(session.SessionHeader, *LiveConfig, *provider.CredentialStore) error
+
+// SyncSession records the non-secret route identity. Connection is the catalog
+// entry id before canonicalization. Credentials are looked up again on resume.
+func SyncSession(h *session.SessionHeader, live *LiveConfig, prompt string) {
+	if live == nil {
+		return
+	}
+	SyncHeaderModel(h, live.Model, live.ProviderName)
+	h.ThinkingLevel = string(live.ThinkingLevel)
+	h.SystemPrompt = prompt
+	h.Connection = ""
+	if live.ActiveModelEntry != nil {
+		h.Connection = live.ActiveModelEntry.ID
+	}
+	h.Protocol = live.Protocol
+	h.BaseURL = ""
+	if u, err := url.Parse(live.BaseURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		h.BaseURL = live.BaseURL
 	}
 }
