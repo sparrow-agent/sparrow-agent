@@ -43,12 +43,18 @@ func stopHook(d *hooks.Dispatcher, deps HookDeps, event string, maxBlocks int) f
 		warn = os.Stderr
 	}
 	consecutive := 0
-	return func(ctx context.Context, _ *agentcore.AgentContext) *runtime.StopDecision {
+	return func(ctx context.Context, ac *agentcore.AgentContext) *runtime.StopDecision {
+		var last string
+		if ac != nil {
+			if a := agentcore.LastAssistantOf(ac.Messages); a != nil {
+				last = agentcore.ContentToText(a.Content)
+			}
+		}
 		dec := d.Dispatch(ctx, event, "", hooks.HookInput{
 			EventType:  event,
 			SessionID:  deps.SessionID,
 			ProjectDir: deps.ProjectDir,
-			StopReason: "end_turn",
+			StopReason: "end_turn", LastAssistantMessage: last,
 		})
 		if !dec.Block {
 			consecutive = 0

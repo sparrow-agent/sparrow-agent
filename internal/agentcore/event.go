@@ -195,7 +195,8 @@ type TelemetryEvent struct {
 	CacheWriteTokens int
 	// InputTokens is the total input-token count summed over the run's
 	// assistant messages, so CacheReadTokens/InputTokens is the cache-hit rate.
-	InputTokens int
+	InputTokens  int
+	OutputTokens int
 }
 
 func (AgentStartEvent) isAgentEvent()          {}

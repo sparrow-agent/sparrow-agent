@@ -263,7 +263,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// --approve (Options.Approve) or the shared trust store; project-layer hooks
 	// only apply when trusted (FR-14). A malformed hook layer disables hooks with a
 	// warning rather than failing the TUI launch.
-	s.hookDeps = run.HookDeps{SessionID: header.ID, ProjectDir: cwd, WarnLog: os.Stderr}
+	s.hookDeps = run.HookDeps{Store: store, SessionID: header.ID, ProjectDir: cwd, WarnLog: os.Stderr}
 	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
 		s.baseOnEvent = n.Handle

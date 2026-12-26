@@ -18,17 +18,19 @@ import (
 // credentials. Per-event fields are omitempty so a payload only contains the
 // fields relevant to its event type.
 type HookInput struct {
-	EventType    string          `json:"event_type"`
-	SessionID    string          `json:"session_id,omitempty"`
-	ProjectDir   string          `json:"project_dir,omitempty"`
-	ToolName     string          `json:"tool_name,omitempty"`     // Pre/PostToolUse
-	ToolInput    json.RawMessage `json:"tool_input,omitempty"`    // Pre/PostToolUse
-	ToolResponse json.RawMessage `json:"tool_response,omitempty"` // PostToolUse
-	Prompt       string          `json:"prompt,omitempty"`        // UserPromptSubmit
-	StopReason   string          `json:"stop_reason,omitempty"`   // Stop/SessionEnd
-	Source       string          `json:"source,omitempty"`        // SessionStart (startup/resume)
-	Trigger      string          `json:"trigger,omitempty"`       // PreCompact (manual/auto)
-	Message      string          `json:"message,omitempty"`       // Notification
+	TranscriptPath       string          `json:"transcript_path,omitempty"`
+	LastAssistantMessage string          `json:"last_assistant_message,omitempty"`
+	EventType            string          `json:"event_type"`
+	SessionID            string          `json:"session_id,omitempty"`
+	ProjectDir           string          `json:"project_dir,omitempty"`
+	ToolName             string          `json:"tool_name,omitempty"`     // Pre/PostToolUse
+	ToolInput            json.RawMessage `json:"tool_input,omitempty"`    // Pre/PostToolUse
+	ToolResponse         json.RawMessage `json:"tool_response,omitempty"` // PostToolUse
+	Prompt               string          `json:"prompt,omitempty"`        // UserPromptSubmit
+	StopReason           string          `json:"stop_reason,omitempty"`   // Stop/SessionEnd
+	Source               string          `json:"source,omitempty"`        // SessionStart (startup/resume)
+	Trigger              string          `json:"trigger,omitempty"`       // PreCompact (manual/auto)
+	Message              string          `json:"message,omitempty"`       // Notification
 }
 
 // HookOutput is the optional JSON a hook may print to stdout to influence the

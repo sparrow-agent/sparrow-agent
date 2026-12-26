@@ -53,7 +53,8 @@ type ToolExecutorConfig struct {
 // failure is encoded into the returned message with IsError=true.
 func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, emit agentcore.EmitFunc) (agentcore.ToolResultMessage, bool) {
 	// 1. prepare: lookup, prepareArguments, validate, beforeToolCall.
-	tool, args, prep, isError := prepareToolCall(ctx, cfg, call)
+	var feedback string
+	tool, args, prep, isError := prepareToolCall(ctx, cfg, call, &feedback)
 	if prep != nil {
 		// Prepare short-circuited (unknown tool / prepare error / validation /
 		// block / abort): finalize the error result without executing.
@@ -70,6 +71,9 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 	}
 	result, isError := runToolWithRetry(ctx, cfg, tool, call, args, emit)
 
+	if feedback != "" {
+		result.Content = append(result.Content[:len(result.Content):len(result.Content)], agentcore.NewTextContent(feedback))
+	}
 	// 3. finalize: afterToolCall overrides.
 	return finalizeToolCall(ctx, cfg, call, result, isError, emit)
 }
@@ -77,7 +81,7 @@ func executeToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 // prepareToolCall performs the prepare phase. On success it returns the tool and
 // the (possibly rewritten) arguments with a nil result. On any short-circuit it
 // returns a non-nil *AgentToolResult and the isError flag.
-func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall) (agentcore.AgentTool, json.RawMessage, *agentcore.AgentToolResult, bool) {
+func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore.AgentToolCall, feedback *string) (agentcore.AgentTool, json.RawMessage, *agentcore.AgentToolResult, bool) {
 	if ctx.Err() != nil {
 		r := errorResult(fmt.Sprintf("tool %q aborted before execution", call.Name))
 		return nil, nil, &r, true
@@ -122,6 +126,7 @@ func prepareToolCall(ctx context.Context, cfg ToolExecutorConfig, call agentcore
 				}
 				return nil, nil, &r, true
 			}
+			*feedback = dec.AdditionalContext
 			// Argument rewrite (PreToolUse updatedInput): replace and re-validate
 			// so a hook cannot smuggle schema-invalid args past the tool.
 			if len(dec.UpdatedInput) > 0 {

@@ -27,6 +27,7 @@ var goldenEvent = agentcore.TelemetryEvent{
 	ContextWindow:      128_000,
 	ContextUtilization: 0.75,
 	InputTokens:        150_000,
+	OutputTokens:       7500,
 	CacheReadTokens:    104_000,
 	CacheWriteTokens:   12_000,
 	ToolDurationsMs: map[string]agentcore.ToolTiming{
@@ -93,7 +94,7 @@ func TestTelemetrySummaryFieldTypes(t *testing.T) {
 		t.Errorf("schema_version = %v, want %q", doc["schema_version"], TelemetrySchemaVersion)
 	}
 	intFields := []string{"turns", "truncation_count", "compaction_count", "context_tokens", "context_window",
-		"input_tokens", "cache_read_tokens", "cache_write_tokens"}
+		"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
 	for _, f := range intFields {
 		if _, ok := doc[f].(float64); !ok {
 			t.Errorf("field %q = %T, want number", f, doc[f])
@@ -130,4 +131,21 @@ func TestStreamJSONTelemetryEnvelopeGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeOrCompare(t, goldenPath("stream-json-telemetry-v1.golden"), got)
+}
+
+func TestOutputTokensAcrossCalls(t *testing.T) {
+	acc := newTelemetry()
+	for _, id := range []string{"tool", "tool", "final", ""} {
+		msg := agentcore.AssistantMessage{Model: "actual", ResponseID: id, Usage: &agentcore.Usage{OutputTokens: 12}}
+		acc.observe(agentcore.MessageEndEvent{Message: msg})
+		end := agentcore.TurnEndEvent{Message: msg}
+		acc.observe(end)
+		if eventEnvelope(end)["model"] != "actual" {
+			t.Fatal(eventEnvelope(end))
+		}
+	}
+	e := acc.summary()
+	if TelemetrySummaryFromEvent(e).OutputTokens != 36 || eventEnvelope(e)["outputTokens"] != 36 {
+		t.Fatal(e)
+	}
 }

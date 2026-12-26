@@ -3,6 +3,9 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -186,4 +189,43 @@ func allTextOfMsg(msg agentcore.ToolResultMessage) string {
 		}
 	}
 	return b.String()
+}
+
+func TestPreContextBelongsToOneExecution(t *testing.T) {
+	ran := false
+	cfg := wiredConfig(t, recordingTool{name: "read", ran: &ran}, hooks.HookSet{
+		"PreToolUse":  {{Matcher: "read", Hooks: []hooks.HookConfig{{Command: `if grep -q first; then echo '{"additionalContext":"only-first","updatedInput":{}}'; fi`}}}},
+		"PostToolUse": {{Matcher: "read", Hooks: []hooks.HookConfig{{Command: `echo '{"additionalContext":"post"}'`}}}},
+	})
+	calls := []agentcore.AgentToolCall{{ID: "a", Name: "read", Arguments: json.RawMessage(`{"path":"first"}`)}, {ID: "b", Name: "read", Arguments: json.RawMessage(`{"path":"second"}`)}}
+	msgs, _ := agenttool.ExecuteToolCalls(t.Context(), cfg.Batch, calls, nil)
+	if len(msgs) != 2 || agentcore.ContentToText(msgs[0].Content) != "executedonly-firstpost" || agentcore.ContentToText(msgs[1].Content) != "executedpost" {
+		t.Fatal(msgs)
+	}
+}
+
+func TestStopInputTracksSessionAndLastReply(t *testing.T) {
+	dir := t.TempDir()
+	store, err := session.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []string{"Stop", "SubagentStop"} {
+		deps := HookDeps{SessionID: "before", Store: store, ProjectDir: dir}
+		d := BuildDispatcher(hooks.HookSet{event: {{Matcher: "*", Hooks: []hooks.HookConfig{{Command: "cat > " + event}}}}}, deps)
+		deps.SessionID = "after"
+		ac := &agentcore.AgentContext{Messages: agentcore.MessageList{
+			agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewTextContent("old")}},
+			agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewTextContent("latest")}},
+		}}
+		stopHook(d, deps, event, 1)(t.Context(), ac)
+		b, err := os.ReadFile(filepath.Join(dir, event))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var in hooks.HookInput
+		if err := json.Unmarshal(b, &in); err != nil || in.TranscriptPath != filepath.Join(dir, "after.jsonl") || in.LastAssistantMessage != "latest" {
+			t.Fatalf("%s: %v %s", event, err, b)
+		}
+	}
 }
