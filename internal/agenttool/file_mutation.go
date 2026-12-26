@@ -61,12 +61,51 @@ func inspectFile(path string, capture bool) (fileSnapshot, error) {
 	return s, nil
 }
 
-func (r *FileSnapshotRecorder) observe(path string, v fileVersion) {
-	delete(r.largeReads, path)
+type observation struct {
+	version fileVersion
+	large   os.FileInfo
+}
+
+// observe runs with the journal lock held. Each publication replaces the
+// prior object so readers can detect a concurrent write without locking I/O.
+func (r *FileSnapshotRecorder) observe(path string, v observation) {
 	if r.versions == nil {
-		r.versions = make(map[string]fileVersion)
+		r.versions = make(map[string]*observation)
 	}
-	r.versions[path] = v
+	r.versions[path] = &v
+}
+
+func (r *FileSnapshotRecorder) beginRead(path string) func(observation) bool {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	prior, epoch := r.versions[path], r.epoch
+	r.mu.Unlock()
+	return func(v observation) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if epoch != r.epoch {
+			return false
+		}
+		if current := r.versions[path]; current != prior {
+			// Parallel reads of identical contents may both succeed. A late
+			// reader must never overwrite a newer observation.
+			if current == nil {
+				return false
+			}
+			if v.large != nil || current.large != nil {
+				return sameLargeFile(current.large, v.large)
+			}
+			return current.version == v.version
+		}
+		r.observe(path, v)
+		return true
+	}
+}
+
+func sameLargeFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // mutate is shared by write and edit. Validate both the most recent tool
@@ -89,14 +128,15 @@ func (r *FileSnapshotRecorder) mutate(ctx context.Context, path string, original
 		return err
 	}
 	if r != nil {
-		if old := r.largeReads[path]; old != nil {
-			now, err := os.Stat(path)
-			if err != nil || !os.SameFile(old, now) || old.Size() != now.Size() || !old.ModTime().Equal(now.ModTime()) {
+		if old := r.versions[path]; old != nil {
+			matches := old.version == s.before
+			if old.large != nil {
+				now, err := os.Stat(path)
+				matches = err == nil && sameLargeFile(old.large, now)
+			}
+			if !matches {
 				return fmt.Errorf("file changed externally; read it again before writing")
 			}
-		}
-		if seen, ok := r.versions[path]; ok && seen != s.before {
-			return fmt.Errorf("file changed externally; read it again before writing")
 		}
 	}
 	if edit && s.before != versionOf(original) {
@@ -120,7 +160,7 @@ func (r *FileSnapshotRecorder) mutate(ctx context.Context, path string, original
 			r.order = append(r.order, path)
 		}
 		r.pending[path] = s
-		r.observe(path, s.after)
+		r.observe(path, observation{version: s.after})
 	}
 	return nil
 }

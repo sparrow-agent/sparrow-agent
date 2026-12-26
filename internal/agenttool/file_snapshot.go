@@ -52,13 +52,13 @@ type FileSnapshotRecorder struct {
 	mu sync.Mutex
 	// OnChange is optional, set before use. It receives the canonical path
 	// after successful mutations and restores, outside the journal lock.
-	OnChange   func(string)
-	largeReads map[string]os.FileInfo
-	versions   map[string]fileVersion
-	pending    map[string]fileSnapshot // absolute path -> first snapshot this turn
-	order      []string                // first-touch order within the turn
-	points     []RestorePoint
-	nextSeq    int
+	OnChange func(string)
+	epoch    uint64
+	versions map[string]*observation
+	pending  map[string]fileSnapshot // absolute path -> first snapshot this turn
+	order    []string                // first-touch order within the turn
+	points   []RestorePoint
+	nextSeq  int
 }
 
 // NewFileSnapshotRecorder returns an empty recorder ready to record the first
@@ -140,7 +140,10 @@ func (r *FileSnapshotRecorder) Points() []RestorePoint {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]RestorePoint, len(r.points))
-	copy(out, r.points)
+	for i, point := range r.points {
+		out[i] = point
+		out[i].Snapshots = append([]fileSnapshot(nil), point.Snapshots...)
+	}
 	return out
 }
 
@@ -182,9 +185,11 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 	// Keep the earliest baseline and latest expected contents. Refuse to
 	// traverse an intervening external edit, even after a subsequent re-read.
 	targets := map[string]fileSnapshot{}
+	latest := map[string]*fileSnapshot{}
 	var paths []string
 	for _, point := range r.points[idx:] {
-		for _, s := range point.Snapshots {
+		for i, s := range point.Snapshots {
+			latest[s.Path] = &point.Snapshots[i]
 			if first, ok := targets[s.Path]; ok {
 				first.conflict = first.conflict || s.conflict || first.after != s.before
 				first.after = s.after
@@ -206,7 +211,10 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 			changed = append(changed, p)
 		}
 		restored = append(restored, p)
-		r.observe(p, s.before)
+		// The journal survives a partial rewind. Subsequent turns must
+		// descend from the restored bytes, not the pre-rewind tip.
+		latest[p].after = s.before
+		r.observe(p, observation{version: s.before})
 	}
 	return r.points[idx].LeafID, restored, warnings, nil
 }
@@ -235,7 +243,7 @@ func (r *FileSnapshotRecorder) Reset() {
 	r.order = nil
 	r.points = nil
 	r.versions = nil
-	r.largeReads = nil
+	r.epoch++
 	r.nextSeq = 1
 }
 

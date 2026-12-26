@@ -131,15 +131,12 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if err != nil {
 		return errorResult("read: " + err.Error()), nil
 	}
-	if t.Snap != nil {
-		t.Snap.mu.Lock()
-		defer t.Snap.mu.Unlock()
-	}
+	publish := t.Snap.beginRead(full)
 	info, err := os.Stat(full)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if t.Snap != nil {
-				t.Snap.observe(full, fileVersion{})
+			if publish != nil {
+				publish(observation{})
 			}
 			return errorResult(fmt.Sprintf("read: file %q does not exist", a.Path)), nil
 		}
@@ -149,6 +146,9 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 		return errorResult(fmt.Sprintf("read: %q is a directory, not a file", a.Path)), nil
 	}
 
+	if !info.Mode().IsRegular() {
+		return errorResult(fmt.Sprintf("read: %q is not a regular file", a.Path)), nil
+	}
 	f, err := os.Open(full)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: cannot open %q: %v", a.Path, err)), nil
@@ -157,29 +157,27 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 
 	// Preserve bounded paging for large files. Normal files get a full
 	// digest, oversized ones are checked by identity, size and timestamp.
-	track := t.Snap != nil && info.Mode().IsRegular()
+	var observed observation
 	var source io.Reader = f
 	hash := sha256.New()
-	if track && info.Size() <= snapshotMaxBytes {
+	if publish != nil && info.Size() <= snapshotMaxBytes {
 		source = io.TeeReader(io.LimitReader(f, info.Size()+1), hash)
 	}
 	text, err := readNumbered(source, a.Offset, a.Limit)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: cannot read %q: %v", a.Path, err)), nil
 	}
-	if track && info.Size() <= snapshotMaxBytes {
+	if publish != nil && info.Size() <= snapshotMaxBytes {
 		if _, err := io.Copy(io.Discard, source); err != nil {
 			return errorResult("read: " + err.Error()), nil
 		}
-		v := fileVersion{exists: true}
-		copy(v.digest[:], hash.Sum(nil))
-		t.Snap.observe(full, v)
-	} else if track {
-		if t.Snap.largeReads == nil {
-			t.Snap.largeReads = make(map[string]os.FileInfo)
-		}
-		t.Snap.largeReads[full] = info
-		delete(t.Snap.versions, full)
+		observed.version.exists = true
+		copy(observed.version.digest[:], hash.Sum(nil))
+	} else {
+		observed.large = info
+	}
+	if publish != nil && !publish(observed) {
+		return errorResult("read: file changed while reading; read it again"), nil
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }

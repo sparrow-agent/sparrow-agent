@@ -110,3 +110,52 @@ func TestOversizedSnapshotAndExternalCreation(t *testing.T) {
 		t.Fatal(warn, err)
 	}
 }
+
+func TestLateReadCannotReplaceNewerObservation(t *testing.T) {
+	snap := NewFileSnapshotRecorder()
+	earlier := snap.beginRead("note")
+	later := snap.beginRead("note")
+	other := snap.beginRead("other")
+	old := observation{version: versionOf([]byte("old"))}
+	next := observation{version: versionOf([]byte("new"))}
+	if !later(next) || earlier(old) || !other(old) {
+		t.Fatal("crossed observations")
+	}
+	a, b := snap.beginRead("note"), snap.beginRead("note")
+	if !a(next) || !b(next) {
+		t.Fatal("parallel reads of same contents should succeed")
+	}
+	stale := snap.beginRead("absent")
+	snap.Reset()
+	if stale(old) {
+		t.Fatal("read from previous session published")
+	}
+}
+
+func TestPartialRestoreThenEditKeepsHistory(t *testing.T) {
+	dir := t.TempDir()
+	snap := NewFileSnapshotRecorder()
+	w := &WriteTool{Root: dir, Snap: snap}
+	write := func(path, content string) {
+		t.Helper()
+		if res := runWrite(t, w, map[string]any{"path": path, "content": content}); res.IsError {
+			t.Fatal(res)
+		}
+	}
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	writeFileT(t, a, "original")
+	write("a", "one")
+	write("b", "created")
+	snap.Commit("", "first")
+	write("a", "two")
+	snap.Commit("leaf", "second")
+	writeFileT(t, b, "external")
+	if _, _, warn, err := snap.Restore(0); err != nil || len(warn) != 1 || readFileT(t, a) != "original" {
+		t.Fatal(warn, err)
+	}
+	write("a", "three")
+	snap.Commit("next", "third")
+	if _, _, warn, err := snap.Restore(0); err != nil || len(warn) != 1 || readFileT(t, a) != "original" || readFileT(t, b) != "external" {
+		t.Fatal(warn, err)
+	}
+}
