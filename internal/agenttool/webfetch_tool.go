@@ -169,11 +169,15 @@ func (t *WebFetchTool) Execute(ctx context.Context, id string, args json.RawMess
 		return errorResult(fmt.Sprintf("webfetch: %s returned HTTP %d %s", target, resp.StatusCode, http.StatusText(resp.StatusCode))), nil
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, webFetchMaxBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, webFetchMaxBytes+1))
 	if err != nil {
 		return errorResult(fmt.Sprintf("webfetch: reading response body: %v", err)), nil
 	}
 
+	truncated := len(body) > webFetchMaxBytes
+	if truncated {
+		body = body[:webFetchMaxBytes]
+	}
 	ctype := resp.Header.Get("Content-Type")
 	var text string
 	if strings.Contains(ctype, "html") || looksLikeHTML(body) {
@@ -182,9 +186,11 @@ func (t *WebFetchTool) Execute(ctx context.Context, id string, args json.RawMess
 		text = string(body)
 	}
 	text = strings.TrimSpace(text)
-	truncated := false
+	if truncated {
+		text = trimUTF8Prefix(text)
+	}
 	if len(text) > webFetchMaxMarkdown {
-		text = text[:webFetchMaxMarkdown]
+		text = trimUTF8Prefix(text[:webFetchMaxMarkdown])
 		truncated = true
 	}
 

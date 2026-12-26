@@ -146,17 +146,17 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	}
 	defer f.Close()
 
-	text, truncated := readNumbered(f, a.Offset, a.Limit)
-	if truncated {
-		text += fmt.Sprintf("\n... (output truncated at %d lines; use offset to read more)", readToolMaxLines)
+	text, err := readNumbered(f, a.Offset, a.Limit)
+	if err != nil {
+		return errorResult(fmt.Sprintf("read: cannot read %q: %v", a.Path, err)), nil
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }
 
 // readNumbered reads lines from r starting at 1-based offset, returning at most
 // limit lines (capped at readToolMaxLines), each prefixed with its line number.
-// The bool reports whether the output was truncated by the cap.
-func readNumbered(r io.Reader, offset, limit int) (string, bool) {
+// Include the actual line limit when a following line is available.
+func readNumbered(r io.Reader, offset, limit int) (string, error) {
 	if offset < 1 {
 		offset = 1
 	}
@@ -170,22 +170,22 @@ func readNumbered(r io.Reader, offset, limit int) (string, bool) {
 	var b strings.Builder
 	lineNo := 0
 	emitted := 0
-	truncated := false
+
 	for sc.Scan() {
 		lineNo++
 		if lineNo < offset {
 			continue
 		}
 		if emitted >= max {
-			truncated = true
+			fmt.Fprintf(&b, "\n... (output truncated at %d lines; use offset to read more)", max)
 			break
 		}
 		line := sc.Text()
 		if len(line) > readToolMaxLineLen {
-			line = line[:readToolMaxLineLen] + "… (line truncated)"
+			line = trimUTF8Prefix(line[:readToolMaxLineLen]) + "… (line truncated)"
 		}
 		fmt.Fprintf(&b, "%6d\t%s\n", lineNo, line)
 		emitted++
 	}
-	return b.String(), truncated
+	return b.String(), sc.Err()
 }
