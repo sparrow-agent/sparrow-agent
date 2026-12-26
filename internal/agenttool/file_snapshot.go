@@ -1,7 +1,6 @@
 // This file implements FileSnapshotRecorder, the edit-rewind journal backing the
-// /rewind command. Before the write and edit tools mutate a file they call
-// Record(absPath), which captures the file's prior content (or notes that it did
-// not exist). Snapshots accumulate per turn; Commit groups the turn's snapshots
+// /rewind command. The mutation seam captures pre-write bytes and only
+// journals completed changes. Commit groups snapshots from the current turn
 // into a RestorePoint tagged with the conversation leaf that preceded the turn.
 // Restore replays a suffix of the restore points in reverse to roll the working
 // tree back to an earlier state, mirroring Claude Code's Esc-Esc rewind. The
@@ -27,10 +26,12 @@ const snapshotMaxBytes = 16 * 1024 * 1024
 // deletes it). TooLarge marks a file that exceeded snapshotMaxBytes, whose
 // content was not retained.
 type fileSnapshot struct {
-	Path     string
-	Existed  bool
-	TooLarge bool
-	Content  []byte
+	Path          string
+	Existed       bool
+	TooLarge      bool
+	Content       []byte
+	before, after fileVersion
+	conflict      bool
 }
 
 // RestorePoint is one turn's worth of file snapshots plus the conversation leaf
@@ -48,11 +49,16 @@ type RestorePoint struct {
 // and groups it into per-turn RestorePoints. Its methods are safe for concurrent
 // use so parallel tool calls within a turn can record without racing.
 type FileSnapshotRecorder struct {
-	mu      sync.Mutex
-	pending map[string]fileSnapshot // absolute path -> first snapshot this turn
-	order   []string                // first-touch order within the turn
-	points  []RestorePoint
-	nextSeq int
+	mu sync.Mutex
+	// OnChange is optional, set before use. It receives the canonical path
+	// after successful mutations and restores, outside the journal lock.
+	OnChange   func(string)
+	largeReads map[string]os.FileInfo
+	versions   map[string]fileVersion
+	pending    map[string]fileSnapshot // absolute path -> first snapshot this turn
+	order      []string                // first-touch order within the turn
+	points     []RestorePoint
+	nextSeq    int
 }
 
 // NewFileSnapshotRecorder returns an empty recorder ready to record the first
@@ -72,32 +78,15 @@ func (r *FileSnapshotRecorder) Record(absPath string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if real, err := evalSymlinksPreserveMissing(absPath); err == nil {
+		absPath = real
+	}
 	if _, seen := r.pending[absPath]; seen {
 		return
 	}
-	snap := fileSnapshot{Path: absPath}
-	info, err := os.Stat(absPath)
-	switch {
-	case err != nil:
-		// Treat any stat error (including not-exist) as "did not exist": rewind will
-		// delete the file created this turn.
-		snap.Existed = false
-	case info.IsDir():
-		// A directory is never written by the file tools; skip content capture.
-		snap.Existed = true
-		snap.TooLarge = true
-	case info.Size() > snapshotMaxBytes:
-		snap.Existed = true
-		snap.TooLarge = true
-	default:
-		data, readErr := os.ReadFile(absPath)
-		if readErr != nil {
-			snap.Existed = true
-			snap.TooLarge = true
-		} else {
-			snap.Existed = true
-			snap.Content = data
-		}
+	snap, err := inspectFile(absPath, true)
+	if err != nil {
+		snap.conflict = true
 	}
 	r.pending[absPath] = snap
 	r.order = append(r.order, absPath)
@@ -119,7 +108,16 @@ func (r *FileSnapshotRecorder) Commit(leafID, label string) bool {
 	}
 	snaps := make([]fileSnapshot, 0, len(r.order))
 	for _, p := range r.order {
-		snaps = append(snaps, r.pending[p])
+		s := r.pending[p]
+		if !s.after.exists {
+			// Legacy Record callers mutate outside the tool seam.
+			current, err := inspectFile(p, false)
+			if err != nil {
+				s.conflict = true
+			}
+			s.after = current.before
+		}
+		snaps = append(snaps, s)
 	}
 	r.points = append(r.points, RestorePoint{
 		Seq:       r.nextSeq,
@@ -155,41 +153,74 @@ func (r *FileSnapshotRecorder) Points() []RestorePoint {
 // non-fatal warnings (e.g. files skipped because they were too large or a
 // restore write failed).
 func (r *FileSnapshotRecorder) Restore(idx int) (leafID string, restored []string, warnings []string, err error) {
+	leafID, restored, warnings, err = r.RestoreFiles(idx)
+	if err == nil && len(warnings) == 0 {
+		r.DiscardFrom(idx)
+	}
+	return
+}
+
+// RestoreFiles keeps the journal until the caller has also persisted the
+// conversation cursor. Partial restores may be retried without losing points.
+func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, warnings []string, err error) {
 	if r == nil {
 		return "", nil, nil, fmt.Errorf("no restore points")
+	}
+	var changed []string
+	if r.OnChange != nil {
+		defer func() {
+			for _, path := range changed {
+				r.OnChange(path)
+			}
+		}()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if idx < 0 || idx >= len(r.points) {
-		return "", nil, nil, fmt.Errorf("restore point %d out of range (have %d)", idx+1, len(r.points))
+		return "", nil, nil, fmt.Errorf("restore point %d out of range", idx+1)
 	}
-	leafID = r.points[idx].LeafID
-
-	// A file touched across several turns must end at its OLDEST (pre-target)
-	// baseline. Iterate points oldest→newest and keep only the first snapshot seen
-	// for each path, so the earliest baseline is the one applied.
-	applied := map[string]bool{}
-	for i := idx; i < len(r.points); i++ {
-		for _, s := range r.points[i].Snapshots {
-			if applied[s.Path] {
-				continue
+	// Keep the earliest baseline and latest expected contents. Refuse to
+	// traverse an intervening external edit, even after a subsequent re-read.
+	targets := map[string]fileSnapshot{}
+	var paths []string
+	for _, point := range r.points[idx:] {
+		for _, s := range point.Snapshots {
+			if first, ok := targets[s.Path]; ok {
+				first.conflict = first.conflict || s.conflict || first.after != s.before
+				first.after = s.after
+				targets[s.Path] = first
+			} else {
+				targets[s.Path] = s
+				paths = append(paths, s.Path)
 			}
-			applied[s.Path] = true
-			if w := applySnapshot(s); w != "" {
-				warnings = append(warnings, w)
-				continue
-			}
-			restored = append(restored, s.Path)
 		}
 	}
-
-	r.points = r.points[:idx]
-	if len(r.points) > 0 {
-		r.nextSeq = r.points[len(r.points)-1].Seq + 1
-	} else {
-		r.nextSeq = 1
+	for _, p := range paths {
+		s := targets[p]
+		mutated, w := applySnapshot(s)
+		if w != "" {
+			warnings = append(warnings, w)
+			continue
+		}
+		if mutated {
+			changed = append(changed, p)
+		}
+		restored = append(restored, p)
+		r.observe(p, s.before)
 	}
-	return leafID, restored, warnings, nil
+	return r.points[idx].LeafID, restored, warnings, nil
+}
+
+// DiscardFrom finalizes a completed rewind.
+func (r *FileSnapshotRecorder) DiscardFrom(idx int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if idx < 0 || idx >= len(r.points) {
+		return
+	}
+	clear(r.points[idx:])
+	r.points = r.points[:idx]
+	r.nextSeq = idx + 1
 }
 
 // Reset drops all pending and committed restore points and resets the sequence
@@ -203,6 +234,8 @@ func (r *FileSnapshotRecorder) Reset() {
 	r.pending = map[string]fileSnapshot{}
 	r.order = nil
 	r.points = nil
+	r.versions = nil
+	r.largeReads = nil
 	r.nextSeq = 1
 }
 
@@ -210,18 +243,26 @@ func (r *FileSnapshotRecorder) Reset() {
 // content, or delete the file if it did not exist before. It returns a warning
 // string when the file cannot be safely restored (too large to have retained
 // content, or a filesystem error), or "" on success.
-func applySnapshot(s fileSnapshot) string {
+func applySnapshot(s fileSnapshot) (bool, string) {
 	if s.TooLarge {
-		return fmt.Sprintf("%s: skipped (too large to snapshot; left unchanged)", s.Path)
+		return false, fmt.Sprintf("%s: skipped (too large to snapshot; left unchanged)", s.Path)
+	}
+	current, err := inspectFile(s.Path, false)
+	if err != nil {
+		return false, fmt.Sprintf("%s: skipped (%v)", s.Path, err)
+	}
+	if s.conflict || (current.before != s.after && current.before != s.before) {
+		return false, fmt.Sprintf("%s: skipped (changed externally)", s.Path)
+	}
+	if current.before == s.before {
+		return false, ""
 	}
 	if !s.Existed {
 		if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
-			return fmt.Sprintf("%s: could not delete: %v", s.Path, err)
+			return false, fmt.Sprintf("%s: could not delete: %v", s.Path, err)
 		}
-		return ""
+	} else if err := publishFile(s.Path, s.Content, s.after); err != nil {
+		return false, fmt.Sprintf("%s: could not restore: %v", s.Path, err)
 	}
-	if err := os.WriteFile(s.Path, s.Content, filePerm); err != nil {
-		return fmt.Sprintf("%s: could not restore: %v", s.Path, err)
-	}
-	return ""
+	return true, ""
 }

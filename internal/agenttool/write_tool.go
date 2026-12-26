@@ -106,9 +106,7 @@ func (t *WriteTool) Execute(ctx context.Context, id string, args json.RawMessage
 		}
 	}
 
-	// Snapshot the prior state before mutating so /rewind can restore it.
-	t.Snap.Record(full)
-	if err := os.WriteFile(full, []byte(a.Content), filePerm); err != nil {
+	if err := t.Snap.mutate(ctx, full, nil, []byte(a.Content), false); err != nil {
 		return errorResult(fmt.Sprintf("write: cannot write %q: %v", a.Path, err)), nil
 	}
 	verb := "Created"

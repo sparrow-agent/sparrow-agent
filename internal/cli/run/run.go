@@ -101,6 +101,18 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 		}
 	} else {
 		childTools = ChildToolSet(effectiveCwd, policy)
+		if snap := SnapshotRecorderFromTools(parentTools); snap != nil {
+			for _, tool := range childTools {
+				switch t := tool.(type) {
+				case *agenttool.ReadTool:
+					t.Snap = snap
+				case *agenttool.WriteTool:
+					t.Snap = snap
+				case *agenttool.EditTool:
+					t.Snap = snap
+				}
+			}
+		}
 		if inherited := agenttool.CollectAllowedReadRoots(parentTools); len(inherited) > 0 {
 			agenttool.AllowReadRoots(childTools, inherited...)
 		}
@@ -544,13 +556,14 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 	// A single recorder is shared by the write and edit tools so /rewind can roll
 	// back every mutation from a turn regardless of which tool made it.
 	snap := agenttool.NewFileSnapshotRecorder()
+	roots := ReadableExtraRoots()
 	// A single job store is shared by bash, bash_output and kill_bash so a
 	// background command launched by bash is visible to the drain/kill tools.
 	jobs := agenttool.NewBashJobStore()
 	return []agentcore.AgentTool{
-		&agenttool.ReadTool{Root: cwd, ExtraRoots: ReadableExtraRoots()},
-		&agenttool.WriteTool{Root: cwd, ExtraRoots: ReadableExtraRoots(), Snap: snap},
-		&agenttool.EditTool{Root: cwd, ExtraRoots: ReadableExtraRoots(), Snap: snap},
+		&agenttool.ReadTool{Root: cwd, ExtraRoots: roots, Snap: snap},
+		&agenttool.WriteTool{Root: cwd, ExtraRoots: roots, Snap: snap},
+		&agenttool.EditTool{Root: cwd, ExtraRoots: roots, Snap: snap},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
 		&agenttool.BashTool{Dir: cwd, Jobs: jobs},

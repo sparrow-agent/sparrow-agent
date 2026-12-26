@@ -7,6 +7,7 @@ package agenttool
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,6 +43,7 @@ const (
 
 // ReadTool reads text files under Root. It is the first concrete AgentTool.
 type ReadTool struct {
+	Snap *FileSnapshotRecorder
 	// Root is the directory that bounds all reads. A path resolving outside Root
 	// is rejected. Empty Root defaults to the current working directory.
 	Root string
@@ -129,9 +131,16 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if err != nil {
 		return errorResult("read: " + err.Error()), nil
 	}
+	if t.Snap != nil {
+		t.Snap.mu.Lock()
+		defer t.Snap.mu.Unlock()
+	}
 	info, err := os.Stat(full)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if t.Snap != nil {
+				t.Snap.observe(full, fileVersion{})
+			}
 			return errorResult(fmt.Sprintf("read: file %q does not exist", a.Path)), nil
 		}
 		return errorResult(fmt.Sprintf("read: cannot stat %q: %v", a.Path, err)), nil
@@ -146,9 +155,31 @@ func (t *ReadTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	}
 	defer f.Close()
 
-	text, err := readNumbered(f, a.Offset, a.Limit)
+	// Preserve bounded paging for large files. Normal files get a full
+	// digest, oversized ones are checked by identity, size and timestamp.
+	track := t.Snap != nil && info.Mode().IsRegular()
+	var source io.Reader = f
+	hash := sha256.New()
+	if track && info.Size() <= snapshotMaxBytes {
+		source = io.TeeReader(io.LimitReader(f, info.Size()+1), hash)
+	}
+	text, err := readNumbered(source, a.Offset, a.Limit)
 	if err != nil {
 		return errorResult(fmt.Sprintf("read: cannot read %q: %v", a.Path, err)), nil
+	}
+	if track && info.Size() <= snapshotMaxBytes {
+		if _, err := io.Copy(io.Discard, source); err != nil {
+			return errorResult("read: " + err.Error()), nil
+		}
+		v := fileVersion{exists: true}
+		copy(v.digest[:], hash.Sum(nil))
+		t.Snap.observe(full, v)
+	} else if track {
+		if t.Snap.largeReads == nil {
+			t.Snap.largeReads = make(map[string]os.FileInfo)
+		}
+		t.Snap.largeReads[full] = info
+		delete(t.Snap.versions, full)
 	}
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(text)}}, nil
 }

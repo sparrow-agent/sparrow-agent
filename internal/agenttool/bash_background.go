@@ -48,6 +48,7 @@ type BashJob struct {
 	errMsg   string
 	finished time.Time
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // jobWriter adapts a BashJob to io.Writer so it can be a command's Stdout/Stderr;
@@ -75,7 +76,7 @@ func (w jobWriter) Write(p []byte) (int, error) {
 func (j *BashJob) writer() jobWriter { return jobWriter{job: j} }
 
 // finish records the command's terminal state from the error returned by
-// cmd.Wait (nil = success). It is idempotent-safe to call once per job.
+// cmd.Wait (nil = success). It is called exactly once per registered job.
 func (j *BashJob) finish(exitCode int, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -83,6 +84,7 @@ func (j *BashJob) finish(exitCode int, errMsg string) {
 	j.exitCode = exitCode
 	j.errMsg = errMsg
 	j.finished = time.Now()
+	close(j.done)
 }
 
 // kill cancels the job's context (terminating the process) and marks it exited if
@@ -156,6 +158,7 @@ func (s *BashJobStore) create(command string, cancel context.CancelFunc) (*BashJ
 		StartedAt: time.Now(),
 		status:    BashRunning,
 		cancel:    cancel,
+		done:      make(chan struct{}),
 	}
 	s.jobs[job.ID] = job
 	s.wg.Add(1)
