@@ -71,10 +71,11 @@ func (r *RebuildResult) Event() agentcore.CompactionEvent {
 // If a checkpoint exists under memoryRoot, the compression boundary is inserted
 // at checkpoint.Watermark: messages before the watermark collapse to the
 // checkpoint summary (rendered as a single compaction message), and messages
-// at/after the watermark are retained. A stale or already-applied checkpoint
-// leaves history intact, as does a boundary that splits a tool call.
+// at/after the watermark are retained. An already-applied checkpoint leaves
+// history intact. Stale or split boundaries are ignored.
 //
-// If no checkpoint exists, it falls back to the lossy compaction path — the same
+// If no usable checkpoint exists and a stream is available, it falls back
+// to ordinary compaction — the same
 // compaction.Compact flow the loop's auto-compaction uses (runCompaction) — so
 // /rebuild still shrinks the context. When there is nothing to compact the
 // original list is returned with NoOp set.
@@ -102,10 +103,20 @@ func RebuildFromCheckpoint(
 		return nil, err
 	}
 	if ok {
-		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now), nil
+		result := rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now)
+		if !result.NoOp || cfg == nil || (cfg.Stream == nil && cfg.SummaryStream == nil) {
+			return result, nil
+		}
+		if len(msgs) > 0 {
+			if head, ok := msgs[0].(agentcore.CompactionMessage); ok && head.Summary == cp.Summary {
+				return result, nil
+			}
+		}
+		// An unusable checkpoint cannot anchor this history. Derive
+		// a fresh summary from this branch when a stream is available.
 	}
 
-	// No checkpoint: fall back to the ordinary lossy compaction path.
+	// No usable checkpoint: fall back to the ordinary lossy compaction path.
 	res, err := runCompaction(ctx, msgs, cfg, "")
 	if err != nil {
 		return nil, err

@@ -96,8 +96,23 @@ func CheckpointPath(sessionID, memoryRoot string) string {
 
 func checkpointPrefix(msgs []agentcore.Message) (string, error) {
 	h := sha256.New()
-	if err := json.NewEncoder(h).Encode(msgs); err != nil {
-		return "", fmt.Errorf("runtime: encode checkpoint prefix: %w", err)
+	// Normalize typed Details and JSON maps to the same sorted keys.
+	// Process a message at a time to avoid copying a whole session.
+	enc := json.NewEncoder(h)
+	for _, msg := range msgs {
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			return "", fmt.Errorf("runtime: encode checkpoint prefix: %w", err)
+		}
+		var value any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&value); err != nil {
+			return "", err
+		}
+		if err := enc.Encode(value); err != nil {
+			return "", err
+		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
@@ -111,6 +126,10 @@ func BuildCheckpoint(ctx context.Context, msgs []agentcore.Message, watermark in
 	if summarize == nil {
 		return Checkpoint{}, fmt.Errorf("runtime: BuildCheckpoint: nil summarize func")
 	}
+	if watermark < 0 || watermark > len(msgs) {
+		return Checkpoint{}, fmt.Errorf("runtime: invalid watermark %d for %d messages", watermark, len(msgs))
+	}
+	msgs = msgs[:watermark]
 	summary, err := summarize(ctx, msgs)
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("runtime: distill checkpoint: %w", err)

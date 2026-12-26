@@ -262,3 +262,32 @@ func TestCheckpointMatchesOnlyOriginalPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointStablePrefixAndStaleFallback(t *testing.T) {
+	result := agentcore.ToolResultMessage{RoleField: agentcore.RoleToolResult, ToolCallID: "id", Details: struct{ Z, A int }{2, 1}}
+	msgs := agentcore.MessageList{oneToolAssistant("id", "read"), result, textUser("kept")}
+	cp, err := BuildCheckpoint(t.Context(), msgs, 2, time.Now(), func(_ context.Context, prefix []agentcore.Message) (string, error) {
+		if len(prefix) != 2 {
+			t.Error("summarized retained messages")
+		}
+		return "old", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Details = map[string]any{"A": float64(1), "Z": float64(2)}
+	msgs[1] = result
+	if rebuildFromLoadedCheckpoint(msgs, &cp, 10, 1).NoOp {
+		t.Error("lost equivalent prefix")
+	}
+	root := t.TempDir()
+	if err := WriteCheckpoint("s", root, cp); err != nil {
+		t.Fatal(err)
+	}
+	cfg := newRunCfg(summaryStream("fresh"))
+	cfg.Compaction = compaction.CompactionSettings{Enabled: true, ReserveTokens: 500, KeepRecentTokens: 100}
+	got, err := RebuildFromCheckpoint(t.Context(), bigUserMessages(12, 800), "s", root, &cfg, nil)
+	if err != nil || got.NoOp || got.FromCheckpoint {
+		t.Fatalf("expected fresh compaction, err=%v", err)
+	}
+}
