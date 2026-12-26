@@ -34,7 +34,6 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
-	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
@@ -219,12 +218,7 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Answering…"))
 
 	live := host.Live()
-	var entry *config.ModelConfig
-	if settings.Model == live.Model && settings.ProviderName == live.ProviderName {
-		entry = live.ActiveModelEntry
-	} else if e, ok := config.LookupModel(live.ConfiguredModels, settings.Model); ok {
-		entry = &e
-	}
+	entry := settings.entry
 	var entryComp *pubconfig.CompactionBudget
 	var imgLimits *pubconfig.ImageInputLimits
 	if entry != nil {
@@ -232,7 +226,7 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 		imgLimits = cli.CloneImageLimits(entry.ImageLimits)
 	}
 	temp, topP := cli.ResolveEntrySamplingParams(entry, settings.ThinkingLevel)
-	comp := cli.ResolveCompactionSettings(live.ContextWindow, live.MaxContext, live.CheckpointReserved, entryComp)
+	comp := cli.ResolveCompactionSettings(settings.window, live.MaxContext, live.CheckpointReserved, entryComp)
 
 	cfg := runtime.RunConfig{
 		LoopConfig: runtime.LoopConfig{
@@ -242,8 +236,8 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 			Temperature:   temp,
 			TopP:          topP,
 			Stream:        cli.WrapStreamWithImageLimits(provider.StreamFnFromProvider(settings.Provider), imgLimits),
-			GetAPIKey:     host.Creds().GetAPIKey,
-			ContextWindow: live.ContextWindow,
+			GetAPIKey:     settings.creds.GetAPIKey,
+			ContextWindow: settings.window,
 			Compaction:    comp,
 		},
 		Batch: agenttool.BatchConfig{

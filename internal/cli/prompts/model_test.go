@@ -589,6 +589,11 @@ func TestSwitchModelInvokesOnModelSwitchOnlyOnSuccess(t *testing.T) {
 	if _, ok := SwitchModel(live, creds, "gw-entry"); !ok {
 		t.Fatal("SwitchModel(gw-entry) failed")
 	}
+	if live.FetchedModels != nil {
+		t.Fatal("previous gateway catalog survived switch")
+	}
+	// Simulate a fresh fetch from gw-entry.
+	live.FetchedModels = []string{"fetched-model"}
 	// 2. Failed switch (missing credential) -> callback NOT invoked.
 	if _, ok := SwitchModel(live, creds, "broken-cred"); ok {
 		t.Fatal("SwitchModel(broken-cred) unexpectedly succeeded")
@@ -723,5 +728,12 @@ func TestSwitchModelUpdatesActiveModelEntryAndParams(t *testing.T) {
 	}
 	if live.ImageLimits() != nil {
 		t.Fatalf("expected nil image limits after heuristic switch, got %+v", live.ImageLimits())
+	}
+}
+
+func TestSwitchClearsFetchedCatalog(t *testing.T) {
+	live := &cli.LiveConfig{ProviderName: "openrouter", FetchedModels: []string{"old"}}
+	if msg, ok := SwitchModel(live, nil, "zai"); !ok || live.FetchedModels != nil {
+		t.Fatalf("stale model catalog: %s", msg)
 	}
 }

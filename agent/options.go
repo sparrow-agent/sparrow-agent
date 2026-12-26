@@ -226,6 +226,7 @@ func WithContextWindow(tokens int) Option {
 
 // WithModelConfig applies per-model settings (ContextWindow,
 // SamplingParamsByThinkingLevel, CompactionBudget, ImageLimits) to the session.
+// If WithModel is unset, a non-empty entry ID selects the initial model.
 func WithModelConfig(entry config.ModelEntry) Option {
 	return func(c *sessionConfig) {
 		c.modelEntry = cloneModelEntry(entry)

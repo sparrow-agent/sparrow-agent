@@ -11,20 +11,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
-// fakeHost satisfies cli.Host by embedding the interface (so every method is
-// present) while overriding only Live(), the sole accessor ResolveBtwSettings
-// reads. The embedded nil interface would panic if any other method were
-// called, which these tests never do.
 type fakeHost struct {
 	cli.Host
-	live *cli.LiveConfig
+	live  *cli.LiveConfig
+	creds *provider.CredentialStore
 }
 
-func (f fakeHost) Live() *cli.LiveConfig { return f.live }
+func (f fakeHost) Creds() *provider.CredentialStore { return f.creds }
+func (f fakeHost) Live() *cli.LiveConfig            { return f.live }
 
 // withBtwConfig points SPARROW_HOME at a temp dir and writes btw.json with the
 // given contents (or removes it when contents is ""), returning nothing — the
@@ -142,5 +142,31 @@ func TestBtwConfigDoesNotMutateSession(t *testing.T) {
 	_ = ResolveBtwSettings(&bytes.Buffer{}, host)
 	if live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Errorf("session thinkingLevel must be unchanged by /btw config, got %q", live.ThinkingLevel)
+	}
+}
+
+func TestBtwIsolatesModelRoute(t *testing.T) {
+	withBtwConfig(t, `{"model":"side"}`)
+	if err := os.WriteFile(provider.CredentialFilePath(), []byte("review: separate\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetActiveOverride("openai", "main", "entry")
+	live := &cli.LiveConfig{Model: "primary", ProviderName: "openai", EntryScoped: true, BaseURL: "https://primary.invalid", ContextWindow: 50000,
+		ConfiguredModels: []config.ModelEntry{{ID: "side", Provider: "openai", BaseURL: "https://side.invalid", Credential: "review", ContextWindow: config.IntVal(12000)}},
+		OnModelSwitch:    func(*cli.LiveConfig, *provider.CredentialStore) { t.Error("mutated main") }}
+	var warn bytes.Buffer
+	side := ResolveBtwSettings(&warn, fakeHost{live: live, creds: creds})
+	if side.Model != "side" || side.ProviderName != "openai" || side.window != 12000 || side.creds.GetAPIKey(t.Context(), "openai") != "separate" {
+		t.Fatalf("side routing failed: %s", warn.String())
+	}
+	if live.Model != "primary" || live.ContextWindow != 50000 || creds.GetAPIKey(t.Context(), "openai") != "main" {
+		t.Fatal("main route changed")
+	}
+	live.ConfiguredModels[0].Credential = ""
+	t.Setenv("OPENAI_API_KEY", "fallback")
+	side = ResolveBtwSettings(&warn, fakeHost{live: live, creds: creds})
+	if side.creds.GetAPIKey(t.Context(), "openai") != "fallback" {
+		t.Fatal("active credential leaked")
 	}
 }

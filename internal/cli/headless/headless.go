@@ -30,17 +30,18 @@ import (
 // run.SetupEnv — so their distinct exit codes stay at the call site; Run owns
 // the rest of the run lifecycle.
 type RunParams struct {
-	Mode               runtime.HeadlessMode
-	Env                run.Env
-	Prompt             string
-	Model              string
-	APIKey             string
-	ThinkingLevel      string
-	ResumeID           string
-	ContextWindow      int
-	MaxContext         config.MaxContext
-	CheckpointReserved config.IntOrString
-	ActiveModelEntry   *config.ModelConfig
+	Mode                runtime.HeadlessMode
+	Env                 run.Env
+	Prompt              string
+	Model               string
+	APIKey              string
+	ThinkingLevel       string
+	GlobalThinkingLevel string
+	ResumeID            string
+	ContextWindow       int
+	MaxContext          config.MaxContext
+	CheckpointReserved  config.IntOrString
+	ActiveModelEntry    *config.ModelConfig
 }
 
 // Run executes one headless run over p.Prompt, writing agent output to out and
@@ -88,7 +89,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 
 	// Resolve the effective reasoning-effort level through the layered config
 	// chain (default < global < project < env < --thinking-level flag).
-	thinking, err := run.ResolveThinkingLevel(p.ThinkingLevel)
+	thinking, err := run.ResolveThinkingWithGlobal(p.ThinkingLevel, p.GlobalThinkingLevel)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return 2

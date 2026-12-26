@@ -21,6 +21,8 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -44,6 +46,9 @@ type BtwRunSettings struct {
 	ProviderName  string
 	Provider      provider.Provider
 	ThinkingLevel agentcore.ThinkingLevel
+	creds         *provider.CredentialStore
+	entry         *config.ModelConfig
+	window        int
 }
 
 // btwConfigPath returns the path to the /btw override config, or "" when the
@@ -96,6 +101,9 @@ func ResolveBtwSettings(out io.Writer, host cli.Host) BtwRunSettings {
 		ProviderName:  live.ProviderName,
 		Provider:      live.Provider,
 		ThinkingLevel: live.ThinkingLevel,
+		creds:         host.Creds(),
+		entry:         live.ActiveModelEntry,
+		window:        live.ContextWindow,
 	}
 
 	cfg, err := loadBtwConfig(btwConfigPath())
@@ -113,13 +121,17 @@ func ResolveBtwSettings(out io.Writer, host cli.Host) BtwRunSettings {
 	}
 
 	if model := strings.TrimSpace(cfg.Model); model != "" && model != s.Model {
-		prov, providerName, perr := provider.ResolveProvider(model, live.BaseURL, live.Protocol, "", os.Getenv)
-		if perr != nil {
-			fmt.Fprintf(out, "%s\n", ui.Colorize(ui.Enabled(), ui.Dim, fmt.Sprintf("btw: cannot use model %q (%v), falling back to %q", model, perr, s.Model)))
+		// Reuse /model routing on isolated state. No main-session callbacks,
+		// fetched catalog, or active credential may escape into this switch.
+		side := *live
+		side.OnModelSwitch = nil
+		side.FetchedModels = nil
+		creds := s.creds.ForSideRun()
+		if msg, ok := prompts.SwitchModel(&side, creds, model); !ok {
+			fmt.Fprintf(out, "%s\n", ui.Colorize(ui.Enabled(), ui.Dim, fmt.Sprintf("btw: %s, falling back to %q", msg, s.Model)))
 		} else {
-			s.Model = provider.ResolvedModelID(prov, providerName, model)
-			s.ProviderName = providerName
-			s.Provider = prov
+			s.Model, s.ProviderName, s.Provider = side.Model, side.ProviderName, side.Provider
+			s.creds, s.entry, s.window = creds, side.ActiveModelEntry, side.ContextWindow
 		}
 	}
 
