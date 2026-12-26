@@ -82,7 +82,9 @@ type anthropicEvent struct {
 		// text
 		Text string `json:"text"`
 		// thinking
-		Thinking string `json:"thinking"`
+		Thinking  string `json:"thinking"`
+		Data      string `json:"data"`
+		Signature string `json:"signature"`
 		// tool_use
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -191,8 +193,10 @@ func (d *AnthropicDecoder) onBlockStart(ev anthropicEvent) []StreamEvent {
 		b.text.WriteString(ev.ContentBlock.Text)
 	case "thinking":
 		b.thinking.WriteString(ev.ContentBlock.Thinking)
+		b.thinkingSig = ev.ContentBlock.Signature
 	case "redacted_thinking":
 		b.redacted = true
+		b.thinkingSig = ev.ContentBlock.Data
 	case "tool_use":
 		b.toolID = ev.ContentBlock.ID
 		b.toolName = ev.ContentBlock.Name

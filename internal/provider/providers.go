@@ -650,6 +650,9 @@ func encodeAnthropicMessage(m agentcore.Message) anthropicMessage {
 		// rejects/degrades the request. Emit them first.
 		for _, c := range msg.Content {
 			if t, ok := c.(agentcore.ThinkingContent); ok {
+				if strings.TrimSpace(t.ThinkingSignature) == "" {
+					continue
+				}
 				if t.Redacted {
 					blocks = append(blocks, map[string]any{
 						"type": "redacted_thinking", "data": t.ThinkingSignature,
@@ -660,9 +663,7 @@ func encodeAnthropicMessage(m agentcore.Message) anthropicMessage {
 					continue
 				}
 				block := map[string]any{"type": "thinking", "thinking": t.Thinking}
-				if t.ThinkingSignature != "" {
-					block["signature"] = t.ThinkingSignature
-				}
+				block["signature"] = t.ThinkingSignature
 				blocks = append(blocks, block)
 			}
 		}
