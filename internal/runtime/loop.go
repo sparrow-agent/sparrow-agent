@@ -172,20 +172,18 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		// cannot invalidate the cached prefix, and arrives ephemerally instead.
 		cfg.TransformContext = cfg.Reminders.wrapTransform(cfg.TransformContext)
 	}
-	startIdx := len(agentCtx.Messages)
+	// Keep run output independent of the replaceable model context.
+	var produced agentcore.MessageList
+	appendMessages := func(msgs ...agentcore.AgentMessage) {
+		agentCtx.Messages = append(agentCtx.Messages, msgs...)
+		produced = append(produced, msgs...)
+	}
+	const maxLengthRetries = 2
+	lengthRetries := 0
 	// tel accumulates structured telemetry (turn count, per-tool durations,
 	// truncation count, compaction count, latest context-utilization ratio) from
 	// the events emitted below, surfaced as a TelemetryEvent at run end.
 	tel := newTelemetry()
-	// newMessages returns the messages appended since the run began.
-	newMessages := func() []agentcore.AgentMessage {
-		if len(agentCtx.Messages) <= startIdx {
-			return nil
-		}
-		out := make([]agentcore.AgentMessage, len(agentCtx.Messages)-startIdx)
-		copy(out, agentCtx.Messages[startIdx:])
-		return out
-	}
 	emit := func(ev agentcore.AgentEvent) error {
 		tel.observe(ev)
 		return stream.Emit(ctx, ev)
@@ -204,9 +202,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	// a consumer sees the run's structured metrics immediately before the
 	// terminal event.
 	finish := func() {
-		agentCtx.Messages = agentcore.RepairUnclosedToolCalls(agentCtx.Messages, nowMillis())
+		now := nowMillis()
+		agentCtx.Messages = agentcore.RepairUnclosedToolCalls(agentCtx.Messages, now)
 		_ = emit(tel.summary())
-		msgs := newMessages()
+		msgs := agentcore.RepairUnclosedToolCalls(produced, now)
 		_ = emit(agentcore.AgentEndEvent{Messages: msgs})
 		stream.SetResult(msgs)
 		stream.Close()
@@ -228,23 +227,35 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			if loopCfg.SessionID == "" {
 				loopCfg.SessionID = cfg.SessionID
 			}
+			before := len(agentCtx.Messages)
 			assistant, err := streamAssistantResponse(ctx, agentCtx, loopCfg, emitFrom)
+			if len(agentCtx.Messages) > before {
+				produced = append(produced, agentCtx.Messages[before:]...)
+			}
 			if err != nil {
 				// emit was cancelled mid-stream; end the run.
 				finish()
 				return
 			}
 
+			if assistant.StopReason != agentcore.StopReasonLength {
+				lengthRetries = 0
+			}
 			switch assistant.StopReason {
 			case agentcore.StopReasonLength:
 				// Truncated by the token cap: fail every tool call so the model
-				// resends, then continue feeding back.
+				// can retry with a shorter response. Never replay a bare assistant tail.
 				toolResults := failToolCallsFromTruncatedMessage(agentCtx, assistant)
+				for _, tr := range toolResults {
+					produced = append(produced, tr)
+				}
 				if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, true, emit, tel) {
+				retry := len(toolResults) > 0 && lengthRetries < maxLengthRetries
+				lengthRetries++
+				if afterTurn(ctx, agentCtx, &cfg, retry, emit, tel, appendMessages) || !retry {
 					finish()
 					return
 				}
@@ -263,7 +274,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 					finish()
 					return
 				}
-				if afterTurn(ctx, agentCtx, &cfg, false, emit, tel) {
+				if afterTurn(ctx, agentCtx, &cfg, false, emit, tel, appendMessages) {
 					finish()
 					return
 				}
@@ -279,7 +290,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			toolCtx = withTaskHooks(toolCtx, cfg)
 			toolResults, allTerminate := agenttool.ExecuteToolCalls(toolCtx, cfg.Batch, calls, emitFrom)
 			for _, tr := range toolResults {
-				agentCtx.Messages = append(agentCtx.Messages, tr)
+				appendMessages(tr)
 			}
 			if err := emit(agentcore.TurnEndEvent{Message: assistant, ToolResults: toolResults}); err != nil {
 				finish()
@@ -290,7 +301,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 				finish()
 				return
 			}
-			if afterTurn(ctx, agentCtx, &cfg, true, emit, tel) {
+			if afterTurn(ctx, agentCtx, &cfg, true, emit, tel, appendMessages) {
 				finish()
 				return
 			}
@@ -300,7 +311,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		// Inner loop settled: consult follow-up messages.
 		if cfg.GetFollowUpMessages != nil {
 			if follow := cfg.GetFollowUpMessages(ctx, agentCtx); len(follow) > 0 {
-				agentCtx.Messages = append(agentCtx.Messages, follow...)
+				appendMessages(follow...)
 				if cfg.OnMessagesAppended != nil {
 					cfg.OnMessagesAppended(agentCtx.Messages)
 				}
@@ -314,7 +325,7 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 		if cfg.OnStop != nil {
 			if dec := cfg.OnStop(ctx, agentCtx); dec != nil && dec.Block {
 				if dec.Guidance != "" {
-					agentCtx.Messages = append(agentCtx.Messages, agentcore.UserMessage{
+					appendMessages(agentcore.UserMessage{
 						RoleField: agentcore.RoleUser,
 						Content:   agentcore.ContentList{agentcore.NewTextContent(dec.Guidance)},
 					})
@@ -333,10 +344,10 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 // (pi per-turn semantics). It then applies prepareNextTurn, runs auto-compaction
 // when the context has outgrown its window, and finally consults
 // shouldStopAfterTurn, returning true when the run should end.
-func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, tel *telemetry) (stop bool) {
+func afterTurn(ctx context.Context, agentCtx *agentcore.AgentContext, cfg *RunConfig, hadToolExecution bool, emit func(agentcore.AgentEvent) error, tel *telemetry, appendMessages func(...agentcore.AgentMessage)) (stop bool) {
 	if hadToolExecution && cfg.GetSteeringMessages != nil {
 		if steer := cfg.GetSteeringMessages(ctx); len(steer) > 0 {
-			agentCtx.Messages = append(agentCtx.Messages, steer...)
+			appendMessages(steer...)
 			if cfg.OnMessagesAppended != nil {
 				cfg.OnMessagesAppended(agentCtx.Messages)
 			}
