@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -748,5 +749,63 @@ func TestResponsesDriverReasoning(t *testing.T) {
 	}
 	if thinking != "let me think" {
 		t.Errorf("thinking content = %q, want %q", thinking, "let me think")
+	}
+}
+
+func TestResponsesTerminalEvents(t *testing.T) {
+	for _, tc := range []struct{ frame, want string }{
+		{`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"id":"resp1","usage":{"input_tokens":42}}}`, agentcore.StopReasonLength},
+		{`{"type":"response.failed","response":{"error":{"code":"server_error","message":"oops"}}}`, agentcore.StopReasonError},
+	} {
+		d := newResponsesTestDriver("https://local.test/v1", func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(raw, []byte("summary marker")) || !bytes.Contains(raw, []byte(`"arguments":"{}"`)) {
+				t.Errorf("input: %s", raw)
+			}
+			return sseResponse(deltaFrame("partial"), tc.frame), nil
+		})
+		msg := agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewToolCallContent("id", "test", nil)}}
+		s, err := d.StreamCompletion(t.Context(), CompletionRequest{Model: "m", Config: StreamConfig{APIKey: "k"}, Context: LlmContext{Messages: agentcore.MessageList{agentcore.CompactionMessage{Summary: "summary marker"}, msg}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range s.Events() {
+		}
+		got, _ := s.Result(t.Context())
+		if got.StopReason != tc.want {
+			t.Errorf("terminal: %+v", got)
+		}
+		if tc.want == agentcore.StopReasonLength && (got.ResponseID != "resp1" || got.Usage == nil || got.Usage.InputTokens != 42 || textOf(got) != "partial") {
+			t.Errorf("lost incomplete metadata: %+v", got)
+		}
+		if tc.want == agentcore.StopReasonError && !strings.Contains(got.ErrorMessage, "oops") {
+			t.Error(got.ErrorMessage)
+		}
+	}
+}
+
+func TestResponsesGuards(t *testing.T) {
+	t.Setenv("SPARROW_STREAM_IDLE_TIMEOUT", "100ms")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	d := newResponsesTestDriver("https://local.test", func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	d.models = []Model{{ID: "m"}}
+	req := CompletionRequest{Model: "m", Config: StreamConfig{APIKey: "k"}}
+	s, err := d.StreamCompletion(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range s.Events() {
+	}
+	msg, _ := s.Result(t.Context())
+	if !strings.Contains(msg.ErrorMessage, "idle") {
+		t.Errorf("missing idle timeout: %+v", msg)
+	}
+	req.Context.Messages = agentcore.MessageList{agentcore.UserMessage{Content: agentcore.ContentList{agentcore.NewImageContent("x", "image/png")}}}
+	if _, err := d.StreamCompletion(ctx, req); err == nil {
+		t.Error("expected image rejection")
 	}
 }
