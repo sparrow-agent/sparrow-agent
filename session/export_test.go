@@ -393,3 +393,27 @@ func TestCredentialAssignmentBoundaries(t *testing.T) {
 		t.Errorf("ordinary options changed: %q", got)
 	}
 }
+
+func TestJSONExportOmitsSensitiveEndpointAndRespectsSelection(t *testing.T) {
+	h := session.Header{BaseURL: "https://user:password@example.org/path-secret?api_key=query-secret", SelectedAt: "tip", ActiveLeaf: "first"}
+	entries := []session.Entry{{ID: "first"}, {ID: "tip", ParentID: "first"}}
+	for _, redact := range []bool{true, false} {
+		var out bytes.Buffer
+		if err := session.WriteJSON(&out, h, entries, session.ExportOptions{Redact: redact}); err != nil {
+			t.Fatal(err)
+		}
+		var tr session.Transcript
+		if err := json.Unmarshal(out.Bytes(), &tr); err != nil {
+			t.Fatal(err)
+		}
+		if tr.LeafID != "first" {
+			t.Fatal("lost active branch")
+		}
+		if redact && (tr.Header.BaseURL != "" || strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "password")) {
+			t.Fatal("redacted export exposed endpoint")
+		}
+		if !redact && tr.Header.BaseURL != h.BaseURL {
+			t.Fatal("unexpected change to raw export")
+		}
+	}
+}
