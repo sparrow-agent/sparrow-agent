@@ -84,7 +84,9 @@ func TestAutoCompactionFiresOnThreshold(t *testing.T) {
 	// Seed a long history so EstimateContextTokens > window-reserve.
 	agentCtx := &agentcore.AgentContext{Messages: bigUserMessages(12, 800)}
 
-	events := collectEvents(t, agentLoop(context.Background(), agentCtx, cfg))
+	s := agentLoop(t.Context(), agentCtx, cfg)
+	events := collectEvents(t, s)
+	assertRunResult(t, s, events, 1)
 	ce := findCompaction(events)
 	if ce == nil {
 		t.Fatalf("expected a CompactionEvent, got events %+v", events)

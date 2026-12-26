@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -283,4 +284,47 @@ func countKind(kinds []string, want string) int {
 		}
 	}
 	return n
+}
+
+func TestLoopTruncationBudget(t *testing.T) {
+	for _, tools := range []bool{false, true} {
+		var script []agentcore.AssistantMessage
+		for i := range 5 {
+			msg := agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("partial")}}
+			if tools {
+				msg = oneToolAssistant(string(rune('a'+i)), "echo")
+			}
+			msg.StopReason = agentcore.StopReasonLength
+			script = append(script, msg)
+		}
+		cfg := newRunCfg(scriptedStream(script))
+		kinds, msgs := collectStream(t, agentLoop(t.Context(), &agentcore.AgentContext{}, cfg))
+		turns, want := 1, 1
+		if tools {
+			turns, want = 3, 6
+		}
+		if countKind(kinds, agentcore.EventTurnEnd) != turns || len(msgs) != want || countKind(kinds, agentcore.EventToolExecutionEnd) != 0 {
+			t.Errorf("tools=%t turns=%d messages=%d", tools, countKind(kinds, agentcore.EventTurnEnd), len(msgs))
+		}
+	}
+}
+
+func TestLoopResultAcrossContextReplacement(t *testing.T) {
+	cfg := newRunCfg(scriptedStream([]agentcore.AssistantMessage{oneToolAssistant("first", "echo")}), echoTool("echo", agentcore.ToolExecutionParallel, false))
+	cfg.PrepareNextTurn = func(context.Context, *agentcore.AgentContext) *TurnUpdate {
+		replacement := bigUserMessages(1, 1)
+		return &TurnUpdate{Messages: &replacement}
+	}
+	s := agentLoop(t.Context(), &agentcore.AgentContext{Messages: bigUserMessages(5, 20)}, cfg)
+	events := collectEvents(t, s)
+	assertRunResult(t, s, events, 3)
+}
+
+func assertRunResult(t *testing.T, s *LoopEventStream, events []agentcore.AgentEvent, want int) {
+	t.Helper()
+	end := events[len(events)-1].(agentcore.AgentEndEvent)
+	msgs, err := s.Result(t.Context())
+	if err != nil || len(msgs) != want || !reflect.DeepEqual(msgs, end.Messages) || msgs[len(msgs)-1].Role() != agentcore.RoleAssistant {
+		t.Fatalf("result=%v end=%v err=%v", msgs, end, err)
+	}
 }
