@@ -120,3 +120,24 @@ func assertTextThenImage(t *testing.T, content agentcore.ContentList, wantText, 
 		t.Errorf("no image block with mime %q in %#v", wantMime, content)
 	}
 }
+
+func TestImageReferenceLimits(t *testing.T) {
+	prompt := "show ![cdn](//cdn.example.org/r.png) ![x](https://example.com/a.png) ![y](data:image/png;base64,AAAA) @image:HTTP://example.org/image"
+	content, refs, err := BuildUserContentWithRefs(prompt, t.TempDir())
+	if err != nil || len(refs) != 0 || len(content) != 1 || agentcore.ContentToText(content) != prompt {
+		t.Errorf("remote references: %v %v %v", content, refs, err)
+	}
+	large := filepath.Join(t.TempDir(), "large.png")
+	if err := os.WriteFile(large, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, 20<<20+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadImageContent(large); err == nil {
+		t.Error("oversized image accepted")
+	}
+	if _, err := loadImageContent(os.DevNull); err == nil || !strings.Contains(err.Error(), "regular") {
+		t.Errorf("device: %v", err)
+	}
+}

@@ -2,8 +2,9 @@ package ui
 
 import (
 	"bufio"
-	"bytes"
+	"container/heap"
 	"context"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -71,52 +72,73 @@ func listFilesViaGit(ctx context.Context, root string, maxEntries int) ([]FileEn
 	defer cancel()
 
 	cmd := exec.CommandContext(gitCtx, "git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, false
+	}
 
-	dirSet := make(map[string]bool)
-	fileSet := make(map[string]bool)
-	entries := make([]FileEntry, 0, 256)
-
-	for _, raw := range bytes.Split(out, []byte{0}) {
-		if len(raw) == 0 {
-			continue
-		}
-		rel := filepath.ToSlash(string(raw))
-		rel = strings.TrimPrefix(rel, "./")
-		if rel == "" || fileSet[rel] {
-			continue
-		}
-		fileSet[rel] = true
-		if len(entries) < maxEntries {
-			entries = append(entries, FileEntry{Path: rel, IsDir: false})
-		}
-		for dir := pathDirSlash(rel); dir != ""; dir = pathDirSlash(strings.TrimSuffix(dir, "/")) {
-			if !dirSet[dir] {
-				dirSet[dir] = true
+	// Keep at most one budget of each type. Continue looking for directories
+	// even when lexically earlier top-level files fill the file budget.
+	files := make(map[string]bool)
+	dirs := make(map[string]bool)
+	entries := make([]FileEntry, 0, min(256, maxEntries))
+	reserve := directoryReserve(maxEntries)
+	reader := bufio.NewReaderSize(stdout, 64<<10)
+	full := false
+	for {
+		raw, readErr := reader.ReadSlice(0)
+		if readErr != nil {
+			if readErr != io.EOF {
+				cancel()
+				_ = cmd.Wait()
+				return nil, false
 			}
+			break
 		}
-		if len(entries) >= maxEntries {
+		rel := strings.TrimPrefix(filepath.ToSlash(string(raw[:len(raw)-1])), "./")
+		if rel == "" || files[rel] {
+			continue
+		}
+		if len(entries) < maxEntries {
+			files[rel] = true
+			entries = append(entries, FileEntry{Path: rel})
+		}
+		for dir := pathDirSlash(rel); dir != "" && len(dirs) < maxEntries; dir = pathDirSlash(strings.TrimSuffix(dir, "/")) {
+			if dirs[dir] {
+				break
+			}
+			dirs[dir] = true
+		}
+		if len(entries) >= maxEntries && len(dirs) >= reserve {
+			full = true
+			cancel()
 			break
 		}
 	}
-
-	dirs := make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		dirs = append(dirs, d)
+	if err := cmd.Wait(); ctx.Err() != nil || err != nil && !full {
+		return nil, false
 	}
-	sort.Strings(dirs)
-	for _, d := range dirs {
-		if len(entries) >= maxEntries {
-			break
-		}
-		entries = append(entries, FileEntry{Path: d, IsDir: true})
+	names := make([]string, 0, len(dirs))
+	for dir := range dirs {
+		names = append(names, dir)
 	}
+	sort.Strings(names)
+	return combineEntries(entries, names, maxEntries), true
+}
 
+// Reserve 20% for directories when available. Keep at least one file.
+func directoryReserve(limit int) int { return min(limit-1, max(1, limit/5)) }
+
+func combineEntries(files []FileEntry, dirs []string, limit int) []FileEntry {
+	entries := files[:min(len(files), limit-min(directoryReserve(limit), len(dirs)))]
+	for _, dir := range dirs[:min(len(dirs), limit-len(entries))] {
+		entries = append(entries, FileEntry{Path: dir, IsDir: true})
+	}
 	sortFileEntries(entries)
-	return entries, true
+	return entries
 }
 
 func pathDirSlash(p string) string {
@@ -262,30 +284,71 @@ func HomeDirEntry() (FileEntry, bool) {
 	return FileEntry{Path: "~/", IsDir: true}, true
 }
 
+// nameHeap keeps the lexically smallest names regardless of filesystem
+// enumeration order. The largest retained name is the next to evict.
+type nameHeap []string
+
+func (h nameHeap) Len() int           { return len(h) }
+func (h nameHeap) Less(i, j int) bool { return h[i] > h[j] }
+func (h nameHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *nameHeap) Push(v any)        { *h = append(*h, v.(string)) }
+func (h *nameHeap) Pop() any {
+	n := len(*h) - 1
+	v := (*h)[n]
+	*h = (*h)[:n]
+	return v
+}
+func (h *nameHeap) retain(name string, limit int) {
+	if len(*h) < limit {
+		heap.Push(h, name)
+	} else if name < (*h)[0] {
+		(*h)[0] = name
+		heap.Fix(h, 0)
+	}
+}
+
 // ListDirectoryEntries lists a single directory (non-recursively) for absolute
 // or ~/ @-path completion, retaining dotfiles and resolving symlinks to
 // directories (e.g. macOS /tmp -> private/tmp).
 func ListDirectoryEntries(dir string) ([]FileEntry, error) {
-	dirEntries, err := os.ReadDir(dir)
+	return listDirectoryEntries(dir, defaultMaxFileIndexEntries)
+}
+
+func listDirectoryEntries(dir string, limit int) ([]FileEntry, error) {
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]FileEntry, 0, len(dirEntries))
-	for _, d := range dirEntries {
-		isDir := d.IsDir()
-		if !isDir && d.Type()&os.ModeSymlink != 0 {
-			if fi, statErr := os.Stat(filepath.Join(dir, d.Name())); statErr == nil && fi.IsDir() {
-				isDir = true
+	defer f.Close()
+	var files, dirs nameHeap
+	for {
+		batch, err := f.ReadDir(256)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		for _, d := range batch {
+			isDir := d.IsDir()
+			if d.Type()&os.ModeSymlink != 0 {
+				fi, statErr := os.Stat(filepath.Join(dir, d.Name()))
+				isDir = statErr == nil && fi.IsDir()
+			}
+			if isDir {
+				dirs.retain(d.Name()+"/", limit)
+			} else {
+				files.retain(d.Name(), limit)
 			}
 		}
-		name := d.Name()
-		if isDir {
-			name += "/"
+		if err == io.EOF {
+			break
 		}
-		entries = append(entries, FileEntry{Path: name, IsDir: isDir})
 	}
-	sortFileEntries(entries)
-	return entries, nil
+	sort.Strings(files)
+	sort.Strings(dirs)
+	entries := make([]FileEntry, len(files))
+	for i, name := range files {
+		entries[i] = FileEntry{Path: name}
+	}
+	return combineEntries(entries, dirs, limit), nil
 }
 
 // MatchDirectoryEntries filters and ranks raw single-directory entries strictly

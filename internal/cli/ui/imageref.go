@@ -10,6 +10,7 @@ package ui
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -106,7 +107,7 @@ func BuildUserContentWithRefs(prompt, baseDir string) (agentcore.ContentList, []
 	prev := 0
 	for _, loc := range locs {
 		start, end := loc[0], loc[1]
-		addText(prev, start)
+
 		// Group 1 is the Markdown path; group 2 is the @image path. Exactly one
 		// is set per match.
 		var path string
@@ -115,7 +116,14 @@ func BuildUserContentWithRefs(prompt, baseDir string) (agentcore.ContentList, []
 		} else if loc[4] >= 0 {
 			path = prompt[loc[4]:loc[5]]
 		}
-		resolved := resolvePromptPath(baseDir, strings.TrimSpace(path))
+		path = strings.TrimSpace(path)
+		// Leave network and inline references in the surrounding text block.
+		lower := strings.ToLower(strings.TrimPrefix(path, "<"))
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "//") {
+			continue
+		}
+		addText(prev, start)
+		resolved := resolvePromptPath(baseDir, path)
 		img, err := loadImageContent(resolved)
 		if err != nil {
 			return nil, nil, err
@@ -168,12 +176,33 @@ func resolvePromptPath(baseDir, p string) string {
 	return filepath.Join(baseDir, p)
 }
 
+const maxLocalImageBytes = 20 << 20
+
 // loadImageContent reads an image file and returns an ImageContent with the
 // data base64-encoded and the mime type sniffed from the file extension (with a
 // content-sniff fallback). It errors if the file cannot be read or is not a
 // recognizable image type.
 func loadImageContent(path string) (agentcore.ImageContent, error) {
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return agentcore.ImageContent{}, fmt.Errorf("read image %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return agentcore.ImageContent{}, fmt.Errorf("image %q is not a regular file", path)
+	}
+	tooLarge := func() error { return fmt.Errorf("image %q exceeds %d bytes", path, maxLocalImageBytes) }
+	if info.Size() > maxLocalImageBytes {
+		return agentcore.ImageContent{}, tooLarge()
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return agentcore.ImageContent{}, fmt.Errorf("read image %q: %w", path, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxLocalImageBytes+1))
+	if len(data) > maxLocalImageBytes {
+		return agentcore.ImageContent{}, tooLarge()
+	}
 	if err != nil {
 		return agentcore.ImageContent{}, fmt.Errorf("read image %q: %w", path, err)
 	}
