@@ -49,5 +49,5 @@ func Run(opts Options) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	return RunResult{SessionID: s.header.ID, Resumable: s.resumable()}, nil
+	return s.runResult(), nil
 }

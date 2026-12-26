@@ -36,21 +36,31 @@ func (m Model) startShell(rawLine, command string, exclude bool) (tea.Model, tea
 	m.shellCard = card
 	m.shellOutput = ""
 
-	ctx, cancel := context.WithCancel(context.Background())
+	exit, stop := context.WithCancel(context.Background())
+	m.shellExit = stop
+	ctx, cancel := context.WithCancel(exit)
 	m.shellCancel = cancel
 
 	ch := newEventChan()
 	runFn := m.shellRunFn
 	cwd := m.cwd
 	go func() {
+		defer cancel()
+		defer stop()
 		if runFn != nil {
 			runFn(ctx, cwd, command, exclude, ch)
 			return
 		}
 		res := agenttool.RunShellCommand(ctx, cwd, "", command, 0, func(chunk string) {
-			ch <- shellChunkMsg{id: id, chunk: chunk}
+			select {
+			case ch <- shellChunkMsg{id: id, chunk: chunk}:
+			case <-ctx.Done():
+			}
 		})
-		ch <- shellDoneMsg{id: id, res: res, exclude: exclude}
+		select {
+		case ch <- shellDoneMsg{id: id, res: res, exclude: exclude}:
+		case <-exit.Done():
+		}
 	}()
 
 	m.runCh = ch
@@ -85,6 +95,7 @@ func (m Model) handleShellDone(msg shellDoneMsg) (tea.Model, tea.Cmd) {
 	m.shellRunning = false
 	m.runCh = nil
 	m.shellCancel = nil
+	m.shellExit = nil
 	m.spinner.unpin()
 	m.spinner.stop()
 	m.fileIndexLoaded = false

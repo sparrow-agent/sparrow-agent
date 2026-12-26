@@ -221,6 +221,7 @@ type Model struct {
 	// session's agent interrupt hook.
 	shellRunning bool
 	shellCancel  context.CancelFunc
+	shellExit    context.CancelFunc
 	shellCard    *toolCard
 	shellOutput  string
 	shellSeq     int
@@ -428,6 +429,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Re-flow so any already-finalized assistant block re-renders in the right
 		// palette.
 		SetMarkdownDark(msg.IsDark())
+		for i := range m.transcript.blocks {
+			if m.transcript.blocks[i].role == roleAssistant {
+				m.transcript.blocks[i].invalidateRender()
+			}
+		}
 		m.transcript.reflow()
 		return m, nil
 
@@ -1009,7 +1015,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// buffer and follow-up queue are empty, avoiding accidental exit with an
 		// unsent draft, queued message, or mid-run.
 		if !m.running && !m.hasModalPicker() && len(m.queued) == 0 && m.input.Value() == "" {
-			m.shutdownRemote()
+			m.shutdownForExit()
 			m.quitting = true
 			return m, tea.Quit
 		}
@@ -1287,7 +1293,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	// them before slash resolution. They register only as no-op /help builtins, so
 	// without this the registry would resolve them to an empty action.
 	if line == "/exit" || line == "/quit" {
-		m.shutdownRemote()
+		m.shutdownForExit()
 		m.quitting = true
 		return m, tea.Quit
 	}
@@ -2029,7 +2035,7 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.isQuitArmed() {
-		m.shutdownRemote()
+		m.shutdownForExit()
 		m.quitting = true
 		return m, tea.Quit
 	}
@@ -2092,10 +2098,14 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	return m, m.armQuit()
 }
 
-// shutdownRemote stops the remote-control server on quit so the listener and
-// WebSocket are released cleanly. A no-op when remote control is off or no
-// session is bound.
-func (m Model) shutdownRemote() {
+// shutdownForExit cancels shell work and stops remote control on all quit paths.
+func (m Model) shutdownForExit() {
+	if m.shellExit != nil {
+		m.shellExit()
+	}
+	if m.shellCancel != nil {
+		m.shellCancel()
+	}
 	if m.session != nil {
 		m.session.stopRemote()
 	}
