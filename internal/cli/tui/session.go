@@ -310,6 +310,7 @@ func (s *runSession) clear() (string, error) {
 		model = s.live.Model
 		providerName = s.live.ProviderName
 	}
+	s.persistMu.Lock()
 	s.header = session.SessionHeader{
 		ID:           newID,
 		CreatedAt:    now,
@@ -328,6 +329,7 @@ func (s *runSession) clear() (string, error) {
 	s.msgEntryIDs = nil
 	s.saved = false
 	s.compacted = false
+	s.persistMu.Unlock()
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -348,6 +350,7 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if err != nil {
 		return session.SessionHeader{}, nil, err
 	}
+	s.persistMu.Lock()
 	s.header = h
 	if s.agentCtx != nil {
 		s.agentCtx.Messages = msgs
@@ -358,6 +361,7 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	s.persisted = len(msgs)
 	s.saved = true
 	s.compacted = false
+	s.persistMu.Unlock()
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -374,6 +378,8 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 // persisted on disk, it writes the title into the session header first and
 // updates the in-memory title only after persistence succeeds.
 func (s *runSession) rename(title string) error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	if s.saved && s.store != nil && s.store.Public() != nil {
 		if err := s.store.Public().UpdateTitle(s.header.ID, title); err != nil {
 			return err
@@ -537,8 +543,10 @@ func (s *runSession) rebuild(cfg runtime.RunConfig) (string, error) {
 	if res.NoOp {
 		return fmt.Sprintf("nothing to rebuild (%d tokens, %d messages)", before, len(msgs)), nil
 	}
+	s.persistMu.Lock()
 	s.agentCtx.Messages = res.Messages
 	s.compacted = true
+	s.persistMu.Unlock()
 	source := "checkpoint"
 	if !res.FromCheckpoint {
 		source = "compaction (no checkpoint)"
@@ -670,7 +678,16 @@ func sanitizeInterruptedMessages(msgs agentcore.MessageList) agentcore.MessageLi
 // after its first persist, so exiting an untouched session yields no file to
 // load and must not advertise its id.
 func (s *runSession) resumable() bool {
-	return s != nil && s.header.ID != "" && s.saved
+	return s.runResult().Resumable
+}
+
+func (s *runSession) runResult() RunResult {
+	if s == nil {
+		return RunResult{}
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return RunResult{SessionID: s.header.ID, Resumable: s.header.ID != "" && s.saved}
 }
 
 // persist writes the messages produced since the last persist as a new branch
