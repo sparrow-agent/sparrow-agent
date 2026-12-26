@@ -15,7 +15,66 @@ type State struct {
 	LastStatus string    `json:"last_status"` // "ok" | "failed" | "skipped"
 	// LastReport holds the structured change report from the last run. It is
 	// nil until dream has completed at least one non-dry-run pass.
-	LastReport *Report `json:"last_report,omitempty"`
+	LastReport  *Report   `json:"last_report,omitempty"`
+	LastFailure time.Time `json:"last_failure,omitzero"`
+	// The summary above remains available to legacy readers. Only a project's
+	// own successful start time can filter its session transcripts.
+	// ScheduleStart anchors the first interval for unseen projects, even if
+	// another project runs every day. It never filters session transcripts.
+	ScheduleStart time.Time           `json:"schedule_start,omitzero"`
+	Projects      map[string]runTimes `json:"projects,omitempty"`
+}
+
+type runTimes struct {
+	Success time.Time `json:"success,omitzero"`
+	Failure time.Time `json:"failure,omitzero"`
+}
+
+func scopeKey(dir string) string {
+	if dir == "" {
+		return "global"
+	}
+	return projectID(dir)
+}
+
+func (s *State) record(dir string, at time.Time, report *Report) {
+	if s.ScheduleStart.IsZero() {
+		s.ScheduleStart = s.LastRunAt
+		if s.ScheduleStart.IsZero() && report != nil {
+			s.ScheduleStart = at
+		}
+	}
+	if s.Projects == nil {
+		s.Projects = make(map[string]runTimes)
+	}
+	key := scopeKey(dir)
+	times := s.Projects[key]
+	if report == nil {
+		s.LastStatus = "failed"
+		s.LastFailure = at
+		times.Failure = at
+	} else {
+		s.LastRunAt = at
+		s.LastStatus = "ok"
+		s.LastReport = report
+		s.LastFailure = time.Time{}
+		times = runTimes{Success: at}
+	}
+	s.Projects[key] = times
+}
+
+// Preserve the manual first-run policy and the schedule of legacy state
+// files, but never borrow a different project's distillation watermark.
+func (s State) dueFor(dir string, cfg Config, now time.Time) bool {
+	if s.Projects != nil {
+		times := s.Projects[scopeKey(dir)]
+		s.LastRunAt = times.Success
+		if s.LastRunAt.IsZero() {
+			s.LastRunAt = s.ScheduleStart
+		}
+		s.LastFailure = times.Failure
+	}
+	return s.Due(cfg, now)
 }
 
 // statePath is the state file location under the memory root.
@@ -89,6 +148,9 @@ func SaveState(memoryRoot string, s State) error {
 //     avoid a cold-start token cost for new users. See spec §11.1.
 func (s State) Due(cfg Config, now time.Time) bool {
 	if !cfg.Enabled {
+		return false
+	}
+	if !s.LastFailure.IsZero() && now.Sub(s.LastFailure) < time.Hour {
 		return false
 	}
 	if s.LastRunAt.IsZero() {

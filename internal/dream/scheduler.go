@@ -41,7 +41,7 @@ type BackgroundDeps struct {
 // Scheduler owns the startup auto-trigger decision (SPEC §2.1 Scheduler
 // component). It is stateless: Due reads state.json on demand and
 // MaybeRunBackground spawns at most one background run per call. The
-// single-instance guarantee is enforced by the subprocess's O_EXCL lock, not
+// single-instance guarantee is enforced by the subprocess's file lock, not
 // here — a second trigger simply results in a skipped child.
 type Scheduler struct{}
 
@@ -76,14 +76,19 @@ func (s Scheduler) MaybeRunBackground(ctx context.Context, deps BackgroundDeps) 
 	if deps.Now != nil {
 		now = deps.Now
 	}
-	if !s.Due(deps.MemoryRoot, deps.Config, now()) {
+	if !deps.Config.Enabled {
+		return false
+	}
+	before, _ := LoadState(deps.MemoryRoot)
+	if !before.dueFor(deps.ProjectDir, deps.Config, now()) {
 		return false
 	}
 	go func() {
 		rep, err := deps.Spawn(ctx, deps.ProjectDir)
 		if err != nil {
-			// Background failure: silent. The subprocess already recorded
-			// last_status="failed"; we do not interrupt the user with an error.
+			// The child may fail before reaching Runner (e.g. provider setup).
+			// Do not overwrite a newer result or race an active writer.
+			recordSpawnFailure(deps.MemoryRoot, deps.ProjectDir, before, now().UTC())
 			return
 		}
 		if deps.OnReport != nil && reportHasChanges(rep) {
@@ -100,4 +105,19 @@ func reportHasChanges(r Report) bool {
 	return r.Merged > 0 || r.Deduped > 0 || r.PathsCleaned > 0 ||
 		r.Pruned > 0 || r.Distilled > 0 ||
 		r.Reconciled.Indexed > 0 || r.Reconciled.Pruned > 0
+}
+
+func recordSpawnFailure(root, dir string, before State, now time.Time) {
+	lock, err := AcquireLock(root)
+	if err != nil {
+		return
+	}
+	defer lock.Release()
+	state, _ := LoadState(root)
+	key := scopeKey(dir)
+	if state.Projects[key] != before.Projects[key] {
+		return
+	}
+	state.record(dir, now, nil)
+	_ = SaveState(root, state)
 }

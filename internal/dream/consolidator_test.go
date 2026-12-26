@@ -36,7 +36,7 @@ func TestBuildConsolidatePromptListsEntriesAndHints(t *testing.T) {
 	if len(eligible) != 2 {
 		t.Fatalf("eligibleFiles = %d, want 2 (MEMORY.md excluded)", len(eligible))
 	}
-	prompt := buildConsolidatePrompt(ConsolidateInput{Plan: plan, MemoryRoot: root, ProjectDir: ""}, eligible, defaultBodyBudget)
+	prompt, _ := buildConsolidatePrompt(ConsolidateInput{Plan: plan, MemoryRoot: root, ProjectDir: ""}, eligible, defaultBodyBudget)
 
 	for _, want := range []string{a, b, "alpha body", "beta body", "similarity 0.82", "./gone.go", "global only"} {
 		if !strings.Contains(prompt, want) {
