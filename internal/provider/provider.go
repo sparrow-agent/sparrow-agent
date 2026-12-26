@@ -106,6 +106,7 @@ type LlmContext struct {
 
 // StreamConfig carries per-request settings for a StreamFn.
 type StreamConfig struct {
+	OAuth         bool // APIKey came from a registered OAuth source.
 	APIKey        string
 	ThinkingLevel agentcore.ThinkingLevel
 	// Temperature and TopP optionally override sampling parameters when

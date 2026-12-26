@@ -484,12 +484,8 @@ func runCompaction(ctx context.Context, msgs agentcore.MessageList, cfg *RunConf
 		}
 		key = ""
 	}
-	if cfg.GetAPIKey != nil {
-		if dyn := cfg.GetAPIKey(ctx, model.Provider); dyn != "" {
-			key = dyn
-		}
-	}
-	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: agentcore.ThinkingOff}
+	key, oauth := provider.StreamKey(ctx, model.Provider, key, cfg.GetAPIKey)
+	scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: agentcore.ThinkingOff}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)
 	return compaction.CompactWithInstructions(ctx, stream, model, msgs, cfg.Compaction, prevIdx, prevDetails, prevSummary, customInstructions, scfg)
 }

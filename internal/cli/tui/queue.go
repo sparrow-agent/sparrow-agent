@@ -104,7 +104,7 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 		if m.interruptFn != nil {
 			m.interruptFn()
 		}
-		m.shutdownRemote()
+		m.shutdownForExit()
 		m.quitting = true
 		return m, tea.Quit
 	}
@@ -126,7 +126,7 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 			if m.interruptFn != nil {
 				m.interruptFn()
 			}
-			m.shutdownRemote()
+			m.shutdownForExit()
 			m.quitting = true
 			return m, tea.Quit
 		}

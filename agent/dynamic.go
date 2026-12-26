@@ -261,9 +261,9 @@ func (s *Session) SetThinkingLevel(level string) error {
 	}
 
 	s.persistMu.Lock()
-	s.defaultThinking = resolved
-	s.thinkingOverride = ""
 	if resolved == s.runCfg.ThinkingLevel {
+		s.defaultThinking = resolved
+		s.thinkingOverride = ""
 		s.persistMu.Unlock()
 		return nil
 	}
@@ -291,6 +291,8 @@ func (s *Session) SetThinkingLevel(level string) error {
 		s.pendingRootTools = false
 		s.leafID = appended[len(appended)-1].ID
 	}
+	s.defaultThinking = resolved
+	s.thinkingOverride = ""
 	s.runCfg.ThinkingLevel = resolved
 	s.env.SetSubagentThinkingLevel(resolved)
 	if s.activeModelEntry != nil {
@@ -468,12 +470,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 		ID:            s.model,
 		ContextWindow: s.runCfg.ContextWindow,
 	}
-	key := s.runCfg.APIKey
-	if s.runCfg.GetAPIKey != nil {
-		if dyn := s.runCfg.GetAPIKey(ctx, s.env.ProviderName); dyn != "" {
-			key = dyn
-		}
-	}
+	key, oauth := provider.StreamKey(ctx, s.env.ProviderName, s.runCfg.APIKey, s.runCfg.GetAPIKey)
 	settings := s.runCfg.Compaction
 	if settings.ReserveTokens <= 0 {
 		settings.ReserveTokens = compaction.DefaultCompactionSettings.ReserveTokens
@@ -481,7 +478,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 	if settings.KeepRecentTokens <= 0 {
 		settings.KeepRecentTokens = compaction.DefaultCompactionSettings.KeepRecentTokens
 	}
-	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: s.runCfg.ThinkingLevel}
+	scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: s.runCfg.ThinkingLevel}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(s.agentCtx.Messages)
 
 	res, err := compaction.CompactWithInstructions(
@@ -547,7 +544,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 			ContextUsedTokens:   after,
 			ContextWindowTokens: s.runCfg.ContextWindow,
 		}
-		if uErr := s.AppendUsage(UsageRecord{
+		if uErr := s.appendUsage(UsageRecord{
 			Source:           "compaction",
 			Provider:         s.env.ProviderName,
 			Model:            s.model,
@@ -556,7 +553,8 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 			CacheReadTokens:  res.Usage.CacheReadTokens,
 			CacheWriteTokens: res.Usage.CacheWriteTokens,
 			EstimatedCostUSD: res.Usage.EstimatedCostUSD,
-		}); uErr != nil {
+		}, true); uErr != nil {
+			s.emitEvent(CompactionEndEvent{Reason: "manual", TokensBefore: before, TokensAfter: after, SummarizedCount: summarized, KeptCount: len(rebuilt) - 1, ErrorMessage: uErr.Error()})
 			return nil, uErr
 		}
 	}
@@ -605,6 +603,10 @@ func (s *Session) appendUsage(rec UsageRecord, allowClosing bool) error {
 	if s.state == stateClosed || (!allowClosing && s.closing) {
 		s.stateMu.Unlock()
 		return ErrSessionClosed
+	}
+	if !allowClosing {
+		s.idleOps.Add(1)
+		defer s.idleOps.Done()
 	}
 	s.stateMu.Unlock()
 
@@ -690,10 +692,12 @@ func (s *Session) acquireIdleOp() (func(), error) {
 		return nil, ErrSessionBusy
 	}
 	s.opBusy = true
+	s.idleOps.Add(1)
 	s.stateMu.Unlock()
 	return func() {
 		s.stateMu.Lock()
 		s.opBusy = false
+		s.idleOps.Done()
 		s.stateMu.Unlock()
 	}, nil
 }

@@ -855,24 +855,24 @@ git push origin v0.2.0
 | `ant-ling` | `ANT_LING_API_KEY` | `https://api.ant-ling.com/v1` | openai |
 | `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | openai/resp_api |
 | `nvidia` | `NVIDIA_API_KEY` / `NVIDIA_NIM_API_KEY` | `https://integrate.api.nvidia.com/v1` | openai |
-| `google` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` | openai |
+| `google` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` | openai |
 | `groq` | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | openai |
 | `cerebras` | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | openai |
 | `xai` | `XAI_API_KEY` | `https://api.x.ai/v1` | openai |
 | `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | openai |
-| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` | `https://ai-gateway.vercel.sh` | openai |
+| `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` | `https://ai-gateway.vercel.sh/v1` | openai |
 | `zai` | `ZAI_API_KEY` | `https://api.z.ai/api/coding/paas/v4` | openai |
 | `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` | `https://open.bigmodel.cn/api/coding/paas/v4` | openai |
-| `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai` | openai |
+| `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | openai |
 | `minimax` | `MINIMAX_API_KEY` | `https://api.minimax.io/anthropic/v1` | anthropic |
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | `https://api.minimaxi.com/anthropic/v1` | anthropic |
 | `moonshotai` | `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1` | openai |
 | `moonshotai-cn` | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | openai |
 | `huggingface` | `HF_TOKEN` | `https://router.huggingface.co/v1` | openai |
-| `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference` | openai |
+| `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | openai |
 | `together` | `TOGETHER_API_KEY` | `https://api.together.ai/v1` | openai |
 | `novita` | `NOVITA_API_KEY` | `https://api.novita.ai/openai/v1` | openai |
-| `opencode` | `OPENCODE_API_KEY` | `https://opencode.ai/zen` | openai |
+| `opencode` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/v1` | openai |
 | `opencode-go` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/go` | openai |
 | `kimi-coding` | `KIMI_API_KEY` | `https://api.kimi.com/coding/v1` | openai |
 | `xiaomi` | `XIAOMI_API_KEY` | `https://api.xiaomimimo.com/v1` | openai |
@@ -885,7 +885,7 @@ git push origin v0.2.0
 | `hunyuan` | `HUNYUAN_API_KEY` | `https://api.hunyuan.cloud.tencent.com/v1` | openai |
 | `azure-openai-responses` | `AZURE_OPENAI_API_KEY`（+ `AZURE_OPENAI_BASE_URL` / `AZURE_OPENAI_RESOURCE_NAME`；可选 `AZURE_OPENAI_API_VERSION` 默认 `v1`、`AZURE_OPENAI_DEPLOYMENT_NAME_MAP`） | 由环境变量拼接 | openai（Azure） |
 | `amazon-bedrock` | `AWS_BEARER_TOKEN_BEDROCK`（`AWS_REGION` 默认 `us-east-1`；检测到 `AWS_PROFILE` / 静态 AK/SK 会报错，SigV4 签名暂未支持） | `https://bedrock-runtime.{AWS_REGION}.amazonaws.com` | anthropic |
-| `google-vertex` | `GOOGLE_CLOUD_API_KEY`（或 ADC）+ `GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION` | `https://{location}-aiplatform.googleapis.com` | openai |
+| `google-vertex` | `GOOGLE_CLOUD_API_KEY`（或 ADC）+ `GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION` | `https://{location}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{location}/endpoints/openapi` | openai |
 | `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` | `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1` | openai |
 | `cloudflare-ai-gateway` | `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` | `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/anthropic` | anthropic |
 

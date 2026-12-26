@@ -194,7 +194,7 @@ func TestResolveSpecialProvider_GoogleVertex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got, want := baseURLOf(t, p), "https://us-central1-aiplatform.googleapis.com"; got != want {
+	if got, want := baseURLOf(t, p), "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj/locations/us-central1/endpoints/openapi"; got != want {
 		t.Fatalf("vertex base_url = %q, want %q", got, want)
 	}
 
@@ -208,7 +208,7 @@ func TestResolveSpecialProvider_GoogleVertex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got, want := baseURLOf(t, p), "https://europe-west4-aiplatform.googleapis.com"; got != want {
+	if got, want := baseURLOf(t, p), "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proj/locations/europe-west4/endpoints/openapi"; got != want {
 		t.Fatalf("vertex ADC base_url = %q, want %q", got, want)
 	}
 }

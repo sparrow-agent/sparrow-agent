@@ -1324,7 +1324,7 @@ func runManualCompact(out io.Writer, deps *replDeps) {
 	// "missing API key" and /compact would always report a non-fatal failure).
 	scfg := provider.StreamConfig{}
 	if deps.creds != nil {
-		scfg.APIKey = deps.creds.GetAPIKey(context.Background(), deps.live.ProviderName)
+		scfg.APIKey, scfg.OAuth = provider.StreamKey(context.Background(), deps.live.ProviderName, "", deps.creds.GetAPIKey)
 	}
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Compacting conversation…"))
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(msgs)

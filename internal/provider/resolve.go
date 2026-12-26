@@ -129,7 +129,7 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 	// 3. NVIDIA NIM by prefix.
 	if strings.HasPrefix(model, "nvidia/") {
 		id := strings.TrimPrefix(model, "nvidia/")
-		return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: id, SupportsImages: true}}), "nvidia", nil
+		return buildPresetProvider("nvidia", id, baseURL, protocol, env)
 	}
 	// 4. Model-name inference: with no --provider/--protocol (both empty here) and
 	//    no --base-url, guess the provider from the model name's well-known prefix
@@ -150,7 +150,7 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 	if name := strings.ToLower(strings.TrimSpace(model)); IsProviderName(name) {
 		return nil, "", fmt.Errorf("%q names a provider, not a model id; pass a model id (see /models) or select it with --provider %s", model, name)
 	}
-	return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: model, SupportsImages: true}}), "openrouter", nil
+	return buildPresetProvider("openrouter", model, baseURL, protocol, env)
 }
 
 // openRouterVendorPrefixes are built-in provider names that also appear as
@@ -169,6 +169,13 @@ var openRouterVendorPrefixes = map[string]bool{
 }
 
 func buildPresetProvider(providerName, model, baseURL, protocol string, env func(string) string) (Provider, string, error) {
+	if providerName == "" {
+		providerName = "openrouter"
+	}
+	if providerName == "openrouter" || providerName == "nvidia" {
+		spec, _ := LookupProviderSpec(providerName)
+		baseURL = ResolveBaseURL(spec, baseURL, env)
+	}
 	switch providerName {
 	case "nvidia":
 		return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: model, SupportsImages: true}}), "nvidia", nil
@@ -314,6 +321,7 @@ func IsBuiltinModelID(id string, env func(string) string) bool {
 // ResolveSpecialProvider, which validates their required env vars and composes
 // the concrete endpoint (node #188).
 func ResolveNamedProvider(name, model, baseURL, protocol string, env func(string) string) (Provider, string, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
 	spec, ok := LookupProviderSpec(name)
 	if !ok {
 		return nil, "", fmt.Errorf("unknown --provider %q (available: %s)", name, strings.Join(ProviderNames(), ", "))
@@ -385,6 +393,9 @@ func ResolveNamedProvider(name, model, baseURL, protocol string, env func(string
 // whitespace-only env var does not shadow a lower-precedence source. Environment
 // lookups go through the injected env func so callers control the environment.
 func ResolveBaseURL(spec ProviderSpec, flagBaseURL string, env func(string) string) string {
+	if env == nil {
+		env = func(string) string { return "" }
+	}
 	// 1. Explicit flag wins over every env-var convention.
 	if v := strings.TrimSpace(flagBaseURL); v != "" {
 		return v

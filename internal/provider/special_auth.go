@@ -20,8 +20,12 @@ package provider
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 )
+
+var endpointLabel = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 // IsSpecialAuthProvider reports whether a provider spec needs the bespoke
 // endpoint-construction / credential-validation handled by ResolveSpecialProvider,
@@ -69,7 +73,7 @@ func ResolveSpecialProvider(spec ProviderSpec, model, flagBaseURL string, env fu
 // version (AZURE_OPENAI_API_VERSION, default "v1") and an optional deployment
 // mapping (AZURE_OPENAI_DEPLOYMENT_NAME_MAP) shape the path. Auth uses
 // AZURE_OPENAI_API_KEY over the OpenAI wire.
-func resolveAzureOpenAI(_ ProviderSpec, model, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
+func resolveAzureOpenAI(spec ProviderSpec, model, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
 	if strings.TrimSpace(env("AZURE_OPENAI_API_KEY")) == "" {
 		return nil, fmt.Errorf("azure-openai-responses: missing required env var AZURE_OPENAI_API_KEY")
 	}
@@ -82,6 +86,9 @@ func resolveAzureOpenAI(_ ProviderSpec, model, flagBaseURL string, env func(stri
 		if resource == "" {
 			return nil, fmt.Errorf("azure-openai-responses: missing endpoint configuration; set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME")
 		}
+		if !endpointLabel.MatchString(resource) {
+			return nil, fmt.Errorf("%s: invalid resource", spec.Name)
+		}
 		origin = fmt.Sprintf("https://%s.openai.azure.com", resource)
 	}
 	apiVersion := strings.TrimSpace(env("AZURE_OPENAI_API_VERSION"))
@@ -90,7 +97,14 @@ func resolveAzureOpenAI(_ ProviderSpec, model, flagBaseURL string, env func(stri
 	}
 	deployment := resolveAzureDeployment(env("AZURE_OPENAI_DEPLOYMENT_NAME_MAP"), model)
 	baseURL := azureEndpoint(origin, apiVersion, deployment)
-	return NewOpenAICompatibleProvider(baseURL, models), nil
+	d := NewNamedOpenAICompatibleProvider(spec.Name, baseURL, models).(*openAICompatDriver)
+	if deployment != "" {
+		if apiVersion == "v1" {
+			apiVersion = "2024-10-21"
+		}
+		d.azureVersion = apiVersion
+	}
+	return d, nil
 }
 
 // azureEndpoint builds the Azure OpenAI base URL from a validated origin. When a
@@ -100,7 +114,7 @@ func resolveAzureOpenAI(_ ProviderSpec, model, flagBaseURL string, env func(stri
 func azureEndpoint(origin, apiVersion, deployment string) string {
 	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
 	if deployment != "" {
-		return fmt.Sprintf("%s/openai/deployments/%s", origin, deployment)
+		return fmt.Sprintf("%s/openai/deployments/%s", origin, url.PathEscape(deployment))
 	}
 	return fmt.Sprintf("%s/openai/%s", origin, apiVersion)
 }
@@ -139,7 +153,7 @@ func parseDeploymentMap(raw string) map[string]string {
 // bearer path is supported (SigV4 is out of scope): if only AWS_PROFILE or
 // static AWS keys are present, a clear error explains SigV4 is unsupported and
 // names the missing AWS_BEARER_TOKEN_BEDROCK.
-func resolveBedrock(_ ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
+func resolveBedrock(spec ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
 	if strings.TrimSpace(env("AWS_BEARER_TOKEN_BEDROCK")) == "" {
 		hasProfile := strings.TrimSpace(env("AWS_PROFILE")) != ""
 		hasStaticKeys := strings.TrimSpace(env("AWS_ACCESS_KEY_ID")) != "" &&
@@ -155,16 +169,21 @@ func resolveBedrock(_ ProviderSpec, flagBaseURL string, env func(string) string,
 		if region == "" {
 			region = "us-east-1"
 		}
+		if !endpointLabel.MatchString(region) {
+			return nil, fmt.Errorf("%s: invalid region", spec.Name)
+		}
 		baseURL = fmt.Sprintf("https://bedrock-runtime.%s.amazonaws.com", region)
 	}
-	return NewBedrockProvider(baseURL, models), nil
+	d := NewBedrockProvider(baseURL, models).(*anthropicCompatDriver)
+	d.name = spec.Name
+	return d, nil
 }
 
 // resolveGoogleVertex composes the Vertex AI endpoint
 // (https://{location}-aiplatform.googleapis.com) and validates that a project,
 // a location, and a credential source (GOOGLE_CLOUD_API_KEY or ADC via
 // GOOGLE_APPLICATION_CREDENTIALS) are present, naming any absent env var.
-func resolveGoogleVertex(_ ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
+func resolveGoogleVertex(spec ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
 	if strings.TrimSpace(env("GOOGLE_CLOUD_PROJECT")) == "" {
 		return nil, fmt.Errorf("google-vertex: missing required env var GOOGLE_CLOUD_PROJECT")
 	}
@@ -178,15 +197,30 @@ func resolveGoogleVertex(_ ProviderSpec, flagBaseURL string, env func(string) st
 	}
 	baseURL := strings.TrimSpace(flagBaseURL)
 	if baseURL == "" {
-		baseURL = fmt.Sprintf("https://%s-aiplatform.googleapis.com", location)
+		if !endpointLabel.MatchString(location) {
+			return nil, fmt.Errorf("%s: invalid location", spec.Name)
+		}
+		host := "aiplatform.googleapis.com"
+		if location != "global" {
+			host = location + "-" + host
+		}
+		project := strings.TrimSpace(env("GOOGLE_CLOUD_PROJECT"))
+		baseURL = fmt.Sprintf("https://%s/v1beta1/projects/%s/locations/%s/endpoints/openapi", host, url.PathEscape(project), location)
 	}
-	return NewOpenAICompatibleProvider(baseURL, models), nil
+	d := NewNamedOpenAICompatibleProvider(spec.Name, baseURL, models).(*openAICompatDriver)
+	// Never send a freshly minted cloud token to a custom origin.
+	if strings.TrimSpace(flagBaseURL) == "" {
+		d.adcFile = strings.TrimSpace(env("GOOGLE_APPLICATION_CREDENTIALS"))
+	} else if strings.TrimSpace(env("GOOGLE_CLOUD_API_KEY")) == "" {
+		return nil, fmt.Errorf("google-vertex: custom endpoint requires GOOGLE_CLOUD_API_KEY")
+	}
+	return d, nil
 }
 
 // resolveCloudflareWorkersAI composes the Workers AI endpoint
 // (https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1), requiring
 // CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID. OpenAI wire.
-func resolveCloudflareWorkersAI(_ ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
+func resolveCloudflareWorkersAI(spec ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
 	if strings.TrimSpace(env("CLOUDFLARE_API_KEY")) == "" {
 		return nil, fmt.Errorf("cloudflare-workers-ai: missing required env var CLOUDFLARE_API_KEY")
 	}
@@ -198,14 +232,14 @@ func resolveCloudflareWorkersAI(_ ProviderSpec, flagBaseURL string, env func(str
 	if baseURL == "" {
 		baseURL = fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/v1", account)
 	}
-	return NewOpenAICompatibleProvider(baseURL, models), nil
+	return NewNamedOpenAICompatibleProvider(spec.Name, baseURL, models), nil
 }
 
 // resolveCloudflareAIGateway composes the AI Gateway endpoint
 // (https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/anthropic),
 // requiring CLOUDFLARE_API_KEY, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_GATEWAY_ID.
 // Anthropic wire.
-func resolveCloudflareAIGateway(_ ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
+func resolveCloudflareAIGateway(spec ProviderSpec, flagBaseURL string, env func(string) string, models []Model) (Provider, error) {
 	if strings.TrimSpace(env("CLOUDFLARE_API_KEY")) == "" {
 		return nil, fmt.Errorf("cloudflare-ai-gateway: missing required env var CLOUDFLARE_API_KEY")
 	}
@@ -221,5 +255,5 @@ func resolveCloudflareAIGateway(_ ProviderSpec, flagBaseURL string, env func(str
 	if baseURL == "" {
 		baseURL = fmt.Sprintf("https://gateway.ai.cloudflare.com/v1/%s/%s/anthropic", account, gateway)
 	}
-	return NewAnthropicProvider(baseURL, models), nil
+	return NewAnthropicProtocolProvider(spec.Name, baseURL, spec.AuthScheme, models), nil
 }
