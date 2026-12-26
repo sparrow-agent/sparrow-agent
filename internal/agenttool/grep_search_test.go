@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -66,5 +67,30 @@ func TestGrepCandidatesAndFallback(t *testing.T) {
 	}
 	if err := s.flush(); err != nil || len(matches) != 1 {
 		t.Fatal(err, matches)
+	}
+}
+
+func TestGrepDoesNotPassSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	dir := seedTree(t)
+	t.Setenv("SPARROW_PRIVATE", "secret")
+	t.Setenv("FUTURE_API_KEY", "secret")
+	rg := filepath.Join(dir, "rg")
+	if err := os.WriteFile(rg, []byte(`#!/bin/sh
+if [ -n "$SPARROW_PRIVATE$FUTURE_API_KEY" ]; then exit 2; fi
+exit 1
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var matches []string
+	s := newGrepSearch(t.Context(), regexp.MustCompile("hello"), &matches)
+	s.rg = rg
+	if err := s.add(filepath.Join(dir, "main.go"), "main.go"); err != nil {
+		t.Fatal(err)
+	}
+	if s.candidates() == nil {
+		t.Fatal("rg inherited credentials or failed")
 	}
 }

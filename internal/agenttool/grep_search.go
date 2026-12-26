@@ -90,7 +90,11 @@ func (s *grepSearch) candidates() map[string]bool {
 		args = append(args, f.path)
 		allowed[f.path] = false
 	}
-	out, err := exec.CommandContext(s.ctx, s.rg, args...).Output()
+	cmd := exec.CommandContext(s.ctx, s.rg, args...)
+	// rg is an absolute executable with --no-config. It needs no inherited
+	// credentials or application environment (os/exec supplies SystemRoot on Windows).
+	cmd.Env = []string{}
+	out, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 && len(out) == 0 {
 		return allowed
