@@ -386,3 +386,17 @@ func TestSummaryBudget(t *testing.T) {
 		t.Errorf("transcript: %d", len(got))
 	}
 }
+
+func TestMultilingualSummaryBudget(t *testing.T) {
+	var captured provider.LlmContext
+	stream := fakeStreamFn(assistantMsg("summary", nil, "end_turn"), &captured)
+	text := strings.Repeat("你🙂", 40000)
+	_, err := GenerateSummary(t.Context(), stream, provider.Model{ContextWindow: 16384}, agentcore.MessageList{assistantMsg(text, nil, "end_turn")}, 4096, text, provider.StreamConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := textOf(captured.Messages[0].(agentcore.UserMessage).Content)
+	if !utf8.ValidString(prompt) || len(prompt)+len(captured.SystemPrompt) > 16384-4096 {
+		t.Errorf("budget exceeded: %d bytes", len(prompt))
+	}
+}

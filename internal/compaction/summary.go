@@ -367,7 +367,9 @@ func GenerateSummaryWithInstructions(
 		// A small configured compaction threshold can be below the
 		// default output reserve. Leave at least half for input.
 		available := model.ContextWindow - min(reserveTokens, model.ContextWindow/2)
-		budget = min(budget, available*charsPerToken)
+		// Allow one byte per available token. The usual four-byte
+		// estimate undercounts dense multilingual text and emoji.
+		budget = min(budget, available)
 	}
 	previousSummary = truncateForSummary(previousSummary, budget/4)
 	customInstructions = truncateForSummary(customInstructions, budget/8)
