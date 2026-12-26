@@ -468,12 +468,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 		ID:            s.model,
 		ContextWindow: s.runCfg.ContextWindow,
 	}
-	key := s.runCfg.APIKey
-	if s.runCfg.GetAPIKey != nil {
-		if dyn := s.runCfg.GetAPIKey(ctx, s.env.ProviderName); dyn != "" {
-			key = dyn
-		}
-	}
+	key, oauth := provider.StreamKey(ctx, s.env.ProviderName, s.runCfg.APIKey, s.runCfg.GetAPIKey)
 	settings := s.runCfg.Compaction
 	if settings.ReserveTokens <= 0 {
 		settings.ReserveTokens = compaction.DefaultCompactionSettings.ReserveTokens
@@ -481,7 +476,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 	if settings.KeepRecentTokens <= 0 {
 		settings.KeepRecentTokens = compaction.DefaultCompactionSettings.KeepRecentTokens
 	}
-	scfg := provider.StreamConfig{APIKey: key, ThinkingLevel: s.runCfg.ThinkingLevel}
+	scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: s.runCfg.ThinkingLevel}
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(s.agentCtx.Messages)
 
 	res, err := compaction.CompactWithInstructions(

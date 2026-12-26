@@ -100,3 +100,12 @@ func TestVertexRejectsUntrustedADC(t *testing.T) {
 		t.Fatal("expected safe rejection")
 	}
 }
+
+func TestFallbackGatewayURLs(t *testing.T) {
+	for model, name := range map[string]string{"nvidia/vendor/m": "nvidia", "vendor/other": "openrouter"} {
+		p, got, err := ResolveProvider(model, "", "", "", envFrom(map[string]string{strings.ToUpper(name) + "_BASE_URL": "https://custom/v1"}))
+		if err != nil || got != name || baseURLOf(t, p) != "https://custom/v1" {
+			t.Errorf("%s: %s %v", model, got, err)
+		}
+	}
+}

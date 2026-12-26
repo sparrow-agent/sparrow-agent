@@ -129,7 +129,7 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 	// 3. NVIDIA NIM by prefix.
 	if strings.HasPrefix(model, "nvidia/") {
 		id := strings.TrimPrefix(model, "nvidia/")
-		return NewNvidiaProvider(baseURL, []Model{{Provider: "nvidia", ID: id, SupportsImages: true}}), "nvidia", nil
+		return buildPresetProvider("nvidia", id, baseURL, protocol, env)
 	}
 	// 4. Model-name inference: with no --provider/--protocol (both empty here) and
 	//    no --base-url, guess the provider from the model name's well-known prefix
@@ -150,7 +150,7 @@ func ResolveProvider(model, baseURL, protocol, providerName string, env func(str
 	if name := strings.ToLower(strings.TrimSpace(model)); IsProviderName(name) {
 		return nil, "", fmt.Errorf("%q names a provider, not a model id; pass a model id (see /models) or select it with --provider %s", model, name)
 	}
-	return NewOpenRouterProvider(baseURL, []Model{{Provider: "openrouter", ID: model, SupportsImages: true}}), "openrouter", nil
+	return buildPresetProvider("openrouter", model, baseURL, protocol, env)
 }
 
 // openRouterVendorPrefixes are built-in provider names that also appear as
