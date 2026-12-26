@@ -252,3 +252,30 @@ func TestScheduleReset(t *testing.T) {
 		t.Fatalf("expected monotonic ID sched-2 after Reset (prev %q), got %q", r1.ID, r2.ID)
 	}
 }
+
+func TestScheduleExecutionModesAndMissingStore(t *testing.T) {
+	for _, tool := range ScheduleTools(nil) {
+		want := agentcore.ToolExecutionSequential
+		if tool.Name() == "schedule_list" {
+			want = agentcore.ToolExecutionParallel
+		}
+		if tool.ExecutionMode() != want {
+			t.Errorf("%s: want %v", tool.Name(), want)
+		}
+		if _, err := tool.Execute(t.Context(), "id", json.RawMessage("{}"), nil); err == nil || !strings.Contains(err.Error(), "scheduler") {
+			t.Errorf("%s: %v", tool.Name(), err)
+		}
+	}
+}
+
+func TestScheduleBatchWriteOrder(t *testing.T) {
+	s := NewSchedule()
+	reg := registerAll(t, ScheduleTools(s)...)
+	calls := callsFor("schedule_create", "schedule_list", "schedule_delete")
+	calls[0].Arguments = json.RawMessage(`{"prompt":"check","every_seconds":300}`)
+	calls[2].Arguments = json.RawMessage(`{"id":"sched-1"}`)
+	results, _ := ExecuteToolCalls(t.Context(), BatchConfig{ToolExecutorConfig: ToolExecutorConfig{Registry: reg}}, calls, nil)
+	if !strings.Contains(textOf(results[1]), "sched-1") || len(s.List()) != 0 {
+		t.Fatalf("out of order: %+v", results)
+	}
+}

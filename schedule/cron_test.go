@@ -121,3 +121,12 @@ func TestCronNext_DST(t *testing.T) {
 		t.Fatalf("fall-back in second hour Next = %s, want %s", got, wantNextDay)
 	}
 }
+
+func TestSundaySteps(t *testing.T) {
+	for field, want := range map[string]uint8{"7": 1, "7/1": 1, "0/1": 1, "7/2": 85, "0/2": 85, "SUN/2": 85, "5-7": 97, "7/8": 1} {
+		c, err := ParseCron("0 0 * * "+field, "UTC")
+		if err != nil || c.dow != want {
+			t.Errorf("%s: cron=%+v err=%v, want mask %07b", field, c, err, want)
+		}
+	}
+}

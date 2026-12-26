@@ -84,9 +84,8 @@ func (r ScheduleReminder) NextFire() time.Time {
 }
 
 // Schedule is the in-memory store of session-local reminders backed by
-// schedule.MemoryStore. It is safe for concurrent use: the executor may run
-// schedule_* tool calls in a parallel batch while the loop goroutine consults
-// delivery.
+// schedule.MemoryStore. It is safe for concurrent use: the loop may check delivery
+// while tools are running. Schedule writes force sequential batch execution.
 type Schedule struct {
 	// Now is the clock consulted for due-ness and creation stamps. It is a
 	// field rather than a hidden func so tests can pin it (mirrors
@@ -230,7 +229,7 @@ type scheduleCreateTool struct{ sched *Schedule }
 func (t *scheduleCreateTool) Name() string { return "schedule_create" }
 
 func (t *scheduleCreateTool) ExecutionMode() agentcore.ToolExecutionMode {
-	return agentcore.ToolExecutionParallel
+	return agentcore.ToolExecutionSequential
 }
 
 func (t *scheduleCreateTool) Description() string {
@@ -263,6 +262,9 @@ type scheduleCreateArgs struct {
 }
 
 func (t *scheduleCreateTool) Execute(_ context.Context, _ string, args json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	if t.sched == nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("scheduler unavailable")
+	}
 	var a scheduleCreateArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("invalid arguments: %w", err)
@@ -301,6 +303,9 @@ func (t *scheduleListTool) Schema() json.RawMessage {
 }
 
 func (t *scheduleListTool) Execute(_ context.Context, _ string, _ json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	if t.sched == nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("scheduler unavailable")
+	}
 	reminders := t.sched.List()
 	if len(reminders) == 0 {
 		return textResult("no session-local reminders"), nil
@@ -319,7 +324,7 @@ type scheduleDeleteTool struct{ sched *Schedule }
 func (t *scheduleDeleteTool) Name() string { return "schedule_delete" }
 
 func (t *scheduleDeleteTool) ExecutionMode() agentcore.ToolExecutionMode {
-	return agentcore.ToolExecutionParallel
+	return agentcore.ToolExecutionSequential
 }
 
 func (t *scheduleDeleteTool) Description() string {
@@ -335,6 +340,9 @@ func (t *scheduleDeleteTool) Schema() json.RawMessage {
 }
 
 func (t *scheduleDeleteTool) Execute(_ context.Context, _ string, args json.RawMessage, _ agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	if t.sched == nil {
+		return agentcore.AgentToolResult{}, fmt.Errorf("scheduler unavailable")
+	}
 	var a struct {
 		ID string `json:"id"`
 	}
