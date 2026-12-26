@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
@@ -73,6 +74,9 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 		return nil, fmt.Errorf("%s: missing API key (set %s)", d.name, APIKeyEnvHint(d.name))
 	}
 
+	if err := checkImageSupport(d.name, req.Model, d.models, req.Context.Messages); err != nil {
+		return nil, err
+	}
 	// NewClient imports credentials and endpoint settings from OPENAI_*.
 	// Construct just the service with explicit options instead.
 	opts := []option.RequestOption{option.WithEnvironmentProduction(), option.WithHTTPClient(providerClient(d.client))}
@@ -109,14 +113,26 @@ func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEven
 		return
 	}
 
-	sse := client.NewStreaming(ctx, params)
+	// Limit upstream waits, excluding downstream event backpressure.
+	readCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := idleTimeout()
+	expire := func() { cancel(errStreamIdle) }
+	timer := time.AfterFunc(idle, expire)
+	defer timer.Stop()
+	sse := client.NewStreaming(readCtx, params)
 	defer sse.Close()
 
 	var text strings.Builder
 	var thinking strings.Builder
 	var toolCalls []agentcore.ToolCallContent
 	var completed *responses.Response
+readLoop:
 	for sse.Next() {
+		if !timer.Stop() {
+			cancel(errStreamIdle)
+			break
+		}
 		if ctx.Err() != nil {
 			d.emitError(ctx, stream, ctx.Err())
 			return
@@ -151,13 +167,27 @@ func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEven
 		case responses.ResponseCompletedEvent:
 			r := variant.Response
 			completed = &r
+			break readLoop
+		case responses.ResponseIncompleteEvent:
+			r := variant.Response
+			r.Status = responses.ResponseStatusIncomplete
+			completed = &r
+			break readLoop
 		case responses.ResponseFailedEvent:
-			d.emitError(ctx, stream, fmt.Errorf("response failed"))
+			d.emitError(ctx, stream, fmt.Errorf("response failed (%s): %s", variant.Response.Error.Code, variant.Response.Error.Message))
 			return
 		case responses.ResponseErrorEvent:
 			d.emitError(ctx, stream, fmt.Errorf("%s", variant.Message))
 			return
 		}
+		timer.Reset(idle)
+	}
+	if completed == nil && !timer.Stop() {
+		cancel(errStreamIdle)
+	}
+	if err := context.Cause(readCtx); err != nil {
+		d.emitError(ctx, stream, err)
+		return
 	}
 	if err := sse.Err(); err != nil {
 		d.emitError(ctx, stream, err)
@@ -166,7 +196,14 @@ func (d *responsesDriver) pump(ctx context.Context, stream *AssistantMessageEven
 
 	var msg agentcore.AssistantMessage
 	if completed != nil {
+		if completed.Status == responses.ResponseStatusIncomplete && completed.IncompleteDetails.Reason != "max_output_tokens" {
+			d.emitError(ctx, stream, fmt.Errorf("response incomplete: %s", completed.IncompleteDetails.Reason))
+			return
+		}
 		msg = d.mapResponse(completed)
+		if msg.StopReason == agentcore.StopReasonLength && len(msg.Content) == 0 {
+			msg.Content = d.buildPartial(thinking.String(), text.String(), toolCalls).Content
+		}
 	} else {
 		msg = d.buildPartial(thinking.String(), text.String(), toolCalls)
 		msg.StopReason = agentcore.StopReasonEndTurn
@@ -252,6 +289,9 @@ func (d *responsesDriver) mapResponse(resp *responses.Response) agentcore.Assist
 	if sawToolCall {
 		msg.StopReason = agentcore.StopReasonToolUse
 	}
+	if resp.Status == responses.ResponseStatusIncomplete && resp.IncompleteDetails.Reason == "max_output_tokens" {
+		msg.StopReason = agentcore.StopReasonLength
+	}
 	if resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0 || resp.Usage.InputTokensDetails.CachedTokens != 0 {
 		msg.Usage = &agentcore.Usage{
 			InputTokens:     int(resp.Usage.InputTokens),
@@ -266,7 +306,14 @@ func (d *responsesDriver) mapResponse(resp *responses.Response) agentcore.Assist
 // ToolCallContent, keyed by the model's call_id so the tool result can be
 // backfilled against it on the next turn. Arguments ride verbatim as raw JSON.
 func toolCallContent(fc responses.ResponseFunctionToolCall) agentcore.ToolCallContent {
-	return agentcore.NewToolCallContent(fc.CallID, fc.Name, json.RawMessage(fc.Arguments))
+	return agentcore.NewToolCallContent(fc.CallID, fc.Name, json.RawMessage(responseArguments(fc.Arguments)))
+}
+
+func responseArguments(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "{}"
+	}
+	return raw
 }
 
 // reasoningText concatenates the summary text of every reasoning item in a
@@ -386,7 +433,7 @@ func appendInputItems(items responses.ResponseInputParam, m agentcore.Message) r
 		}
 		for _, call := range msg.ToolCalls() {
 			items = append(items, responses.ResponseInputItemParamOfFunctionCall(
-				string(call.Arguments), call.ID, call.Name))
+				responseArguments(string(call.Arguments)), call.ID, call.Name))
 		}
 	default:
 		// A user (or other non-assistant) message with images is replayed as a
@@ -467,6 +514,8 @@ func responsesRole(role string) responses.EasyInputMessageRole {
 // concrete role type, so callers can inspect it for images.
 func messageContent(m agentcore.Message) agentcore.ContentList {
 	switch msg := m.(type) {
+	case agentcore.CompactionMessage:
+		return msg.AsUserMessage().Content
 	case agentcore.UserMessage:
 		return msg.Content
 	case agentcore.AssistantMessage:
