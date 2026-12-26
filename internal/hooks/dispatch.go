@@ -21,9 +21,11 @@ const EventPreToolUse = "PreToolUse"
 // A nil *Dispatcher is a valid no-op (Dispatch returns an empty decision), so
 // callers can hold a possibly-nil dispatcher without guarding every call.
 type Dispatcher struct {
-	set     HookSet
-	runner  *Runner
-	warnLog io.Writer
+	// TranscriptPath resolves the event session, including after /resume.
+	TranscriptPath func(string) string
+	set            HookSet
+	runner         *Runner
+	warnLog        io.Writer
 }
 
 // NewDispatcher builds a dispatcher over the given hook set. It returns nil when
@@ -52,6 +54,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, eventType, toolName string, i
 		return dec
 	}
 	matched := d.set.MatchHooks(eventType, toolName, d.warnLog)
+	if len(matched) > 0 && input.SessionID != "" && d.TranscriptPath != nil {
+		input.TranscriptPath = d.TranscriptPath(input.SessionID)
+	}
 	for _, h := range matched {
 		out, err := d.runner.Run(ctx, h, input)
 		if err != nil {

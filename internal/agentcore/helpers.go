@@ -67,10 +67,11 @@ type PrepareArgumentsFunc func(ctx context.Context, toolName string, args json.R
 // before execution (PreToolUse rewrite, FR-8); the replacement is re-validated
 // against the tool schema.
 type BeforeToolCallDecision struct {
-	Block        bool
-	Content      *ContentList
-	Details      *any
-	UpdatedInput json.RawMessage
+	Block             bool
+	Content           *ContentList
+	Details           *any
+	UpdatedInput      json.RawMessage
+	AdditionalContext string
 }
 
 // BeforeToolCallFunc runs after validation and may block the call (permission /

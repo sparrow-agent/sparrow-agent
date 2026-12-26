@@ -42,6 +42,7 @@ type telemetry struct {
 	cacheReadTokens  int
 	cacheWriteTokens int
 	inputTokens      int
+	outputTokens     int
 	// countedUsage dedupes by (API, ResponseID) so a re-delivered MessageEnd
 	// for the same response (e.g. a partial and a final copy both carrying
 	// Usage) cannot double count. Entries with no ResponseID are not deduped.
@@ -158,6 +159,7 @@ func (t *telemetry) countUsage(msg agentcore.AssistantMessage) {
 	} else {
 		t.inputTokens += u.InputTokens
 	}
+	t.outputTokens += u.OutputTokens
 	t.cacheReadTokens += u.CacheReadTokens
 	t.cacheWriteTokens += u.CacheWriteTokens
 }
@@ -202,5 +204,6 @@ func (t *telemetry) summary() agentcore.TelemetryEvent {
 		CacheReadTokens:    t.cacheReadTokens,
 		CacheWriteTokens:   t.cacheWriteTokens,
 		InputTokens:        t.inputTokens,
+		OutputTokens:       t.outputTokens,
 	}
 }

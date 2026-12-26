@@ -310,7 +310,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `read` | 按路径读取文本文件，支持行 offset/limit，输出带行号，超大文件截断 |
 | `write` | 创建或覆盖文件，按需创建父目录 |
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
-| `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径 |
+| `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径。有固定前缀时优先调用 PATH 中的 `rg` 筛选已授权文件，Go 复核匹配。缺失、失败或不兼容时使用 Go，最多返回 1000 条 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
 | `bash` | 执行 shell 命令，流式 stdout/stderr，支持超时与取消；`run_in_background` 可转入后台 |
 | `bash_output` | 读取后台 bash 任务的增量输出 |
@@ -636,6 +636,8 @@ sparrow 通过 `sh -c` 启动 hook 命令（Windows 环境需自备 `sh`），�
 | `event_type` | 事件名（见上表） |
 | `session_id` | 会话 id（子 Agent 无会话时省略） |
 | `project_dir` | 当前工作目录 |
+| `transcript_path` | 各事件的会话 JSONL 路径，首次保存前文件可能尚未创建，无会话时省略 |
+| `last_assistant_message` | Stop 和 SubagentStop 的最近助手回复正文，不含思考和工具调用，无正文时省略 |
 | `tool_name` / `tool_input` | 工具名与入参（Pre/PostToolUse） |
 | `tool_response` | 工具返回（PostToolUse） |
 | `prompt` | 用户输入（UserPromptSubmit） |
@@ -643,6 +645,10 @@ sparrow 通过 `sh -c` 启动 hook 命令（Windows 环境需自备 `sh`），�
 | `source` | `startup` 或 `resume`（SessionStart） |
 | `trigger` | `manual` 或 `auto`（PreCompact） |
 | `message` | 通知内容（Notification） |
+
+PreToolUse 返回的 `additionalContext` 会随对应工具的执行结果一起传回模型。请只启用可信命令，输入与回复可能包含敏感内容。
+
+`stream-json` 的 `turn_end.model` 标记该轮模型，`telemetry.outputTokens` 与运行汇总的 `output_tokens` 统计每次模型响应的输出用量，包括中间工具轮次。
 
 ### 输出协议（退出码 + stdout JSON）
 

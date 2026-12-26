@@ -146,7 +146,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", herr)
 		return 2
 	}
-	hookDeps := run.HookDeps{SessionID: hs.header.ID, ProjectDir: env.Cwd, WarnLog: errOut}
+	hookDeps := run.HookDeps{Store: hs.store, SessionID: hs.header.ID, ProjectDir: env.Cwd, WarnLog: errOut}
 	// Deliver agent lifecycle events to any subscribed plugin (US-017, #133).
 	// NewEventNotifier returns nil when no plugin subscribes, so the base handler
 	// stays nil in the common no-plugin case.

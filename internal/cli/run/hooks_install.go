@@ -15,10 +15,12 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
 // HookDeps carries the run-scoped context a Dispatcher needs: the session id and
@@ -26,6 +28,7 @@ import (
 // and the writer that receives isolation warnings. WarnLog may be nil (defaults
 // to os.Stderr), matching the plugin.EventNotifier convention.
 type HookDeps struct {
+	Store      *session.Store
 	SessionID  string
 	ProjectDir string
 	WarnLog    io.Writer
@@ -43,11 +46,7 @@ type HookDeps struct {
 // chained onto AfterToolCall as a last-writer so it can append feedback to an
 // already-executed tool's result without undoing it.
 func InstallHooks(cfg *runtime.RunConfig, set hooks.HookSet, deps HookDeps) *hooks.Dispatcher {
-	warn := deps.WarnLog
-	if warn == nil {
-		warn = os.Stderr
-	}
-	d := hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	d := BuildDispatcher(set, deps)
 	if d == nil {
 		return nil
 	}
@@ -65,7 +64,12 @@ func BuildDispatcher(set hooks.HookSet, deps HookDeps) *hooks.Dispatcher {
 	if warn == nil {
 		warn = os.Stderr
 	}
-	return hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	d := hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	if d != nil && deps.Store != nil {
+		dir := deps.Store.Dir()
+		d.TranscriptPath = func(id string) string { return filepath.Join(dir, session.FileName(id)) }
+	}
+	return d
 }
 
 // InstallSeams wires the tool-execution and Stop hook points onto cfg from an
@@ -121,8 +125,8 @@ func preToolCallHook(d *hooks.Dispatcher, deps HookDeps) agentcore.BeforeToolCal
 			content := agentcore.ContentList{agentcore.NewTextContent(hookReason(dec.Reason, call.Name))}
 			return &agentcore.BeforeToolCallDecision{Block: true, Content: &content}
 		}
-		if len(dec.UpdatedInput) > 0 {
-			return &agentcore.BeforeToolCallDecision{UpdatedInput: dec.UpdatedInput}
+		if len(dec.UpdatedInput) > 0 || dec.AdditionalContext != "" {
+			return &agentcore.BeforeToolCallDecision{UpdatedInput: dec.UpdatedInput, AdditionalContext: dec.AdditionalContext}
 		}
 		return nil
 	}

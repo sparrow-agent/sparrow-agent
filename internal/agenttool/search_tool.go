@@ -527,8 +527,7 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	gi := loadGitignore(effectiveRoot)
 
 	var matches []string
-	count := 0
-	scanBuf := make([]byte, 0, scanBufInit)
+	search := newGrepSearch(ctx, re, &matches)
 	walkErr := filepath.WalkDir(start, func(path string, d os.DirEntry, err error) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -560,36 +559,25 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 				return nil
 			}
 		}
+		physical := path
 		if d.Type()&os.ModeSymlink != 0 {
-			if _, err := resolveWithin(effectiveRoot, path); err != nil {
+			var err error
+			physical, err = resolveWithin(effectiveRoot, path)
+			if err != nil {
 				return nil
 			}
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		displayPath := rel
 		if effectiveRoot != root {
-			displayPath = path
+			rel = path
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(scanBuf, grepScanBufMax)
-		lineNo := 0
-		for sc.Scan() {
-			lineNo++
-			line := sc.Text()
-			if re.MatchString(line) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", displayPath, lineNo, line))
-				count++
-				if count >= searchMaxResults {
-					return filepath.SkipAll
-				}
-			}
-		}
-		return nil
+		return search.add(physical, rel)
 	})
+	if walkErr == nil {
+		walkErr = search.flush()
+	}
+	if walkErr == filepath.SkipAll {
+		walkErr = nil
+	}
 	if walkErr != nil {
 		return errorResult(fmt.Sprintf("grep: %v", walkErr)), nil
 	}
@@ -598,7 +586,7 @@ func (t *GrepTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	if len(matches) > 0 {
 		msg += "\n" + strings.Join(matches, "\n")
 	}
-	if count >= searchMaxResults {
+	if len(matches) >= searchMaxResults {
 		msg += fmt.Sprintf("\n[truncated at %d matches]", searchMaxResults)
 	}
 	return agentcore.AgentToolResult{
