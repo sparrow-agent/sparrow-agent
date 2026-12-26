@@ -29,24 +29,24 @@ func TestSchedulerDue(t *testing.T) {
 
 	// Disabled → never due, and cheap (no state read needed).
 	disabled := NewConfig(boolPtr(false), 7, 20)
-	if s.Due(root, disabled, now) {
+	if s.Due(root, "", disabled, now) {
 		t.Fatal("disabled config must not be due")
 	}
 
 	// No state file (never run) → not due (first run is manual, spec §11.1).
-	if s.Due(root, cfg, now) {
+	if s.Due(root, "", cfg, now) {
 		t.Fatal("never-run state must not be due")
 	}
 
 	// Last run within the interval → not due.
 	writeDueState(t, root, now.Add(-3*24*time.Hour))
-	if s.Due(root, cfg, now) {
+	if s.Due(root, "", cfg, now) {
 		t.Fatal("run 3d ago with 7d interval must not be due")
 	}
 
 	// Last run older than the interval → due.
 	writeDueState(t, root, now.Add(-8*24*time.Hour))
-	if !s.Due(root, cfg, now) {
+	if !s.Due(root, "", cfg, now) {
 		t.Fatal("run 8d ago with 7d interval must be due")
 	}
 }

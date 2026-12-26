@@ -81,7 +81,7 @@ func TestDreamFailureCooldown(t *testing.T) {
 	cfg := NewConfig(nil, 7, 20)
 	now := time.Now()
 	s := Scheduler{}
-	if s.Due(root, cfg, now) || !s.Due(root, cfg, now.Add(2*time.Hour)) {
+	if s.Due(root, "", cfg, now) || !s.Due(root, "", cfg, now.Add(2*time.Hour)) {
 		t.Fatal("failure did not delay retry for one hour")
 	}
 }
@@ -103,7 +103,8 @@ func TestProjectScheduleAfterSpawnFailure(t *testing.T) {
 	}
 	recordSpawnFailure(root, "b", before, now)
 	st, _ := LoadState(root)
-	if st.LastStatus != "ok" || st.dueFor("b", cfg, now) || !st.dueFor("a", cfg, now.Add(2*time.Hour)) {
+	scheduler := Scheduler{}
+	if st.LastStatus != "ok" || scheduler.Due(root, "b", cfg, now) || !scheduler.Due(root, "a", cfg, now.Add(2*time.Hour)) {
 		t.Fatal("stale failure or unrelated success changed schedule")
 	}
 }

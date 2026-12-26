@@ -45,17 +45,16 @@ type BackgroundDeps struct {
 // here — a second trigger simply results in a skipped child.
 type Scheduler struct{}
 
-// Due reports whether an auto-triggered consolidation is warranted now. It is
+// Due reports whether the project is due for background consolidation. It is
 // cheap by design (SPEC §8.2 zero-startup-overhead): when dream is disabled it
 // returns immediately without touching the filesystem; otherwise it reads
-// state.json once and defers to State.Due (which also returns false for a
-// never-run zero LastRunAt, so the first-ever run is never auto-triggered).
-func (Scheduler) Due(memoryRoot string, cfg Config, now time.Time) bool {
+// state.json once and uses the same schedule as MaybeRunBackground.
+func (Scheduler) Due(memoryRoot, projectDir string, cfg Config, now time.Time) bool {
 	if !cfg.Enabled {
 		return false
 	}
 	st, _ := LoadState(memoryRoot)
-	return st.Due(cfg, now)
+	return st.dueFor(projectDir, cfg, now)
 }
 
 // MaybeRunBackground checks (cheaply) whether a consolidation is due and, if so,
