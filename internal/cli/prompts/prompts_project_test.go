@@ -137,3 +137,22 @@ func TestBuildSlashRegistryNoPromptTemplatesDisablesProject(t *testing.T) {
 		t.Error("/review should NOT load under --no-prompt-templates")
 	}
 }
+
+func TestTemplatesWithoutHome(t *testing.T) {
+	dir := t.TempDir()
+	testutil.WritePrompt(t, dir, "project", "local.md", "project")
+	testutil.WritePrompt(t, dir, "cli", "explicit.md", "cli")
+	t.Setenv("SPARROW_HOME", "")
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	skills := []*runtime.Skill{{Frontmatter: runtime.SkillFrontmatter{Name: "linked"}}}
+	reg, _, err := BuildSlashRegistryWithWarnings(&cli.LiveConfig{}, nil, skills, nil, PromptTemplateSources{CLI: []string{filepath.Join(dir, "cli")}, ProjectTrusted: true, ProjectDir: filepath.Join(dir, "project")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"local", "explicit", "linked"} {
+		if _, ok := reg.Lookup(name); !ok {
+			t.Errorf("missing %s", name)
+		}
+	}
+}

@@ -377,7 +377,7 @@ func (r *SlashRegistry) List() []SlashCommand {
 // action does NOT run here) — callers that want action commands to execute must
 // use ResolveOutcome instead.
 func (r *SlashRegistry) Resolve(input string) (prompt string, handled bool, err error) {
-	out, err := r.ResolveOutcome(input)
+	out, err := r.resolve(input, false)
 	if err != nil {
 		return "", false, err
 	}
@@ -393,20 +393,27 @@ func (r *SlashRegistry) Resolve(input string) (prompt string, handled bool, err 
 // Kind:SlashPrompt, Message:<status>, Prompt:<text>} — the caller shows Message
 // then runs Prompt when non-empty. An unknown "/name" yields an error.
 func (r *SlashRegistry) ResolveOutcome(input string) (SlashOutcome, error) {
-	trimmed := strings.TrimLeft(input, " \t")
+	return r.resolve(input, true)
+}
+
+func (r *SlashRegistry) resolve(input string, execute bool) (SlashOutcome, error) {
+	trimmed := strings.TrimLeft(input, " \t\r\n")
 	if !strings.HasPrefix(trimmed, "/") {
 		return SlashOutcome{Handled: false, Kind: SlashPrompt, Prompt: input}, nil
 	}
 	rest := trimmed[1:]
 	name := rest
 	args := ""
-	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+	if i := strings.IndexAny(rest, " \t\n\r"); i >= 0 {
 		name = rest[:i]
 		args = strings.TrimSpace(rest[i+1:])
 	}
 	cmd, ok := r.commands[name]
 	if !ok {
 		return SlashOutcome{}, fmt.Errorf("unknown command %q", "/"+name)
+	}
+	if !execute && (cmd.Action != nil || cmd.Run != nil) {
+		return SlashOutcome{Handled: true}, nil
 	}
 	if cmd.Action != nil {
 		return SlashOutcome{Handled: true, Kind: SlashAction, Message: cmd.Action(args)}, nil
@@ -417,6 +424,9 @@ func (r *SlashRegistry) ResolveOutcome(input string) (SlashOutcome, error) {
 		// surface first; the caller shows Message then runs Prompt if non-empty.
 		message, prompt := cmd.Run(args)
 		return SlashOutcome{Handled: true, Kind: SlashPrompt, Message: message, Prompt: prompt}, nil
+	}
+	if cmd.Expand == nil {
+		return SlashOutcome{}, fmt.Errorf("command /%s has no handler", name)
 	}
 	return SlashOutcome{Handled: true, Kind: SlashPrompt, Prompt: cmd.Expand(args)}, nil
 }

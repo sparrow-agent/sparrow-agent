@@ -19,6 +19,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/spf13/pflag"
+
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
@@ -47,47 +49,32 @@ func runList(out, errOut io.Writer) int {
 	return 0
 }
 
-// runExport implements `sparrow session export <id> [flags]`. Flags are parsed
-// by hand (the top-level pflag set is not engaged for early-dispatch
-// subcommands): --format, --output, --no-redact, --include-system-prompt.
+// runExport implements `sparrow session export <id> [flags]`.
 func runExport(args []string, out, errOut io.Writer) int {
-	var id, format, outputPath string
-	noRedact := false
-	includeSys := false
-	rest := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--format", "-f":
-			if i+1 >= len(args) {
-				fmt.Fprintln(errOut, "sparrow session export: --format needs a value (md, json, html)")
-				return 2
-			}
-			i++
-			format = args[i]
-		case "--output", "-o":
-			if i+1 >= len(args) {
-				fmt.Fprintln(errOut, "sparrow session export: --output needs a path")
-				return 2
-			}
-			i++
-			outputPath = args[i]
-		case "--no-redact":
-			noRedact = true
-		case "--include-system-prompt":
-			includeSys = true
-		default:
-			if strings.HasPrefix(args[i], "-") {
-				fmt.Fprintf(errOut, "sparrow session export: unknown flag %q\n", args[i])
-				return 2
-			}
-			rest = append(rest, args[i])
-		}
-	}
-	if len(rest) != 1 || rest[0] == "" {
-		fmt.Fprintln(errOut, "usage: sparrow session export <session-id> [--format md|json|html] [--output path] [--no-redact] [--include-system-prompt]")
+	flags := pflag.NewFlagSet("session export", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var format, outputPath string
+	var noRedact, includeSys, help bool
+	flags.StringVarP(&format, "format", "f", "", "output format (md, json, html)")
+	flags.StringVarP(&outputPath, "output", "o", "", "output path (default stdout)")
+	flags.BoolVar(&noRedact, "no-redact", false, "include unredacted content")
+	flags.BoolVar(&includeSys, "include-system-prompt", false, "include the system prompt")
+	flags.BoolVarP(&help, "help", "h", false, "show help")
+	if err := flags.Parse(args); err != nil {
+		fmt.Fprintf(errOut, "sparrow session export: %v\n", err)
 		return 2
 	}
-	id = rest[0]
+	const usage = "usage: sparrow session export <session-id> [flags]"
+	if help {
+		fmt.Fprintln(out, usage)
+		fmt.Fprint(out, flags.FlagUsages())
+		return 0
+	}
+	if flags.NArg() != 1 || flags.Arg(0) == "" {
+		fmt.Fprintln(errOut, usage)
+		return 2
+	}
+	id := flags.Arg(0)
 
 	store, err := headless.SessionStore()
 	if err != nil {

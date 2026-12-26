@@ -152,3 +152,18 @@ func TestRunExportStdoutHTMLAndInvalidFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestExportEqualsAndHelp(t *testing.T) {
+	_, id := seedSession(t)
+	path := filepath.Join(t.TempDir(), "file=1.md")
+	var out, errs bytes.Buffer
+	if code := Run("export", []string{"--help"}, &out, &errs); code != 0 || !strings.Contains(out.String(), "--format") {
+		t.Errorf("help: %d %s", code, &errs)
+	}
+	if code := Run("export", []string{"--format=md", id, "--output=" + path, "--no-redact=false"}, &out, &errs); code != 0 {
+		t.Fatal(&errs)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Contains(data, []byte("[REDACTED]")) {
+		t.Fatal("redacted output missing", err)
+	}
+}
