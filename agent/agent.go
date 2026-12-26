@@ -1893,6 +1893,10 @@ func (s *Session) Provider() string {
 // store when WithMemory was used). Close is idempotent; subsequent calls return
 // nil, and subsequent run/queue operations return ErrSessionClosed.
 //
+// Close waits for idle operations and pending usage writes. Compact and
+// SwitchLeaf retain their caller contexts. Set a deadline on those contexts
+// to bound how long summarization can delay shutdown.
+//
 // Do not call Close from inside the session's own callbacks (hooks, onText,
 // onEvent, or a tool's Execute); call Abort instead to avoid deadlocking on the
 // active run settling.
