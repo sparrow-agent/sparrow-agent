@@ -455,11 +455,21 @@ func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 	for _, e := range entries {
 		var path string
 		var nested bool
+		isDir := e.IsDir()
+		if e.Type()&os.ModeSymlink != 0 {
+			link := filepath.Join(dir, e.Name())
+			info, err := os.Stat(link)
+			if err != nil {
+				warnings = append(warnings, SkillWarning{Path: link, Reason: err.Error()})
+				continue
+			}
+			isDir = info.IsDir()
+		}
 		switch {
-		case e.IsDir():
+		case isDir:
 			// Nested layout: <dir>/<name>/SKILL.md.
 			candidate := filepath.Join(dir, e.Name(), "SKILL.md")
-			if _, statErr := os.Stat(candidate); statErr != nil {
+			if info, statErr := os.Stat(candidate); statErr != nil || !info.Mode().IsRegular() {
 				continue
 			}
 			path = candidate

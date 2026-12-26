@@ -111,25 +111,25 @@ func BuildSlashRegistryWithWarnings(live *cli.LiveConfig, creds *provider.Creden
 	if !srcs.Disable {
 		dir := os.Getenv("SPARROW_HOME")
 		if dir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return reg, warnings, nil // built-ins only
+			if home, err := os.UserHomeDir(); err == nil {
+				dir = filepath.Join(home, ".sparrow")
 			}
-			dir = filepath.Join(home, ".sparrow")
 		}
-		// Load user prompt templates from both the legacy ~/.sparrow/commands and
-		// the pi-aligned ~/.sparrow/prompts (both non-recursive, global tier).
-		// Loading commands first means a same-named template in prompts/
-		// overrides the legacy one (last-write-wins within the global tier). A
-		// missing directory is not an error (LoadUserCommandsDir returns nil,
-		// nil for IsNotExist).
-		for _, sub := range []string{"commands", "prompts"} {
-			cmds, err := runtime.LoadUserCommandsDir(filepath.Join(dir, sub))
-			if err != nil {
-				return reg, warnings, err
-			}
-			for _, c := range cmds {
-				reg.AddUser(c)
+		if dir != "" {
+			// Load user prompt templates from both the legacy ~/.sparrow/commands and
+			// the pi-aligned ~/.sparrow/prompts (both non-recursive, global tier).
+			// Loading commands first means a same-named template in prompts/
+			// overrides the legacy one (last-write-wins within the global tier). A
+			// missing directory is not an error (LoadUserCommandsDir returns nil,
+			// nil for IsNotExist).
+			for _, sub := range []string{"commands", "prompts"} {
+				cmds, err := runtime.LoadUserCommandsDir(filepath.Join(dir, sub))
+				if err != nil {
+					return reg, warnings, err
+				}
+				for _, c := range cmds {
+					reg.AddUser(c)
+				}
 			}
 		}
 		// Settings-tier templates from the config.toml `prompts` array, then
