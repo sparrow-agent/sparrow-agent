@@ -44,7 +44,9 @@ type OpenAIDecoder struct {
 	text      strings.Builder
 	thinking  strings.Builder // reasoning_content / reasoning stream (if any)
 	toolCalls map[int]*openaiToolCall
-	toolOrder []int // tool-call indices in first-seen order
+	toolOrder []int // sorted slot indices
+	toolIDs   map[string]int
+	lastSlot  int
 
 	responseID      string
 	responseModel   string
@@ -57,7 +59,7 @@ type OpenAIDecoder struct {
 
 // NewOpenAIDecoder builds a fresh decoder for one streamed response.
 func NewOpenAIDecoder() *OpenAIDecoder {
-	return &OpenAIDecoder{toolCalls: make(map[int]*openaiToolCall)}
+	return &OpenAIDecoder{toolCalls: make(map[int]*openaiToolCall), toolIDs: make(map[string]int)}
 }
 
 // openaiChunk is the streamed chat.completion.chunk envelope.
@@ -95,7 +97,7 @@ type openaiChunk struct {
 }
 
 type openaiToolDelta struct {
-	Index    int    `json:"index"`
+	Index    *int   `json:"index"`
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
@@ -153,8 +155,8 @@ func (d *OpenAIDecoder) Decode(payload []byte) ([]StreamEvent, error) {
 			d.text.WriteString(choice.Delta.Content)
 			events = append(events, StreamTextEvent{Partial: d.partial()})
 		}
-		for _, tc := range choice.Delta.ToolCalls {
-			d.applyToolDelta(tc)
+		for pos, tc := range choice.Delta.ToolCalls {
+			d.applyToolDelta(tc, pos, len(choice.Delta.ToolCalls))
 			events = append(events, StreamToolCallEvent{Partial: d.partial()})
 		}
 		if choice.FinishReason != "" {
@@ -174,15 +176,36 @@ func (d *OpenAIDecoder) Finish() ([]StreamEvent, error) {
 }
 
 // applyToolDelta merges one tool-call fragment into the accumulated state.
-func (d *OpenAIDecoder) applyToolDelta(tc openaiToolDelta) {
-	call := d.toolCalls[tc.Index]
+func (d *OpenAIDecoder) applyToolDelta(tc openaiToolDelta, pos, count int) {
+	// Some gateways omit index. Prefer the stable ID, then the wire
+	// index, array position for parallel fragments, or the last active
+	// call for a single anonymous continuation.
+	slot := pos
+	if tc.Index != nil {
+		slot = *tc.Index
+	} else if count == 1 {
+		slot = d.lastSlot
+	}
+	if tc.ID != "" {
+		if prior, ok := d.toolIDs[tc.ID]; ok {
+			slot = prior
+		} else if old := d.toolCalls[slot]; old != nil && old.id != "" {
+			slot = len(d.toolCalls)
+			for d.toolCalls[slot] != nil {
+				slot++
+			}
+		}
+		d.toolIDs[tc.ID] = slot
+	}
+	d.lastSlot = slot
+	call := d.toolCalls[slot]
 	if call == nil {
 		call = &openaiToolCall{}
-		d.toolCalls[tc.Index] = call
-		pos := sort.SearchInts(d.toolOrder, tc.Index)
+		d.toolCalls[slot] = call
+		pos := sort.SearchInts(d.toolOrder, slot)
 		d.toolOrder = append(d.toolOrder, 0)
 		copy(d.toolOrder[pos+1:], d.toolOrder[pos:])
-		d.toolOrder[pos] = tc.Index
+		d.toolOrder[pos] = slot
 	}
 	if tc.ID != "" {
 		call.id = tc.ID

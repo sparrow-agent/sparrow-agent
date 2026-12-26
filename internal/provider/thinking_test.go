@@ -262,3 +262,35 @@ func TestOpenAIReasoningContentDecoding(t *testing.T) {
 		t.Error("expected at least one StreamThinkingEvent")
 	}
 }
+
+func TestProtectedThinkingReplay(t *testing.T) {
+	d := NewAnthropicDecoder()
+	if _, err := d.Decode([]byte(`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque=="}}`)); err != nil {
+		t.Fatal(err)
+	}
+	msg := d.partial()
+	msg.Content = append(msg.Content, agentcore.NewThinkingContent("unsigned"), agentcore.ThinkingContent{Redacted: true}, agentcore.NewTextContent("ok"))
+	blocks := encodeAnthropicMessage(msg).Content.([]map[string]any)
+	if len(blocks) != 2 || blocks[0]["data"] != "opaque==" || blocks[1]["text"] != "ok" {
+		t.Fatalf("bad replay: %+v", blocks)
+	}
+}
+
+func TestOpenAIMissingToolIndex(t *testing.T) {
+	for _, tail := range [][]string{
+		{`{"id":"b","function":{"arguments":"2}"}}`, `{"id":"a","function":{"arguments":"1}"}}`},
+		{`{"function":{"arguments":"1}"}},{"function":{"arguments":"2}"}}`},
+	} {
+		d := NewOpenAIDecoder()
+		chunks := []string{`{"id":"a","function":{"name":"first","arguments":"{\"a\":"}},{"id":"b","function":{"name":"second","arguments":"{\"b\":"}}`}
+		for _, calls := range append(chunks, tail...) {
+			if _, err := d.Decode([]byte(`{"choices":[{"delta":{"tool_calls":[` + calls + `]}}]}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := d.partial().ToolCalls()
+		if len(got) != 2 || got[0].ID != "a" || string(got[0].Arguments) != `{"a":1}` || got[1].ID != "b" || string(got[1].Arguments) != `{"b":2}` {
+			t.Fatalf("calls: %+v", got)
+		}
+	}
+}
