@@ -19,6 +19,7 @@ package runtime
 
 import (
 	"context"
+	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -70,11 +71,11 @@ func (r *RebuildResult) Event() agentcore.CompactionEvent {
 // If a checkpoint exists under memoryRoot, the compression boundary is inserted
 // at checkpoint.Watermark: messages before the watermark collapse to the
 // checkpoint summary (rendered as a single compaction message), and messages
-// at/after the watermark are preserved verbatim. The watermark is clamped to
-// [0, len(msgs)] so a stale checkpoint recorded against a longer history (or one
-// that has since been re-compacted) never slices out of range.
+// at/after the watermark are retained. An already-applied checkpoint leaves
+// history intact. Stale or split boundaries are ignored.
 //
-// If no checkpoint exists, it falls back to the lossy compaction path — the same
+// If no usable checkpoint exists and a stream is available, it falls back
+// to ordinary compaction — the same
 // compaction.Compact flow the loop's auto-compaction uses (runCompaction) — so
 // /rebuild still shrinks the context. When there is nothing to compact the
 // original list is returned with NoOp set.
@@ -102,10 +103,20 @@ func RebuildFromCheckpoint(
 		return nil, err
 	}
 	if ok {
-		return rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now), nil
+		result := rebuildFromLoadedCheckpoint(msgs, cp, tokensBefore, now)
+		if !result.NoOp || cfg == nil || (cfg.Stream == nil && cfg.SummaryStream == nil) {
+			return result, nil
+		}
+		if len(msgs) > 0 {
+			if head, ok := msgs[0].(agentcore.CompactionMessage); ok && head.Summary == cp.Summary {
+				return result, nil
+			}
+		}
+		// An unusable checkpoint cannot anchor this history. Derive
+		// a fresh summary from this branch when a stream is available.
 	}
 
-	// No checkpoint: fall back to the ordinary lossy compaction path.
+	// No usable checkpoint: fall back to the ordinary lossy compaction path.
 	res, err := runCompaction(ctx, msgs, cfg, "")
 	if err != nil {
 		return nil, err
@@ -133,18 +144,31 @@ func RebuildFromCheckpoint(
 	}, nil
 }
 
-// rebuildFromLoadedCheckpoint builds the rebuilt context from a loaded
-// checkpoint: the pre-watermark prefix collapses to a single compaction message
-// carrying cp.Summary, and the tail from the (clamped) watermark on is preserved
-// verbatim. It reuses compaction.CompactionResult.RebuildContext so the summary
-// message is shaped exactly like a compaction checkpoint.
+// A stale checkpoint cannot safely replace an unknown prefix. Keep
+// the original context intact when the anchor or boundary doesn't match.
 func rebuildFromLoadedCheckpoint(msgs agentcore.MessageList, cp *Checkpoint, tokensBefore int, now int64) *RebuildResult {
+	unchanged := &RebuildResult{Messages: msgs, NoOp: true, FromCheckpoint: true, KeptCount: len(msgs), TokensBefore: tokensBefore, TokensAfter: tokensBefore}
 	w := cp.Watermark
-	if w < 0 {
-		w = 0
+	if w < 0 || w > len(msgs) || strings.TrimSpace(cp.Summary) == "" {
+		return unchanged
 	}
-	if w > len(msgs) {
-		w = len(msgs)
+	if len(msgs) > 0 {
+		// Already applied. Older checkpoints have only a positional
+		// watermark, which is unsafe on any previously collapsed history.
+		if head, ok := msgs[0].(agentcore.CompactionMessage); ok && (head.Summary == cp.Summary || cp.PrefixHash == "") {
+			return unchanged
+		}
+	}
+	if cp.PrefixHash != "" {
+		anchor, err := checkpointPrefix(msgs[:w])
+		if err != nil || anchor != cp.PrefixHash {
+			return unchanged
+		}
+	}
+	// Never start a retained tail with a result separated from its
+	// assistant call. Leave the complete pair in its original context.
+	if w < len(msgs) && msgs[w].Role() == agentcore.RoleToolResult {
+		return unchanged
 	}
 	res := &compaction.CompactionResult{
 		Summary:        cp.Summary,
