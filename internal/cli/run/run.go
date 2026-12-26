@@ -415,6 +415,19 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 	// is fault-tolerant: a plugin that fails to start is logged and skipped, and
 	// disabling tools (--no-tools) skips plugin discovery entirely.
 	var mgr *plugin.Manager
+	// Ownership transfers to Env only after validation and prompt assembly.
+	ready := false
+	defer func() {
+		if ready {
+			return
+		}
+		if mgr != nil {
+			_ = mgr.Close()
+		}
+		if memStore != nil {
+			_ = memStore.Close()
+		}
+	}()
 	if !noTools {
 		if m, err := plugin.DiscoverFiltered(PluginsDir(), disabledPlugins, os.Stderr, os.Stderr); err == nil {
 			tools = append(tools, m.Tools()...)
@@ -464,6 +477,7 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 	if err != nil {
 		return Env{}, err
 	}
+	ready = true
 	return Env{
 		Cwd:           cwd,
 		Tools:         tools,

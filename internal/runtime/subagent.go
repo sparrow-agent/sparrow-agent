@@ -622,6 +622,9 @@ func defaultProcessCall(ctx context.Context, cfg SubAgentProcessConfig, params S
 // internal compactions, and any run error. Consumed usage is still returned on
 // error or abort so callers can report it accurately.
 func RunSubAgentOnceWithUsage(ctx context.Context, systemPrompt, prompt string, tools []agentcore.AgentTool, runCfg RunConfig) (string, SubAgentUsage, error) {
+	if runCfg.Cleanup != nil {
+		defer runCfg.Cleanup()
+	}
 	childCtx := &agentcore.AgentContext{
 		SystemPrompt: systemPrompt,
 		Messages: agentcore.MessageList{

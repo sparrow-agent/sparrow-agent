@@ -296,7 +296,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// guards it against a data race.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
+	sigDone := make(chan struct{})
+	defer func() {
+		signal.Stop(sigCh)
+		close(sigCh)
+		<-sigDone
+	}()
 	var (
 		mu        sync.Mutex
 		runCancel context.CancelFunc
@@ -307,6 +312,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		mu.Unlock()
 	}
 	go func() {
+		defer close(sigDone)
 		for range sigCh {
 			mu.Lock()
 			c := runCancel
