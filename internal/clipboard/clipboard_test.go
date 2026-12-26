@@ -8,9 +8,11 @@ package clipboard
 // empty temp dir.
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
+	"time"
 )
 
 // TestCopyUnavailableWhenNoUtility verifies Copy returns ErrUnavailable and
@@ -34,6 +36,7 @@ func TestCopyUnavailableWhenNoUtility(t *testing.T) {
 // succeeds when the utility exits 0. We plant a fake executable named after the
 // current platform's first candidate on PATH and confirm Copy returns nil.
 func TestCopyUsesUtilityOnPath(t *testing.T) {
+	t.Setenv("DISPLAY", ":0")
 	cands := candidates()
 	if len(cands) == 0 {
 		t.Skip("no clipboard candidates for this platform")
@@ -66,6 +69,8 @@ func TestCandidatesForOS(t *testing.T) {
 		t.Fatalf("darwin candidates = %+v, want [pbcopy]", darwin)
 	}
 
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	t.Setenv("DISPLAY", ":0")
 	linux := candidatesForOS("linux")
 	if len(linux) != 3 || linux[0].name != "wl-copy" || linux[1].name != "xclip" || linux[2].name != "xsel" {
 		t.Fatalf("linux candidates = %+v, want [wl-copy, xclip, xsel]", linux)
@@ -100,4 +105,39 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestLinuxDisplaySelection(t *testing.T) {
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("DISPLAY", ":0")
+	if got := candidatesForOS("linux"); len(got) != 2 || got[0].name != "xclip" {
+		t.Fatalf("X11 candidates: %v", got)
+	}
+	t.Setenv("DISPLAY", "")
+	if len(candidatesForOS("linux")) != 0 {
+		t.Fatal("offered display tools without a display")
+	}
+}
+
+func TestCopyFallbackAndTimeout(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("uses POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DISPLAY", ":0")
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	for name, script := range map[string]string{"wl-copy": "exit 1", "xclip": "read value; test \"$value\" = payload", "xsel": "exec /bin/sleep 10"} {
+		if err := os.WriteFile(dir+"/"+name, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyWith("payload", candidatesForOS("linux")[:2], time.Second); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err := copyWith("payload", []candidate{{name: "xsel"}}, 100*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+		t.Fatalf("timeout: %v after %v", err, time.Since(start))
+	}
 }

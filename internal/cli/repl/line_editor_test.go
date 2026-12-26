@@ -7,7 +7,9 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
@@ -595,5 +597,31 @@ func TestEditLoopMultiLineSubmitJoinsWithNewline(t *testing.T) {
 	}
 	if got != "a\nb\nc" {
 		t.Fatalf("submitted %q, want %q", got, "a\nb\nc")
+	}
+}
+
+func TestVisibleCompletionAndControlKeys(t *testing.T) {
+	for input, want := range map[string]string{
+		"ab\x1b[D\tX":               "aXb",
+		"ab\x1b[D\x1b[CX":           "abX",
+		"ab\x1b[97;5uX\x1b[101;5uY": "XabY",
+		"ab\x1bODX\x1bOFY":          "aXbY",
+		"a\x00\x07\x0bb":            "ab",
+		"ab\t":                      "abc\nnext",
+	} {
+		got, err := editorWithInput(input+"\r", "abc\nnext").editLoop("")
+		if err != nil || got != want {
+			t.Errorf("%q: got %q %v want %q", input, got, err, want)
+		}
+	}
+	var out bytes.Buffer
+	if _, err := editorWithOutput("ab\r", &out, "abc\nnext").editLoop(""); err != nil || strings.Contains(out.String(), "c\nnext") {
+		t.Errorf("multiline hint: %q %v", out.String(), err)
+	}
+	if got := displayWidth("中👩🏽‍💻"); got != 4 {
+		t.Errorf("width %d", got)
+	}
+	if !utf8.ValidString(rewindLabel(strings.Repeat("界", 66))) || !utf8.ValidString(ui.OneLine("a"+strings.Repeat("界", 130))) {
+		t.Error("invalid UTF-8")
 	}
 }

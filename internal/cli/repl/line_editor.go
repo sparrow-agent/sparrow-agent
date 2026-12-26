@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -178,76 +179,23 @@ func (b *mlBuffer) enterContinues() bool {
 	return k%2 == 1
 }
 
-// visibleWidth returns the number of terminal columns s occupies, skipping ANSI
-// CSI escape sequences so a colored prompt still aligns its continuation lines.
-// Wide runes (CJK ideographs, fullwidth forms, most emoji) count as two columns.
-func visibleWidth(s string) int {
-	w := 0
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b {
-			i++
-			if i < len(s) && s[i] == '[' {
-				i++
-				for i < len(s) && !(s[i] >= 0x40 && s[i] <= 0x7e) {
-					i++
-				}
-			}
-			if i < len(s) {
-				i++
-			}
-			continue
+// Measure complete grapheme clusters (including joined emoji) and ignore ANSI.
+func visibleWidth(s string) int { return ui.Width(s) }
+func displayWidth(s string) int { return ui.Width(s) }
+func runeWidth(r rune) int      { return ui.Width(string(r)) }
+
+func (b *mlBuffer) canShowSuggestion() bool {
+	return b.single() && b.col == utf8.RuneCountInString(b.lines[0])
+}
+
+// Only fold the hint. Accepting a history item restores the original text.
+func inlineHint(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		i += size
-		w += runeWidth(r)
-	}
-	return w
-}
-
-// displayWidth returns the number of terminal columns the plain string s
-// occupies, summing each rune's cell width. Unlike visibleWidth it does not
-// strip ANSI escapes — callers pass already-plain buffer text.
-func displayWidth(s string) int {
-	w := 0
-	for _, r := range s {
-		w += runeWidth(r)
-	}
-	return w
-}
-
-// runeWidth reports how many terminal cells a rune occupies: 0 for combining /
-// zero-width marks, 2 for East Asian wide and fullwidth characters (and most
-// emoji), 1 otherwise. This is what keeps the cursor aligned when the line
-// contains CJK text, where one rune spans two columns.
-func runeWidth(r rune) int {
-	switch {
-	case r == 0:
-		return 0
-	case (r >= 0x0300 && r <= 0x036F), // combining diacritical marks
-		(r >= 0x1AB0 && r <= 0x1AFF), // combining diacritical marks extended
-		(r >= 0x1DC0 && r <= 0x1DFF), // combining diacritical marks supplement
-		(r >= 0x20D0 && r <= 0x20FF), // combining marks for symbols
-		(r >= 0xFE20 && r <= 0xFE2F), // combining half marks
-		r == 0x200B:                  // zero width space
-		return 0
-	case (r >= 0x1100 && r <= 0x115F), // Hangul Jamo
-		(r >= 0x2E80 && r <= 0x303E),   // CJK radicals, Kangxi, CJK symbols
-		(r >= 0x3041 && r <= 0x33FF),   // Hiragana, Katakana, CJK compat
-		(r >= 0x3400 && r <= 0x4DBF),   // CJK Ext A
-		(r >= 0x4E00 && r <= 0x9FFF),   // CJK Unified Ideographs
-		(r >= 0xA000 && r <= 0xA4CF),   // Yi
-		(r >= 0xAC00 && r <= 0xD7A3),   // Hangul syllables
-		(r >= 0xF900 && r <= 0xFAFF),   // CJK compat ideographs
-		(r >= 0xFE10 && r <= 0xFE19),   // vertical forms
-		(r >= 0xFE30 && r <= 0xFE6F),   // CJK compat forms
-		(r >= 0xFF00 && r <= 0xFF60),   // fullwidth forms
-		(r >= 0xFFE0 && r <= 0xFFE6),   // fullwidth signs
-		(r >= 0x1F300 && r <= 0x1FAFF), // emoji & pictographs
-		(r >= 0x20000 && r <= 0x3FFFD): // CJK Ext B and beyond
-		return 2
-	default:
-		return 1
-	}
+		return r
+	}, s)
 }
 
 // runeOffset converts a rune column into a byte offset within s.
@@ -489,6 +437,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 	// visible returns the suggestion currently shown/accepted: the candidate at
 	// the selected index, clamped to the available list.
 	visible := func() string {
+		if !buf.canShowSuggestion() {
+			return ""
+		}
 		cands := e.suggestions(buf.String())
 		if len(cands) == 0 {
 			return ""
@@ -529,7 +480,7 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 		}
 		// The dim completion hint only fits on a single line with the cursor at
 		// its end, where it can't collide with continuation rows.
-		if buf.single() && buf.col == utf8.RuneCountInString(buf.lines[0]) {
+		if buf.canShowSuggestion() {
 			if s := visible(); s != "" {
 				input := buf.lines[0]
 				if strings.HasPrefix(s, "/") {
@@ -539,11 +490,11 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 					if cmd, ok := e.slash.Lookup(s[1:]); ok {
 						label = formatSlashAutocompleteLabel(cmd)
 					}
-					fmt.Fprintf(e.out, "\033[2m -> %s\033[0m", label)
+					fmt.Fprintf(e.out, "\033[2m -> %s\033[0m", inlineHint(label))
 				} else if strings.HasPrefix(s, input) {
-					fmt.Fprintf(e.out, "\033[2m%s\033[0m", s[len(input):])
+					fmt.Fprintf(e.out, "\033[2m%s\033[0m", inlineHint(s[len(input):]))
 				} else {
-					fmt.Fprintf(e.out, "\033[2m → %s\033[0m", s)
+					fmt.Fprintf(e.out, "\033[2m → %s\033[0m", inlineHint(s))
 				}
 			}
 		}
@@ -627,7 +578,7 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 			if escErr != nil {
 				return buf.String(), escErr
 			}
-			if b2 == '[' {
+			if b2 == '[' || b2 == 'O' {
 				var params []byte
 				var final byte
 				for {
@@ -654,6 +605,10 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 						} else if res, done := tryEnter(); done {
 							return res, nil
 						}
+					case ctrl && code == 'a':
+						buf.home()
+					case ctrl && code == 'e':
+						buf.end()
 					case ctrl && code == 'd':
 						// Ctrl+D: EOF on an empty line. Under the kitty keyboard
 						// protocol (enabled via \x1b[>1u) the terminal reports it here
@@ -726,7 +681,7 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 								buf.setString(e.history[histNav])
 								selected = 0
 							}
-						} else if n := len(e.suggestions(buf.String())); n > 0 {
+						} else if n := len(e.suggestions(buf.String())); buf.canShowSuggestion() && n > 0 {
 							selected = (selected - 1 + n) % n
 						}
 					}
@@ -745,13 +700,16 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 								buf.setString("")
 							}
 							selected = 0
-						} else if n := len(e.suggestions(buf.String())); n > 0 {
+						} else if n := len(e.suggestions(buf.String())); buf.canShowSuggestion() && n > 0 {
 							selected = (selected + 1) % n
 						}
 					}
 				}
 			}
 		default:
+			if b < 32 {
+				continue
+			}
 			bytes := []byte{b}
 			want := 1
 			switch {

@@ -2,15 +2,18 @@
 // platform's clipboard utility (US-009, #125). It deliberately avoids any cgo or
 // third-party dependency: it probes for the standard command-line tools
 // (pbcopy on macOS, wl-copy / xclip / xsel on Linux) and pipes text to the first
-// one found. When no utility is available it reports ErrUnavailable so the
+// one that succeeds. When no utility is available it reports ErrUnavailable so the
 // caller can degrade gracefully (e.g. print the text instead).
 package clipboard
 
 import (
+	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ErrUnavailable is returned by Copy when no supported clipboard utility is
@@ -43,29 +46,43 @@ func candidatesForOS(goos string) []candidate {
 			{name: "clip"},
 		}
 	default: // linux and other unixes
-		return []candidate{
-			{name: "wl-copy"},
-			{name: "xclip", args: []string{"-selection", "clipboard"}},
-			{name: "xsel", args: []string{"--clipboard", "--input"}},
+		var tools []candidate
+		if os.Getenv("WAYLAND_DISPLAY") != "" {
+			tools = append(tools, candidate{name: "wl-copy"})
 		}
+		if os.Getenv("DISPLAY") != "" {
+			tools = append(tools, candidate{name: "xclip", args: []string{"-selection", "clipboard"}}, candidate{name: "xsel", args: []string{"--clipboard", "--input"}})
+		}
+		return tools
 	}
 }
 
-// Copy writes text to the system clipboard using the first available platform
-// utility. It returns ErrUnavailable if none is found (so callers can fall back
-// to printing), or the underlying exec error if a utility was found but failed.
-func Copy(text string) error {
-	for _, c := range candidates() {
+// Copy tries each available utility until one accepts the payload.
+func Copy(text string) error { return copyWith(text, candidates(), 5*time.Second) }
+
+func copyWith(text string, tools []candidate, timeout time.Duration) error {
+	var failures []error
+	for _, c := range tools {
 		path, err := exec.LookPath(c.name)
 		if err != nil {
 			continue
 		}
-		cmd := exec.Command(path, c.args...)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		cmd := exec.CommandContext(ctx, path, c.args...)
+		cmd.WaitDelay = 250 * time.Millisecond
 		cmd.Stdin = strings.NewReader(text)
-		if err := cmd.Run(); err != nil {
-			return err
+		err = cmd.Run()
+		if err != nil && ctx.Err() != nil {
+			err = ctx.Err()
 		}
-		return nil
+		cancel()
+		if err == nil {
+			return nil
+		}
+		failures = append(failures, err)
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
 	}
 	return ErrUnavailable
 }

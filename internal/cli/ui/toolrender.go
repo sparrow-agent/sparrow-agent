@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -72,7 +73,11 @@ func OneLine(s string) string {
 	}
 	const max = 120
 	if len(s) > max {
-		s = s[:max] + " …"
+		end := max
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		s = s[:end] + " …"
 	}
 	return s
 }
