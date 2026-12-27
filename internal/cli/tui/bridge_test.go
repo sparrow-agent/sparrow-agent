@@ -127,6 +127,7 @@ func TestStreamHandlerTurnActivityTiming(t *testing.T) {
 	h := newStreamHandler(ch, nil)
 	h.OnEvent(agentcore.TurnStartEvent{})
 	time.Sleep(time.Millisecond)
+	h.OnEvent(agentcore.MessageEndEvent{})
 	h.OnEvent(agentcore.TurnEndEvent{})
 	h.OnTurnEnd(agentcore.AssistantMessage{}, nil)
 

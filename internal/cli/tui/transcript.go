@@ -358,6 +358,11 @@ func (t *transcript) toggleCollapsibles() bool {
 			if !t.blocks[i].activity.expanded {
 				expand = true
 			}
+			for _, card := range t.blocks[i].activity.tools {
+				if card != nil && !card.expanded {
+					expand = true
+				}
+			}
 		case roleTool:
 			if t.blocks[i].card == nil {
 				continue
@@ -381,6 +386,11 @@ func (t *transcript) toggleCollapsibles() bool {
 		case roleActivity:
 			if t.blocks[i].activity != nil {
 				t.blocks[i].activity.expanded = expand
+				for _, card := range t.blocks[i].activity.tools {
+					if card != nil {
+						card.expanded = expand
+					}
+				}
 			}
 		case roleTool:
 			if t.blocks[i].card != nil {
@@ -412,13 +422,52 @@ func (t *transcript) toggleAtRow(row int) bool {
 		if i > 0 && t.blocks[i].role == roleUser {
 			line++
 		}
-		if rendered != "" && target == line {
-			return t.toggleBlock(i)
+		if rendered != "" && target >= line {
+			if t.blocks[i].role == roleActivity && target < line+strings.Count(rendered, "\n")+1 {
+				return t.toggleActivityRow(i, target-line)
+			}
+			if target == line {
+				return t.toggleBlock(i)
+			}
 		}
 		line += strings.Count(rendered, "\n") + 1
 		if target < line {
 			return false
 		}
+	}
+	return false
+}
+
+// toggleActivityRow toggles an activity summary or one of its nested tool-card
+// headers. offset is the rendered row relative to the activity's first row.
+func (t *transcript) toggleActivityRow(index, offset int) bool {
+	activity := t.blocks[index].activity
+	if activity == nil {
+		return false
+	}
+	if offset == 0 {
+		return t.toggleBlock(index)
+	}
+	if !activity.expanded {
+		return false
+	}
+
+	row := strings.Count(t.renderMarked("✻", t.theme.Spinner, t.theme.System, activitySummary(activity), false), "\n") + 1
+	if strings.TrimSpace(activity.thought) != "" {
+		thought := t.renderMarked(" ", t.theme.Spinner, t.theme.System, activity.thought, false)
+		row += strings.Count(thought, "\n") + 1
+	}
+	for _, card := range activity.tools {
+		if card == nil {
+			continue
+		}
+		if offset == row {
+			card.expanded = !card.expanded
+			t.reflow()
+			return true
+		}
+		rendered := card.render(t.theme, t.width)
+		row += strings.Count(rendered, "\n") + 1
 	}
 	return false
 }
@@ -429,7 +478,13 @@ func (t *transcript) toggleBlock(index int) bool {
 		if t.blocks[index].activity == nil {
 			return false
 		}
-		t.blocks[index].activity.expanded = !t.blocks[index].activity.expanded
+		activity := t.blocks[index].activity
+		activity.expanded = !activity.expanded
+		for _, card := range activity.tools {
+			if card != nil {
+				card.expanded = activity.expanded
+			}
+		}
 	case roleTool:
 		if t.blocks[index].card == nil {
 			return false

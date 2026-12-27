@@ -452,6 +452,48 @@ func TestTranscriptActivityCapsEachToolOutputAtTenLines(t *testing.T) {
 	}
 }
 
+func TestTranscriptActivityToolOutputCanExpand(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(120, 80)
+	tr.startActivity()
+	var b strings.Builder
+	for i := 0; i < maxToolOutputLines+5; i++ {
+		fmt.Fprintf(&b, "line-%02d\n", i)
+	}
+	card := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "long-output"},
+		response: parseToolResult(b.String()),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(card)
+	tr.finalizeActivity(time.Second, "inspect output")
+
+	if strings.Contains(stripANSI(tr.renderAll()), "line-14") {
+		t.Fatal("tool output should start collapsed to its preview")
+	}
+	if !tr.toggleCollapsibles() || !card.expanded {
+		t.Fatal("Ctrl+O should expand nested tool cards")
+	}
+	if !strings.Contains(stripANSI(tr.renderAll()), "line-14") {
+		t.Fatal("expanded nested tool card should show its full output")
+	}
+
+	card.expanded = false
+	tr.reflow()
+	rows := strings.Split(stripANSI(tr.renderAll()), "\n")
+	toolRow := -1
+	for i, row := range rows {
+		if strings.Contains(row, "bash(long-output)") {
+			toolRow = i
+			break
+		}
+	}
+	if toolRow < 0 || !tr.toggleAtRow(toolRow) || !card.expanded {
+		t.Fatalf("clicking nested tool header should expand it; row=%d", toolRow)
+	}
+}
+
 func TestTranscriptCtrlOExpandsEveryActivitySummary(t *testing.T) {
 	tr := newTranscript(DefaultTheme())
 	tr.setSize(96, 40)

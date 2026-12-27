@@ -105,6 +105,19 @@ func TestRunEndAddsFinishedSummary(t *testing.T) {
 	if !strings.Contains(joined, "Run ended: boom") {
 		t.Errorf("failed run missing error footer: %q", joined)
 	}
+
+	providerFailed := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 80, Height: 20})
+	providerFailed.running = true
+	providerFailed.spinner.begin(time.Now(), "")
+	providerFailed = apply(t, providerFailed, turnEndMsg{msg: agentcore.AssistantMessage{
+		StopReason:   agentcore.StopReasonError,
+		ErrorMessage: "provider failed",
+	}})
+	providerFailed = apply(t, providerFailed, runEndMsg{})
+	joined = strings.Join(blockTexts(providerFailed.transcript), "\n")
+	if strings.Contains(joined, "Finished in ") {
+		t.Errorf("provider failure should not show a Finished footer: %q", joined)
+	}
 }
 
 // TestModelNewlineKeys verifies that Shift+Enter inserts a line break at the

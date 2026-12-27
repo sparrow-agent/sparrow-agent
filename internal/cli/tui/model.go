@@ -230,7 +230,8 @@ type Model struct {
 	shellRunFn   func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg)
 
 	// runTools counts tools started in the active run for the completion summary.
-	runTools int
+	runTools          int
+	runTerminalFailed bool
 }
 
 const (
@@ -563,12 +564,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// output at all. Mirrors the headless driver and the line-based REPL.
 		switch msg.msg.StopReason {
 		case agentcore.StopReasonError:
+			m.runTerminalFailed = true
 			reason := strings.TrimSpace(msg.msg.ErrorMessage)
 			if reason == "" {
 				reason = "the provider returned an error with no message"
 			}
 			m.transcript.addSystem("error: " + reason)
 		case agentcore.StopReasonAborted:
+			m.runTerminalFailed = true
 			m.transcript.addSystem("error: aborted")
 		default:
 			// A turn that ends cleanly (end_turn) but produced no text, no thinking,
@@ -753,7 +756,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil && !wasRedirect {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
 		}
-		if msg.err == nil && wasRunning {
+		if msg.err == nil && wasRunning && !m.runTerminalFailed {
 			summary := "Finished in " + formatElapsed(runElapsed)
 			if m.runTools > 0 {
 				summary += fmt.Sprintf(" · %d tool", m.runTools)
@@ -765,6 +768,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.transcript.addSystem(summary)
 		}
 		m.runTools = 0
+		m.runTerminalFailed = false
 		// Persist the turn's new messages as a branch so the conversation survives
 		// exit and can be resumed (FR-16). This is race-free: the pump goroutine
 		// owns agentCtx.Messages during the run and only sends runEndMsg after

@@ -149,7 +149,10 @@ func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEve
 				turnStarted = time.Now()
 				turnDuration = 0
 				ch <- turnStartMsg{}
-			case agentcore.TurnEndEvent:
+			case agentcore.MessageEndEvent:
+				// MessageEnd is emitted as soon as the model response finishes.
+				// TurnEnd follows tool execution, so timing it would mislabel a long
+				// shell command as model thinking time.
 				if !turnStarted.IsZero() {
 					turnDuration = time.Since(turnStarted)
 				}
