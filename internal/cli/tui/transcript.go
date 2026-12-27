@@ -1,13 +1,16 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
 // This file implements the scrolling transcript region of the full-screen TUI
@@ -28,6 +31,8 @@ const (
 	roleAssistant
 	roleSystem
 	roleTool
+	roleThought
+	roleActivity
 	// roleBanner is the startup logo + config splash. Its text is pre-rendered
 	// (already colored, already laid out) and emitted verbatim, so reflow neither
 	// wraps it nor overrides its colors with a role style.
@@ -43,10 +48,12 @@ const (
 // points at the live tool card (#389); the pointer lets a later toolEndMsg /
 // Ctrl+O mutate the card in place and have it re-render on the next reflow.
 type transcriptBlock struct {
-	role   blockRole
-	text   string
-	stream *strings.Builder
-	card   *toolCard
+	role     blockRole
+	text     string
+	stream   *strings.Builder
+	card     *toolCard
+	activity *activityBlock
+	expanded bool
 
 	rendered          string
 	renderedWidth     int
@@ -56,6 +63,13 @@ type transcriptBlock struct {
 	altWidth          int
 	altStreaming      bool
 	altValid          bool
+}
+
+type activityBlock struct {
+	thought  string
+	tools    []*toolCard
+	duration time.Duration
+	expanded bool
 }
 
 func (b *transcriptBlock) invalidateRender() {
@@ -95,6 +109,7 @@ type transcript struct {
 
 	blocks          []transcriptBlock
 	activeAssistant int
+	activeActivity  int
 
 	// follow is the stick-to-bottom intent: while true, every reflow snaps the
 	// viewport to the newest line so streamed output stays visible. It is set
@@ -114,6 +129,7 @@ func newTranscript(theme Theme) transcript {
 		vp:              vp,
 		theme:           theme,
 		activeAssistant: -1,
+		activeActivity:  -1,
 	}
 }
 
@@ -183,7 +199,32 @@ func (t *transcript) addWarning(text string) {
 // state change (toolEndMsg) or expand toggle (Ctrl+O) followed by reflow
 // re-renders it in place.
 func (t *transcript) addToolCard(c *toolCard) {
+	if t.activeActivity >= 0 && t.activeActivity < len(t.blocks) &&
+		t.blocks[t.activeActivity].activity != nil {
+		t.blocks[t.activeActivity].activity.tools = append(t.blocks[t.activeActivity].activity.tools, c)
+		t.reflow()
+		return
+	}
 	t.blocks = append(t.blocks, transcriptBlock{role: roleTool, card: c})
+	t.reflow()
+}
+
+func (t *transcript) startActivity() {
+	t.blocks = append(t.blocks, transcriptBlock{
+		role:     roleActivity,
+		activity: &activityBlock{expanded: true},
+	})
+	t.activeActivity = len(t.blocks) - 1
+	t.reflow()
+}
+
+// addThought appends a collapsed reasoning block. The full reasoning text stays
+// in the transcript and expands with Ctrl+O.
+func (t *transcript) addThought(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	t.blocks = append(t.blocks, transcriptBlock{role: roleThought, text: text})
 	t.reflow()
 }
 
@@ -191,6 +232,9 @@ func (t *transcript) addToolCard(c *toolCard) {
 // the first delta of a turn. The re-flow auto-sticks to the bottom when the user
 // has not scrolled up.
 func (t *transcript) appendDelta(delta string) {
+	if strings.TrimSpace(delta) != "" {
+		t.collapseActivities()
+	}
 	if t.activeAssistant < 0 {
 		t.blocks = append(t.blocks, transcriptBlock{
 			role:   roleAssistant,
@@ -214,6 +258,10 @@ func (t *transcript) appendDelta(delta string) {
 // arrive without incremental deltas); otherwise the accumulated deltas stand.
 func (t *transcript) finalizeTurn(msg agentcore.AssistantMessage) {
 	text := agentcore.ContentToText(msg.Content)
+	thought := thinkingFromContent(msg.Content)
+	if strings.TrimSpace(text) != "" {
+		t.collapseActivities()
+	}
 	if t.activeAssistant >= 0 {
 		blk := &t.blocks[t.activeAssistant]
 		if text != "" {
@@ -224,11 +272,63 @@ func (t *transcript) finalizeTurn(msg agentcore.AssistantMessage) {
 			blk.stream = nil
 		}
 		blk.invalidateRender()
-	} else if text != "" {
-		t.blocks = append(t.blocks, transcriptBlock{role: roleAssistant, text: text})
+		if thought != "" && t.activeActivity < 0 {
+			index := t.activeAssistant
+			t.blocks = append(t.blocks, transcriptBlock{})
+			copy(t.blocks[index+1:], t.blocks[index:])
+			t.blocks[index] = transcriptBlock{role: roleThought, text: thought}
+			t.activeAssistant++
+		}
+	} else if thought != "" || text != "" {
+		if thought != "" && t.activeActivity < 0 {
+			t.blocks = append(t.blocks, transcriptBlock{role: roleThought, text: thought})
+		}
+		if text != "" {
+			t.blocks = append(t.blocks, transcriptBlock{role: roleAssistant, text: text})
+		}
 	}
 	t.activeAssistant = -1
+	t.activeActivity = -1
 	t.reflow()
+}
+
+func (t *transcript) collapseActivities() {
+	for i := range t.blocks {
+		if t.blocks[i].role == roleActivity && t.blocks[i].activity != nil {
+			t.blocks[i].activity.expanded = false
+		}
+	}
+}
+
+func (t *transcript) finalizeActivity(duration time.Duration, thought string) {
+	if t.activeActivity < 0 || t.activeActivity >= len(t.blocks) {
+		return
+	}
+	activity := t.blocks[t.activeActivity].activity
+	if activity == nil {
+		return
+	}
+	if thought != "" {
+		activity.thought = thought
+	}
+	activity.duration = duration
+	if activity.thought == "" && len(activity.tools) == 0 {
+		t.blocks = append(t.blocks[:t.activeActivity], t.blocks[t.activeActivity+1:]...)
+		if t.activeAssistant > t.activeActivity {
+			t.activeAssistant--
+		}
+		t.activeActivity = -1
+	}
+}
+
+func thinkingFromContent(content agentcore.ContentList) string {
+	var parts []string
+	for _, block := range content {
+		if thought, ok := block.(agentcore.ThinkingContent); ok && strings.TrimSpace(thought.Thinking) != "" {
+			parts = append(parts, thought.Thinking)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // update forwards a message (typically a key press or scroll) to the viewport so
@@ -239,6 +339,164 @@ func (t *transcript) update(msg tea.Msg) tea.Cmd {
 	t.vp, cmd = t.vp.Update(msg)
 	t.follow = t.vp.AtBottom()
 	return cmd
+}
+
+// toggleCollapsibles expands or collapses every collapsible transcript block
+// together. If any block is collapsed, one Ctrl+O reveals all of them; once all
+// are expanded, the next press collapses them again. This keeps earlier activity
+// summaries reachable even when a run produced several tool rounds.
+func (t *transcript) toggleCollapsibles() bool {
+	expand := false
+	found := false
+	for i := range t.blocks {
+		switch t.blocks[i].role {
+		case roleActivity:
+			if t.blocks[i].activity == nil {
+				continue
+			}
+			found = true
+			if !t.blocks[i].activity.expanded {
+				expand = true
+			}
+			for _, card := range t.blocks[i].activity.tools {
+				if card != nil && !card.expanded {
+					expand = true
+				}
+			}
+		case roleTool:
+			if t.blocks[i].card == nil {
+				continue
+			}
+			found = true
+			if !t.blocks[i].card.expanded {
+				expand = true
+			}
+		case roleThought:
+			found = true
+			if !t.blocks[i].expanded {
+				expand = true
+			}
+		}
+	}
+	if !found {
+		return false
+	}
+	for i := range t.blocks {
+		switch t.blocks[i].role {
+		case roleActivity:
+			if t.blocks[i].activity != nil {
+				t.blocks[i].activity.expanded = expand
+				for _, card := range t.blocks[i].activity.tools {
+					if card != nil {
+						card.expanded = expand
+					}
+				}
+			}
+		case roleTool:
+			if t.blocks[i].card != nil {
+				t.blocks[i].card.expanded = expand
+			}
+		case roleThought:
+			t.blocks[i].expanded = expand
+		}
+	}
+	t.reflow()
+	return true
+}
+
+// toggleAtRow toggles the collapsible block whose header or summary occupies
+// the given visible transcript row. It is used by mouse clicks and maps the
+// viewport row back through the current scroll offset.
+func (t *transcript) toggleAtRow(row int) bool {
+	if row < 0 || row >= t.vp.Height() {
+		return false
+	}
+	target := t.vp.YOffset() + row
+	line := 0
+	for i := range t.blocks {
+		rendered := t.renderBlock(t.blocks[i], i == t.activeAssistant)
+		// renderAll inserts one newline before every block after the first.
+		// The line count of the preceding block already accounts for that
+		// transition; only a user block's additional blank line advances the
+		// next header by one more row.
+		if i > 0 && t.blocks[i].role == roleUser {
+			line++
+		}
+		if rendered != "" && target >= line {
+			if t.blocks[i].role == roleActivity && target < line+strings.Count(rendered, "\n")+1 {
+				return t.toggleActivityRow(i, target-line)
+			}
+			if target == line {
+				return t.toggleBlock(i)
+			}
+		}
+		line += strings.Count(rendered, "\n") + 1
+		if target < line {
+			return false
+		}
+	}
+	return false
+}
+
+// toggleActivityRow toggles an activity summary or one of its nested tool-card
+// headers. offset is the rendered row relative to the activity's first row.
+func (t *transcript) toggleActivityRow(index, offset int) bool {
+	activity := t.blocks[index].activity
+	if activity == nil {
+		return false
+	}
+	if offset == 0 {
+		return t.toggleBlock(index)
+	}
+	if !activity.expanded {
+		return false
+	}
+
+	row := strings.Count(t.renderMarked("✻", t.theme.Spinner, t.theme.System, activitySummary(activity), false), "\n") + 1
+	if strings.TrimSpace(activity.thought) != "" {
+		thought := t.renderMarked(" ", t.theme.Spinner, t.theme.System, activity.thought, false)
+		row += strings.Count(thought, "\n") + 1
+	}
+	for _, card := range activity.tools {
+		if card == nil {
+			continue
+		}
+		if offset == row {
+			card.expanded = !card.expanded
+			t.reflow()
+			return true
+		}
+		rendered := card.render(t.theme, t.width)
+		row += strings.Count(rendered, "\n") + 1
+	}
+	return false
+}
+
+func (t *transcript) toggleBlock(index int) bool {
+	switch t.blocks[index].role {
+	case roleActivity:
+		if t.blocks[index].activity == nil {
+			return false
+		}
+		activity := t.blocks[index].activity
+		activity.expanded = !activity.expanded
+		for _, card := range activity.tools {
+			if card != nil {
+				card.expanded = activity.expanded
+			}
+		}
+	case roleTool:
+		if t.blocks[index].card == nil {
+			return false
+		}
+		t.blocks[index].card.expanded = !t.blocks[index].card.expanded
+	case roleThought:
+		t.blocks[index].expanded = !t.blocks[index].expanded
+	default:
+		return false
+	}
+	t.reflow()
+	return true
 }
 
 // scrollToRow positions the viewport so the scrollbar thumb aligns with the
@@ -420,8 +678,9 @@ func (t *transcript) reflow() {
 }
 
 // renderAll joins every block, rendered to the current content width, into the
-// transcript body string. Consecutive turns are separated by a blank line before
-// a new user turn so requests read as visually distinct.
+// transcript body string. Every block is separated by a blank line so each
+// section (prompt, reply, tool card, meta notice, recap) reads as its own
+// paragraph rather than running together.
 func (t *transcript) renderAll() string {
 	var b strings.Builder
 	for i := range t.blocks {
@@ -442,9 +701,9 @@ func (t *transcript) renderAll() string {
 func (t *transcript) renderBlockCached(index int) string {
 	blk := &t.blocks[index]
 	streaming := index == t.activeAssistant
-	// Tool cards mutate through shared pointers, so render them fresh rather
-	// than tracking every nested field mutation.
-	if blk.role == roleTool {
+	// Collapsible blocks mutate through shared pointers or flags, so render them
+	// fresh rather than tracking every nested state change in the text cache.
+	if blk.role == roleTool || blk.role == roleActivity || blk.role == roleThought {
 		return t.renderBlock(*blk, streaming)
 	}
 	if blk.renderedValid && blk.renderedWidth == t.width && blk.renderedStreaming == streaming {
@@ -468,30 +727,183 @@ func (t *transcript) renderBlockCached(index int) string {
 }
 
 // renderBlock wraps a block's text to the content width and applies the role's
-// theme style. Wrapping happens on the raw text (measured in display columns via
-// WrapToWidth) before styling so ANSI escapes never confuse the width math and
-// no double-width rune is split. A finalized assistant block is rendered as
-// Markdown (fix #3, mirroring the REPL's turn-end render); the still-streaming
-// block (streaming==true) stays plain text because Markdown can only be laid out
-// once the whole block is known.
+// theme style and leading section marker. Wrapping happens on the raw text
+// (measured in display columns via WrapToWidth) before styling so ANSI escapes
+// never confuse the width math and no double-width rune is split. A finalized
+// assistant block is rendered as Markdown (fix #3, mirroring the REPL's
+// turn-end render); the still-streaming block (streaming==true) stays plain text
+// because Markdown can only be laid out once the whole block is known.
 func (t transcript) renderBlock(blk transcriptBlock, streaming bool) string {
 	if blk.role == roleTool && blk.card != nil {
 		return blk.card.render(t.theme, t.width)
+	}
+	if blk.role == roleActivity && blk.activity != nil {
+		return t.renderActivity(blk.activity)
 	}
 	switch blk.role {
 	case roleBanner:
 		return blk.text
 	case roleUser:
-		return t.theme.User.Render(WrapToWidth(blk.text, t.width))
+		return t.renderMarked("❯", t.theme.Accent, t.theme.User, blk.text, false)
 	case roleSystem:
-		return t.theme.System.Render(WrapToWidth(blk.text, t.width))
+		icon, iconStyle, bodyStyle := t.systemMarker(blk.text)
+		return t.renderMarked(icon, iconStyle, bodyStyle, blk.text, false)
 	case roleWarning:
-		return t.theme.Warn.Render(WrapToWidth(blk.text, t.width))
+		return t.renderMarked("!", t.theme.Warn, t.theme.Warn, blk.text, false)
+	case roleThought:
+		return t.renderThought(blk)
 	default:
 		text := blk.displayText()
 		if streaming {
-			return t.theme.Assistant.Render(WrapToWidth(text, t.width))
+			return t.renderMarked("●", t.theme.Success, t.theme.Assistant, text, false)
 		}
-		return renderMarkdown(text, t.width)
+		return t.renderMarked("●", t.theme.Success, t.theme.Assistant, text, true)
+	}
+}
+
+func (t transcript) renderActivity(activity *activityBlock) string {
+	summary := activitySummary(activity)
+	if summary == "" {
+		return ""
+	}
+	if !activity.expanded {
+		return t.renderMarked("✻", t.theme.Spinner, t.theme.System, summary, false)
+	}
+	parts := []string{t.renderMarked("✻", t.theme.Spinner, t.theme.System, summary, false)}
+	if strings.TrimSpace(activity.thought) != "" {
+		parts = append(parts, t.renderMarked(" ", t.theme.Spinner, t.theme.System, activity.thought, false))
+	}
+	for _, card := range activity.tools {
+		parts = append(parts, card.render(t.theme, t.width))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func activitySummary(activity *activityBlock) string {
+	var parts []string
+	if activity.thought != "" {
+		parts = append(parts, "Thought for "+formatThoughtDuration(activity.duration))
+	}
+	shells, other := 0, 0
+	for _, card := range activity.tools {
+		if isShellTool(card.name) {
+			shells++
+		} else {
+			other++
+		}
+	}
+	if shells > 0 {
+		parts = append(parts, fmt.Sprintf("ran %d shell command%s", shells, pluralSuffix(shells)))
+	}
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("ran %d tool%s", other, pluralSuffix(other)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatThoughtDuration(duration time.Duration) string {
+	seconds := int(duration.Round(time.Second) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
+func pluralSuffix(count int) string {
+	if count == 1 {
+		return ""
+	}
+	return "s"
+}
+
+func isShellTool(name string) bool {
+	switch strings.ToLower(name) {
+	case "bash", "bash_output", "kill_bash", "shell":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t transcript) renderThought(blk transcriptBlock) string {
+	text := strings.TrimSpace(blk.text)
+	if !blk.expanded {
+		lines := strings.Split(text, "\n")
+		text = strings.TrimSpace(lines[0])
+		if len(lines) > 1 {
+			text += " …"
+		}
+	}
+	return t.renderMarked("✻", t.theme.Spinner, t.theme.System, text, false)
+}
+
+func (t transcript) renderMarked(icon string, iconStyle, bodyStyle lipgloss.Style, text string, markdown bool) string {
+	prefix := icon + " "
+	gutter := ui.Width(prefix)
+	if t.width > 0 && t.width <= gutter {
+		if markdown {
+			return renderMarkdown(text, t.width)
+		}
+		return bodyStyle.Render(WrapToWidth(text, t.width))
+	}
+	bodyWidth := t.width - gutter
+	if t.width == 0 {
+		bodyWidth = 0
+	}
+	var body string
+	if markdown {
+		body = renderMarkdown(text, bodyWidth)
+	} else {
+		body = bodyStyle.Render(WrapToWidth(text, bodyWidth))
+	}
+	if body == "" {
+		return iconStyle.Render(icon)
+	}
+	lines := strings.Split(body, "\n")
+	var b strings.Builder
+	b.WriteString(iconStyle.Render(icon))
+	b.WriteByte(' ')
+	b.WriteString(lines[0])
+	cont := strings.Repeat(" ", gutter)
+	for _, line := range lines[1:] {
+		b.WriteByte('\n')
+		b.WriteString(cont)
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+func (t transcript) systemMarker(text string) (string, lipgloss.Style, lipgloss.Style) {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	switch {
+	case strings.HasPrefix(lower, "error:"),
+		strings.HasPrefix(lower, "run ended:"),
+		strings.HasPrefix(lower, "cannot "),
+		strings.Contains(lower, "failed:"):
+		return "✗", t.theme.Error, t.theme.Error
+	case strings.HasPrefix(lower, "recap:"), strings.HasPrefix(lower, "note:"):
+		return "※", t.theme.Warn, t.theme.System
+	case strings.HasPrefix(lower, "finished in "):
+		return "✻", t.theme.Spinner, t.theme.System
+	case strings.HasPrefix(lower, "(interrupting"):
+		return "■", t.theme.Warn, t.theme.System
+	case strings.HasPrefix(lower, "resumed session"):
+		return "⟳", t.theme.Accent, t.theme.System
+	case strings.HasPrefix(lower, "renamed session"):
+		return "✎", t.theme.Accent, t.theme.System
+	case strings.HasPrefix(lower, "branched session"),
+		strings.HasPrefix(lower, "forked session"),
+		strings.HasPrefix(lower, "cloned session"):
+		return "↳", t.theme.Accent, t.theme.System
+	case strings.HasPrefix(lower, "cleared:"):
+		return "◇", t.theme.Accent, t.theme.System
+	case strings.HasPrefix(lower, "imported "):
+		return "⇣", t.theme.Accent, t.theme.System
+	case strings.HasPrefix(lower, "context rebuilt"),
+		strings.HasPrefix(lower, "(context compacted)"),
+		strings.HasPrefix(lower, "nothing to rebuild"):
+		return "↻", t.theme.Accent, t.theme.System
+	default:
+		return "›", t.theme.System, t.theme.System
 	}
 }

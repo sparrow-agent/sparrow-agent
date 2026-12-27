@@ -122,6 +122,31 @@ func TestToolEndError(t *testing.T) {
 	}
 }
 
+func TestStreamHandlerTurnActivityTiming(t *testing.T) {
+	ch := newEventChan()
+	h := newStreamHandler(ch, nil)
+	h.OnEvent(agentcore.TurnStartEvent{})
+	time.Sleep(time.Millisecond)
+	h.OnEvent(agentcore.MessageEndEvent{})
+	h.OnEvent(agentcore.TurnEndEvent{})
+	h.OnTurnEnd(agentcore.AssistantMessage{}, nil)
+
+	got := drain(ch)
+	if len(got) != 2 {
+		t.Fatalf("got %d messages, want turn start and end: %#v", len(got), got)
+	}
+	if _, ok := got[0].(turnStartMsg); !ok {
+		t.Fatalf("got[0] = %#v, want turnStartMsg", got[0])
+	}
+	end, ok := got[1].(turnEndMsg)
+	if !ok {
+		t.Fatalf("got[1] = %#v, want turnEndMsg", got[1])
+	}
+	if end.thoughtDuration <= 0 {
+		t.Fatalf("thoughtDuration = %s, want positive duration", end.thoughtDuration)
+	}
+}
+
 // TestArgsToMap covers the object / non-object coercion of tool call args.
 func TestArgsToMap(t *testing.T) {
 	if m := argsToMap(map[string]any{"k": "v"}); m == nil || m["k"] != "v" {

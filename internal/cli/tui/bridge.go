@@ -62,11 +62,13 @@ func newStreamHandler(ch chan tea.Msg, extra func(agentcore.AgentEvent)) runtime
 // with a configurable time-based text flush interval (<=0 disables timer flush).
 func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEvent), flushInterval time.Duration) runtime.StreamHandler {
 	var (
-		mu          sync.Mutex
-		pendingText strings.Builder
-		flushTimer  *time.Timer
-		timerGen    uint64
-		closed      bool
+		mu           sync.Mutex
+		pendingText  strings.Builder
+		flushTimer   *time.Timer
+		timerGen     uint64
+		closed       bool
+		turnStarted  time.Time
+		turnDuration time.Duration
 	)
 
 	flushLocked := func() {
@@ -117,7 +119,7 @@ func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEve
 		},
 		OnTurnEnd: func(msg agentcore.AssistantMessage, results []agentcore.ToolResultMessage) {
 			flushText()
-			ch <- turnEndMsg{msg: msg, results: results}
+			ch <- turnEndMsg{msg: msg, results: results, thoughtDuration: turnDuration}
 		},
 		OnDone: func() {
 			mu.Lock()
@@ -143,6 +145,17 @@ func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEve
 				extra(ev)
 			}
 			switch e := ev.(type) {
+			case agentcore.TurnStartEvent:
+				turnStarted = time.Now()
+				turnDuration = 0
+				ch <- turnStartMsg{}
+			case agentcore.MessageEndEvent:
+				// MessageEnd is emitted as soon as the model response finishes.
+				// TurnEnd follows tool execution, so timing it would mislabel a long
+				// shell command as model thinking time.
+				if !turnStarted.IsZero() {
+					turnDuration = time.Since(turnStarted)
+				}
 			case agentcore.ToolExecutionStartEvent:
 				ch <- toolStartMsg{id: e.ToolCallID, name: e.ToolName, input: argsToMap(e.Args)}
 			case agentcore.ToolExecutionUpdateEvent:

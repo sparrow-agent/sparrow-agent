@@ -228,6 +228,10 @@ type Model struct {
 	shellOutput  string
 	shellSeq     int
 	shellRunFn   func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg)
+
+	// runTools counts tools started in the active run for the completion summary.
+	runTools          int
+	runTerminalFailed bool
 }
 
 const (
@@ -479,10 +483,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseReleaseMsg:
+		wasDragging := m.draggingScrollbar
 		m.draggingScrollbar = false
 		if m.sel.dragging {
 			m.sel.cursor = point{msg.X, msg.Y}
 			m.sel.dragging = false
+			if !wasDragging && m.sel.anchor == m.sel.cursor {
+				m.transcript.toggleAtRow(m.sel.anchor.y)
+				return m, nil
+			}
 			if !m.sel.empty() {
 				if text := m.selectedText(); text != "" {
 					return m, m.copyToClipboard(text)
@@ -540,7 +549,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.remoteEcho(msg.delta)
 		return m, m.pumpNext()
 
+	case turnStartMsg:
+		m.transcript.startActivity()
+		return m, m.pumpNext()
+
 	case turnEndMsg:
+		m.transcript.finalizeActivity(msg.thoughtDuration, thinkingFromContent(msg.msg.Content))
 		m.transcript.finalizeTurn(msg.msg)
 		// Surface a failed or empty turn so a provider/API error is never silent.
 		// The loop delivers request failures (e.g. a 4xx from the endpoint) as a
@@ -550,12 +564,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// output at all. Mirrors the headless driver and the line-based REPL.
 		switch msg.msg.StopReason {
 		case agentcore.StopReasonError:
+			m.runTerminalFailed = true
 			reason := strings.TrimSpace(msg.msg.ErrorMessage)
 			if reason == "" {
 				reason = "the provider returned an error with no message"
 			}
 			m.transcript.addSystem("error: " + reason)
 		case agentcore.StopReasonAborted:
+			m.runTerminalFailed = true
 			m.transcript.addSystem("error: aborted")
 		default:
 			// A turn that ends cleanly (end_turn) but produced no text, no thinking,
@@ -572,6 +588,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toolStartMsg:
 		// Create a rich tool-call card, index it by id for the later end event, and
 		// append it as an ordered transcript block so it renders inline (#389).
+		if m.running {
+			m.runTools++
+		}
 		card := &toolCard{id: msg.id, name: msg.name, input: msg.input, state: cardRunning}
 		m.toolCards[msg.id] = card
 		m.lastToolCard = card
@@ -711,6 +730,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case runEndMsg:
+		runElapsed := time.Since(m.spinner.start)
+		wasRunning := m.spinner.running && !m.spinner.start.IsZero()
 		m.running = false
 		m.runCh = nil
 		m.fileIndexLoaded = false
@@ -735,6 +756,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil && !wasRedirect {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
 		}
+		if msg.err == nil && wasRunning && !m.runTerminalFailed {
+			summary := "Finished in " + formatElapsed(runElapsed)
+			if m.runTools > 0 {
+				summary += fmt.Sprintf(" · %d tool", m.runTools)
+				if m.runTools != 1 {
+					summary += "s"
+				}
+			}
+			summary += " · done " + time.Now().Format("3:04 PM")
+			m.transcript.addSystem(summary)
+		}
+		m.runTools = 0
+		m.runTerminalFailed = false
 		// Persist the turn's new messages as a branch so the conversation survives
 		// exit and can be resumed (FR-16). This is race-free: the pump goroutine
 		// owns agentCtx.Messages during the run and only sends runEndMsg after
@@ -1019,12 +1053,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		return m.handleEsc()
 	case "ctrl+o":
-		// Toggle the most-recent tool card between its capped preview and the full
-		// response tree, then re-flow so the change shows inline (#389).
-		if m.lastToolCard != nil {
-			m.lastToolCard.expanded = !m.lastToolCard.expanded
-			m.transcript.reflow()
-		}
+		// Expand all collapsed activity summaries and details, or collapse them all.
+		m.transcript.toggleCollapsibles()
 		return m, nil
 	case "ctrl+d":
 		// Ctrl+D quits only when idle, no overlay is active, and both the input

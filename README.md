@@ -468,7 +468,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 | `Tab` / `Ctrl+Enter` | 自动补全命令（斜杠菜单打开时）；运行中中断当前轮次并立即发送新输入/排队消息 |
 | `Cmd+C` / `Ctrl+Shift+C` | 复制鼠标选区（若存在）或整个输入框内容 |
 | `Ctrl+V` / `Cmd+V` | 粘贴剪贴板图片（插入 `[Image #N]` 占位）；无图片时回退为文本粘贴 |
-| `Ctrl+O` | 展开 / 收起最近一张工具卡片预览 |
+| `Ctrl+O` | 整组展开 / 收起思考与工具调用（包含已恢复的历史轮次） |
 | `Ctrl+Y` | 复制整个输入框内容 |
 | `Ctrl+S` | 在 `/model` 选择器中将高亮模型设为启动默认并写回 `config.toml` |
 | `PgUp` / `PgDn` | 滚动对话记录 |

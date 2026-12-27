@@ -60,7 +60,7 @@ type input struct {
 // buffer itself is unbounded; beyond maxInputRows textarea scrolls internally.
 func newInput() input {
 	ta := textarea.New()
-	ta.Prompt = "> "
+	ta.Prompt = "❯ "
 	ta.Placeholder = "Type a message… (@ file, ! cmd, / slash, Shift+Enter newline)"
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
@@ -104,6 +104,8 @@ func newInput() input {
 	styles := ta.Styles()
 	styles.Focused.CursorLine = lipgloss.NewStyle()
 	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	styles.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true)
+	styles.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color(colorGray))
 	ta.SetStyles(styles)
 	ta.Focus()
 	return input{ta: ta}
