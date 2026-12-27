@@ -194,25 +194,27 @@ func (s *GoalState) RecordIteration(outputTokens int, hadToolActivity bool) {
 }
 
 // MarkComplete records the completion summary and moves the goal to complete.
-func (s *GoalState) MarkComplete(summary string) {
+func (s *GoalState) MarkComplete(summary string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.status != GoalActive {
-		return
+		return false
 	}
 	s.summary = summary
 	s.status = GoalComplete
+	return true
 }
 
 // MarkBlocked records the block reason and moves the goal to blocked.
-func (s *GoalState) MarkBlocked(reason string) {
+func (s *GoalState) MarkBlocked(reason string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.status != GoalActive {
-		return
+		return false
 	}
 	s.blockReason = reason
 	s.status = GoalBlocked
+	return true
 }
 
 // terminate is the shared *bool=true value returned by both goal tools to end
@@ -319,14 +321,12 @@ func (t *GoalCompleteTool) Execute(ctx context.Context, id string, args json.Raw
 		return errorResult("goal_complete: summary indicates the goal is NOT complete; " +
 			"keep working, or call goal_blocked with evidence if truly stuck"), nil
 	}
-	snap := t.State.Snapshot()
-	if snap.Status == GoalIdle {
-		return errorResult("goal_complete: no active goal"), nil
-	}
 	if t.Verify != nil && !t.Verify(strings.TrimSpace(a.Evidence)) {
 		return errorResult("goal_complete: run a successful verification, then call goal_complete alone with evidence quoting its output (at least 4 characters)"), nil
 	}
-	t.State.MarkComplete(summary)
+	if !t.State.MarkComplete(summary) {
+		return errorResult("goal_complete: no active goal"), nil
+	}
 	return agentcore.AgentToolResult{
 		Content:   agentcore.ContentList{agentcore.NewTextContent("Goal marked complete: " + summary)},
 		Terminate: terminatePtr(),
@@ -392,11 +392,9 @@ func (t *GoalBlockedTool) Execute(ctx context.Context, id string, args json.RawM
 	if strings.TrimSpace(a.Evidence) == "" {
 		return errorResult("goal_blocked: evidence must not be empty"), nil
 	}
-	snap := t.State.Snapshot()
-	if snap.Status == GoalIdle {
+	if !t.State.MarkBlocked(reason) {
 		return errorResult("goal_blocked: no active goal"), nil
 	}
-	t.State.MarkBlocked(reason)
 	return agentcore.AgentToolResult{
 		Content:   agentcore.ContentList{agentcore.NewTextContent("Goal marked blocked: " + reason)},
 		Terminate: terminatePtr(),
