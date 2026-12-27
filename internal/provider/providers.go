@@ -130,6 +130,7 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 
 type openAIRequestBody struct {
 	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	MaxTokens           int                 `json:"max_tokens,omitempty"`
 	ServiceTier         string              `json:"service_tier,omitempty"`
 	Model               string              `json:"model"`
 	Messages            []openAIMessage     `json:"messages"`
@@ -194,7 +195,7 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		msgs = append(msgs, encodeOpenAIMessage(m)...)
 	}
 	body := openAIRequestBody{
-		MaxCompletionTokens: maxOutputTokensFor(req), ServiceTier: req.Config.ServiceTier,
+		ServiceTier:   req.Config.ServiceTier,
 		Model:         req.Model,
 		Messages:      msgs,
 		Stream:        true,
@@ -214,7 +215,11 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		body.TopP = req.Config.TopP
 	}
 	if maxTok := maxOutputTokensFor(req); maxTok > 0 {
-		body[openAIMaxTokensField(req.Model)] = maxTok
+		if openAIMaxTokensField(req.Model) == "max_completion_tokens" {
+			body.MaxCompletionTokens = maxTok
+		} else {
+			body.MaxTokens = maxTok
+		}
 	}
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body.Tools = tools
