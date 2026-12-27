@@ -51,3 +51,28 @@ func TestSteerCancellation(t *testing.T) {
 		t.Fatal("leaked steering")
 	}
 }
+
+func TestSteerAfterBlockedStop(t *testing.T) {
+	q := &Steering{}
+	cfg := runtime.RunConfig{OnStop: func(context.Context, *agentcore.AgentContext) *runtime.StopDecision {
+		return &runtime.StopDecision{Block: true}
+	}}
+	q.Install(&cfg)
+	cfg.GetFollowUpMessages(t.Context(), nil)
+	if !strings.Contains(q.Submit("/steer late"), "ending") {
+		t.Fatal("accepted while settling")
+	}
+	if !cfg.OnStop(t.Context(), nil).Block {
+		t.Fatal("lost stop decision")
+	}
+	q.Submit("/steer resumed")
+	if len(cfg.GetFollowUpMessages(t.Context(), nil)) != 1 {
+		t.Fatal("missed continuation")
+	}
+	cfg.GetFollowUpMessages(t.Context(), nil)
+	q.Close()
+	cfg.OnStop(t.Context(), nil)
+	if !strings.Contains(q.Submit("/steer late"), "ending") {
+		t.Fatal("reopened canceled queue")
+	}
+}
