@@ -355,7 +355,7 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 		if protocol == "" {
 			protocol = effProto
 		}
-		credInfo := inspectEntryCredential(entry, provName, creds)
+		credInfo := inspectEntryCredential(entry, provName, creds, live, res)
 		credStatus := "not set"
 		if credInfo.NotNeeded {
 			credStatus = "local"
@@ -389,14 +389,32 @@ func BuildModelChoices(live *cli.LiveConfig, creds *provider.CredentialStore) []
 	return choices
 }
 
-func inspectEntryCredential(entry config.ModelConfig, provName string, creds *provider.CredentialStore) provider.CredentialInfo {
-	if entry.Credential != "" {
-		if creds != nil && creds.HasOverrideSource(provName, "cli --api-key") {
-			return creds.InspectCredential(context.Background(), provName, os.Getenv)
+// A CLI key bound to a named connection follows models on that route only.
+// The picker and actual switch must agree on which credential can be used.
+func hasScopedCLIKey(live *cli.LiveConfig, entry config.ModelConfig, res cli.ConfiguredModelResolution, creds *provider.CredentialStore) bool {
+	return entry.Connection != "" && live.ActiveModelEntry != nil && live.ActiveModelEntry.Connection == entry.Connection &&
+		live.ProviderName == res.ProviderName && live.BaseURL == res.BaseURL && live.Protocol == res.Protocol &&
+		creds != nil && creds.HasActiveOverrideSource(res.ProviderName, "cli --api-key")
+}
+
+func inspectEntryCredential(entry config.ModelConfig, provName string, creds *provider.CredentialStore, live *cli.LiveConfig, res cli.ConfiguredModelResolution) provider.CredentialInfo {
+	if hasScopedCLIKey(live, entry, res, creds) {
+		return creds.InspectCredential(context.Background(), provName, os.Getenv)
+	}
+	if creds != nil && creds.HasOverrideSource(provName, "cli --api-key") {
+		if entry.Connection != "" && live.BaseURL != res.BaseURL {
+			return provider.CredentialInfo{}
 		}
+		return creds.InspectBaseCredential(context.Background(), provName, os.Getenv)
+	}
+	if entry.Credential != "" {
 		return provider.InspectNamedCredential(provider.CredentialFilePath(), entry.Credential)
 	}
-	return creds.InspectBaseCredential(context.Background(), provName, os.Getenv)
+	base := creds.InspectBaseCredential(context.Background(), provName, os.Getenv)
+	if entry.Connection != "" && base.Set {
+		return provider.CredentialInfo{}
+	}
+	return base
 }
 
 func isActiveModelChoice(entry config.ModelConfig, res cli.ConfiguredModelResolution, resolveErr error, live *cli.LiveConfig) bool {
@@ -478,11 +496,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		if err != nil {
 			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
 		}
-		// An explicit key on a named connection is an active override. Keep
-		// it only across model switches within the exact same route.
-		scopedKey := entry.Connection != "" && live.ActiveModelEntry != nil && live.ActiveModelEntry.Connection == entry.Connection &&
-			live.ProviderName == res.ProviderName && live.BaseURL == res.BaseURL && live.Protocol == res.Protocol &&
-			creds != nil && creds.HasActiveOverrideSource(res.ProviderName, "cli --api-key")
+		scopedKey := hasScopedCLIKey(live, entry, res, creds)
 		cliKeyWins := scopedKey || creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
 		if entry.Connection != "" {
 			if err := entry.ValidateOutput(); err != nil {

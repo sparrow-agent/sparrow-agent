@@ -212,8 +212,19 @@ func TestNamedConnectionsWireAndResume(t *testing.T) {
 	}
 	next := *live.ActiveModelEntry
 	next.ID = "east:next"
+	next.Credential = "missing"
 	live.ConfiguredModels = append(live.ConfiguredModels, next)
 	creds.SetActiveOverride("openai", "explicit", "cli --api-key")
+	other := next
+	other.Connection, other.ID, other.Credential = "other", "other:next", ""
+	live.ConfiguredModels = append(live.ConfiguredModels, other)
+	choices := prompts.BuildModelChoices(live, creds)
+	if choices[len(choices)-2].CredStatus != "set" || choices[len(choices)-1].CredStatus != "not set" {
+		t.Fatal("wrong scoped credential status", choices)
+	}
+	if _, ok := prompts.SwitchModel(live, creds, other.ID); ok {
+		t.Fatal("ambient key should not be inherited")
+	}
 	for _, id := range []string{"east:next", "east:shared", "west:shared"} {
 		expected := "explicit"
 		if id == "west:shared" {
