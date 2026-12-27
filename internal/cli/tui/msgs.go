@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"time"
+
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -22,9 +24,13 @@ type textDeltaMsg struct{ delta string }
 // turnEndMsg fires once per completed turn with the final assistant message and
 // the tool results produced during it.
 type turnEndMsg struct {
-	msg     agentcore.AssistantMessage
-	results []agentcore.ToolResultMessage
+	msg             agentcore.AssistantMessage
+	results         []agentcore.ToolResultMessage
+	thoughtDuration time.Duration
 }
+
+// turnStartMsg begins one collapsible assistant activity group.
+type turnStartMsg struct{}
 
 // toolStartMsg is emitted before a tool runs. input holds the decoded call
 // arguments when they are a JSON object; it is nil otherwise (the raw Args are

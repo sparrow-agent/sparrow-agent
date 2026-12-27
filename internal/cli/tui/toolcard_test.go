@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
 
 // ctrlKey builds a Ctrl+<letter> key press matching String()=="ctrl+<letter>".
@@ -31,19 +33,58 @@ func TestParseToolResult(t *testing.T) {
 	}
 }
 
-// TestToolCardRender checks the header (name + status icon), the input section,
-// and the response tree lines appear in the rendered card, and that the status
-// icon reflects the state.
+func TestParseToolResultCRLFCRAndBlankLines(t *testing.T) {
+	nodes := parseToolResult("first\r\n\r\n\t\t\r\n  second\r\nprogress 10%\rprogress 20%\r\n   \nthird")
+	want := []respNode{
+		{text: "first", depth: 0},
+		{text: "second", depth: 1},
+		{text: "progress 20%", depth: 0},
+		{text: "third", depth: 0},
+	}
+	if len(nodes) != len(want) {
+		t.Fatalf("nodes = %+v, want %+v", nodes, want)
+	}
+	for i := range want {
+		if nodes[i] != want[i] {
+			t.Errorf("node[%d] = %+v, want %+v", i, nodes[i], want[i])
+		}
+	}
+}
+
+func TestToolCardSkipsBlankOutputRows(t *testing.T) {
+	theme := DefaultTheme()
+	var b strings.Builder
+	b.WriteString("=== https://example.test\n\n\n\t\t\n\n")
+	for i := 0; i < 20; i++ {
+		b.WriteString("\r\n")
+	}
+	b.WriteString("<html>\n</html>\n")
+	card := toolCard{name: "bash", response: parseToolResult(b.String()), state: cardSuccess}
+	out := stripANSI(card.render(theme, 80))
+	lines := strings.Split(out, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("render produced %d lines, want header + 3 output lines:\n%s", len(lines), out)
+	}
+	for i, ln := range lines[1:] {
+		if strings.TrimSpace(ln) == "" || strings.TrimSpace(ln) == "\r" {
+			t.Errorf("blank output row %d: %q", i+1, ln)
+		}
+	}
+}
+
+// TestToolCardRender checks the compact header (status-colored marker + name and
+// primary argument), the ⎿ output gutter with hanging indentation, and that the
+// marker color reflects the card state. It also guards against the old bordered
+// card and section headings returning.
 func TestToolCardRender(t *testing.T) {
 	theme := DefaultTheme()
 	cases := []struct {
 		name  string
 		state cardState
-		icon  string
 	}{
-		{"running", cardRunning, "…"},
-		{"success", cardSuccess, "✓"},
-		{"warn", cardWarn, "!"},
+		{"running", cardRunning},
+		{"success", cardSuccess},
+		{"warn", cardWarn},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,44 +95,134 @@ func TestToolCardRender(t *testing.T) {
 				response: parseToolResult("line one\n  nested"),
 				state:    tc.state,
 			}
-			out := card.render(theme, 60)
-			for _, want := range []string{"read_file", tc.icon, "Input arguments", "path: /tmp/x", "Response", "line one", "nested"} {
-				if !strings.Contains(out, want) {
-					t.Errorf("render missing %q\n%s", want, out)
+			raw := card.render(theme, 60)
+			out := stripANSI(raw)
+			lines := strings.Split(out, "\n")
+			if len(lines) != 3 {
+				t.Fatalf("render produced %d lines, want 3:\n%s", len(lines), out)
+			}
+			if lines[0] != "⏺ read_file(/tmp/x)" {
+				t.Errorf("header line = %q, want %q", lines[0], "⏺ read_file(/tmp/x)")
+			}
+			if lines[1] != "  ⎿ line one" {
+				t.Errorf("first output line = %q, want %q", lines[1], "  ⎿ line one")
+			}
+			if lines[2] != "      nested" {
+				t.Errorf("nested output line = %q, want %q", lines[2], "      nested")
+			}
+
+			var marker string
+			switch tc.state {
+			case cardSuccess:
+				marker = theme.Success.Render("⏺")
+			case cardWarn:
+				marker = theme.Warn.Render("⏺")
+			default:
+				marker = theme.System.Render("⏺")
+			}
+			if !strings.Contains(raw, marker) {
+				t.Errorf("render missing status-colored marker %q\n%s", marker, raw)
+			}
+
+			for _, unwanted := range []string{
+				"╭", "╮", "╰", "╯", "│", "─",
+				"Input arguments", "↳ Response", "± Diff",
+			} {
+				if strings.Contains(out, unwanted) {
+					t.Errorf("compact render should not contain %q\n%s", unwanted, out)
 				}
 			}
 		})
 	}
 }
 
-// TestToolCardExpandTruncation verifies the collapsed card caps the response and
-// shows the Ctrl+O hint, while the expanded card reveals every line.
+// TestToolCardExpandTruncation verifies a collapsed tool card caps its output at
+// ten physical lines with an ellipsis, while an expanded card reveals every line.
 func TestToolCardExpandTruncation(t *testing.T) {
 	theme := DefaultTheme()
 	var b strings.Builder
-	for i := 0; i < collapsedResponseLines+3; i++ {
+	for i := 0; i < maxToolOutputLines+3; i++ {
 		b.WriteString("resp-line-")
 		b.WriteByte(byte('a' + i))
 		b.WriteByte('\n')
 	}
 	card := toolCard{name: "grep", response: parseToolResult(b.String()), state: cardSuccess}
 
-	collapsed := card.render(theme, 60)
-	if !strings.Contains(collapsed, "(Ctrl+O for more)") {
-		t.Errorf("collapsed card should show Ctrl+O hint\n%s", collapsed)
+	collapsed := stripANSI(card.render(theme, 60))
+	if !strings.HasSuffix(collapsed, "    ...") {
+		t.Errorf("collapsed card should end with an ellipsis\n%s", collapsed)
 	}
-	lastLine := "resp-line-" + string(byte('a'+collapsedResponseLines+2))
+	collapsedLines := strings.Split(collapsed, "\n")
+	if len(collapsedLines) != maxToolOutputLines+1 {
+		t.Fatalf("collapsed card has %d lines, want %d including the header\n%s", len(collapsedLines), maxToolOutputLines+1, collapsed)
+	}
+	if collapsedLines[1] != "  ⎿ resp-line-a" {
+		t.Errorf("first collapsed output = %q, want %q", collapsedLines[1], "  ⎿ resp-line-a")
+	}
+	if collapsedLines[2] != "    resp-line-b" {
+		t.Errorf("continuation output = %q, want %q", collapsedLines[2], "    resp-line-b")
+	}
+	if collapsedLines[len(collapsedLines)-1] != "    ..." {
+		t.Errorf("collapsed ellipsis = %q, want %q", collapsedLines[len(collapsedLines)-1], "    ...")
+	}
+	lastLine := "resp-line-" + string(byte('a'+maxToolOutputLines+2))
 	if strings.Contains(collapsed, lastLine) {
 		t.Errorf("collapsed card should not show %q\n%s", lastLine, collapsed)
 	}
 
 	card.expanded = true
-	expanded := card.render(theme, 60)
-	if strings.Contains(expanded, "(Ctrl+O for more)") {
-		t.Errorf("expanded card should not show Ctrl+O hint\n%s", expanded)
+	expanded := stripANSI(card.render(theme, 60))
+	if strings.HasSuffix(expanded, "...") {
+		t.Errorf("expanded card should not end with an ellipsis\n%s", expanded)
 	}
 	if !strings.Contains(expanded, lastLine) {
 		t.Errorf("expanded card should show %q\n%s", lastLine, expanded)
+	}
+}
+
+// TestToolCardWrappedOutputHang verifies wrapped output keeps the first-line ⎿
+// gutter and aligns continuation text under the output body.
+func TestToolCardWrappedOutputHang(t *testing.T) {
+	theme := DefaultTheme()
+	card := toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "echo hi"},
+		response: parseToolResult("0123456789abcdefghij"),
+		state:    cardSuccess,
+	}
+	out := stripANSI(card.render(theme, 20))
+	lines := strings.Split(out, "\n")
+	if len(lines) != 3 {
+		t.Fatalf("render produced %d lines, want 3:\n%s", len(lines), out)
+	}
+	want := []string{"⏺ bash(echo hi)", "  ⎿ 0123456789abcdef", "    ghij"}
+	for i, w := range want {
+		if lines[i] != w {
+			t.Errorf("line %d = %q, want %q", i, lines[i], w)
+		}
+		if got := ui.Width(lines[i]); got > 20 {
+			t.Errorf("line %d width = %d, want <= 20: %q", i, got, lines[i])
+		}
+	}
+}
+
+// TestToolCardCapsWrappedOutputAtTenLines verifies the cap applies to the final
+// rendered rows after wrapping, not only to logical response lines.
+func TestToolCardCapsWrappedOutputAtTenLines(t *testing.T) {
+	theme := DefaultTheme()
+	card := toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "printf long"},
+		response: parseToolResult(strings.Repeat("0123456789abcdef", 20)),
+		state:    cardSuccess,
+	}
+	out := stripANSI(card.render(theme, 20))
+	lines := strings.Split(out, "\n")
+	if len(lines) != maxToolOutputLines+1 {
+		t.Fatalf("render produced %d lines, want %d including header\n%s", len(lines), maxToolOutputLines+1, out)
+	}
+	if lines[len(lines)-1] != "    ..." {
+		t.Errorf("last output line = %q, want %q", lines[len(lines)-1], "    ...")
 	}
 }
 
@@ -129,9 +260,10 @@ func TestModelToolCardFlow(t *testing.T) {
 	}
 }
 
-// TestToolCardDiffSection verifies a card carrying a diff renders a dedicated
-// Diff section whose lines carry the per-line theme colors: red removals,
-// green additions, cyan @@ markers, dim headers and context (#560).
+// TestToolCardDiffSection verifies a card carrying a diff renders the diff under
+// the same compact ⎿ gutter, with continuation lines hanging underneath and
+// per-line theme colors: red removals, green additions, cyan @@ markers, dim
+// headers and context (#560).
 func TestToolCardDiffSection(t *testing.T) {
 	theme := DefaultTheme()
 	diff := "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
@@ -142,44 +274,51 @@ func TestToolCardDiffSection(t *testing.T) {
 		diff:     diff,
 		state:    cardSuccess,
 	}
-	out := card.render(theme, 60)
+	raw := card.render(theme, 60)
+	out := stripANSI(raw)
 
 	for _, want := range []string{
-		"edit(f.txt)",
-		"Response",
-		"Edited f.txt (1 replacement(s))",
-		"Diff",
-		"--- a/f.txt",
-		"@@ -1,3 +1,3 @@",
-		"-beta",
-		"+BETA",
+		"⏺ edit(f.txt)",
+		"  ⎿ Edited f.txt (1 replacement(s))",
+		"  ⎿ --- a/f.txt",
+		"    +++ b/f.txt",
+		"    @@ -1,3 +1,3 @@",
+		"     alpha",
+		"    -beta",
+		"    +BETA",
+		"     gamma",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("render missing %q\n%s", want, out)
 		}
 	}
+	for _, unwanted := range []string{"╭", "╮", "╰", "╯", "│", "─", "± Diff", "↳ Response"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("compact render should not contain %q\n%s", unwanted, out)
+		}
+	}
 	// The diff lines are styled, not plain body text.
 	for _, styled := range []string{
-		theme.DiffDel.Render("  -beta"),
-		theme.DiffAdd.Render("  +BETA"),
-		theme.DiffHunk.Render("  @@ -1,3 +1,3 @@"),
-		theme.DiffCtx.Render("  --- a/f.txt"),
-		theme.DiffCtx.Render("   alpha"),
+		theme.DiffCtx.Render("--- a/f.txt"),
+		theme.DiffCtx.Render("    +++ b/f.txt"),
+		theme.DiffHunk.Render("    @@ -1,3 +1,3 @@"),
+		theme.DiffCtx.Render("     alpha"),
+		theme.DiffDel.Render("    -beta"),
+		theme.DiffAdd.Render("    +BETA"),
 	} {
-		if !strings.Contains(out, styled) {
-			t.Errorf("render missing styled diff line %q\n%s", styled, out)
+		if !strings.Contains(raw, styled) {
+			t.Errorf("render missing styled diff line %q\n%s", styled, raw)
 		}
 	}
 }
 
-// TestToolCardDiffCollapseExpand verifies the Diff section obeys the same
-// collapse/expand behavior as the response: capped with a Ctrl+O hint when
-// collapsed, fully shown once expanded.
+// TestToolCardDiffCollapseExpand verifies response and diff share the per-tool
+// ten-line preview budget when collapsed, then fully render once expanded.
 func TestToolCardDiffCollapseExpand(t *testing.T) {
 	theme := DefaultTheme()
 	var b strings.Builder
 	b.WriteString("--- a/f.txt\n+++ b/f.txt\n")
-	for i := 0; i < collapsedDiffLines+3; i++ {
+	for i := 0; i < maxToolOutputLines+3; i++ {
 		b.WriteString("+line\n")
 	}
 	card := toolCard{
@@ -189,23 +328,29 @@ func TestToolCardDiffCollapseExpand(t *testing.T) {
 		state:    cardSuccess,
 	}
 
-	collapsed := card.render(theme, 60)
-	if !strings.Contains(collapsed, "(Ctrl+O for more)") {
-		t.Errorf("collapsed card should show Ctrl+O hint\n%s", collapsed)
+	collapsed := stripANSI(card.render(theme, 60))
+	if !strings.HasSuffix(collapsed, "    ...") {
+		t.Errorf("collapsed card should end with an ellipsis\n%s", collapsed)
 	}
-	// The cap counts all diff lines, so the 2 header lines leave room for
-	// collapsedDiffLines-2 additions.
-	if got := strings.Count(collapsed, "+line"); got != collapsedDiffLines-2 {
-		t.Errorf("collapsed card shows %d additions, want %d\n%s", got, collapsedDiffLines-2, collapsed)
+	if !strings.Contains(collapsed, "  ⎿ Edited f.txt (1 replacement(s))") {
+		t.Errorf("collapsed card should render the response under the ⎿ gutter\n%s", collapsed)
+	}
+	if !strings.Contains(collapsed, "  ⎿ --- a/f.txt") {
+		t.Errorf("collapsed card should render the diff under the ⎿ gutter\n%s", collapsed)
+	}
+	// The response summary, two diff headers, and ellipsis leave six of the
+	// ten per-tool output lines for additions.
+	if got := strings.Count(collapsed, "+line"); got != maxToolOutputLines-4 {
+		t.Errorf("collapsed card shows %d additions, want %d\n%s", got, maxToolOutputLines-4, collapsed)
 	}
 
 	card.expanded = true
-	expanded := card.render(theme, 60)
-	if strings.Contains(expanded, "(Ctrl+O for more)") {
-		t.Errorf("expanded card should not show Ctrl+O hint\n%s", expanded)
+	expanded := stripANSI(card.render(theme, 60))
+	if strings.HasSuffix(expanded, "...") {
+		t.Errorf("expanded card should not end with an ellipsis\n%s", expanded)
 	}
-	if got := strings.Count(expanded, "+line"); got != collapsedDiffLines+3 {
-		t.Errorf("expanded card shows %d additions, want %d\n%s", got, collapsedDiffLines+3, expanded)
+	if got := strings.Count(expanded, "+line"); got != maxToolOutputLines+3 {
+		t.Errorf("expanded card shows %d additions, want %d\n%s", got, maxToolOutputLines+3, expanded)
 	}
 }
 
@@ -282,7 +427,7 @@ func TestModelCtrlOTogglesExpanded(t *testing.T) {
 	mm := next.(Model)
 
 	var b strings.Builder
-	for i := 0; i < collapsedResponseLines+3; i++ {
+	for i := 0; i < maxToolOutputLines+3; i++ {
 		b.WriteString("row")
 		b.WriteByte(byte('0' + i))
 		b.WriteByte('\n')
@@ -305,5 +450,57 @@ func TestModelCtrlOTogglesExpanded(t *testing.T) {
 	mm = next.(Model)
 	if mm.lastToolCard.expanded {
 		t.Errorf("second Ctrl+O should collapse the card")
+	}
+}
+
+// TestToolCardBashHeaderCapsAtThreeLines verifies a multi-line bash command
+// (e.g. a heredoc python script) is shown as at most three header rows: two
+// content rows and an ellipsis, never the entire script.
+func TestToolCardBashHeaderCapsAtThreeLines(t *testing.T) {
+	theme := DefaultTheme()
+	command := "python3 - <<'PY'\nimport json\nprint(json.dumps({'a': 1}))\nfor i in range(3):\n    print(i)\nPY"
+	card := toolCard{
+		name:  "bash",
+		input: map[string]any{"command": command},
+		state: cardSuccess,
+	}
+	out := stripANSI(card.render(theme, 80))
+	lines := strings.Split(out, "\n")
+	if len(lines) != maxToolHeaderLines {
+		t.Fatalf("render produced %d lines, want %d:\n%s", len(lines), maxToolHeaderLines, out)
+	}
+	want := []string{
+		"⏺ bash(python3 - <<'PY'",
+		"  import json",
+		"  ...",
+	}
+	for i, w := range want {
+		if lines[i] != w {
+			t.Errorf("line %d = %q, want %q", i, lines[i], w)
+		}
+		if got := ui.Width(lines[i]); got > 80 {
+			t.Errorf("line %d width = %d, want <= 80", i, got)
+		}
+	}
+	for _, unwanted := range []string{"print(", "for i in", "\nPY)"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("capped header should not contain %q:\n%s", unwanted, out)
+		}
+	}
+}
+
+// TestToolCardThreeLineHeaderNotTruncated verifies exactly three header rows
+// are shown in full without an ellipsis.
+func TestToolCardThreeLineHeaderNotTruncated(t *testing.T) {
+	theme := DefaultTheme()
+	card := toolCard{
+		name:  "bash",
+		input: map[string]any{"command": "echo one\necho two\necho three"},
+		state: cardSuccess,
+	}
+	out := stripANSI(card.render(theme, 80))
+	want := "⏺ bash(echo one\n  echo two\n  echo three)"
+	if out != want {
+		t.Fatalf("render = %q, want %q", out, want)
 	}
 }

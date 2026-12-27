@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -35,6 +37,7 @@ func apply(t *testing.T, m tea.Model, msg tea.Msg) Model {
 func TestTranscriptStreamingConcat(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 40, Height: 12})
 
+	m = apply(t, m, turnStartMsg{})
 	m = apply(t, m, textDeltaMsg{delta: "Hello "})
 	m = apply(t, m, textDeltaMsg{delta: "world"})
 	m = apply(t, m, turnEndMsg{msg: agentcore.AssistantMessage{
@@ -230,6 +233,306 @@ func TestTranscriptCJKWrap(t *testing.T) {
 	// No rune was cut or dropped: every source rune survives the wrap.
 	if got := strings.Count(stripANSI(content), "你"); got != 5 {
 		t.Errorf("counted %d 你 runes after wrap, want 5", got)
+	}
+}
+
+// TestTranscriptSectionMarkers verifies each block kind gets its own leading
+// icon so prompt / reply / recap / finish / compaction / error / session
+// sections read as visually distinct paragraphs, mirroring Claude Code.
+func TestTranscriptSectionMarkers(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(72, 30)
+	tr.addUser("first prompt")
+	tr.appendDelta("first answer")
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewTextContent("first answer")}})
+	tr.addSystem("recap: summary of work")
+	tr.addSystem("Finished in 5s · 2 tools · done 4:51 PM")
+	tr.addSystem("(context compacted)")
+	tr.addSystem("error: boom")
+	tr.addSystem("resumed session abc (2 messages)")
+
+	out := stripANSI(tr.renderAll())
+	for _, want := range []string{
+		"❯ first prompt",
+		"● first answer",
+		"※ recap: summary of work",
+		"✻ Finished in 5s · 2 tools · done 4:51 PM",
+		"↻ (context compacted)",
+		"✗ error: boom",
+		"⟳ resumed session abc (2 messages)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered transcript missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestTranscriptThoughtIsCollapsedAndToggleable(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(72, 30)
+	tr.addThought("first line of reasoning\nsecond line of reasoning")
+
+	collapsed := stripANSI(tr.renderAll())
+	if !strings.Contains(collapsed, "✻ first line of reasoning …") {
+		t.Fatalf("collapsed thought missing summary:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "second line of reasoning") {
+		t.Fatalf("collapsed thought should hide continuation:\n%s", collapsed)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should toggle a thought block")
+	}
+	expanded := stripANSI(tr.renderAll())
+	if !strings.Contains(expanded, "✻ first line of reasoning") ||
+		!strings.Contains(expanded, "second line of reasoning") {
+		t.Fatalf("expanded thought missing full text:\n%s", expanded)
+	}
+}
+
+func TestTranscriptActivitySummaryAndExpansion(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+	tr.startActivity()
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "pwd"},
+		response: []respNode{{text: "first"}, {text: "second"}},
+		state:    cardSuccess,
+	})
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "ls"},
+		response: []respNode{{text: "third"}},
+		state:    cardSuccess,
+	})
+	tr.finalizeActivity(2*time.Second, "inspect the response\nchoose the next step")
+
+	initial := stripANSI(tr.renderAll())
+	for _, want := range []string{"Thought for 2s, ran 2 shell commands", "inspect the response", "choose the next step", "bash(pwd)", "bash(ls)"} {
+		if !strings.Contains(initial, want) {
+			t.Fatalf("activity should start expanded and include %q:\n%s", want, initial)
+		}
+	}
+
+	// Streaming response text collapses the activity to its summary.
+	tr.appendDelta("answer")
+	collapsed := stripANSI(tr.renderAll())
+	if !strings.Contains(collapsed, "Thought for 2s, ran 2 shell commands") {
+		t.Fatalf("activity summary missing:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "inspect the response") ||
+		strings.Contains(collapsed, "bash(pwd)") {
+		t.Fatalf("collapsed activity should hide details:\n%s", collapsed)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should toggle the activity")
+	}
+	expanded := stripANSI(tr.renderAll())
+	for _, want := range []string{"Thought for 2s, ran 2 shell commands", "inspect the response", "choose the next step", "bash(pwd)", "bash(ls)"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded activity missing %q:\n%s", want, expanded)
+		}
+	}
+}
+
+func TestTranscriptFinalizeTurnWithTextCollapsesAllActivities(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+
+	tr.startActivity()
+	tr.addToolCard(&toolCard{name: "bash", response: []respNode{{text: "first detail"}}, state: cardSuccess})
+	tr.finalizeActivity(time.Second, "first thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{})
+
+	tr.startActivity()
+	tr.addToolCard(&toolCard{name: "read_file", response: []respNode{{text: "second detail"}}, state: cardSuccess})
+	tr.finalizeActivity(time.Second, "second thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("final answer"),
+	}})
+
+	out := stripANSI(tr.renderAll())
+	for _, want := range []string{
+		"Thought for 1s, ran 1 shell command",
+		"Thought for 1s, ran 1 tool",
+		"● final answer",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered transcript missing %q:\n%s", want, out)
+		}
+	}
+	for _, hidden := range []string{"first detail", "first thought", "second detail", "second thought"} {
+		if strings.Contains(out, hidden) {
+			t.Fatalf("final response should collapse activity details, found %q:\n%s", hidden, out)
+		}
+	}
+}
+
+func TestTranscriptActivityCapsEachToolOutputAtTenLines(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(120, 80)
+	tr.startActivity()
+	for _, prefix := range []string{"one", "two"} {
+		var b strings.Builder
+		for i := 0; i < maxToolOutputLines+5; i++ {
+			fmt.Fprintf(&b, "%s-line-%02d\n", prefix, i)
+		}
+		tr.addToolCard(&toolCard{
+			name:     "bash",
+			input:    map[string]any{"command": prefix},
+			response: parseToolResult(b.String()),
+			state:    cardSuccess,
+		})
+	}
+	tr.finalizeActivity(time.Second, "check both tools")
+
+	out := stripANSI(tr.renderAll())
+	for _, prefix := range []string{"one", "two"} {
+		for i := 0; i < maxToolOutputLines-1; i++ {
+			want := fmt.Sprintf("%s-line-%02d", prefix, i)
+			if !strings.Contains(out, want) {
+				t.Errorf("each tool should show its own first %d lines, missing %q:\n%s", maxToolOutputLines-1, want, out)
+			}
+		}
+		hidden := fmt.Sprintf("%s-line-%02d", prefix, maxToolOutputLines-1)
+		if strings.Contains(out, hidden) {
+			t.Errorf("each tool output should be capped at %d lines, found %q:\n%s", maxToolOutputLines, hidden, out)
+		}
+	}
+	if got := strings.Count(out, "\n    ..."); got != 2 {
+		t.Errorf("each tool should have its own ellipsis row, got %d:\n%s", got, out)
+	}
+}
+
+func TestTranscriptCtrlOExpandsEveryActivitySummary(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+
+	tr.startActivity()
+	tr.addToolCard(&toolCard{name: "bash", response: []respNode{{text: "first summary detail"}}, state: cardSuccess})
+	tr.finalizeActivity(time.Second, "first thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{})
+
+	tr.startActivity()
+	tr.addToolCard(&toolCard{name: "read_file", response: []respNode{{text: "second summary detail"}}, state: cardSuccess})
+	tr.finalizeActivity(time.Second, "second thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{})
+	tr.appendDelta("answer")
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should toggle all activity summaries")
+	}
+	expanded := stripANSI(tr.renderAll())
+	for _, want := range []string{"first summary detail", "first thought", "second summary detail", "second thought"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded transcript missing %q:\n%s", want, expanded)
+		}
+	}
+}
+
+func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
+	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.transcript.startActivity()
+	m.transcript.addToolCard(&toolCard{
+		name:     "bash",
+		response: []respNode{{text: "first detail"}},
+		state:    cardSuccess,
+	})
+	m.transcript.finalizeActivity(time.Second, "first thought")
+	m.transcript.finalizeTurn(agentcore.AssistantMessage{})
+	m.transcript.startActivity()
+	m.transcript.addToolCard(&toolCard{
+		name:     "bash",
+		response: []respNode{{text: "second detail"}},
+		state:    cardSuccess,
+	})
+	m.transcript.finalizeActivity(time.Second, "second thought")
+	m.transcript.finalizeTurn(agentcore.AssistantMessage{})
+	m.transcript.collapseActivities()
+	m.relayout()
+
+	rows := strings.Split(stripANSI(m.renderContent()), "\n")
+	firstSummary := -1
+	for i, row := range rows {
+		if strings.Contains(row, "Thought for 1s, ran 1 shell command") {
+			firstSummary = i
+			break
+		}
+	}
+	if firstSummary < 0 {
+		t.Fatalf("first activity summary not visible:\n%s", strings.Join(rows, "\n"))
+	}
+
+	m = apply(t, m, tea.MouseClickMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
+	m = apply(t, m, tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
+	if !m.transcript.blocks[0].activity.expanded {
+		t.Fatal("clicking the first summary should expand its activity")
+	}
+	if m.transcript.blocks[1].activity.expanded {
+		t.Fatal("clicking the first summary should not expand the second activity")
+	}
+
+	m = apply(t, m, tea.MouseClickMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
+	m = apply(t, m, tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
+	if m.transcript.blocks[0].activity.expanded {
+		t.Fatal("second click should collapse the first activity")
+	}
+}
+
+func TestTranscriptFinalizesThoughtBeforeAnswer(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(72, 30)
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewThinkingContent("inspect the response"),
+		agentcore.NewTextContent("final answer"),
+	}})
+
+	if len(tr.blocks) != 2 {
+		t.Fatalf("block count = %d, want thought and answer", len(tr.blocks))
+	}
+	if tr.blocks[0].role != roleThought || tr.blocks[0].text != "inspect the response" {
+		t.Errorf("thought block = %+v", tr.blocks[0])
+	}
+	if tr.blocks[1].role != roleAssistant || tr.blocks[1].text != "final answer" {
+		t.Errorf("answer block = %+v", tr.blocks[1])
+	}
+}
+
+// TestTranscriptMarkedBlocksHangingIndent verifies that body text wraps to the
+// space left after the marker gutter and continuation lines align under it.
+func TestTranscriptMarkedBlocksHangingIndent(t *testing.T) {
+	const width = 24
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(width, 20)
+	tr.addUser("this prompt is long enough to wrap onto another line")
+	tr.addSystem("recap: this recap is long enough to wrap onto another line too")
+
+	lines := strings.Split(stripANSI(tr.renderAll()), "\n")
+	for _, ln := range lines {
+		if w := ui.Width(ln); w > width {
+			t.Errorf("line width %d > %d: %q", w, width, ln)
+		}
+	}
+	if !strings.HasPrefix(lines[0], "❯ ") {
+		t.Fatalf("first line = %q, want ❯ gutter", lines[0])
+	}
+	if len(lines) < 2 || !strings.HasPrefix(lines[1], "  ") || strings.HasPrefix(lines[1], "   ") {
+		t.Errorf("wrapped user continuation line = %q, want two-space indent", lines[1])
+	}
+	foundRecap := false
+	for i, ln := range lines {
+		if strings.HasPrefix(ln, "※ ") {
+			foundRecap = true
+			if i+1 >= len(lines) || !strings.HasPrefix(lines[i+1], "  ") || strings.HasPrefix(lines[i+1], "   ") {
+				t.Errorf("wrapped recap continuation line = %q, want two-space indent", lines[i+1])
+			}
+			break
+		}
+	}
+	if !foundRecap {
+		t.Errorf("recap marker missing from render:\n%s", strings.Join(lines, "\n"))
 	}
 }
 
