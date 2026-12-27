@@ -270,6 +270,8 @@ deepseek-main: sk-xxx
 
 TUI 支持 `theme`（或 `--theme`）选择七套内置主题，`show_thinking` 与 `show_tool_calls` 控制思考和工具卡片可见性；可用 `/theme` 和 `/config` 搜索、预览并即时保存。
 
+`/recap` 可在 TUI 与 `--no-tui` REPL 中生成不写入主会话的一行回顾。TUI 默认在终端失焦一段时间后后台生成回顾，可在 `[recap]` 中设置 `enabled = false` 或通过 `/config` 关闭。
+
 **按模型名推断的前缀对照**（仅推断能唯一确定 Provider 的前缀；`llama-*`、`qwq-*`、`gemma-*`、`mixtral-*` 等被多家网关服务的家族，以及未命中内置 Provider 前缀的 OpenRouter 形态 `vendor/model` id，不推断，回落到 OpenRouter 默认）：
 
 | 模型名前缀 | 推断的 Provider |

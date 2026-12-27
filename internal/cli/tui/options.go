@@ -100,6 +100,9 @@ type Options struct {
 	HideThinking bool
 	// HideToolCalls suppresses tool-call cards in the transcript.
 	HideToolCalls bool
+	// AutoRecap generates an isolated recap after the terminal stays unfocused.
+	// Manual /recap remains available when this is false.
+	AutoRecap bool
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {

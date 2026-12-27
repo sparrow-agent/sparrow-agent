@@ -25,6 +25,11 @@ model = "claude-opus-4-8"
 # show_thinking = true
 # show_tool_calls = true
 
+# Generate a private one-line recap after the TUI stays unfocused. Manual
+# /recap is always available and never modifies the conversation.
+# [recap]
+# enabled = true
+
 # Fallback context window size for unknown/custom models (integer or K/M suffix,
 # e.g. 200000, "200K", "1M"; percentages are not supported). Precedence:
 # --context-window > [[models]].context_window > built-in preset > context_window > 128000.

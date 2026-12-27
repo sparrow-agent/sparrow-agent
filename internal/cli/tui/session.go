@@ -13,11 +13,13 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"sync"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -25,6 +27,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/btw"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -34,6 +37,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
@@ -130,6 +134,8 @@ type runSession struct {
 	// run /btw today, so they stay nil/0.
 	lastBtw     *agentcore.AgentContext
 	lastBtwBase int
+	// idleMsgs is a stable snapshot used when /btw starts during a main run.
+	idleMsgs agentcore.MessageList
 
 	// remote owns the running remote-control server+bridge (remotecontrol.go),
 	// nil when /remote-control is off. buildConfig reads it to install the remote
@@ -553,6 +559,20 @@ func (s *runSession) rebuildCmd() tea.Cmd {
 	}
 }
 
+// recapCmd snapshots the live request settings and conversation on the tea
+// goroutine, then runs one isolated recap request off the UI goroutine. The
+// snapshot keeps a concurrent /model switch or new turn from racing with it.
+func (s *runSession) recapCmd(turns int, auto bool, reqSeq int) tea.Cmd {
+	live := *s.live
+	msgs := append(agentcore.MessageList(nil), s.agentCtx.Messages...)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), recap.RequestTimeout)
+		defer cancel()
+		text, err := recap.Generate(ctx, cli.BuildRecapConfig(ctx, &live, s.creds), msgs)
+		return recapDoneMsg{text: text, err: err, auto: auto, turns: turns, reqSeq: reqSeq}
+	}
+}
+
 // rebuild reconstructs the shared context from the session's persisted checkpoint
 // (collapsing the pre-watermark prefix to the checkpoint summary and preserving
 // the recent tail verbatim), falling back to lossy compaction when no checkpoint
@@ -584,12 +604,71 @@ func (s *runSession) rebuild(cfg runtime.RunConfig) (string, error) {
 		source, res.TokensBefore, res.TokensAfter, res.SummarizedCount, res.KeptCount), nil
 }
 
+func (s *runSession) syncIdleMessages() {
+	msgs := make(agentcore.MessageList, len(s.agentCtx.Messages))
+	copy(msgs, s.agentCtx.Messages)
+	s.idleMsgs = msgs
+}
+
+// btwDoneMsg carries an isolated TUI /btw result back to the tea goroutine.
+type btwDoneMsg struct {
+	seq uint64
+	question, answer, warning string
+	err error
+	side *agentcore.AgentContext
+	base int
+}
+
+func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.Cmd {
+	var warnBuf bytes.Buffer
+	settings := btw.ResolveBtwSettings(&warnBuf, s)
+	warning := strings.TrimSpace(warnBuf.String())
+	srcMsgs := s.agentCtx.Messages
+	if mainRunning { srcMsgs = s.idleMsgs }
+	msgs := make(agentcore.MessageList, len(srcMsgs))
+	copy(msgs, srcMsgs)
+	base := len(msgs)
+	side := &agentcore.AgentContext{SystemPrompt: s.agentCtx.SystemPrompt, Messages: msgs, Tools: s.agentCtx.Tools}
+	ctxWindow := 0
+	if s.live != nil { ctxWindow = s.live.ContextWindow }
+	return func() tea.Msg {
+		content, err := ui.BuildUserContent(question)
+		if err != nil { return btwDoneMsg{seq: seq, question: question, warning: warning, err: err} }
+		side.Messages = append(side.Messages, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
+		cfg := runtime.RunConfig{
+			LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Stream: provider.StreamFnFromProvider(settings.Provider), GetAPIKey: s.creds.GetAPIKey, ContextWindow: ctxWindow, Compaction: compaction.DefaultCompactionSettings},
+			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
+			Reminders: s.reminders,
+		}
+		if s.dispatcher != nil { run.InstallSeams(&cfg, s.dispatcher, s.hookDeps) }
+		if s.trust != nil {
+			cfg.Batch.ToolExecutorConfig.BeforeToolCall = run.ChainBeforeToolCall(toolTrustSeam(s.remote, s.trust, s.cwd), cfg.Batch.ToolExecutorConfig.BeforeToolCall)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream := runtime.StartRun(ctx, side, cfg)
+		var out strings.Builder
+		var turnErr string
+		lastMsg, runErr := runtime.DrainStream(ctx, stream, runtime.StreamHandler{
+			OnText: func(delta string) { out.WriteString(delta) },
+			OnTurnEnd: func(msg agentcore.AssistantMessage, _ []agentcore.ToolResultMessage) {
+				if msg.StopReason == agentcore.StopReasonError && strings.TrimSpace(msg.ErrorMessage) != "" { turnErr = strings.TrimSpace(msg.ErrorMessage) }
+				if out.Len() == 0 { out.WriteString(agentcore.ContentToText(msg.Content)) }
+			},
+		})
+		if out.Len() == 0 && lastMsg != nil { out.WriteString(agentcore.ContentToText(lastMsg.Content)) }
+		if runErr == nil && turnErr != "" { runErr = fmt.Errorf("%s", turnErr) }
+		return btwDoneMsg{seq: seq, question: question, answer: strings.TrimSpace(out.String()), warning: warning, err: runErr, side: side, base: base}
+	}
+}
+
 // prompt to the growing context as a user message, then hands the context and a
 // freshly-built config to the event bridge (bridge.startRun → runtime.StartRun +
 // DrainStream on a goroutine), returning the bridge channel and the first
 // waitForEvent Cmd so Update can pump the run's events. The context grows in
 // place (agentCtx is a pointer), so the next turn continues the conversation.
 func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
+	s.syncIdleMessages()
 	content, refs, err := ui.BuildUserContentWithRefs(prompt, s.cwd)
 	if err != nil {
 		// A malformed image reference must not swallow the turn: fall back to the

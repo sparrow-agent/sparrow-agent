@@ -162,6 +162,8 @@ type cliOptions struct {
 	showThinking bool
 	// showToolCalls controls tool-card visibility in the TUI transcript.
 	showToolCalls bool
+	// autoRecap controls the optional TUI focus-loss recap.
+	autoRecap bool
 	// cwd, when non-empty, is the working directory sparrow switches to before doing
 	// anything else (matches the Claude Agent SDK's cwd option / git -C). Every
 	// cwd-derived resolution — built-in tool file roots, project trust, hooks
@@ -424,6 +426,7 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	}
 	opts.showThinking = cfg.IsShowThinking()
 	opts.showToolCalls = cfg.IsShowToolCalls()
+	opts.autoRecap = cfg.Recap.IsEnabled()
 	if cfg.NoTools && !changed("no-tools") {
 		opts.noTools = true
 	}
@@ -857,6 +860,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				Theme:                 opts.theme,
 				HideThinking:          !opts.showThinking,
 				HideToolCalls:         !opts.showToolCalls,
+				AutoRecap:             opts.autoRecap,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)

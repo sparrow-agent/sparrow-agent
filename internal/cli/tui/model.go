@@ -51,6 +51,10 @@ type Model struct {
 	themePicker themePicker
 	// configPicker is the interactive /config boolean-settings modal.
 	configPicker configPicker
+	// btw is the bottom /btw overlay panel, isolated from the main transcript.
+	btw    btwPanel
+	btwSeq uint64
+	btwCopyFn func(string) tea.Cmd
 
 	// width and height track the terminal size reported by tea.WindowSizeMsg.
 	// They are zero until the first size message arrives; View degrades to a
@@ -90,6 +94,13 @@ type Model struct {
 	// nil for a session-less model (the pure constructor / tests), in which case a
 	// submit records the prompt but starts no run.
 	startRunFn func(prompt string) (chan tea.Msg, tea.Cmd)
+	// startRecapFn launches an isolated background recap request. It is bound to
+	// runSession.recapCmd by withSession; nil for a session-less model.
+	startRecapFn func(turns int, auto bool, reqSeq int) tea.Cmd
+
+	// recap owns auto-recap focus tracking, timer/request generations, and the
+	// last turn count already recapped.
+	recap recapState
 
 	// session is the assembled run/persistence state (store, header, growing
 	// context, live config). It is nil for a session-less model; when set, the
@@ -305,6 +316,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		sessionPicker: newSessionPicker(theme),
 		defaultModel:  opts.DefaultModel,
 		spinner:       newSpinner(theme),
+		recap:         newRecapState(opts.AutoRecap),
 		pastes:        make(map[int]string),
 		images:        make(map[int]string),
 	}
@@ -318,6 +330,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.session = s
 	m.startRunFn = s.startRun
+	m.startRecapFn = s.recapCmd
 	m.interruptFn = s.interrupt
 	// Rebind the registry to the session's own one (assembled against s.live, the
 	// very config the run loop reads via buildConfig) so /model mutates the live
@@ -461,7 +474,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.transcript.reflow()
 		return m, nil
 
+	case tea.FocusMsg:
+		// Returning to the terminal cancels a pending focus timer, but an
+		// already-started recap is allowed to finish so the user can see it.
+		m.recap.focused = true
+		m.recap.timerSeq++
+		return m, nil
+
+	case tea.BlurMsg:
+		m.recap.focused = false
+		return m, m.scheduleAutoRecap()
+
+	case recapTimerMsg:
+		return m.handleRecapTimer(msg)
+
+	case recapDoneMsg:
+		return m.handleRecapDone(msg)
+
+	case btwDoneMsg:
+		if m.session != nil && msg.side != nil {
+			m.session.lastBtw = msg.side
+			m.session.lastBtwBase = msg.base
+		}
+		m.btw.applyDone(msg)
+		m.relayout()
+		return m, nil
+
 	case tea.MouseWheelMsg:
+		// When the /btw bottom overlay is open and the wheel scrolls over it,
+		// scroll the overlay body instead of the main transcript.
+		if m.btw.active && msg.Y >= m.transcript.viewportHeight() {
+			switch msg.Button {
+			case tea.MouseWheelUp:
+				m.btw.scrollBy(-3, m.theme, m.width, m.btwMaxHeight())
+			case tea.MouseWheelDown:
+				m.btw.scrollBy(3, m.theme, m.width, m.btwMaxHeight())
+			}
+			return m, nil
+		}
 		// Mouse-wheel scrolling reaches the transcript viewport whether idle or
 		// running, so history stays scrollable with the wheel — not just PgUp/PgDn.
 		// The viewport (MouseWheelEnabled by default) turns the wheel event into a
@@ -735,6 +785,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.transcript.addSystem("rebuild failed: " + msg.err.Error() + " (context left unchanged)")
 		} else {
+			m.recap.conversationRev++
 			m.transcript.addSystem(msg.summary)
 		}
 		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
@@ -750,6 +801,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case runEndMsg:
 		runElapsed := time.Since(m.spinner.start)
 		wasRunning := m.spinner.running && !m.spinner.start.IsZero()
+		succeeded := msg.err == nil && wasRunning && !m.runTerminalFailed
 		m.running = false
 		m.runCh = nil
 		m.fileIndexLoaded = false
@@ -774,7 +826,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil && !wasRedirect {
 			m.transcript.addSystem("Run ended: " + msg.err.Error())
 		}
-		if msg.err == nil && wasRunning && !m.runTerminalFailed {
+		if succeeded {
 			summary := "Finished in " + formatElapsed(runElapsed)
 			if m.runTools > 0 {
 				summary += fmt.Sprintf(" · %d tool", m.runTools)
@@ -787,6 +839,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runTools = 0
 		m.runTerminalFailed = false
+		if succeeded {
+			m.recap.conversationRev++
+		}
 		// Persist the turn's new messages as a branch so the conversation survives
 		// exit and can be resumed (FR-16). This is race-free: the pump goroutine
 		// owns agentCtx.Messages during the run and only sends runEndMsg after
@@ -808,7 +863,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queued = nil
 		}
 		m.relayout()
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd))
+		return m, tea.Batch(focus, fetchGitCmd(m.cwd), m.scheduleAutoRecap())
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -875,6 +930,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// quit window so resuming work never accidentally exits on a later Ctrl+C.
 	if msg.String() != "ctrl+c" && m.quitArmed {
 		m.disarmQuit()
+	}
+	if m.btw.active {
+		return m.handleBtwPanelKey(msg)
 	}
 	if !m.running && m.themePicker.active {
 		return m.handleThemePickerKey(msg)
@@ -1364,6 +1422,9 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.syncStatusHint()
 		}
 	}
+	if line == "/btw" || strings.HasPrefix(line, "/btw ") {
+		return m.runBtwCommand(line)
+	}
 	if goal.IsCommand(line) && m.session != nil {
 		clearIfInteractive()
 		notice, prompt := m.session.work.Command(line)
@@ -1668,6 +1729,12 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
+	// /recap is intercepted before registry resolution (like /session): it reads
+	// the live conversation and runs an isolated request without mutating or
+	// persisting the session.
+	if line == "/recap" {
+		return m.runRecapCommand()
+	}
 	// /rebuild is intercepted before registry resolution (like /exit): it
 	// reconstructs the shared context from a persisted checkpoint (or falls back
 	// to compaction) and replaces the message list in place — work a slash Action
@@ -1793,6 +1860,112 @@ func (m Model) selectAndSetDefaultModel(id string) (Model, tea.Cmd) {
 	m.transcript.addSystem(fmt.Sprintf("default model set to %s (saved to %s)", id, path))
 	m.relayout()
 	return m, cmd
+}
+
+// runBtwCommand opens an isolated bottom panel without changing the main
+// conversation or persisted session.
+func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
+	question := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/btw"))
+	m.input.Clear()
+	m.menu.close()
+	m.fileMenu.close()
+	m.input.Blur()
+	if m.session == nil {
+		m.btw.openStatic(question, "", "", "(btw unavailable: no active session)")
+		m.relayout()
+		return m, nil
+	}
+	if question == "" {
+		if m.session.lastBtw == nil {
+			m.btw.openStatic("", "Usage: /btw <question> — ask a quick side question without touching the main conversation.", "", "")
+			m.relayout()
+			return m, nil
+		}
+		base := m.session.lastBtwBase
+		if base > len(m.session.lastBtw.Messages) {
+			base = len(m.session.lastBtw.Messages)
+		}
+		var prevQ string
+		var answerParts []string
+		for _, msg := range m.session.lastBtw.Messages[base:] {
+			switch item := msg.(type) {
+			case agentcore.UserMessage:
+				if q := strings.TrimSpace(agentcore.ContentToText(item.Content)); q != "" {
+					prevQ = q
+				}
+			case agentcore.AssistantMessage:
+				if body := strings.TrimSpace(agentcore.ContentToText(item.Content)); body != "" {
+					answerParts = append(answerParts, body)
+				}
+			}
+		}
+		m.btw.openStatic(prevQ, strings.Join(answerParts, "\n\n"), "", "")
+		m.relayout()
+		return m, nil
+	}
+	m.btwSeq++
+	m.btw.openLoading(question, m.btwSeq)
+	m.relayout()
+	return m, m.session.btwCmd(question, m.running, m.btwSeq)
+}
+
+func (m Model) handleBtwPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.btw.close()
+		focus := m.input.Focus()
+		m.relayout()
+		return m, focus
+	case "c":
+		if text := m.btw.copyableText(); text != "" {
+			m.btw.copied = true
+			return m, m.copyBtwText(text)
+		}
+	case "up", "k":
+		m.btw.scrollBy(-1, m.theme, m.width, m.btwMaxHeight())
+	case "down", "j":
+		m.btw.scrollBy(1, m.theme, m.width, m.btwMaxHeight())
+	case "pgup":
+		m.btw.scrollBy(-5, m.theme, m.width, m.btwMaxHeight())
+	case "pgdown":
+		m.btw.scrollBy(5, m.theme, m.width, m.btwMaxHeight())
+	case "ctrl+c":
+		if !m.sel.empty() {
+			text := m.selectedText()
+			m.sel = selection{}
+			if text != "" {
+				return m, tea.SetClipboard(text)
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m Model) copyBtwText(text string) tea.Cmd {
+	if m.btwCopyFn != nil {
+		return m.btwCopyFn(text)
+	}
+	return tea.Batch(tea.SetClipboard(text), func() tea.Msg {
+		_ = clipboard.Copy(text)
+		return nil
+	})
+}
+
+func (m Model) btwMaxHeight() int { return m.btwMaxHeightFor(m.width, m.height) }
+
+func (m Model) btwMaxHeightFor(width, height int) int {
+	if height <= 0 { height = 24 }
+	avail := height - 1
+	if m.running { avail -= 3 + m.subagents.lineCount(width) }
+	if avail < 1 { return 1 }
+	maxH := height * 45 / 100
+	if maxH < 8 { maxH = 8 }
+	if avail >= 9 && avail-3 < maxH { maxH = avail - 3 }
+	if maxH > avail { maxH = avail }
+	minH := 6
+	if minH > avail { minH = avail }
+	if maxH < minH { maxH = minH }
+	return maxH
 }
 
 // finishPickerChoice closes the /model picker, applies the highlighted choice
@@ -1995,6 +2168,7 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 		m.transcript.addSystem("(run not wired up: see session assembly in #392)")
 		return m, nil
 	}
+	m.invalidateRecap()
 	ch, cmd := m.startRunFn(prompt)
 	m.runCh = ch
 	m.running = true
@@ -2375,7 +2549,7 @@ func (m Model) View() tea.View {
 	// alt-screen swallows the wheel (no native scrollback), so history could only
 	// be reached via PgUp/PgDn; enabling it lets the wheel scroll the transcript
 	// and drives both scrollbar drag and mouse text selection.
-	return tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion}
+	return tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion, ReportFocus: true}
 }
 
 // renderContent builds the full-screen shell string (transcript, autocomplete
@@ -2405,6 +2579,10 @@ func (m Model) renderContent() string {
 	// The input editor renders its own prompt column and cursor across as many
 	// rows as the buffer currently spans (up to maxInputRows).
 	input := m.input.View()
+	var btwView string
+	if m.btw.active {
+		btwView, _, _, _ = m.btw.layout(m.theme, width, m.btwMaxHeightFor(width, height))
+	}
 
 	// Fallback transcript rows before the first size message; once sized the
 	// viewport is pre-sized by relayout and pads its own content.
@@ -2444,23 +2622,28 @@ func (m Model) renderContent() string {
 		b.WriteString(qline)
 		b.WriteByte('\n')
 	}
-	// The autocomplete popup or picker overlay, when open, renders just above the
-	// input line (contributing no rows while idle).
-	if picker := m.picker.view(width); picker != "" {
-		b.WriteString(picker)
+	if m.btw.active {
+		b.WriteString(btwView)
 		b.WriteByte('\n')
-	} else if spicker := m.sessionPicker.view(width); spicker != "" {
-		b.WriteString(spicker)
-		b.WriteByte('\n')
-	} else if menu := m.menu.view(width); menu != "" {
-		b.WriteString(menu)
-		b.WriteByte('\n')
-	} else if fmenu := m.fileMenu.view(width); fmenu != "" {
-		b.WriteString(fmenu)
+	} else {
+		// The autocomplete popup or picker overlay, when open, renders just above the
+		// input line (contributing no rows while idle).
+		if picker := m.picker.view(width); picker != "" {
+			b.WriteString(picker)
+			b.WriteByte('\n')
+		} else if spicker := m.sessionPicker.view(width); spicker != "" {
+			b.WriteString(spicker)
+			b.WriteByte('\n')
+		} else if menu := m.menu.view(width); menu != "" {
+			b.WriteString(menu)
+			b.WriteByte('\n')
+		} else if fmenu := m.fileMenu.view(width); fmenu != "" {
+			b.WriteString(fmenu)
+			b.WriteByte('\n')
+		}
+		b.WriteString(input)
 		b.WriteByte('\n')
 	}
-	b.WriteString(input)
-	b.WriteByte('\n')
 	// The status bar is the final line, pinned to the very bottom of the shell
 	// below the input editor.
 	b.WriteString(status)
@@ -2534,17 +2717,16 @@ func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	overlayRows := m.picker.rows()
-	if overlayRows == 0 {
-		overlayRows = m.sessionPicker.rows()
+	rows := m.height - 1 - m.queuedRows()
+	if m.btw.active {
+		rows -= m.btw.panelHeight(m.theme, m.width, m.btwMaxHeight())
+	} else {
+		overlayRows := m.picker.rows()
+		if overlayRows == 0 { overlayRows = m.sessionPicker.rows() }
+		if overlayRows == 0 { overlayRows = m.menu.rows() }
+		if overlayRows == 0 { overlayRows = m.fileMenu.rows() }
+		rows -= m.input.Height() + overlayRows
 	}
-	if overlayRows == 0 {
-		overlayRows = m.menu.rows()
-	}
-	if overlayRows == 0 {
-		overlayRows = m.fileMenu.rows()
-	}
-	rows := m.height - 1 - m.input.Height() - overlayRows - m.queuedRows()
 	if m.running {
 		rows -= 3 // blank rows around + the working spinner row above the input
 		// The sub-agent panel reserves one status row per live sub-agent, plus the
