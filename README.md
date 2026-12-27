@@ -257,7 +257,9 @@ deepseek-main: sk-xxx
 
 - `sparrow init` 创建私有配置，已有文件保持原样。`sparrow init --model ID` 在更新默认模型前备份原文件，保留注释与其他字段。
 - `sparrow doctor` 离线检查配置、命名凭据和文件权限。`--fix` 只创建缺失的默认配置，或在 Unix 上收紧配置和凭据文件权限。错误字段需手工修改。
-- `sparrow provider list` 列出内置 Provider 和命名连接。`provider status` 和 `provider models` 离线显示凭据状态和本地模型目录。可追加 Provider 名或 `--connection east`。
+- `sparrow provider list` 列出内置 Provider 和命名连接。`provider status` 和 `provider models` 离线显示凭据状态和本地模型目录。`status`、`models` 和 `check` 使用相同的选择规则。
+  - 不加选择参数时沿用启动配置。用 `--connection east` 单独选择命名连接。
+  - 直接指定内置 Provider（例如 `sparrow provider status deepseek`）时，跳过命名连接和模型专属路由。仅当顶层 `provider` 同名且未指定顶层 `connection` 时，才沿用该 Provider 的顶层端点、协议和凭据。没有适用的默认模型时显示 `model=""`。`models` 列出该 Provider 的内置模型。
 - `sparrow provider check --connection east` 会解析对应凭据（可能执行已配置的凭据命令），携带凭据请求远端模型目录，不发送对话。目录可访问不保证模型有推理权限。
 
 **命名连接**　可在配置文件顶层指定 `connection = "east"`，在 `[connections.east]` 中填写 `base_url`、`protocol`、`credential` 和可选的 `model`，完整例子见 [config.toml.example](config.toml.example)。使用 `sparrow --connection east --model shared` 启动，`/model west:shared` 切换。TUI 用 Ctrl+S 保存带连接名的默认模型时会同步更新顶层 `connection`，手工配置的两个连接名冲突时启动会报错。请给每个网关单独配置命名凭据，连接不会继承顶层密钥。会话只记录连接选择和路由，恢复时重新解析凭据。
