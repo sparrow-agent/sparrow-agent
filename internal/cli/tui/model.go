@@ -40,6 +40,17 @@ import (
 type Model struct {
 	opts  Options
 	theme Theme
+	// configPath is the user config.toml path used by /theme and /config to
+	// persist choices. Captured at construction so tests can point it at a temp
+	// file.
+	configPath string
+	// terminalDark records the terminal background reported by bubbletea, used
+	// to resolve the "auto" theme.
+	terminalDark bool
+	// themePicker is the interactive /theme chooser modal.
+	themePicker themePicker
+	// configPicker is the interactive /config boolean-settings modal.
+	configPicker configPicker
 
 	// width and height track the terminal size reported by tea.WindowSizeMsg.
 	// They are zero until the first size message arrives; View degrades to a
@@ -269,12 +280,19 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 	if err != nil {
 		cwd = ""
 	}
-	theme := DefaultTheme()
+	theme := ResolveTheme(opts.Theme, true)
+	SetMarkdownDark(theme.Dark)
+	transcript := newTranscript(theme)
+	transcript.showThinking = !opts.HideThinking
+	transcript.showTools = !opts.HideToolCalls
+	live.ConfigPath = defaultConfigPath()
 	return Model{
 		opts:          opts,
 		theme:         theme,
-		transcript:    newTranscript(theme),
-		input:         newInput(),
+		configPath:    defaultConfigPath(),
+		terminalDark:  true,
+		transcript:    transcript,
+		input:         newInputWithTheme(theme),
 		cwd:           cwd,
 		statusBar:     newStatusBar(theme, opts, cwd),
 		toolCards:     make(map[string]*toolCard),
@@ -857,6 +875,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// quit window so resuming work never accidentally exits on a later Ctrl+C.
 	if msg.String() != "ctrl+c" && m.quitArmed {
 		m.disarmQuit()
+	}
+	if !m.running && m.themePicker.active {
+		return m.handleThemePickerKey(msg)
+	}
+	if !m.running && m.configPicker.active {
+		return m.handleConfigPickerKey(msg)
 	}
 
 	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Ctrl+S/Esc
@@ -1574,6 +1598,14 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
+	// /config is intercepted before registry resolution: it reads/writes the
+	// user config.toml and applies live settings to the model.
+	if line == "/config" || strings.HasPrefix(line, "/config ") {
+		return m.runConfigCommand(line)
+	}
+	if line == "/theme" || strings.HasPrefix(line, "/theme ") {
+		return m.runThemeCommand(line)
+	}
 	// /memory is intercepted before registry resolution (like /rebuild): it
 	// prints the persistent-memory + infinite-context report, reading the live
 	// memory store, memory root, session id, and messages that a slash Action
@@ -1787,7 +1819,7 @@ func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) hasModalPicker() bool {
-	return m.picker.active || m.sessionPicker.active
+	return m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active
 }
 
 func (m Model) bannerOptions() Options {
@@ -2351,6 +2383,12 @@ func (m Model) View() tea.View {
 // with applySelection for display, and selectedText reuses it to extract the
 // copied text from the exact rows the user sees.
 func (m Model) renderContent() string {
+	if m.themePicker.active {
+		return m.renderThemePickerContent()
+	}
+	if m.configPicker.active {
+		return m.renderConfigPickerContent()
+	}
 	width := m.width
 	if width <= 0 {
 		width = 80
@@ -2388,6 +2426,9 @@ func (m Model) renderContent() string {
 	// sub-agent status panel, when any `task` sub-agents are live, renders on the
 	// rows just ABOVE the spinner: one line each, elapsed refreshed every tick.
 	if m.running {
+		// Leave one blank row between the transcript and the working area so the
+		// spinner line does not butt up against the last transcript row.
+		b.WriteByte('\n')
 		if panel := m.subagents.view(m.theme, width, time.Now()); panel != "" {
 			b.WriteString(panel)
 			b.WriteByte('\n')
@@ -2396,6 +2437,8 @@ func (m Model) renderContent() string {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
+		// Keep the working area separated from the composer below as well.
+		b.WriteByte('\n')
 	}
 	for _, qline := range m.queuedPreviewLines(width) {
 		b.WriteString(qline)
@@ -2503,7 +2546,7 @@ func (m *Model) relayout() {
 	}
 	rows := m.height - 1 - m.input.Height() - overlayRows - m.queuedRows()
 	if m.running {
-		rows-- // the working spinner occupies the row just above the input
+		rows -= 3 // blank rows around + the working spinner row above the input
 		// The sub-agent panel reserves one status row per live sub-agent, plus the
 		// wrapped output lines of the expanded row (if any); an empty panel reserves
 		// nothing so the single-run layout is unchanged.

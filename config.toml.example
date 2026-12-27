@@ -19,6 +19,12 @@ model = "claude-opus-4-8"
 # Precedence: --thinking-level > [[models]].thinking_level > thinking_level > default (medium).
 # thinking_level = "medium"
 
+# Built-in TUI theme: auto|dark|light|dark-colorblind|light-colorblind|dark-ansi|light-ansi.
+# theme = "auto"
+# Reasoning and tool cards are visible by default; /config can change both live.
+# show_thinking = true
+# show_tool_calls = true
+
 # Fallback context window size for unknown/custom models (integer or K/M suffix,
 # e.g. 200000, "200K", "1M"; percentages are not supported). Precedence:
 # --context-window > [[models]].context_window > built-in preset > context_window > 128000.

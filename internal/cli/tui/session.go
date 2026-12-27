@@ -213,6 +213,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	}
 
 	live := cli.NewLiveConfig(opts.liveConfigParams())
+	live.ConfigPath = defaultConfigPath()
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}

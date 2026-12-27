@@ -1,12 +1,15 @@
 package prompts
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	internalconfig "github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -39,6 +42,31 @@ func TestThinkCommandSwitchesLevel(t *testing.T) {
 	}
 	if !strings.Contains(out.Message, "high") {
 		t.Errorf("bare /think message = %q, want current level high", out.Message)
+	}
+}
+
+func TestThinkPersistsConfiguredLevel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("model = \"test\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := &cli.LiveConfig{Model: "test", ProviderName: "test", ConfigPath: path}
+	reg := runtime.NewSlashRegistry()
+	RegisterLiveCommands(reg, live, nil)
+
+	out, err := reg.ResolveOutcome("/think high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.Message, "saved to") {
+		t.Fatalf("missing persistence confirmation: %q", out.Message)
+	}
+	cfg, err := internalconfig.LoadFileConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ThinkingLevel != "high" || cfg.Model != "test" {
+		t.Fatalf("persisted config = %+v", cfg)
 	}
 }
 

@@ -192,6 +192,7 @@ func Run(opts Options) error {
 		ActiveModelEntry:      opts.ActiveModelEntry,
 		OnModelSwitch:         opts.OnModelSwitch,
 	})
+	live.ConfigPath = config.FileConfigPath()
 	if live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}

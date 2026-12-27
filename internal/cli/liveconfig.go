@@ -47,6 +47,9 @@ type LiveConfig struct {
 	// ThinkingLevel is the reasoning-effort level applied to each turn. It is
 	// seeded from the resolved config chain and read on every prompt.
 	ThinkingLevel agentcore.ThinkingLevel
+	// ConfigPath is the config.toml path used by persistent live commands.
+	// Empty disables persistence for embedders and headless consumers.
+	ConfigPath string
 	// ThinkingLevelOverride holds an explicit CLI `--thinking-level` override,
 	// which wins over [[models]].thinking_level and top-level/default settings
 	// when switching models. An explicit in-session `/think` (`/effort`) clears

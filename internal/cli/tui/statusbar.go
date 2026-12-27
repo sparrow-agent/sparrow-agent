@@ -62,6 +62,13 @@ func newStatusBar(theme Theme, opts Options, cwd string) statusBar {
 	}
 }
 
+func (s statusBar) palette() statusPalette {
+	if s.theme.status == (statusPalette{}) {
+		return defaultStatusPalette
+	}
+	return s.theme.status
+}
+
 // SetGit stores the latest git probe result.
 func (s *statusBar) SetGit(g gitInfoMsg) { s.git = g }
 

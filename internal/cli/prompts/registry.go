@@ -698,7 +698,15 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
 		}
-		return fmt.Sprintf("think level set to %s (applies to the next turn)", v)
+		notice := fmt.Sprintf("think level set to %s (applies to the next turn)", v)
+		if live.ConfigPath != "" {
+			if err := config.UpdateString(live.ConfigPath, "thinking_level", string(v)); err != nil {
+				notice += fmt.Sprintf(" (not saved: %v)", err)
+			} else {
+				notice += fmt.Sprintf(" (saved to %s)", live.ConfigPath)
+			}
+		}
+		return notice
 	}
 	reg.AddBuiltin(runtime.SlashCommand{
 		Name:         "think",
@@ -719,7 +727,19 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 			color := ui.Enabled()
 			var b strings.Builder
 			b.WriteString(ui.Colorize(color, ui.Bold, "available commands:"))
-			for _, c := range reg.List() {
+			commands := reg.List()
+			ordered := make([]runtime.SlashCommand, 0, len(commands))
+			for _, c := range commands {
+				if c.Source == runtime.SourceBuiltin {
+					ordered = append(ordered, c)
+				}
+			}
+			for _, c := range commands {
+				if c.Source != runtime.SourceBuiltin {
+					ordered = append(ordered, c)
+				}
+			}
+			for _, c := range ordered {
 				b.WriteString("\n  ")
 				b.WriteString(ui.Colorize(color, ui.Cyan, "/"+c.Name))
 				rest := ""

@@ -92,6 +92,14 @@ type Options struct {
 	// settings, CLI); built-in slash commands are unaffected. Independent of
 	// --no-skills.
 	NoPromptTemplates bool
+
+	// Theme selects the TUI palette: auto|dark|light|dark-colorblind|
+	// light-colorblind|dark-ansi|light-ansi.
+	Theme string
+	// HideThinking suppresses reasoning blocks in the transcript.
+	HideThinking bool
+	// HideToolCalls suppresses tool-call cards in the transcript.
+	HideToolCalls bool
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {
