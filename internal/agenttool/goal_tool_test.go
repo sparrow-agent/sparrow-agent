@@ -186,3 +186,28 @@ func TestGoalStateResume(t *testing.T) {
 		t.Errorf("Resume should preserve objective/budget: objective=%q budget=%d", snap.Objective, snap.TokenBudget)
 	}
 }
+
+func TestGoalLateResultsAfterCancellation(t *testing.T) {
+	for _, status := range []GoalStatus{GoalPaused, GoalCanceled} {
+		state := NewGoalState()
+		state.Start("current", "verify", 0)
+		complete := &GoalCompleteTool{State: state, Verify: func(string) bool {
+			// Interrupt after execution has already started but before it commits.
+			state.StopActive(status)
+			return true
+		}}
+		result := execGoalComplete(t, complete, `{"summary":"verified","evidence":"PASS"}`)
+		if !result.IsError || result.Terminate != nil {
+			t.Fatal(result)
+		}
+		blocked := &GoalBlockedTool{State: state}
+		result, err := blocked.Execute(t.Context(), "late", json.RawMessage(`{"reason":"missing","evidence":"absent"}`), nil)
+		if err != nil || !result.IsError || result.Terminate != nil {
+			t.Fatal(result, err)
+		}
+		snap := state.Snapshot()
+		if snap.Status != status || snap.Summary != "" || snap.BlockReason != "" {
+			t.Fatal(snap)
+		}
+	}
+}

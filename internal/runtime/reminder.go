@@ -100,6 +100,24 @@ func (r *ReminderRegistry) Register(p ReminderProvider) {
 	r.providers = append(r.providers, p)
 }
 
+// WithoutToolReminders returns a run-local view for restricted tool sets.
+// Keep the same one-shot instances so hooks fire once across both views.
+func (r *ReminderRegistry) WithoutToolReminders() *ReminderRegistry {
+	if r.Empty() {
+		return r
+	}
+	out := NewReminderRegistry()
+	for _, p := range r.providers {
+		switch p.(type) {
+		case *TodoReminderProvider, *MemoryReminderProvider, *GoalReminderProvider:
+			continue
+		default:
+			out.Register(p)
+		}
+	}
+	return out
+}
+
 // DropOneShots removes any pending one-shot reminder providers while preserving
 // long-lived providers (such as todo, goal, and date). Used when switching
 // sessions (/clear, /resume) so unfired SessionStart or prompt reminders from

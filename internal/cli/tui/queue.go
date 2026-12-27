@@ -99,6 +99,10 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
+	if m.session != nil && m.session.work.Interrupt(item.expanded) {
+		m.session.interrupt()
+		return m, nil
+	}
 	if cli.IsSteer(item.expanded) {
 		m.handleSteer(item.expanded)
 		return m, nil
@@ -125,6 +129,10 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if item, ok := m.consumeComposer(); ok {
+		if m.session != nil && m.session.work.Interrupt(item.expanded) {
+			m.session.interrupt()
+			return m, nil
+		}
 		if cli.IsSteer(item.expanded) {
 			m.handleSteer(item.expanded)
 			return m, nil

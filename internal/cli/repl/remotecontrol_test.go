@@ -97,7 +97,7 @@ func TestREPLSteerPreservesOriginAndScript(t *testing.T) {
 	d := replDeps{source: source, in: bufio.NewReader(source), remote: &remoteSession{bridge: bridge}}
 	var cfg runtime.RunConfig
 	notice := make(steerNotice, 4)
-	stop := d.watchRunInput(t.Context(), notice, &cfg)
+	stop := d.watchRunInput(t.Context(), notice, &cfg, func() {})
 	bridge.OnInput("!untrusted")
 	bridge.OnInput("/steer next")
 	select {

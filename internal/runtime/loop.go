@@ -77,6 +77,9 @@ type RunConfig struct {
 	// PrepareNextTurn runs after each turn_end and may swap context / model /
 	// thinkingLevel for the next turn (FR-6).
 	PrepareNextTurn func(ctx context.Context, agentCtx *agentcore.AgentContext) *TurnUpdate
+	// OnTurnEnd observes the completed turn synchronously before compaction or termination.
+	OnTurnEnd func(agentcore.TurnEndEvent)
+
 	// ShouldStopAfterTurn runs after each turn_end; true ends the run with an
 	// agent_end event (FR-7).
 	ShouldStopAfterTurn func(ctx context.Context, agentCtx *agentcore.AgentContext) bool
@@ -185,6 +188,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 	// the events emitted below, surfaced as a TelemetryEvent at run end.
 	tel := newTelemetry()
 	emit := func(ev agentcore.AgentEvent) error {
+		if turn, ok := ev.(agentcore.TurnEndEvent); ok && cfg.OnTurnEnd != nil {
+			cfg.OnTurnEnd(turn)
+		}
 		tel.observe(ev)
 		return stream.Emit(ctx, ev)
 	}
