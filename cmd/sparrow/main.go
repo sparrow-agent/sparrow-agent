@@ -155,6 +155,13 @@ type cliOptions struct {
 	// When set — or when stdout is not a TTY — the no-prompt path falls back to
 	// repl.Run rather than launching tui.Run.
 	noTUI bool
+	// theme selects the built-in TUI color theme. Precedence is CLI, config,
+	// then automatic terminal detection.
+	theme string
+	// showThinking controls reasoning visibility in the TUI transcript.
+	showThinking bool
+	// showToolCalls controls tool-card visibility in the TUI transcript.
+	showToolCalls bool
 	// cwd, when non-empty, is the working directory sparrow switches to before doing
 	// anything else (matches the Claude Agent SDK's cwd option / git -C). Every
 	// cwd-derived resolution — built-in tool file roots, project trust, hooks
@@ -243,7 +250,7 @@ func main() {
 		os.Exit(pkgcmd.Run(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	var opts cliOptions
+	opts := cliOptions{showThinking: true, showToolCalls: true}
 	flag.StringVarP(&opts.prompt, "print", "p", "", "prompt to run in headless print mode")
 	flag.StringVar(&opts.connection, "connection", "", "select a named [connections.name] gateway")
 	flag.StringVarP(&opts.model, "model", "m", "openrouter/free", "model id to run against (a well-known model name like claude-opus-4-8 or deepseek-chat auto-selects its provider when --provider/--protocol/--base-url are unset)")
@@ -277,6 +284,7 @@ func main() {
 	flag.BoolVar(&opts.dream, "dream", false, "internal: run a memory-consolidation pass over the global/project memory scope, emit a Report JSON on stdout, and exit (SPEC §4.1)")
 	flag.BoolVar(&opts.dreamDryRun, "dream-dry-run", false, "internal: with --dream, analyze and report without writing files or updating dream state (SPEC §5.5)")
 	flag.BoolVar(&opts.noTUI, "no-tui", false, "use the line-based REPL instead of the full-screen TUI")
+	flag.StringVar(&opts.theme, "theme", "", "TUI color theme: auto | dark | light | dark-colorblind | light-colorblind | dark-ansi | light-ansi")
 	flag.StringVarP(&opts.cwd, "cwd", "C", "", "run as if sparrow was started in this directory (matches the Claude Agent SDK's cwd; like git -C): tool file access, trust, hooks, and project config all resolve against it")
 	flag.BoolVarP(&opts.showVersion, "version", "v", false, "print version information and exit")
 	// Top-level --help: usage lines, positional subcommands (main dispatches
@@ -411,6 +419,11 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	if cfg.OutputFormat != "" && !changed("output-format") {
 		opts.outputFmt = cfg.OutputFormat
 	}
+	if cfg.Theme != "" && !changed("theme") {
+		opts.theme = cfg.Theme
+	}
+	opts.showThinking = cfg.IsShowThinking()
+	opts.showToolCalls = cfg.IsShowToolCalls()
 	if cfg.NoTools && !changed("no-tools") {
 		opts.noTools = true
 	}
@@ -841,6 +854,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				ConfigPrompts:         opts.configPrompts,
 				CliPrompts:            opts.promptTemplates,
 				NoPromptTemplates:     opts.noPromptTemplates,
+				Theme:                 opts.theme,
+				HideThinking:          !opts.showThinking,
+				HideToolCalls:         !opts.showToolCalls,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)

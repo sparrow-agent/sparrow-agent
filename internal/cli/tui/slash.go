@@ -105,12 +105,17 @@ func (mn *slashMenu) refresh(buffer string, reg *runtime.SlashRegistry) {
 		mn.close()
 		return
 	}
-	var out []runtime.SlashCommand
+	var builtins, others []runtime.SlashCommand
 	for _, c := range reg.List() {
 		if strings.HasPrefix(c.Name, token) {
-			out = append(out, c)
+			if c.Source == runtime.SourceBuiltin {
+				builtins = append(builtins, c)
+			} else {
+				others = append(others, c)
+			}
 		}
 	}
+	out := append(builtins, others...)
 	mn.filtered = out
 	mn.active = len(out) > 0
 	if mn.selected >= len(out) || mn.selected < 0 {

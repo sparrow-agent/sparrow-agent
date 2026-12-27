@@ -422,6 +422,17 @@ type DreamSettings struct {
 	RecentSessions int   `toml:"recent_sessions,omitempty" json:"recentSessions,omitempty"`
 }
 
+// RecapSettings controls optional automatic TUI recaps. Manual /recap remains
+// available regardless of this setting.
+type RecapSettings struct {
+	Enabled *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
+// IsEnabled reports the default-on automatic recap setting.
+func (r RecapSettings) IsEnabled() bool {
+	return r.Enabled == nil || *r.Enabled
+}
+
 // ResolvedMemorySettings bundles the resolved [memory]/[checkpoint]/[compaction]
 // settings with defaults applied and string forms pre-parsed.
 type ResolvedMemorySettings struct {
@@ -518,6 +529,9 @@ type Config struct {
 	Provider        string                `toml:"provider,omitempty" json:"provider,omitempty"`
 	ThinkingLevel   string                `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
 	OutputFormat    string                `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
+	Theme           string                `toml:"theme,omitempty" json:"theme,omitempty"`
+	ShowThinking    *bool                 `toml:"show_thinking,omitempty" json:"showThinking,omitempty"`
+	ShowToolCalls   *bool                 `toml:"show_tool_calls,omitempty" json:"showToolCalls,omitempty"`
 	ContextWindow   IntOrString           `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
 	NoTools         bool                  `toml:"no_tools,omitempty" json:"noTools,omitempty"`
 	NoSkills        bool                  `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
@@ -533,6 +547,19 @@ type Config struct {
 	Checkpoint CheckpointSettings `toml:"checkpoint,omitempty" json:"checkpoint,omitempty"`
 	Compaction CompactionSettings `toml:"compaction,omitempty" json:"compaction,omitempty"`
 	Dream      DreamSettings      `toml:"dream,omitempty" json:"dream,omitempty"`
+	Recap      RecapSettings      `toml:"recap,omitempty" json:"recap,omitempty"`
+}
+
+// IsShowThinking reports whether reasoning blocks should be displayed. The
+// setting defaults to true when omitted.
+func (c Config) IsShowThinking() bool {
+	return c.ShowThinking == nil || *c.ShowThinking
+}
+
+// IsShowToolCalls reports whether tool-call cards should be displayed. The
+// setting defaults to true when omitted.
+func (c Config) IsShowToolCalls() bool {
+	return c.ShowToolCalls == nil || *c.ShowToolCalls
 }
 
 // DefaultModelID returns the startup default model id implied by the config:

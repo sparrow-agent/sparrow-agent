@@ -55,6 +55,29 @@ func TestSlashMenuOpensOnSlash(t *testing.T) {
 	}
 }
 
+func TestSlashMenuAndHelpPutBuiltinsFirst(t *testing.T) {
+	m := NewModel(Options{})
+	m.slash.AddUser(runtime.SlashCommand{Name: "aaa-user", Description: "user command"})
+	m.menu.refresh("/", m.slash)
+
+	seenOther := false
+	for _, command := range m.menu.filtered {
+		if command.Source != runtime.SourceBuiltin {
+			seenOther = true
+			continue
+		}
+		if seenOther {
+			t.Fatalf("builtin /%s appeared after a non-builtin: %v", command.Name, menuNames(m))
+		}
+	}
+
+	next, _ := m.runSlash("/help")
+	help := strings.Join(blockTexts(next.(Model).transcript), "\n")
+	if builtin, user := strings.Index(help, "/help"), strings.Index(help, "/aaa-user"); builtin < 0 || user < 0 || builtin > user {
+		t.Fatalf("/help should list builtins before user commands:\n%s", help)
+	}
+}
+
 // TestSlashMenuFiltersByPrefix verifies the popup narrows to the typed prefix:
 // "/mo" keeps /model and /models but drops /help.
 func TestSlashMenuFiltersByPrefix(t *testing.T) {

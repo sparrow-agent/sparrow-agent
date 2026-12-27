@@ -46,7 +46,8 @@ const (
 // a run is in flight so keystrokes never corrupt an in-flight prompt), a width
 // setter driven by tea.WindowSizeMsg, and a render string for View.
 type input struct {
-	ta textarea.Model
+	ta    textarea.Model
+	theme Theme
 	// width is the full editor width (terminal columns) last set via SetWidth. It
 	// is the span of the top/bottom rules drawn around the editor (Claude-Code
 	// style), kept separately because textarea's own Width() reports only the
@@ -58,6 +59,13 @@ type input struct {
 // newInput builds a focused editor. It starts one row tall and grows with the
 // buffer (up to maxInputRows) as the user inserts newlines with Enter. The
 // buffer itself is unbounded; beyond maxInputRows textarea scrolls internally.
+func newInputWithTheme(theme Theme) input {
+	in := newInput()
+	in.theme = theme
+	in.applyTheme()
+	return in
+}
+
 func newInput() input {
 	ta := textarea.New()
 	ta.Prompt = "❯ "
@@ -104,11 +112,27 @@ func newInput() input {
 	styles := ta.Styles()
 	styles.Focused.CursorLine = lipgloss.NewStyle()
 	styles.Blurred.CursorLine = lipgloss.NewStyle()
-	styles.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true)
-	styles.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color(colorGray))
 	ta.SetStyles(styles)
 	ta.Focus()
-	return input{ta: ta}
+	in := input{ta: ta, theme: DefaultTheme()}
+	in.applyTheme()
+	return in
+}
+
+// setTheme updates the composer colors to match the active theme.
+func (in *input) setTheme(theme Theme) {
+	in.theme = theme
+	in.applyTheme()
+}
+
+func (in *input) applyTheme() {
+	styles := in.ta.Styles()
+	styles.Focused.Prompt = in.theme.Accent.Bold(true)
+	styles.Blurred.Prompt = in.theme.ToolBody
+	placeholder := lipgloss.NewStyle().Foreground(lipgloss.Color(in.theme.colors.gray)).Faint(true)
+	styles.Focused.Placeholder = placeholder
+	styles.Blurred.Placeholder = placeholder
+	in.ta.SetStyles(styles)
 }
 
 // Update forwards a message (typically a key press) to the underlying textarea
