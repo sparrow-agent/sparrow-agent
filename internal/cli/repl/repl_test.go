@@ -961,3 +961,29 @@ func TestTreeSwitchSurvivesImmediateResumeAndNextAppend(t *testing.T) {
 		t.Fatal(leaf, err)
 	}
 }
+
+func TestBranchEmpty(t *testing.T) {
+	deps, _ := newTestDeps(t, &replProvider{})
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("/branch\n/clear\n/branch new\n/exit\n"), &out, deps); err != nil || strings.Count(out.String(), "send a message first") != 2 {
+		t.Fatal(out.String(), err)
+	}
+}
+
+func TestREPLBranchNamedClear(t *testing.T) {
+	deps, _ := newTestDeps(t, &replProvider{reply: "ok"})
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("hi\n/branch side\n/clear archived side\n/exit\n"), &out, deps); err != nil {
+		t.Fatal(err)
+	}
+	items, err := deps.store.List()
+	if err != nil || len(items) != 2 {
+		t.Fatal(err, items, out.String())
+	}
+	for _, h := range items {
+		if h.ParentSession == deps.header.ID && h.Title == "archived side" {
+			return
+		}
+	}
+	t.Fatal(items, out.String())
+}

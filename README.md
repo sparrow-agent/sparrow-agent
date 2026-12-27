@@ -191,7 +191,10 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
 | `--disallowed-tools` | | `nil` | 工具黑名单：从模型的工具集中移除这些工具；同名冲突时**优先于** `--allowed-tools` |
 | `--list-sessions` | `-l` | `false` | 列出已存储的会话并退出 |
-| `--resume` | `-r` | `""` | 续跑指定 id 的会话 |
+| `--name` | | `""` | 命名新会话或派生会话 |
+| `--session-id` | | `""` | 为新会话指定唯一 ID，适用于全屏 TUI、REPL 和无头模式 |
+| `--fork-session` | | `false` | 从 `--resume` 或 `--continue` 的活动分支派生新会话 |
+| `--resume` | `-r` | `""` | 按 ID、名称或 JSONL 路径续聊，省略参数时按序号选择 |
 | `--continue` | `-c` | `false` | 续跑当前工作目录最近更新的会话 |
 | `--approve` | `-a` | `false` | 为本次运行信任工作目录：跳过首次信任提示，副作用工具免逐次确认 |
 | `--no-skills` | | `false` | 禁用技能发现（不加载 `~/.agents/skills` 为 `/skill-name` 命令） |
@@ -378,6 +381,10 @@ sparrow --list-sessions              # 列出会话
 sparrow --resume 20260720-1530-abcd  # 续跑指定会话（无头/REPL 均可）
 sparrow --continue                   # 续跑当前项目最近更新的会话
 ```
+
+`sparrow session list --project` 只列当前目录，`--all` 列全部（默认）。`--resume` 与 `session export` 都接受 ID、完整名称或 JSONL 路径。同名时优先当前目录，仍有歧义请用 ID。恢复外部 JSONL 会导入独立副本，请只打开可信记录。`--session-id` 不能与恢复选项同用，重复 ID 会被拒绝。
+
+例如 `sparrow --resume weekly --fork-session --name draft` 从 weekly 派生 draft。TUI 和 REPL 都可用 `/branch [名称]` 从当前位置派生，用 `/clear [旧会话名]` 命名旧会话后开启新会话。
 
 `--continue` 只匹配当前工作目录（包括 `-C` 指定的目录），找不到时会提示并退出。没有目录信息的旧会话仍可用 `--resume ID` 打开。全屏 TUI、行式 REPL 和无头模式会恢复活动分支、模型、连接、协议、端点、思考等级和系统提示。显式命令行参数优先，其次是会话、配置文件和默认值。
 

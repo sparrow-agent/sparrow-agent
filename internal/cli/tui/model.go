@@ -25,6 +25,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
 // Model is the root Bubble Tea model for the full-screen TUI. It composes a
@@ -1308,9 +1309,30 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 	}
-	// /clear and /new persist any unsaved messages from the current session,
-	// start a fresh session, and reset the transcript and context indicator.
-	if line == "/clear" || line == "/new" {
+	// /branch forks from the active leaf after flushing pending messages.
+	if line == "/branch" || strings.HasPrefix(line, "/branch ") {
+		clearIfInteractive()
+		if m.session == nil || m.session.store == nil {
+			m.transcript.addSystem("No active session")
+			return m, nil
+		}
+		if err := m.session.persist(); err != nil {
+			m.transcript.addSystem("Session save failed: " + err.Error())
+			return m, nil
+		}
+		if m.session.curLeaf == "" && (m.session.agentCtx == nil || len(m.session.agentCtx.Messages) == 0) {
+			m.transcript.addSystem("nothing to branch yet — send a message first")
+			m.relayout()
+			return m, nil
+		}
+		fork, err := m.session.store.Public().Fork(m.session.header.ID, m.session.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: m.cwd})
+		if err != nil {
+			m.transcript.addSystem("Branch failed: " + err.Error())
+			return m, nil
+		}
+		return m.applyResumeSession(fork.ID)
+	}
+	if line == "/clear" || strings.HasPrefix(line, "/clear ") || line == "/new" {
 		clearIfInteractive()
 		if m.session == nil {
 			m.resetTranscriptForSession()
@@ -1318,6 +1340,16 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.transcript.addSystem("(cleared transcript; no active session)")
 			m.relayout()
 			return m, nil
+		}
+		if name := cli.PathCommandArg(line, "/clear"); name != "" {
+			if err := m.session.persist(); err != nil {
+				m.transcript.addSystem("Session save failed: " + err.Error())
+				return m, nil
+			}
+			if err := cli.TitleBeforeClear(m.session.store, m.session.header, name); err != nil {
+				m.transcript.addSystem("Rename failed: " + err.Error())
+				return m, nil
+			}
 		}
 		newID, persistErr := m.session.clear()
 		m.resetTranscriptForSession()

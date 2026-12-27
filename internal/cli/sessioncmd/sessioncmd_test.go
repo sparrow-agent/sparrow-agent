@@ -167,3 +167,43 @@ func TestExportEqualsAndHelp(t *testing.T) {
 		t.Fatal("redacted output missing", err)
 	}
 }
+
+func TestNamedAndArchiveExportAndProjectList(t *testing.T) {
+	home, id := seedSession(t)
+	dir := filepath.Join(home, "sessions")
+	store, err := session.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Public().UpdateTitle(id, "weekly review"); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	input := filepath.Join(dir, id+".jsonl")
+	archive := filepath.Join(t.TempDir(), "different.jsonl")
+	if _, err := store.Export(id, archive); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"weekly review", input, archive} {
+		out.Reset()
+		if Run("export", []string{arg}, &out, &errs) != 0 || !strings.Contains(out.String(), "[REDACTED]") {
+			t.Fatal(arg, out.String(), errs.String())
+		}
+	}
+	if Run("export", []string{archive, "-o", archive}, &out, &errs) == 0 {
+		t.Fatal("source overwritten")
+	}
+	for _, opt := range []string{"--project", "--all"} {
+		out.Reset()
+		if Run("list", []string{opt}, &out, &errs) != 0 || strings.Contains(out.String(), "weekly review") != (opt == "--all") {
+			t.Fatal(out.String(), errs.String())
+		}
+	}
+	if Run("list", []string{"--all", "--project"}, &out, &errs) != 2 {
+		t.Fatal("conflicting scopes")
+	}
+	items, err := store.List()
+	if err != nil || len(items) != 1 {
+		t.Fatal(items, err)
+	}
+}

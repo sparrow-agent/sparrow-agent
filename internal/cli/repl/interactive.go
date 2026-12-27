@@ -73,6 +73,7 @@ type Options struct {
 	// ResumeID, when non-empty, resumes an existing session: its messages seed
 	// the context and replayed transcript. Otherwise a fresh session is created.
 	ResumeID string
+	Start    cli.SessionStartOptions
 
 	// Approve, when true, grants the launch directory session trust before the
 	// run so the first-launch trust prompt is skipped and side-effect tools run
@@ -158,6 +159,9 @@ func Run(opts Options) error {
 			Provider:     opts.ProviderName,
 			SystemPrompt: opts.SysPrompt,
 			Cwd:          cwd,
+		}
+		if err := opts.Start.Apply(store, &header); err != nil {
+			return err
 		}
 	}
 

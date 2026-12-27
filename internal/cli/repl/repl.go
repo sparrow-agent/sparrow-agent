@@ -372,7 +372,35 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		if line == "/exit" || line == "/quit" {
 			return nil
 		}
-		if line == "/clear" || line == "/new" {
+		if line == "/branch" || strings.HasPrefix(line, "/branch ") {
+			cli.PersistTurn(out, &deps)
+			if deps.persisted != len(deps.agentCtx.Messages) {
+				continue
+			}
+			if deps.curLeaf == "" && len(deps.agentCtx.Messages) == 0 {
+				fmt.Fprintln(out, "nothing to branch yet — send a message first")
+				continue
+			}
+			fork, err := deps.store.Public().Fork(deps.header.ID, deps.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: deps.cwd})
+			if err != nil {
+				fmt.Fprintf(out, "branch failed: %v\n", err)
+				continue
+			}
+			runResume(out, &deps, "/resume "+fork.ID)
+			continue
+		}
+		if line == "/clear" || strings.HasPrefix(line, "/clear ") || line == "/new" {
+			if name := cli.PathCommandArg(line, "/clear"); name != "" {
+				cli.PersistTurn(out, &deps)
+				if deps.persisted != len(deps.agentCtx.Messages) {
+					continue
+				}
+				if err := cli.TitleBeforeClear(deps.store, deps.header, name); err != nil {
+					fmt.Fprintf(out, "rename failed: %v\n", err)
+					continue
+				}
+				deps.header.Title = name
+			}
 			runClear(out, &deps)
 			continue
 		}

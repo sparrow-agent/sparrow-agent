@@ -706,7 +706,8 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 	for _, c := range []struct{ name, hint, desc string }{
 		{"exit", "", "exit the REPL"},
 		{"quit", "", "exit the REPL"},
-		{"clear", "", "clear conversation and start a new session"},
+		{"clear", "[old name]", "optionally name the current session and start a new one"},
+		{"branch", "[name]", "fork the active conversation into a new session"},
 		{"new", "", "alias of /clear: start a new session"},
 		{"steer", "[instruction|clear]", "guide the running prompt at the next safe boundary"},
 		{"resume", "[id|n|query|--all]", "resume a previous session"},
