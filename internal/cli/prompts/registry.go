@@ -478,7 +478,12 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		if err != nil {
 			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
 		}
-		cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
+		// An explicit key on a named connection is an active override. Keep
+		// it only across model switches within the exact same route.
+		scopedKey := entry.Connection != "" && live.ActiveModelEntry != nil && live.ActiveModelEntry.Connection == entry.Connection &&
+			live.ProviderName == res.ProviderName && live.BaseURL == res.BaseURL && live.Protocol == res.Protocol &&
+			creds != nil && creds.HasActiveOverrideSource(res.ProviderName, "cli --api-key")
+		cliKeyWins := scopedKey || creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
 		if entry.Connection != "" {
 			if err := entry.ValidateOutput(); err != nil {
 				return "model: " + err.Error(), false
@@ -501,7 +506,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			if creds != nil {
 				creds.SetActiveOverride(res.ProviderName, key, fmt.Sprintf("config credential %q", entry.Credential))
 			}
-		} else if creds != nil {
+		} else if creds != nil && !scopedKey {
 			creds.ClearActiveOverride()
 		}
 		live.Model = res.ModelID
@@ -517,7 +522,9 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.ContextWindow = cli.ResolveContextWindow(live.ContextWindowOverride, entryWindow, res.ProviderName, res.ModelID, live.DefaultContextWindow)
 		prevThinking := live.ThinkingLevel
 		live.ThinkingLevel = resolveSwitchThinkingLevel(live, entry.ThinkingLevel)
-		if cliKeyWins {
+		if scopedKey {
+			live.ActiveCredential = entry.ID
+		} else if cliKeyWins {
 			live.ActiveCredential = ""
 		} else {
 			live.ActiveCredential = entry.Credential

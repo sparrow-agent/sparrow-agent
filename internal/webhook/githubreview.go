@@ -119,7 +119,8 @@ type Server struct {
 	Temperature *float64
 	TopP        *float64
 	// ImageLimits bounds outbound images sent to the provider (in-memory copy only).
-	ImageLimits *pubconfig.ImageInputLimits
+	ImageLimits      *pubconfig.ImageInputLimits
+	ActiveModelEntry *pubconfig.ModelEntry
 	// Runner is called (in its own goroutine) for each accepted event. Required.
 	Runner Runner
 	// MaxConcurrent bounds simultaneous review runs (<=0 uses defaultMaxConcurrent).
@@ -563,7 +564,7 @@ func (s *Server) buildRunConfig(tools []agentcore.AgentTool, creds *provider.Cre
 	reminders := runtime.NewReminderRegistry(&runtime.DateReminderProvider{})
 	cfg := run.NewConfig(s.Model, s.ProviderName, s.ThinkingLevel, s.Provider, creds, reg, reminders, nil)
 	cfg.Temperature, cfg.TopP = cli.SanitizeSamplingParams(s.Temperature, s.TopP)
-	cfg.Stream = cli.WrapStreamWithImageLimits(cfg.Stream, s.ImageLimits)
+	cfg.Stream = cli.WithOutputSettings(cli.WrapStreamWithImageLimits(cfg.Stream, s.ImageLimits), s.ActiveModelEntry)
 	window := s.ContextWindow
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, s.ProviderName, s.Model, 0)

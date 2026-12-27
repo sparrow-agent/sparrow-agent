@@ -473,6 +473,7 @@ func TestServerBuildRunConfigAppliesThinkingSamplingAndImageLimits(t *testing.T)
 	srv.ThinkingLevel = agentcore.ThinkingOff
 	srv.Temperature = f64(0.2)
 	srv.TopP = f64(0.85)
+	srv.ActiveModelEntry = &pubconfig.ModelEntry{MaxOutputTokens: 400, ServiceTier: "priority"}
 	srv.ImageLimits = &pubconfig.ImageInputLimits{MaxWidthPx: 64}
 
 	cfg := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
@@ -521,6 +522,9 @@ func TestServerBuildRunConfigAppliesThinkingSamplingAndImageLimits(t *testing.T)
 	}
 	if prov.calls != 1 {
 		t.Fatalf("provider calls = %d, want 1", prov.calls)
+	}
+	if prov.lastReq.Config.MaxOutputTokens != 400 || prov.lastReq.Config.ServiceTier != "priority" {
+		t.Fatal("missing output settings")
 	}
 	if prov.lastReq.Config.ThinkingLevel != agentcore.ThinkingOff {
 		t.Fatalf("request ThinkingLevel = %q, want off", prov.lastReq.Config.ThinkingLevel)

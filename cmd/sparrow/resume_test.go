@@ -195,6 +195,34 @@ func TestNamedConnectionsWireAndResume(t *testing.T) {
 			t.Fatal(msg)
 		}
 	}
+	h := session.SessionHeader{ID: "session", Connection: "east:shared", Model: "shared", Provider: "openai", BaseURL: live.BaseURL, Protocol: live.Protocol}
+	for _, field := range []string{"url", "provider", "protocol"} {
+		old := h
+		switch field {
+		case "url":
+			old.BaseURL = ""
+		case "provider":
+			old.Provider = "anthropic"
+		case "protocol":
+			old.Protocol = "openai/resp_api"
+		}
+		if _, err := resolveSessionOptions(o, old, changed, io.Discard); err == nil || !strings.Contains(err.Error(), "--connection") {
+			t.Fatalf("%s: %v", field, err)
+		}
+	}
+	next := *live.ActiveModelEntry
+	next.ID = "east:next"
+	live.ConfiguredModels = append(live.ConfiguredModels, next)
+	creds.SetActiveOverride("openai", "explicit", "cli --api-key")
+	for _, id := range []string{"east:next", "east:shared", "west:shared"} {
+		expected := "explicit"
+		if id == "west:shared" {
+			expected = "key-west"
+		}
+		if msg, ok := prompts.SwitchModel(live, creds, id); !ok || creds.GetAPIKey(t.Context(), "openai") != expected {
+			t.Fatal(msg)
+		}
+	}
 	o.connection = "unknown"
 	if _, err := resolveSessionOptions(o, session.SessionHeader{}, changed, io.Discard); err == nil {
 		t.Fatal("unknown connection")

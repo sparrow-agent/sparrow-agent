@@ -45,8 +45,14 @@ func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed fun
 				}
 			}
 		}
-		if h.ID != "" && h.Connection == e.ID && h.BaseURL != "" && strings.TrimRight(h.BaseURL, "/") != strings.TrimRight(e.BaseURL, "/") && !changed("connection") {
-			return base, fmt.Errorf("connection endpoint changed; confirm with --connection %s", e.Connection)
+		if h.ID != "" && strings.HasPrefix(h.Connection, e.Connection+":") && !changed("connection") {
+			_, name, err := provider.ResolveProvider(o.model, o.baseURL, o.protocol, o.provider, os.Getenv)
+			if err != nil {
+				return base, err
+			}
+			if strings.TrimRight(h.BaseURL, "/") != strings.TrimRight(e.BaseURL, "/") || h.Provider != name || h.Protocol != o.protocol {
+				return base, fmt.Errorf("connection endpoint changed; confirm with --connection %s", e.Connection)
+			}
 		}
 	}
 	if !changed("thinking-level") && h.ThinkingLevel != "" && (!named || h.Connection == o.activeModelEntry.ID) {

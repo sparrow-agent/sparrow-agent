@@ -297,6 +297,13 @@ func (c *CredentialStore) ClearActiveOverride() {
 	c.activeSource = ""
 }
 
+// HasActiveOverrideSource checks the current entry only, never the global fallback.
+func (c *CredentialStore) HasActiveOverrideSource(provider, source string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.activeProvider == provider && c.activeKey != "" && c.activeSource == source
+}
+
 // HasOverrideSource reports whether provider has a startup/global override
 // recorded with the given source label (for example "cli --api-key").
 func (c *CredentialStore) HasOverrideSource(provider, source string) bool {
