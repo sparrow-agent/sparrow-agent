@@ -708,6 +708,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		{"quit", "", "exit the REPL"},
 		{"clear", "", "clear conversation and start a new session"},
 		{"new", "", "alias of /clear: start a new session"},
+		{"steer", "[instruction|clear]", "guide the running prompt at the next safe boundary"},
 		{"resume", "[id|n|query|--all]", "resume a previous session"},
 		{"rename", "<title>", "rename the current session title"},
 		{"compact", "", "summarize and compact the conversation context now"},

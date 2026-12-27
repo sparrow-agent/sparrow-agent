@@ -1,0 +1,128 @@
+package repl
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/muesli/cancelreader"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/trust"
+)
+
+type pendingInput struct {
+	text   string
+	remote bool
+}
+
+// While a run owns the prompt, only /steer is consumed immediately. Preserve
+// the origin of queued input, including the remote shell and approval policy.
+func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *runtime.RunConfig) func() {
+	q := &cli.Steering{}
+	q.Install(cfg)
+	ctx, cancel := context.WithCancel(parent)
+	var mu sync.Mutex
+	accept := func(text string, remote bool) {
+		line := strings.TrimSpace(text)
+		if line == "" {
+			return
+		}
+		if cli.IsSteer(line) {
+			fmt.Fprintln(out, q.Submit(line))
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(d.pendingInputs) >= 64 {
+			fmt.Fprintln(out, "input queue full; prompt not queued")
+			return
+		}
+		d.pendingInputs = append(d.pendingInputs, pendingInput{text, remote})
+	}
+	var remoteDone sync.WaitGroup
+	if ch := d.remote.inputChan(); ch != nil {
+		remoteDone.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case line, ok := <-ch:
+					if !ok {
+						return
+					}
+					accept(line, true)
+				}
+			}
+		})
+	}
+
+	// The terminal is in canonical mode between editor calls. Never pre-read
+	// scripts, and join the sole reader before lending stdin to a confirmation.
+	var inputMu sync.Mutex
+	stop := func() {}
+	start := func() {
+		if d.source == nil || ctx.Err() != nil {
+			return
+		}
+		file, ok := d.source.Reader.(*os.File)
+		if !ok {
+			return
+		}
+		info, err := file.Stat()
+		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+			return
+		}
+		reader, err := cancelreader.NewReader(file)
+		if err != nil {
+			return
+		}
+		d.source.Reader = reader
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for ctx.Err() == nil {
+				text, err := d.in.ReadString('\n')
+				if text != "" {
+					accept(text, false)
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		stop = func() {
+			reader.Cancel()
+			<-done
+			reader.Close()
+			d.source.Reader = file
+			stop = func() {}
+		}
+	}
+	start()
+	if gate := cfg.Batch.BeforeToolCall; gate != nil {
+		cfg.Batch.BeforeToolCall = func(c context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
+			if trust.SideEffectTools[call.Name] && (d.trust == nil || !d.trust.IsTrusted(d.cwd)) {
+				inputMu.Lock()
+				defer inputMu.Unlock()
+				stop()
+				defer start()
+			}
+			return gate(c, call)
+		}
+	}
+	return func() {
+		cancel()
+		inputMu.Lock()
+		stop()
+		inputMu.Unlock()
+		remoteDone.Wait()
+		if n := q.Close(); n > 0 {
+			fmt.Fprintf(out, "discarded %d pending steering messages\n", n)
+		}
+	}
+}

@@ -45,6 +45,7 @@ import (
 // (curLeaf / persisted) so each turn is persisted as a branch rather than a
 // flattening rewrite.
 type runSession struct {
+	steering  *cli.Steering
 	store     *session.Store
 	header    session.SessionHeader
 	agentCtx  *agentcore.AgentContext
@@ -339,6 +340,8 @@ func (s *runSession) clear() (string, error) {
 	if s.agentCtx != nil {
 		run.SnapshotRecorderFromTools(s.agentCtx.Tools).Reset()
 	}
+	s.steering.Close()
+	s.steering = nil
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -382,6 +385,8 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if s.agentCtx != nil {
 		run.SnapshotRecorderFromTools(s.agentCtx.Tools).Reset()
 	}
+	s.steering.Close()
+	s.steering = nil
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -611,7 +616,10 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 	// runEndMsg and the model returns to idle.
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancelRun = cancel
-	return startRun(ctx, s.agentCtx, s.buildConfig(), s.onEvent)
+	cfg := s.buildConfig()
+	s.steering = &cli.Steering{}
+	s.steering.Install(&cfg)
+	return startRun(ctx, s.agentCtx, cfg, s.onEvent)
 }
 
 // interrupt cancels the in-flight run, if any. It is bound to Model.interruptFn
@@ -619,6 +627,7 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 // instead of quitting the program (FR-14). Safe to call when no run is active.
 func (s *runSession) interrupt() {
 	if s.cancelRun != nil {
+		s.steering.Close()
 		s.cancelRun()
 	}
 }

@@ -49,6 +49,7 @@ import (
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
 // by Run and reused across every prompt in the session.
 type replDeps struct {
+	pendingInputs  []pendingInput
 	resumeConfig   cli.ResumeFunc
 	overridePrompt bool
 	store          *session.Store
@@ -328,7 +329,16 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	for {
 		replPrompt := fmt.Sprintf("sparrow(%s)> ", deps.live.Model)
 		fmt.Fprintln(out)
-		raw, fromRemote, err := editor.nextPrompt(replPrompt, deps.source, deps.remote.inputChan())
+		var raw string
+		var fromRemote bool
+		var err error
+		if len(deps.pendingInputs) > 0 {
+			item := deps.pendingInputs[0]
+			deps.pendingInputs = deps.pendingInputs[1:]
+			raw, fromRemote = item.text, item.remote
+		} else {
+			raw, fromRemote, err = editor.nextPrompt(replPrompt, deps.source, deps.remote.inputChan())
+		}
 		if fromRemote {
 			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
 		}
@@ -353,6 +363,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				fmt.Fprintln(out)
 				return nil
 			}
+			continue
+		}
+		if cli.IsSteer(line) {
+			fmt.Fprintln(out, "steer: no running prompt")
 			continue
 		}
 		if line == "/exit" || line == "/quit" {
@@ -683,6 +697,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.schedule != nil {
 		cfg.GetFollowUpMessages = deps.schedule.FollowUpMessages
 	}
+	defer deps.watchRunInput(ctx, out, &cfg)()
 	notifier := deps.notifierHandle()
 	telemetry := deps.telemetry
 	stream := runtime.StartRun(ctx, deps.agentCtx, cfg)
