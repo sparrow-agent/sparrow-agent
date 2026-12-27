@@ -73,3 +73,26 @@ func TestSelectAndForkWithoutSourceMutation(t *testing.T) {
 		t.Fatal("source changed")
 	}
 }
+
+func TestForkArchiveOnlyCreatesOneSession(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "saved.jsonl")
+	var b bytes.Buffer
+	if err := session.WriteJSONL(&b, session.SessionHeader{ID: "source"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, h, err := selectSession(store, path, cliOptions{forkSession: true, start: cli.SessionStartOptions{Name: "copy"}}, nil, io.Discard)
+	if err != nil || h.ParentSession != "source" || h.Title != "copy" {
+		t.Fatal(h, err)
+	}
+	items, err := store.List()
+	if err != nil || len(items) != 1 {
+		t.Fatal(items, err)
+	}
+}

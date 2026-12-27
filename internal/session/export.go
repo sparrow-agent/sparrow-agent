@@ -51,6 +51,24 @@ func (s *Store) Export(id, outPath string) (int, error) {
 // Import reads a JSONL export at inPath and materializes it as a fresh session
 // in the store, preserving all entry types/IDs/ParentIDs losslessly and inheriting Cwd.
 func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, error) {
+	return s.importArchive(inPath, now, nil)
+}
+
+// ForkArchive imports only the selected branch, without first adding the
+// whole archive to the user's session list.
+func (s *Store) ForkArchive(path string, opts pubsession.ForkOptions) (SessionHeader, error) {
+	h, _, err := s.importArchive(path, time.Now().UTC(), &opts)
+	return h, err
+}
+
+func (s *Store) importArchive(inPath string, now time.Time, fork *pubsession.ForkOptions) (SessionHeader, []Entry, error) {
+	info, err := os.Stat(inPath)
+	if err != nil {
+		return SessionHeader{}, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return SessionHeader{}, nil, fmt.Errorf("expected a regular transcript")
+	}
 	f, err := os.Open(inPath)
 	if err != nil {
 		return SessionHeader{}, nil, fmt.Errorf("session: open import %s: %w", inPath, err)
@@ -89,6 +107,24 @@ func (s *Store) Import(inPath string, now time.Time) (SessionHeader, []Entry, er
 		ParentSession:  srcHeader.ID,
 	}
 
+	if fork != nil {
+		res, err := pubsession.ResolveBranchEntries(srcHeader, pubEntries, "")
+		if err != nil {
+			return SessionHeader{}, nil, err
+		}
+		pubEntries = res.Path
+		newPubHeader.SelectedAt, newPubHeader.ActiveLeaf = "", ""
+		if fork.Title != "" {
+			newPubHeader.Title = fork.Title
+		}
+		newPubHeader.Cwd = fork.Cwd
+		newPubHeader.ActiveTools, newPubHeader.HasActiveTools = res.ActiveTools, res.HasActiveTools
+		if res.ActiveModel != srcHeader.Model || res.ActiveProvider != srcHeader.Provider || res.ActiveModelAlias != srcHeader.ModelAlias {
+			newPubHeader.Connection, newPubHeader.Protocol, newPubHeader.BaseURL = "", "", ""
+		}
+		newPubHeader.Model, newPubHeader.Provider, newPubHeader.ModelAlias = res.ActiveModel, res.ActiveProvider, res.ActiveModelAlias
+		newPubHeader.ThinkingLevel = res.ActiveThinkingLevel
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	created, err := s.pub.Create(newPubHeader)

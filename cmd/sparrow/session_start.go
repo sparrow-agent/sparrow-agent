@@ -117,6 +117,13 @@ func selectSession(store *session.Store, arg string, o cliOptions, in io.Reader,
 	if err != nil {
 		return "", h, err
 	}
+	if o.forkSession && cli.IsTranscriptPath(arg) {
+		if !strings.HasSuffix(arg, ".jsonl") {
+			return "", h, fmt.Errorf("expected a .jsonl transcript")
+		}
+		h, err := store.ForkArchive(arg, pubsession.ForkOptions{Title: o.start.Name, Cwd: cwd})
+		return h.ID, h, err
+	}
 	var id string
 	if arg == pickerTarget {
 		id, err = pickSession(store, cwd, in, out)
