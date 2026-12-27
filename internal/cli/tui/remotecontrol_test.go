@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 )
 
@@ -220,5 +221,35 @@ func TestRemoteSlashPreservesDraftAndRespectsPicker(t *testing.T) {
 	m = updated.(Model)
 	if len(m.transcript.blocks) == 0 || m.input.Value() != "local draft" {
 		t.Fatal("lost composer")
+	}
+}
+
+func TestSteerFromComposerAndBrowser(t *testing.T) {
+	s := newRemoteTestSession(t)
+	s.steering = &cli.Steering{}
+	cfg := s.buildConfig()
+	s.steering.Install(&cfg)
+	m := NewModel(Options{})
+	m.running = true
+	m.session = s
+	m.input.SetValue("ordinary")
+	next, _ := m.enqueueFromComposer()
+	m = next.(Model)
+	m.input.SetValue("/steer local")
+	next, _ = m.enqueueFromComposer()
+	m = next.(Model)
+	next, _ = m.Update(remoteInputMsg{text: "/steer remote"})
+	m = next.(Model)
+	if len(m.queued) != 1 || !hasSystemBlockContaining(m.transcript, "steering pending: 2") {
+		t.Fatal(m.queued)
+	}
+	if batch := cfg.GetSteeringMessages(t.Context()); len(batch) != 2 {
+		t.Fatal(batch)
+	}
+	next, _ = m.Update(remoteInputMsg{text: "/steer later"})
+	m = next.(Model)
+	next, _ = m.Update(remoteInputMsg{text: "/steer clear"})
+	if batch := cfg.GetFollowUpMessages(t.Context(), s.agentCtx); len(batch) != 0 {
+		t.Fatal(batch)
 	}
 }

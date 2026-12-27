@@ -99,6 +99,10 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
+	if cli.IsSteer(item.expanded) {
+		m.handleSteer(item.expanded)
+		return m, nil
+	}
 	if item.expanded == "/exit" || item.expanded == "/quit" {
 		m.redirectQueued = false
 		if m.interruptFn != nil {
@@ -121,6 +125,10 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if item, ok := m.consumeComposer(); ok {
+		if cli.IsSteer(item.expanded) {
+			m.handleSteer(item.expanded)
+			return m, nil
+		}
 		if item.expanded == "/exit" || item.expanded == "/quit" {
 			m.redirectQueued = false
 			if m.interruptFn != nil {
@@ -280,4 +288,15 @@ func (m Model) queuedPreviewLines(width int) []string {
 
 func singleLinePreview(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func (m *Model) handleSteer(text string) {
+	var q *cli.Steering
+	if m.session != nil && m.running {
+		q = m.session.steering
+	}
+	msg := q.Submit(text)
+	m.transcript.addSystem(msg)
+	m.remoteEcho("\n" + msg + "\n")
+	m.relayout()
 }

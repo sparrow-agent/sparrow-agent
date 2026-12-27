@@ -721,6 +721,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// with the run), so clear the panel to reclaim its height.
 		m.subagents = subagentPanel{}
 		if m.session != nil {
+			if n := m.session.steering.Close(); n > 0 {
+				m.transcript.addSystem(fmt.Sprintf("discarded %d pending steering messages", n))
+			}
+			m.session.steering = nil
 			m.session.sanitizeInterrupted()
 		}
 		if msg.err != nil && !wasRedirect {
@@ -767,6 +771,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// gate); when idle it is echoed as a user block and run — as a slash command
 		// if it starts with "/", else a normal prompt.
 		text := strings.TrimSpace(msg.text)
+		if cli.IsSteer(text) {
+			m.handleSteer(text)
+			return m, m.waitRemoteInput()
+		}
 		if m.running || text == "" {
 			if m.running && text != "" {
 				m.transcript.addSystem("(remote input ignored: a run is in progress)")
@@ -1286,6 +1294,11 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.fileMenu.close()
 			m.syncStatusHint()
 		}
+	}
+	if cli.IsSteer(line) {
+		clearIfInteractive()
+		m.handleSteer(line)
+		return m, nil
 	}
 	// /exit and /quit terminate the TUI, mirroring the REPL loop which intercepts
 	// them before slash resolution. They register only as no-op /help builtins, so

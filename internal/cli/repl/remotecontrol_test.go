@@ -3,10 +3,12 @@ package repl
 import (
 	"bufio"
 	"bytes"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
@@ -83,5 +85,33 @@ func TestPlainPromptRestoresDraftOnce(t *testing.T) {
 		if got, err := ed.ReadLine("> "); err != nil || got != want {
 			t.Fatalf("got %q, %v; want %q", got, err, want)
 		}
+	}
+}
+
+type steerNotice chan string
+
+func (ch steerNotice) Write(p []byte) (int, error) { ch <- string(p); return len(p), nil }
+func TestREPLSteerPreservesOriginAndScript(t *testing.T) {
+	bridge := remotecontrol.NewBridge(nil)
+	source := &promptSource{Reader: strings.NewReader("answer\n")}
+	d := replDeps{source: source, in: bufio.NewReader(source), remote: &remoteSession{bridge: bridge}}
+	var cfg runtime.RunConfig
+	notice := make(steerNotice, 4)
+	stop := d.watchRunInput(t.Context(), notice, &cfg)
+	bridge.OnInput("!untrusted")
+	bridge.OnInput("/steer next")
+	select {
+	case <-notice:
+	case <-time.After(3 * time.Second):
+		stop()
+		t.Fatal("no steering notice")
+	}
+	batch := cfg.GetSteeringMessages(t.Context())
+	stop()
+	if len(batch) != 1 || len(d.pendingInputs) != 1 || !d.pendingInputs[0].remote || d.pendingInputs[0].text != "!untrusted" {
+		t.Fatal(batch, d.pendingInputs)
+	}
+	if s, _ := d.in.ReadString('\n'); s != "answer\n" {
+		t.Fatal("stole script input")
 	}
 }
