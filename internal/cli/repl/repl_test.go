@@ -962,6 +962,14 @@ func TestTreeSwitchSurvivesImmediateResumeAndNextAppend(t *testing.T) {
 	}
 }
 
+func TestBranchEmpty(t *testing.T) {
+	deps, _ := newTestDeps(t, &replProvider{})
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("/branch\n/clear\n/branch new\n/exit\n"), &out, deps); err != nil || strings.Count(out.String(), "send a message first") != 2 {
+		t.Fatal(out.String(), err)
+	}
+}
+
 func TestREPLBranchNamedClear(t *testing.T) {
 	deps, _ := newTestDeps(t, &replProvider{reply: "ok"})
 	var out bytes.Buffer

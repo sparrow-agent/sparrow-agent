@@ -1296,8 +1296,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.quitting = true
 		return m, tea.Quit
 	}
-	// /clear and /new persist any unsaved messages from the current session,
-	// start a fresh session, and reset the transcript and context indicator.
+	// /branch forks from the active leaf after flushing pending messages.
 	if line == "/branch" || strings.HasPrefix(line, "/branch ") {
 		clearIfInteractive()
 		if m.session == nil || m.session.store == nil {
@@ -1306,6 +1305,11 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		}
 		if err := m.session.persist(); err != nil {
 			m.transcript.addSystem("Session save failed: " + err.Error())
+			return m, nil
+		}
+		if m.session.curLeaf == "" && (m.session.agentCtx == nil || len(m.session.agentCtx.Messages) == 0) {
+			m.transcript.addSystem("nothing to branch yet — send a message first")
+			m.relayout()
 			return m, nil
 		}
 		fork, err := m.session.store.Public().Fork(m.session.header.ID, m.session.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: m.cwd})

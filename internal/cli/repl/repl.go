@@ -363,6 +363,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			if deps.persisted != len(deps.agentCtx.Messages) {
 				continue
 			}
+			if deps.curLeaf == "" && len(deps.agentCtx.Messages) == 0 {
+				fmt.Fprintln(out, "nothing to branch yet — send a message first")
+				continue
+			}
 			fork, err := deps.store.Public().Fork(deps.header.ID, deps.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: deps.cwd})
 			if err != nil {
 				fmt.Fprintf(out, "branch failed: %v\n", err)
