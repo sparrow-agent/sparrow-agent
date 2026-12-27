@@ -104,6 +104,8 @@ type Server struct {
 	// feed the default runner.
 	Model        string
 	ProviderName string
+	BaseURL      string
+	Protocol     string
 	SysPrompt    string
 	// APIKey, when non-empty, overrides credential lookup for the default runner
 	// (matching --api-key / config.toml / credential ref precedence).
@@ -385,14 +387,17 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createReviewSession(req *ReviewRequest) error {
 	now := s.clock()
 	header := session.SessionHeader{
-		ID:           session.NewID(now) + "-" + rand.Text(),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		Model:        s.Model,
-		Provider:     s.ProviderName,
-		SystemPrompt: s.SysPrompt,
-		Cwd:          s.Workspace,
+		ID:        session.NewID(now) + "-" + rand.Text(),
+		CreatedAt: now,
+		UpdatedAt: now,
+		Cwd:       s.Workspace,
 	}
+	route := cli.LiveConfig{Model: s.Model, ProviderName: s.ProviderName, ThinkingLevel: s.ThinkingLevel,
+		ActiveModelEntry: s.ActiveModelEntry, BaseURL: s.BaseURL, Protocol: s.Protocol}
+	if e := s.ActiveModelEntry; e != nil && e.Connection != "" {
+		route.BaseURL, route.Protocol = e.BaseURL, e.Protocol
+	}
+	cli.SyncSession(&header, &route, s.SysPrompt)
 	msgs := agentcore.MessageList{agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
 		Content:   agentcore.ContentList{agentcore.NewTextContent(req.Prompt)},

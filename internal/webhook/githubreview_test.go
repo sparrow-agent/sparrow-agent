@@ -223,6 +223,8 @@ func TestWebhookRouteIsolation(t *testing.T) {
 // review prompt, and the runner receives the request with the session id.
 func TestWebhookCreatesReadOnlyReviewSession(t *testing.T) {
 	srv, runner := newTestServer(t)
+	srv.Model = "shared"
+	srv.ActiveModelEntry = &pubconfig.ModelEntry{ID: "east:shared", Connection: "east", BaseURL: "https://east.invalid", Protocol: "openai"}
 	h := srv.Handler()
 
 	resp := httptest.NewRecorder()
@@ -258,6 +260,9 @@ func TestWebhookCreatesReadOnlyReviewSession(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("prompt missing %q:\n%s", want, text)
 		}
+	}
+	if header.Connection != "east:shared" || header.Model != "shared" || header.BaseURL != "https://east.invalid" || header.Protocol != "openai" {
+		t.Fatal("review session lost model route")
 	}
 	if header.ID != req.SessionID {
 		t.Errorf("header.ID = %q, want %q", header.ID, req.SessionID)

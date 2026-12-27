@@ -210,7 +210,7 @@ func selectConnection(o *cliOptions, h session.SessionHeader, changed func(strin
 		if !ok {
 			return fmt.Errorf("unknown connection %q", name)
 		}
-		if !changed("model") && h.ID == "" && conn.Model != "" && !strings.HasPrefix(c.Model, name+":") {
+		if !changed("model") && h.ID == "" && conn.Model != "" && c.Model == "" {
 			model = conn.Model
 		}
 	}

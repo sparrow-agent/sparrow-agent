@@ -453,21 +453,22 @@ type ImageInputLimits struct {
 
 // ModelEntry is one selectable model in the catalog or config.toml [[models]].
 type ModelEntry struct {
-	Connection      string      `toml:"connection,omitempty" json:"connection,omitempty"`
-	WireID          string      `toml:"-" json:"-"`
-	MaxOutputTokens int         `toml:"max_output_tokens,omitempty" json:"maxOutputTokens,omitempty"`
-	ServiceTier     string      `toml:"service_tier,omitempty" json:"serviceTier,omitempty"`
-	ID              string      `toml:"id" json:"id"`
-	Label           string      `toml:"label,omitempty" json:"label,omitempty"`
-	Badge           string      `toml:"badge,omitempty" json:"badge,omitempty"`
-	Tags            []string    `toml:"tags,omitempty" json:"tags,omitempty"`
-	Rank            int         `toml:"rank,omitempty" json:"rank,omitempty"`
-	Provider        string      `toml:"provider,omitempty" json:"provider,omitempty"`
-	BaseURL         string      `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
-	Protocol        string      `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	Credential      string      `toml:"credential,omitempty" json:"credential,omitempty"`
-	ThinkingLevel   string      `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
-	ContextWindow   IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	Connection      string `toml:"connection,omitempty" json:"connection,omitempty"`
+	WireID          string `toml:"-" json:"-"`
+	MaxOutputTokens int    `toml:"max_output_tokens,omitempty" json:"maxOutputTokens,omitempty"`
+	ServiceTier     string `toml:"service_tier,omitempty" json:"serviceTier,omitempty"`
+
+	ID            string      `toml:"id" json:"id"`
+	Label         string      `toml:"label,omitempty" json:"label,omitempty"`
+	Badge         string      `toml:"badge,omitempty" json:"badge,omitempty"`
+	Tags          []string    `toml:"tags,omitempty" json:"tags,omitempty"`
+	Rank          int         `toml:"rank,omitempty" json:"rank,omitempty"`
+	Provider      string      `toml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL       string      `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	Protocol      string      `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Credential    string      `toml:"credential,omitempty" json:"credential,omitempty"`
+	ThinkingLevel string      `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	ContextWindow IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
 
 	SamplingParamsByThinkingLevel map[string]SamplingParams `toml:"sampling_params_by_thinking_level,omitempty" json:"samplingParamsByThinkingLevel,omitempty"`
 	Compaction                    *CompactionBudget         `toml:"compaction,omitempty" json:"compaction,omitempty"`
@@ -607,6 +608,11 @@ func Validate(cfg Config) []Diagnostic {
 		diags = append(diags, Diagnostic{Severity: SeverityWarning, Field: field, Message: msg})
 	}
 
+	if prefix, _, ok := strings.Cut(cfg.Model, ":"); ok && cfg.Connection != "" && cfg.Connection != prefix {
+		if _, named := cfg.Connections[prefix]; named {
+			addErr("connection", "conflicting connection selectors")
+		}
+	}
 	if _, err := cfg.ConnectionModels(""); err != nil {
 		addErr("connections", err.Error())
 	}

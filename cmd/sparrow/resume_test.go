@@ -277,8 +277,25 @@ model = "other"
 		t.Fatal(o.model, err)
 	}
 	o.connectionConfig.Connection = "east"
+	found := false
+	for _, d := range pubconfig.Validate(o.connectionConfig) {
+		if d.Field == "connection" && d.Severity == pubconfig.SeverityError {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("doctor missed conflicting selectors")
+	}
 	o.connection = ""
 	if err := selectConnection(&o, session.SessionHeader{}, changed); err == nil {
 		t.Fatal("conflicting config accepted")
+	}
+	for model, want := range map[string]string{"shared": "west:shared", "": "west:other"} {
+		o = cliOptions{}
+		saved.Config.Model = model
+		applyFileConfig(&o, saved.Config, changed)
+		if err := selectConnection(&o, session.SessionHeader{}, changed); err != nil || o.model != want {
+			t.Fatal(model, o.model, err)
+		}
 	}
 }

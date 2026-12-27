@@ -1057,23 +1057,26 @@ func newGitHubReviewServer(
 		imgLimits = cli.CloneImageLimits(opts.activeModelEntry.ImageLimits)
 	}
 	srv := &webhook.Server{
-		Secret:           secret,
-		Repo:             opts.githubWebhookRepo,
-		Store:            store,
-		Workspace:        env.Cwd,
-		Model:            opts.model,
-		ProviderName:     env.ProviderName,
-		SysPrompt:        env.SysPrompt,
-		APIKey:           opts.apiKey,
-		Provider:         env.Provider,
-		ContextWindow:    contextWindow,
-		Compaction:       compSettings,
-		ThinkingLevel:    thinking,
-		Temperature:      temp,
-		TopP:             topP,
-		ImageLimits:      imgLimits,
+		Secret:        secret,
+		Repo:          opts.githubWebhookRepo,
+		Store:         store,
+		Workspace:     env.Cwd,
+		Model:         opts.model,
+		ProviderName:  env.ProviderName,
+		BaseURL:       opts.baseURL,
+		Protocol:      opts.protocol,
+		SysPrompt:     env.SysPrompt,
+		APIKey:        opts.apiKey,
+		Provider:      env.Provider,
+		ContextWindow: contextWindow,
+		Compaction:    compSettings,
+		ThinkingLevel: thinking,
+		Temperature:   temp,
+		TopP:          topP,
+		ImageLimits:   imgLimits,
+		ErrOut:        errOut,
+
 		ActiveModelEntry: cli.CloneModelEntry(opts.activeModelEntry),
-		ErrOut:           errOut,
 	}
 	srv.Runner = srv.DefaultRunner()
 	return srv
