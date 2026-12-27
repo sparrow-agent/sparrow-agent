@@ -1264,7 +1264,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 					}
 					scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: s.runCfg.ThinkingLevel}
 					summary, usage, err = compaction.GenerateSummaryWithUsage(
-						ctx, s.runCfg.Stream, sumModel, abandonedMsgs, reserveTokens, "", scfg,
+						ctx, cli.WithOutputSettings(s.runCfg.Stream, s.activeModelEntry), sumModel, abandonedMsgs, reserveTokens, "", scfg,
 					)
 					if err != nil {
 						return err

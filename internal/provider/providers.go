@@ -194,7 +194,7 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		msgs = append(msgs, encodeOpenAIMessage(m)...)
 	}
 	body := openAIRequestBody{
-		MaxCompletionTokens: req.Config.MaxOutputTokens, ServiceTier: req.Config.ServiceTier,
+		MaxCompletionTokens: maxOutputTokensFor(req), ServiceTier: req.Config.ServiceTier,
 		Model:         req.Model,
 		Messages:      msgs,
 		Stream:        true,
@@ -467,9 +467,6 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		body.System = anthropicSystem(sp)
 	}
 	maxTok := maxOutputTokensFor(req)
-	if req.Config.MaxOutputTokens > 0 {
-		maxTok = req.Config.MaxOutputTokens
-	}
 	if maxTok <= 0 {
 		// Anthropic requires max_tokens. Prefer the model's declared cap; fall
 		// back to a coding-friendly default (4096 was too low and caused
@@ -485,7 +482,7 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		// visible reply by lifting max_tokens above the budget when the caller's
 		// cap is too low to fit both the reasoning and a real answer.
 		if minTok := budget + anthropicResponseHeadroom; maxTok < minTok {
-			if req.Config.MaxOutputTokens > 0 {
+			if maxOutputTokensFor(req) > 0 {
 				if maxTok <= 1024 {
 					return nil, fmt.Errorf("max_output_tokens must exceed 1024 with Anthropic thinking enabled")
 				}
@@ -849,19 +846,20 @@ func encodeAnthropicTools(tools []agentcore.AgentTool) []anthropicTool {
 	return out
 }
 
-// maxOutputTokensFor pulls a max-output hint from the request Extra map, if any,
-// so callers can bound Anthropic responses without a registry lookup here.
+// A compaction request can impose a tighter output budget than the model.
 func maxOutputTokensFor(req CompletionRequest) int {
-	if req.Config.Extra == nil {
-		return 0
-	}
+	var hint int
 	switch v := req.Config.Extra["max_tokens"].(type) {
 	case int:
-		return v
+		hint = v
 	case float64:
-		return int(v)
+		hint = int(v)
 	}
-	return 0
+	limit := req.Config.MaxOutputTokens
+	if hint > 0 && (limit <= 0 || hint < limit) {
+		return hint
+	}
+	return max(0, limit)
 }
 
 // ---------------------------------------------------------------------------

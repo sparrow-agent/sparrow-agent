@@ -482,7 +482,7 @@ func (s *Session) Compact(ctx context.Context, opts ...CompactOption) (*Compacti
 	prevIdx, prevDetails, prevSummary := compaction.FindPreviousCompaction(s.agentCtx.Messages)
 
 	res, err := compaction.CompactWithInstructions(
-		ctx, s.runCfg.Stream, sumModel, s.agentCtx.Messages, settings,
+		ctx, cli.WithOutputSettings(s.runCfg.Stream, s.activeModelEntry), sumModel, s.agentCtx.Messages, settings,
 		prevIdx, prevDetails, prevSummary, effectiveInstr, scfg,
 	)
 	if err != nil {

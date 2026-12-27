@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/sparrow-agent/sparrow-agent/agent"
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 )
 
@@ -503,6 +504,10 @@ func TestStreamContentCompactAndConcurrentAppendUsage(t *testing.T) {
 		reply := "ack " + strings.Repeat("z", 1200)
 		if isSummary {
 			reply = "manual compacted summary"
+			var body map[string]any
+			if json.Unmarshal(raw, &body) != nil || body["service_tier"] != "priority" || body["max_completion_tokens"] != float64(256) {
+				t.Error("manual summary missing model settings")
+			}
 		}
 		writeSSE(w, flusher, map[string]any{
 			"id":      "c1",
@@ -544,7 +549,7 @@ func TestStreamContentCompactAndConcurrentAppendUsage(t *testing.T) {
 
 	var beforeCompactCalled atomic.Bool
 	sess, err := agent.New(
-		agent.WithModel("mock-model"),
+		agent.WithModelConfig(config.ModelEntry{ID: "mock-model", MaxOutputTokens: 256, ServiceTier: "priority"}),
 		agent.WithBaseURL(srv.URL),
 		agent.WithProtocol("openai"),
 		agent.WithAPIKey("test-key"),
