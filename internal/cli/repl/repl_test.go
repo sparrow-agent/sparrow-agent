@@ -925,6 +925,25 @@ func (p *goalSnapshotProvider) StreamCompletion(ctx context.Context, req provide
 	return p.replProvider.StreamCompletion(ctx, req)
 }
 
+func TestPlanAndGoalInREPL(t *testing.T) {
+	p := &replProvider{reply: "draft reply"}
+	d, _ := newTestDeps(t, p)
+	d.goal = agenttool.NewGoalState()
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("/plan inspect\n!echo blocked\n/plan goal\n/goal status\n/exit\n"), &out, d); err != nil {
+		t.Fatal(err)
+	}
+	snap := d.goal.Snapshot()
+	if p.calls != 4 || snap.Status != agenttool.GoalPaused || snap.NoProgress != 3 || !strings.Contains(snap.Objective, p.reply) || !strings.Contains(out.String(), "disabled in read-only") {
+		t.Fatal(snap, p.calls, out.String())
+	}
+	for _, key := range []string{"\x1b[Z", "\x1b[9;2u", "\x1b[27;2;9~"} {
+		if line, err := editorWithOutput(key, &out).editLoop(">"); err != nil || line != "/plan" {
+			t.Fatal(line, err)
+		}
+	}
+}
+
 func TestGoalOwnsSnapshot(t *testing.T) {
 	p := &goalSnapshotProvider{}
 	p.reply = "no changes"

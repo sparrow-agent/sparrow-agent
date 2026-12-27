@@ -32,7 +32,8 @@ const (
 	GoalActive GoalStatus = "active"
 	// GoalPaused means autonomous continuation stopped (a safety guard fired, or
 	// the user paused it); it can be resumed.
-	GoalPaused GoalStatus = "paused"
+	GoalPaused   GoalStatus = "paused"
+	GoalCanceled GoalStatus = "canceled"
 	// GoalBlocked means the agent hit a true impasse (goal_blocked was called).
 	GoalBlocked GoalStatus = "blocked"
 	// GoalComplete means the agent declared the goal done (goal_complete).
@@ -141,6 +142,18 @@ func (s *GoalState) SetStatus(status GoalStatus) {
 	s.status = status
 }
 
+// StopActive atomically settles a running goal. A late tool or guard must
+// not overwrite a user cancellation or a previously completed result.
+func (s *GoalState) StopActive(status GoalStatus) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status != GoalActive {
+		return false
+	}
+	s.status = status
+	return true
+}
+
 // Resume reactivates a paused or budget-limited goal and clears the transient
 // safety-guard counters (iterations, no-progress) that stopped it, so the run
 // gets a fresh allowance rather than immediately re-tripping the same guard. The
@@ -184,6 +197,9 @@ func (s *GoalState) RecordIteration(outputTokens int, hadToolActivity bool) {
 func (s *GoalState) MarkComplete(summary string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.status != GoalActive {
+		return
+	}
 	s.summary = summary
 	s.status = GoalComplete
 }
@@ -192,6 +208,9 @@ func (s *GoalState) MarkComplete(summary string) {
 func (s *GoalState) MarkBlocked(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.status != GoalActive {
+		return
+	}
 	s.blockReason = reason
 	s.status = GoalBlocked
 }
@@ -235,12 +254,15 @@ func contradictorySummary(summary string) bool {
 // GoalCompleteTool lets the model declare the active goal finished. It records
 // the summary, moves the state to complete, and terminates the run.
 type GoalCompleteTool struct {
+	// Verify checks a quote against the current run before accepting completion.
+	Verify func(string) bool
 	// State is the session goal state. Must be non-nil.
 	State *GoalState
 }
 
 type goalCompleteArgs struct {
-	Summary string `json:"summary"`
+	Evidence string `json:"evidence"`
+	Summary  string `json:"summary"`
 }
 
 // Name implements AgentTool.
@@ -261,6 +283,7 @@ func (t *GoalCompleteTool) Schema() json.RawMessage {
 	return json.RawMessage(`{
   "type": "object",
   "properties": {
+    "evidence": {"type": "string", "description": "Quote a successful verification result from the last tool turn. Call goal_complete alone."},
     "summary": {"type": "string", "description": "Concise summary of what was accomplished to satisfy the goal."}
   },
   "required": ["summary"],
@@ -295,6 +318,9 @@ func (t *GoalCompleteTool) Execute(ctx context.Context, id string, args json.Raw
 	snap := t.State.Snapshot()
 	if snap.Status == GoalIdle {
 		return errorResult("goal_complete: no active goal"), nil
+	}
+	if t.Verify != nil && !t.Verify(strings.TrimSpace(a.Evidence)) {
+		return errorResult("goal_complete: run a successful verification, then call goal_complete alone with evidence quoting its output (at least 4 characters)"), nil
 	}
 	t.State.MarkComplete(summary)
 	return agentcore.AgentToolResult{

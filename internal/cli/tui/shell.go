@@ -15,6 +15,11 @@ import (
 const maxShellPreviewBytes = 256 * 1024
 
 func (m Model) startShell(rawLine, command string, exclude bool) (tea.Model, tea.Cmd) {
+	if m.session != nil && m.session.work.Plan {
+		m.transcript.addSystem("shell disabled in read-only plan mode")
+		m.relayout()
+		return m, nil
+	}
 	m.shellSeq++
 	id := fmt.Sprintf("shell-%d", m.shellSeq)
 	name := "!"

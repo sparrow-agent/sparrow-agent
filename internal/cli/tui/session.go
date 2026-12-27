@@ -25,6 +25,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -46,6 +47,7 @@ import (
 // flattening rewrite.
 type runSession struct {
 	steering  *cli.Steering
+	work      goal.Mode
 	store     *session.Store
 	header    session.SessionHeader
 	agentCtx  *agentcore.AgentContext
@@ -342,6 +344,7 @@ func (s *runSession) clear() (string, error) {
 	}
 	s.steering.Close()
 	s.steering = nil
+	s.work = goal.Mode{}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -387,6 +390,7 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	}
 	s.steering.Close()
 	s.steering = nil
+	s.work = goal.Mode{}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
@@ -618,6 +622,7 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 	s.cancelRun = cancel
 	cfg := s.buildConfig()
 	s.steering = &cli.Steering{}
+	s.work.Configure(&cfg, s.agentCtx)
 	s.steering.Install(&cfg)
 	return startRun(ctx, s.agentCtx, cfg, s.onEvent)
 }

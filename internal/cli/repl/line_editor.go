@@ -593,10 +593,16 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 					params = append(params, c)
 				}
 				switch final {
+				case 'Z':
+					if buf.isEmpty() {
+						return "/plan", nil
+					}
 				case 'u': // CSI-u key report: "<code>[;<mod>]u".
 					code, mod := parseCSIParams(params)
 					ctrl := (mod-1)&4 != 0
 					switch {
+					case code == 9 && mod == 2 && buf.isEmpty():
+						return "/plan", nil
 					case code == 13:
 						if mod >= 2 {
 							buf.newline()
@@ -628,6 +634,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 					if len(parts) == 3 && atoiDefault(parts[0], -1) == 27 {
 						mod := atoiDefault(parts[1], 1)
 						code := atoiDefault(parts[2], 0)
+						if code == 9 && mod == 2 && buf.isEmpty() {
+							return "/plan", nil
+						}
 						if code == 13 {
 							if mod >= 2 {
 								buf.newline()

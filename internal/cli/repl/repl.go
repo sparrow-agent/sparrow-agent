@@ -114,10 +114,11 @@ type replDeps struct {
 
 	// goal holds the session's autonomous-goal state (mirrors pi-goal), driven by
 	// the /goal command. It is always non-nil (Run seeds an idle
-	// state); the GoalReminderProvider and the goal tools share this handle so
+	// state); the interactive mode and the goal tools share this handle so
 	// the objective is injected each turn and goal_complete/goal_blocked can end
 	// the run.
 	goal *agenttool.GoalState
+	work goal.Mode
 
 	// lastBtw holds the most recent /btw side thread from this process (US-004,
 	// #281), so a bare "/btw" reopens it and shows its history. It is nil until
@@ -210,6 +211,10 @@ func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 // and status lines to out (os.Stdout). It is the interactive replacement for the
 // bubbletea program.
 func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
+	if deps.goal == nil {
+		deps.goal = agenttool.NewGoalState()
+	}
+	deps.work.State = deps.goal
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
@@ -369,6 +374,14 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			fmt.Fprintln(out, "steer: no running prompt")
 			continue
 		}
+		if deps.work.Plan {
+			cmd, _, _ := strings.Cut(line, " ")
+			_, _, shell := cli.ParseShellCommand(line)
+			if shell || cmd == "/btw" || cmd == "/rewind" || cmd == "/dream" {
+				fmt.Fprintln(out, "disabled in read-only plan mode")
+				continue
+			}
+		}
 		if line == "/exit" || line == "/quit" {
 			return nil
 		}
@@ -484,20 +497,18 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			runDream(out, deps, line)
 			continue
 		}
-		if line == "/goal" || strings.HasPrefix(line, "/goal ") {
+		label := line
+		if goal.IsCommand(line) {
 			if fromRemote {
-				fmt.Fprintln(out, "/goal requires local terminal input")
+				fmt.Fprintln(out, strings.Fields(line)[0]+" requires local terminal input")
 				continue
 			}
-			// /goal is intercepted here (like /compact) because it must run one or
-			// more agent streams and mutate the shared context/goal state — none of
-			// which a slash Action closure (string→string) can do. It drives the
-			// autonomous goal loop, reusing the same SIGINT cancel plumbing as a
-			// normal turn via setCancel.
-			preGoalLeaf := deps.curLeaf
-			goal.RunGoal(setCancel, out, &deps, line)
-			deps.snap.Commit(preGoalLeaf, rewindLabel(line))
-			continue
+			notice, next := deps.work.Command(line)
+			fmt.Fprintln(out, notice)
+			if next == "" {
+				continue
+			}
+			line = next
 		}
 		if line == "/btw" || strings.HasPrefix(line, "/btw ") {
 			if fromRemote {
@@ -618,7 +629,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
 		cli.PersistTurn(out, &deps)
 		// Group this turn's file mutations (if any) into a rewind restore point.
-		deps.snap.Commit(preTurnLeaf, rewindLabel(prompt))
+		deps.snap.Commit(preTurnLeaf, rewindLabel(label))
 	}
 }
 
@@ -627,6 +638,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
 func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string, fromRemote bool) {
+	defer func() {
+		if notice := deps.work.Finish(); notice != "" {
+			fmt.Fprintln(out, notice)
+		}
+	}()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if deps.persistMu == nil {
 		deps.persistMu = &sync.Mutex{}
 	}
@@ -697,7 +715,8 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.schedule != nil {
 		cfg.GetFollowUpMessages = deps.schedule.FollowUpMessages
 	}
-	defer deps.watchRunInput(ctx, out, &cfg)()
+	deps.work.Configure(&cfg, deps.agentCtx)
+	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
 	notifier := deps.notifierHandle()
 	telemetry := deps.telemetry
 	stream := runtime.StartRun(ctx, deps.agentCtx, cfg)
@@ -1052,6 +1071,7 @@ func runClear(out io.Writer, deps *replDeps) {
 	}
 	if deps.goal != nil {
 		deps.goal.Clear()
+		deps.work = goal.Mode{State: deps.goal}
 	}
 	if deps.schedule != nil {
 		deps.schedule.Reset()
@@ -1506,6 +1526,7 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 	}
 	if deps.goal != nil {
 		deps.goal.Clear()
+		deps.work = goal.Mode{State: deps.goal}
 	}
 	if deps.schedule != nil {
 		deps.schedule.Reset()

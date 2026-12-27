@@ -22,7 +22,7 @@ type pendingInput struct {
 
 // While a run owns the prompt, only /steer is consumed immediately. Preserve
 // the origin of queued input, including the remote shell and approval policy.
-func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *runtime.RunConfig) func() {
+func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *runtime.RunConfig, interrupt context.CancelFunc) func() {
 	q := &cli.Steering{}
 	q.Install(cfg)
 	ctx, cancel := context.WithCancel(parent)
@@ -30,6 +30,10 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 	accept := func(text string, remote bool) {
 		line := strings.TrimSpace(text)
 		if line == "" {
+			return
+		}
+		if !remote && d.work.Interrupt(line) {
+			interrupt()
 			return
 		}
 		if cli.IsSteer(line) {

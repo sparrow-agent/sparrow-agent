@@ -16,6 +16,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/memstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
@@ -725,6 +726,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.transcript.addSystem(fmt.Sprintf("discarded %d pending steering messages", n))
 			}
 			m.session.steering = nil
+			if notice := m.session.work.Finish(); notice != "" {
+				m.transcript.addSystem(notice)
+			}
 			m.session.sanitizeInterrupted()
 		}
 		if msg.err != nil && !wasRedirect {
@@ -771,6 +775,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// gate); when idle it is echoed as a user block and run — as a slash command
 		// if it starts with "/", else a normal prompt.
 		text := strings.TrimSpace(msg.text)
+		if goal.IsCommand(text) {
+			m.transcript.addSystem("plan and goal commands require local input")
+			m.relayout()
+			return m, m.waitRemoteInput()
+		}
 		if cli.IsSteer(text) {
 			m.handleSteer(text)
 			return m, m.waitRemoteInput()
@@ -1033,6 +1042,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.submit()
 		}
 		return m.enqueueFromComposer()
+	case "shift+tab":
+		if !m.running && !m.rebuilding && !m.shellRunning && m.session != nil {
+			return m.execSlash("/plan", false)
+		}
+		return m, nil
 	case "tab", "ctrl+enter":
 		// While running (except during /rebuild or ! shell), Tab / Ctrl+Enter
 		// interrupts the current run and switches immediately to queued or newly
@@ -1294,6 +1308,17 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.fileMenu.close()
 			m.syncStatusHint()
 		}
+	}
+	if goal.IsCommand(line) && m.session != nil {
+		clearIfInteractive()
+		notice, prompt := m.session.work.Command(line)
+		m.transcript.addSystem(notice)
+		m.relayout()
+		if prompt != "" {
+			m.transcript.addUser(line)
+			return m.startPrompt(prompt)
+		}
+		return m, nil
 	}
 	if cli.IsSteer(line) {
 		clearIfInteractive()

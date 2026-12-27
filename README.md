@@ -416,11 +416,12 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 - **模型与推理**：`/model`、`/models`、`/think`（别名 `/effort`）。
 - **会话管理**：`/session`、`/status`、`/export`、`/import`、`/copy`、`/fork`、`/clone`、`/tree`、`/rewind`、`/exit`（别名 `/quit`）。
 - **上下文与记忆**：`/compact`、`/memory`（持久化记忆与无限上下文报告，未列入 `/help` 与补全）、`/rebuild`（从 checkpoint 重建上下文，未列入 `/help` 与补全）、`/dream [--dry-run]`。
-- **自主任务与侧线**：`/goal [--tokens N] <objective> | pause | resume | clear`（自主循环，最多自动续跑 25 轮，连续 3 轮无工具调用自动暂停）、`/btw [question]`（基于主上下文副本回答侧线问题，不写入主会话）。
+- **只读计划**　TUI 和终端 REPL 空闲时按 Shift+Tab 或使用 `/plan [on|off]` 切换，`/plan 任务` 开始规划。只向模型展示并允许执行 `read`、`grep`、`find`（如有注册也允许 `ls`），拒绝写入、编辑、Shell、调度、子任务及未识别的扩展工具。用户配置的钩子仍会运行。`/plan off` 保留当前会话草案，`/plan status` 查看，`/plan proceed` 执行一次，`/plan goal` 转为自主任务。切换会话或重启后不保留模式状态。
+- **自主任务与侧线**　两端用 `/goal [--tokens N] 目标` 开始，`/goal` 查看，`/goal pause|resume|cancel|clear` 暂停、续跑、取消或清空。每次启动或恢复最多 25 轮，连续 3 轮无成功工具调用自动暂停。每轮后核算输出 token 软预算，续跑重置预算，可能产生额外请求。完成时须单独调用 `goal_complete`，并引用上一轮成功检查输出的至少 4 个字符。程序核对引文来源，任务是否达标仍需判断。`/btw [question]` 基于主上下文副本回答侧线问题，不写入主会话。
 - **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。
 - **帮助**：`/help`。
 
-> 全屏 TUI 支持 `/resume`、`/rename`、`/new`、`/clear`、`/compact`、`/copy`、`/export` 等。使用 `/tree`、`/rewind`、`/fork`、`/clone`、`/import`、`/goal`、`/btw`、`/dream` 时请加 `--no-tui` 进入行式 REPL。
+> 全屏 TUI 支持 `/resume`、`/rename`、`/new`、`/clear`、`/compact`、`/copy`、`/export` 等。使用 `/tree`、`/rewind`、`/fork`、`/clone`、`/import`、`/btw`、`/dream` 时请加 `--no-tui` 进入行式 REPL。
 
 `read`、`write`、`edit` 共享文件版本。发现外部修改后，先重新读取文件，再决定如何修改。行式 REPL 的 `/rewind` 列出本次运行中的还原点，`/rewind N` 恢复该轮之前的文件和对话。只记录 `write` 和 `edit`，不记录 Bash。原文件超过 16 MiB、发生冲突或恢复失败时会逐项提示，已恢复的文件保留，对话位置不变。确认后可用 `/rewind N --force` 移动对话，跳过的文件仍受保护。`/tree N` 和回滚后的对话位置会立即保存，包括空根节点。
 
