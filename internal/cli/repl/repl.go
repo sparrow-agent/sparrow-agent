@@ -377,7 +377,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				if deps.persisted != len(deps.agentCtx.Messages) {
 					continue
 				}
-				if err := deps.store.Public().UpdateTitle(deps.header.ID, name); err != nil {
+				if err := cli.TitleBeforeClear(deps.store, deps.header, name); err != nil {
 					fmt.Fprintf(out, "rename failed: %v\n", err)
 					continue
 				}

@@ -13,6 +13,25 @@ import (
 	"github.com/spf13/pflag"
 )
 
+func TestClearToPathLikeTitle(t *testing.T) {
+	store, err := session.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := session.SessionHeader{ID: "fresh", Cwd: t.TempDir()}
+	for _, name := range []string{"fix/login", "notes.jsonl"} {
+		if err := cli.TitleBeforeClear(store, h, name); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := cli.ResolveSavedID(store, h.Cwd, name); err != nil || id != h.ID {
+			t.Fatal(id, err)
+		}
+		if s, _, ok, err := cli.ResolveSessionTarget(store, h.Cwd, "", name); err != nil || !ok || s.ID != h.ID {
+			t.Fatal(s, err)
+		}
+	}
+}
+
 func TestSessionFlags(t *testing.T) {
 	for _, tc := range []struct {
 		args string

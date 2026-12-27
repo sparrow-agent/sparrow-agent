@@ -130,6 +130,15 @@ func ResolveSessionTarget(store *session.Store, cwd, currentID, rawArg string) (
 		return target, names, false, nil
 	}
 
+	// A missing archive may still be an exact title, never a fuzzy query.
+	if strings.ContainsAny(arg, `/\`) || strings.HasSuffix(arg, ".jsonl") {
+		names := exactTitles(all, arg)
+		if len(names) == 1 {
+			return names[0], nil, true, nil
+		}
+		return target, names, false, nil
+	}
+
 	// 4. Case-insensitive ID prefix match across all sessions.
 	lowerArg := strings.ToLower(arg)
 	var prefixMatches []pubsession.Summary
@@ -224,7 +233,7 @@ type SessionStartOptions struct{ ID, Name string }
 var sessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 
 func (o SessionStartOptions) Validate() error {
-	if o.ID != "" && (!sessionIDPattern.MatchString(o.ID) || strings.HasSuffix(o.ID, ".") || IsTranscriptPath(o.ID) || !filepath.IsLocal(o.ID)) {
+	if o.ID != "" && (!sessionIDPattern.MatchString(o.ID) || strings.HasSuffix(o.ID, ".") || strings.HasSuffix(strings.ToLower(o.ID), ".jsonl") || !filepath.IsLocal(o.ID)) {
 		return fmt.Errorf("invalid --session-id %q", o.ID)
 	}
 	return nil
@@ -242,8 +251,26 @@ func (o SessionStartOptions) Apply(store *session.Store, h *session.SessionHeade
 	return store.Create(*h)
 }
 
+// IsTranscriptPath gives an existing archive precedence over a title.
 func IsTranscriptPath(s string) bool {
-	return strings.HasSuffix(strings.ToLower(s), ".jsonl") || strings.ContainsAny(s, `/\`)
+	if !strings.HasSuffix(s, ".jsonl") {
+		return false
+	}
+	fi, err := os.Stat(s)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// TitleBeforeClear saves even a fresh session that has no messages yet.
+func TitleBeforeClear(store *session.Store, h session.SessionHeader, name string) error {
+	if store == nil {
+		return fmt.Errorf("session store unavailable")
+	}
+	err := store.Public().UpdateTitle(h.ID, name)
+	if errors.Is(err, pubsession.ErrSessionNotFound) {
+		h.Title = name
+		return store.Create(h)
+	}
+	return err
 }
 
 func OpenTranscript(store *session.Store, path string) (string, error) {

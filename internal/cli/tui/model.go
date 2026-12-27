@@ -1329,7 +1329,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 				m.transcript.addSystem("Session save failed: " + err.Error())
 				return m, nil
 			}
-			if err := m.session.rename(name); err != nil {
+			if err := cli.TitleBeforeClear(m.session.store, m.session.header, name); err != nil {
 				m.transcript.addSystem("Rename failed: " + err.Error())
 				return m, nil
 			}
