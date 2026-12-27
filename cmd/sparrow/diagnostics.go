@@ -22,6 +22,9 @@ const diagnosticUsage = `usage: sparrow init [--model id]
        sparrow doctor [--fix]
        sparrow provider list
        sparrow provider status|models|check [provider | --connection name]
+A provider name selects that built-in provider, ignoring named connections and model routes.
+Only matching top-level settings without a default connection apply. An unrelated or absent default shows model="".
+Use --connection for a named route. Omit both selectors to use the startup configuration.
 Only provider check contacts the remote model catalog and may run a configured credential command.`
 
 func configCommand(ctx context.Context, args []string, out, diag io.Writer) int {
@@ -98,24 +101,24 @@ func configCommand(ctx context.Context, args []string, out, diag io.Writer) int 
 	if fs.NArg() > 1 || fs.Changed("connection") && (connection == "" || fs.NArg() > 0) {
 		return usage()
 	}
-	// An explicit built-in provider never inherits an unrelated top-level key.
-	if name := fs.Arg(0); name != "" {
+	o := cliOptions{connection: connection}
+	if fs.NArg() == 1 {
+		name := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		if name == "" {
+			return usage()
+		}
 		if _, ok := provider.LookupProviderSpec(name); !ok {
 			return fail("unknown provider")
 		}
-		if cfg.Provider != name || cfg.Connection != "" {
-			cfg = config.Config{Provider: name}
-		} else {
-			// Selecting the provider itself must not silently switch to a model gateway.
-			cfg.Models = nil
+		applyFileConfig(&o, diagnosticProviderConfig(cfg, name), fs.Changed)
+	} else {
+		o.model = "openrouter/free"
+		applyFileConfig(&o, cfg, fs.Changed)
+		if err := selectConnection(&o, session.SessionHeader{}, fs.Changed); err != nil {
+			return fail("invalid connection or model selector")
 		}
+		applySelectedModelConfig(&o, fs.Changed, os.Getenv)
 	}
-	o := cliOptions{model: "openrouter/free", connection: connection}
-	applyFileConfig(&o, cfg, fs.Changed)
-	if err := selectConnection(&o, session.SessionHeader{}, fs.Changed); err != nil {
-		return fail("invalid connection or model selector")
-	}
-	applySelectedModelConfig(&o, fs.Changed, os.Getenv)
 	_, name, err := provider.ResolveProvider(o.model, o.baseURL, o.protocol, o.provider, os.Getenv)
 	if err != nil {
 		return fail("cannot resolve provider route")
@@ -171,6 +174,43 @@ func configCommand(ctx context.Context, args []string, out, diag io.Writer) int 
 	}
 	fmt.Fprintf(out, "catalog reachable (%d models)\n", len(ids))
 	return 0
+}
+
+// diagnosticProviderConfig keeps a matching provider's top-level endpoint
+// and credentials together. Never resolve a model or connection to choose
+// the route for an explicitly requested built-in provider.
+func diagnosticProviderConfig(cfg config.Config, name string) config.Config {
+	selected := config.Config{Provider: name}
+	if !strings.EqualFold(strings.TrimSpace(cfg.Provider), name) || cfg.Connection != "" {
+		return selected
+	}
+	selected.BaseURL, selected.Protocol = cfg.BaseURL, cfg.Protocol
+	selected.APIKey, selected.Credential = cfg.APIKey, cfg.Credential
+
+	// A plain default is useful for status only when it belongs to this route.
+	model := strings.TrimSpace(cfg.Model)
+	if prefix, _, ok := strings.Cut(model, ":"); ok {
+		if _, named := cfg.Connections[prefix]; named {
+			return selected
+		}
+	}
+	for _, m := range cfg.Models {
+		if strings.TrimSpace(m.ID) != model {
+			continue
+		}
+		if m.Connection != "" || m.BaseURL != "" || m.Protocol != "" || m.Credential != "" || (m.Provider != "" && m.Provider != name) {
+			return selected
+		}
+	}
+	// Shared preset IDs may have multiple owners. Prefer the provider the
+	// user actually requested before inferring an owner from the model ID.
+	if provider.IsBuiltinModelID(model, nil) && !slices.ContainsFunc(provider.PresetsByProvider(name), func(p provider.PresetModel) bool { return p.ID == model }) {
+		if _, owner, err := provider.ResolveProvider(model, "", "", "", nil); err != nil || owner != name {
+			return selected
+		}
+	}
+	selected.Model = model
+	return selected
 }
 
 func initialize(path, model string, out io.Writer) error {
