@@ -18,8 +18,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"sync"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -612,11 +612,11 @@ func (s *runSession) syncIdleMessages() {
 
 // btwDoneMsg carries an isolated TUI /btw result back to the tea goroutine.
 type btwDoneMsg struct {
-	seq uint64
+	seq                       uint64
 	question, answer, warning string
-	err error
-	side *agentcore.AgentContext
-	base int
+	err                       error
+	side                      *agentcore.AgentContext
+	base                      int
 }
 
 func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.Cmd {
@@ -624,23 +624,31 @@ func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.C
 	settings := btw.ResolveBtwSettings(&warnBuf, s)
 	warning := strings.TrimSpace(warnBuf.String())
 	srcMsgs := s.agentCtx.Messages
-	if mainRunning { srcMsgs = s.idleMsgs }
+	if mainRunning {
+		srcMsgs = s.idleMsgs
+	}
 	msgs := make(agentcore.MessageList, len(srcMsgs))
 	copy(msgs, srcMsgs)
 	base := len(msgs)
 	side := &agentcore.AgentContext{SystemPrompt: s.agentCtx.SystemPrompt, Messages: msgs, Tools: s.agentCtx.Tools}
 	ctxWindow := 0
-	if s.live != nil { ctxWindow = s.live.ContextWindow }
+	if s.live != nil {
+		ctxWindow = s.live.ContextWindow
+	}
 	return func() tea.Msg {
 		content, err := ui.BuildUserContent(question)
-		if err != nil { return btwDoneMsg{seq: seq, question: question, warning: warning, err: err} }
+		if err != nil {
+			return btwDoneMsg{seq: seq, question: question, warning: warning, err: err}
+		}
 		side.Messages = append(side.Messages, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
 		cfg := runtime.RunConfig{
 			LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Stream: provider.StreamFnFromProvider(settings.Provider), GetAPIKey: s.creds.GetAPIKey, ContextWindow: ctxWindow, Compaction: compaction.DefaultCompactionSettings},
-			Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
-			Reminders: s.reminders,
+			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
+			Reminders:  s.reminders,
 		}
-		if s.dispatcher != nil { run.InstallSeams(&cfg, s.dispatcher, s.hookDeps) }
+		if s.dispatcher != nil {
+			run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
+		}
 		if s.trust != nil {
 			cfg.Batch.ToolExecutorConfig.BeforeToolCall = run.ChainBeforeToolCall(toolTrustSeam(s.remote, s.trust, s.cwd), cfg.Batch.ToolExecutorConfig.BeforeToolCall)
 		}
@@ -652,12 +660,20 @@ func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.C
 		lastMsg, runErr := runtime.DrainStream(ctx, stream, runtime.StreamHandler{
 			OnText: func(delta string) { out.WriteString(delta) },
 			OnTurnEnd: func(msg agentcore.AssistantMessage, _ []agentcore.ToolResultMessage) {
-				if msg.StopReason == agentcore.StopReasonError && strings.TrimSpace(msg.ErrorMessage) != "" { turnErr = strings.TrimSpace(msg.ErrorMessage) }
-				if out.Len() == 0 { out.WriteString(agentcore.ContentToText(msg.Content)) }
+				if msg.StopReason == agentcore.StopReasonError && strings.TrimSpace(msg.ErrorMessage) != "" {
+					turnErr = strings.TrimSpace(msg.ErrorMessage)
+				}
+				if out.Len() == 0 {
+					out.WriteString(agentcore.ContentToText(msg.Content))
+				}
 			},
 		})
-		if out.Len() == 0 && lastMsg != nil { out.WriteString(agentcore.ContentToText(lastMsg.Content)) }
-		if runErr == nil && turnErr != "" { runErr = fmt.Errorf("%s", turnErr) }
+		if out.Len() == 0 && lastMsg != nil {
+			out.WriteString(agentcore.ContentToText(lastMsg.Content))
+		}
+		if runErr == nil && turnErr != "" {
+			runErr = fmt.Errorf("%s", turnErr)
+		}
 		return btwDoneMsg{seq: seq, question: question, answer: strings.TrimSpace(out.String()), warning: warning, err: runErr, side: side, base: base}
 	}
 }

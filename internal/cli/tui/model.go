@@ -52,8 +52,8 @@ type Model struct {
 	// configPicker is the interactive /config boolean-settings modal.
 	configPicker configPicker
 	// btw is the bottom /btw overlay panel, isolated from the main transcript.
-	btw    btwPanel
-	btwSeq uint64
+	btw       btwPanel
+	btwSeq    uint64
 	btwCopyFn func(string) tea.Cmd
 
 	// width and height track the terminal size reported by tea.WindowSizeMsg.
@@ -1954,17 +1954,33 @@ func (m Model) copyBtwText(text string) tea.Cmd {
 func (m Model) btwMaxHeight() int { return m.btwMaxHeightFor(m.width, m.height) }
 
 func (m Model) btwMaxHeightFor(width, height int) int {
-	if height <= 0 { height = 24 }
+	if height <= 0 {
+		height = 24
+	}
 	avail := height - 1
-	if m.running { avail -= 3 + m.subagents.lineCount(width) }
-	if avail < 1 { return 1 }
+	if m.running {
+		avail -= 3 + m.subagents.lineCount(width)
+	}
+	if avail < 1 {
+		return 1
+	}
 	maxH := height * 45 / 100
-	if maxH < 8 { maxH = 8 }
-	if avail >= 9 && avail-3 < maxH { maxH = avail - 3 }
-	if maxH > avail { maxH = avail }
+	if maxH < 8 {
+		maxH = 8
+	}
+	if avail >= 9 && avail-3 < maxH {
+		maxH = avail - 3
+	}
+	if maxH > avail {
+		maxH = avail
+	}
 	minH := 6
-	if minH > avail { minH = avail }
-	if maxH < minH { maxH = minH }
+	if minH > avail {
+		minH = avail
+	}
+	if maxH < minH {
+		maxH = minH
+	}
 	return maxH
 }
 
@@ -2722,9 +2738,15 @@ func (m *Model) relayout() {
 		rows -= m.btw.panelHeight(m.theme, m.width, m.btwMaxHeight())
 	} else {
 		overlayRows := m.picker.rows()
-		if overlayRows == 0 { overlayRows = m.sessionPicker.rows() }
-		if overlayRows == 0 { overlayRows = m.menu.rows() }
-		if overlayRows == 0 { overlayRows = m.fileMenu.rows() }
+		if overlayRows == 0 {
+			overlayRows = m.sessionPicker.rows()
+		}
+		if overlayRows == 0 {
+			overlayRows = m.menu.rows()
+		}
+		if overlayRows == 0 {
+			overlayRows = m.fileMenu.rows()
+		}
 		rows -= m.input.Height() + overlayRows
 	}
 	if m.running {
