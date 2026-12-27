@@ -17,11 +17,14 @@ func BuildRecapConfig(ctx context.Context, live *LiveConfig, creds *provider.Cre
 	if creds != nil {
 		apiKey = creds.GetAPIKey(ctx, live.ProviderName)
 	}
-	return recap.Config{
-		Provider:        live.Provider,
-		Model:           live.Model,
-		APIKey:          apiKey,
-		MaxOutputTokens: live.MaxOutputTokens,
-		ServiceTier:     live.ServiceTier,
+	cfg := recap.Config{
+		Provider: live.Provider,
+		Model:    live.Model,
+		APIKey:   apiKey,
 	}
+	if live.ActiveModelEntry != nil {
+		cfg.MaxOutputTokens = live.ActiveModelEntry.MaxOutputTokens
+		cfg.ServiceTier = live.ActiveModelEntry.ServiceTier
+	}
+	return cfg
 }

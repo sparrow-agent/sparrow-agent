@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 )
@@ -20,11 +21,10 @@ func TestBuildRecapConfig(t *testing.T) {
 	creds := provider.NewCredentialStore(nil)
 	creds.SetOverride("recap-test", "sk-test")
 	live := &LiveConfig{
-		Model:           "recap-model",
-		ProviderName:    "recap-test",
-		Provider:        recapTestProvider{},
-		MaxOutputTokens: 1024,
-		ServiceTier:     "fast",
+		Model:            "recap-model",
+		ProviderName:     "recap-test",
+		Provider:         recapTestProvider{},
+		ActiveModelEntry: &pubconfig.ModelEntry{MaxOutputTokens: 1024, ServiceTier: "fast"},
 	}
 
 	got := BuildRecapConfig(context.Background(), live, creds)
