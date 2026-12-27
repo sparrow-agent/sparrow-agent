@@ -17,20 +17,51 @@ import (
 // never from the previous session's resolved provider or secrets.
 func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed func(string) bool, w io.Writer) (cliOptions, error) {
 	o := base
-	if !changed("model") && h.Model != "" {
+	if err := selectConnection(&o, h, changed); err != nil {
+		return base, err
+	}
+	if o.connection == "" && !changed("model") && h.Model != "" {
 		o.model = h.Model
 		if entry, ok := config.LookupModel(o.models, h.Connection); ok && h.Connection != "" {
 			o.model = entry.ID
 		}
 	}
 	applySelectedModelConfig(&o, changed, os.Getenv)
-	if !changed("thinking-level") && h.ThinkingLevel != "" {
+	named := o.activeModelEntry != nil && o.activeModelEntry.Connection != ""
+	if named {
+		e := o.activeModelEntry
+		if o.provider != e.Provider || o.protocol != e.Protocol || o.baseURL != e.BaseURL {
+			return base, fmt.Errorf("cannot override the route of named connection %q", e.Connection)
+		}
+		if !changed("api-key") || strings.TrimSpace(o.apiKey) == "" {
+			o.apiKey, o.credentialRef, o.apiKeySource = "", "", ""
+			if e.Credential == "" {
+				_, name, err := provider.ResolveProvider(o.model, o.baseURL, o.protocol, o.provider, os.Getenv)
+				if err != nil {
+					return base, err
+				}
+				if provider.NewCredentialStore(nil).InspectCredential(nil, name, os.Getenv).Set {
+					return base, fmt.Errorf("connection %q needs its own credential; refusing to inherit provider key", e.Connection)
+				}
+			}
+		}
+		if h.ID != "" && strings.HasPrefix(h.Connection, e.Connection+":") && !changed("connection") {
+			_, name, err := provider.ResolveProvider(o.model, o.baseURL, o.protocol, o.provider, os.Getenv)
+			if err != nil {
+				return base, err
+			}
+			if strings.TrimRight(h.BaseURL, "/") != strings.TrimRight(e.BaseURL, "/") || h.Provider != name || h.Protocol != o.protocol {
+				return base, fmt.Errorf("connection endpoint changed; confirm with --connection %s", e.Connection)
+			}
+		}
+	}
+	if !changed("thinking-level") && h.ThinkingLevel != "" && (!named || h.Connection == o.activeModelEntry.ID) {
 		o.thinkingLevel = h.ThinkingLevel
 	}
 
 	// A CLI model with its own catalog entry selects that entire connection.
 	// A transcript is not authority to redirect a key to an arbitrary URL.
-	if !changed("provider") && !(changed("model") && o.entryScoped) {
+	if !named && !changed("provider") && !(changed("model") && o.entryScoped) {
 		if h.BaseURL != "" && !changed("base-url") {
 			if strings.TrimRight(h.BaseURL, "/") != strings.TrimRight(o.baseURL, "/") {
 				return base, fmt.Errorf("saved session endpoint differs from configuration; confirm the endpoint with --base-url and its key with --api-key")
@@ -50,12 +81,19 @@ func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed fun
 			}
 		}
 	}
-	if h.ID != "" && !changed("api-key") {
+	if !named && h.ID != "" && !changed("api-key") {
 		if err := scopeResumeCredentials(base, &o, changed); err != nil {
 			return base, err
 		}
 	}
 	resolveStartupCredentials(&o, changed, w)
+	if named && changed("api-key") && o.apiKey != "" {
+		// A CLI key supplied for this connection is scoped to its endpoint.
+		o.activeCredential = o.activeModelEntry.ID
+	}
+	if named && o.activeModelEntry.Credential != "" && strings.TrimSpace(o.apiKey) == "" {
+		return base, fmt.Errorf("credential unavailable for connection %q", o.activeModelEntry.Connection)
+	}
 	return o, nil
 }
 
@@ -115,6 +153,7 @@ func resumeLive(base cliOptions, changed func(string) bool, w io.Writer) cli.Res
 		live.Provider, live.ProviderName = p, name
 		live.BaseURL, live.Protocol = o.baseURL, o.protocol
 		live.ActiveModelEntry, live.EntryScoped = o.activeModelEntry, o.entryScoped
+		live.ConfiguredModels = o.models
 		live.ActiveCredential = o.activeCredential
 		live.ThinkingLevel, live.DefaultThinkingLevel, live.ThinkingLevelOverride = thinking, def, override
 		live.ContextWindow = cli.ResolveContextWindow(o.contextWindowOverride, o.entryContextWindow, name, live.Model, o.defaultContextWindow)
@@ -130,4 +169,80 @@ func resumeLive(base cliOptions, changed func(string) bool, w io.Writer) cli.Res
 		}
 		return nil
 	}
+}
+
+// selectConnection resolves stable selectors before the normal catalog lookup.
+// Session selectors restore their own route, never the previous live route.
+func selectConnection(o *cliOptions, h session.SessionHeader, changed func(string) bool) error {
+	c := o.connectionConfig
+	name, model := o.connection, o.model
+	if changed("connection") && name == "" {
+		return fmt.Errorf("empty --connection")
+	}
+	if name == "" && h.ID == "" {
+		name = c.Connection
+	}
+	if !changed("model") && h.Model != "" {
+		model = h.Model
+	}
+	if name == "" && h.ID != "" && !changed("model") {
+		if n, m, ok := strings.Cut(h.Connection, ":"); ok {
+			if _, found := c.Connections[n]; found {
+				name, model = n, m
+			} else if _, legacy := config.LookupModel(o.models, h.Connection); !legacy && h.BaseURL != "" {
+				return fmt.Errorf("saved connection %q is unavailable", n)
+			}
+		}
+	}
+	if n, m, ok := strings.Cut(model, ":"); ok {
+		if _, found := c.Connections[n]; found {
+			if name != "" && n != name && (changed("model") || !changed("connection")) {
+				return fmt.Errorf("conflicting connection selectors")
+			}
+			if name == "" {
+				name = n
+			}
+			model = m
+		}
+	}
+	if name != "" {
+		conn, ok := c.Connections[name]
+		if !ok {
+			return fmt.Errorf("unknown connection %q", name)
+		}
+		if !changed("model") && h.ID == "" && conn.Model != "" && c.Model == "" {
+			model = conn.Model
+		}
+	}
+	if len(c.Connections) > 0 || c.Connection != "" || len(c.Models) > 0 {
+		entries, err := c.ConnectionModels(model)
+		if err != nil {
+			return err
+		}
+		o.models = config.NormalizeModels(entries)
+		if name == "" && h.ID == "" {
+			if _, ok := config.LookupModel(o.models, model); !ok {
+				for _, m := range c.Models {
+					if m.Connection != "" && m.ID == model {
+						if name != "" && m.Connection != name {
+							return fmt.Errorf("multiple connections for model %q; use --connection", model)
+						}
+						name = m.Connection
+					}
+				}
+			}
+		}
+	}
+	if name != "" {
+		id := name + ":" + model
+		entry, ok := config.LookupModel(o.models, id)
+		if !ok || entry.Connection != name {
+			return fmt.Errorf("missing or ambiguous model for connection %q", name)
+		}
+		o.connection, o.model = name, id
+		if !changed("model") && h.ID == "" && !changed("connection") {
+			o.defaultModel = id
+		}
+	}
+	return nil
 }

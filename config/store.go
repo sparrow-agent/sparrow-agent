@@ -145,8 +145,24 @@ func (s *Store) saveLocked(cfg Config) ([]Diagnostic, error) {
 	return diags, nil
 }
 
+// A qualified picker choice also selects its connection. Update both keys
+// atomically so a previous default cannot silently redirect the next launch.
+func defaultConnection(cfg Config, model string) string {
+	if name, _, ok := strings.Cut(model, ":"); ok {
+		if _, known := cfg.Connections[name]; known {
+			return name
+		}
+	}
+	for _, entry := range cfg.Models {
+		if entry.ID == model && entry.Connection == "" {
+			return ""
+		}
+	}
+	return cfg.Connection
+}
+
 // SetDefaultModel performs a comment-preserving surgical update of the
-// top-level `model` key, leaving comments, formatting, and unknown keys intact.
+// default model and connection, leaving comments, formatting, and unknown keys intact.
 // A missing file and parent directory are created.
 func (s *Store) SetDefaultModel(model string) error {
 	s.mu.Lock()
@@ -157,6 +173,7 @@ func (s *Store) SetDefaultModel(model string) error {
 		return fmt.Errorf("default model: empty model id")
 	}
 	if s.mem {
+		s.memCfg.Connection = defaultConnection(s.memCfg, model)
 		s.memCfg.Model = model
 		return nil
 	}
@@ -173,21 +190,25 @@ func (s *Store) SetDefaultModel(model string) error {
 		data = nil
 	}
 	mode := os.FileMode(0o644)
+	var cfg Config
 	if existed {
 		if info, statErr := os.Stat(s.path); statErr == nil {
 			mode = info.Mode().Perm()
 		}
-		var cfg Config
 		if err := toml.Unmarshal(data, &cfg); err != nil {
 			return fmt.Errorf("parse config %s: %w", s.path, err)
 		}
 	}
 	updated := setTOMLTopLevelString(string(data), "model", model)
+	connection := defaultConnection(cfg, model)
+	if cfg.Connection != connection {
+		updated = setTOMLTopLevelString(updated, "connection", connection)
+	}
 	var check Config
 	if err := toml.Unmarshal([]byte(updated), &check); err != nil {
 		return fmt.Errorf("update config %s: %w", s.path, err)
 	}
-	if check.Model != model {
+	if check.Model != model || check.Connection != connection {
 		return fmt.Errorf("update config %s: model key was not applied", s.path)
 	}
 	if err := writeFileAtomic(s.path, []byte(updated), mode); err != nil {
@@ -251,12 +272,12 @@ var knownTopLevelKeys = []string{
 	"model", "base_url", "api_key", "credential", "protocol", "provider",
 	"thinking_level", "output_format", "context_window", "no_tools", "no_skills",
 	"approve", "system_prompt", "allowed_tools", "disallowed_tools", "prompts",
-	"disabled_plugins", "models", "memory", "checkpoint", "compaction", "dream",
+	"disabled_plugins", "connection", "connections", "models", "memory", "checkpoint", "compaction", "dream",
 }
 
 var knownSectionKeys = map[string][]string{
 	"models": {
-		"id", "label", "badge", "tags", "rank", "provider", "base_url",
+		"id", "connection", "max_output_tokens", "service_tier", "label", "badge", "tags", "rank", "provider", "base_url",
 		"protocol", "credential", "thinking_level", "context_window",
 		"sampling_params_by_thinking_level", "compaction", "image_limits",
 	},
@@ -307,6 +328,9 @@ func candidatesForKey(k toml.Key) []string {
 		return knownTopLevelKeys
 	}
 	parent := strings.Join(k[:len(k)-1], ".")
+	if k[0] == "connections" && len(k) == 3 {
+		return []string{"provider", "model", "base_url", "credential", "protocol"}
+	}
 	if c, ok := knownSectionKeys[parent]; ok {
 		return c
 	}
@@ -399,7 +423,7 @@ func setTOMLTopLevelString(content, key, value string) string {
 	for i, raw := range lines {
 		line := strings.TrimRight(raw, "\r\n")
 		if inMultiBasic || inMultiLit || arrayDepth > 0 {
-			inMultiBasic, inMultiLit, arrayDepth = advanceTOMLState(line, inMultiBasic, inMultiLit, arrayDepth)
+			inMultiBasic, inMultiLit, arrayDepth, _ = advanceTOMLState(line, inMultiBasic, inMultiLit, arrayDepth)
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
@@ -412,10 +436,13 @@ func setTOMLTopLevelString(content, key, value string) string {
 			if ending == "" {
 				ending = newline
 			}
+			if _, _, _, comment := advanceTOMLState(line, false, false, 0); comment >= 0 {
+				encoded += " " + line[comment:]
+			}
 			lines[i] = encoded + ending
 			return strings.Join(lines, "")
 		}
-		inMultiBasic, inMultiLit, arrayDepth = advanceTOMLState(line, false, false, 0)
+		inMultiBasic, inMultiLit, arrayDepth, _ = advanceTOMLState(line, false, false, 0)
 	}
 	if insertAt < 0 {
 		insertAt = len(lines)
@@ -427,7 +454,8 @@ func setTOMLTopLevelString(content, key, value string) string {
 	return strings.Join(lines, "")
 }
 
-func advanceTOMLState(line string, inBasic, inLit bool, depth int) (bool, bool, int) {
+// The last return value locates an unquoted inline comment, or -1.
+func advanceTOMLState(line string, inBasic, inLit bool, depth int) (bool, bool, int, int) {
 	for j := 0; j < len(line); {
 		switch {
 		case inBasic:
@@ -451,7 +479,7 @@ func advanceTOMLState(line string, inBasic, inLit bool, depth int) (bool, bool, 
 		default:
 			switch {
 			case line[j] == '#':
-				return false, false, depth
+				return false, false, depth, j
 			case strings.HasPrefix(line[j:], `"""`):
 				inBasic = true
 				j += 3
@@ -493,7 +521,7 @@ func advanceTOMLState(line string, inBasic, inLit bool, depth int) (bool, bool, 
 			}
 		}
 	}
-	return inBasic, inLit, depth
+	return inBasic, inLit, depth, -1
 }
 
 func lineDefinesTOMLKey(line, key string) bool {

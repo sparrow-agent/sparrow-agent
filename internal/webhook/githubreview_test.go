@@ -223,6 +223,8 @@ func TestWebhookRouteIsolation(t *testing.T) {
 // review prompt, and the runner receives the request with the session id.
 func TestWebhookCreatesReadOnlyReviewSession(t *testing.T) {
 	srv, runner := newTestServer(t)
+	srv.Model = "shared"
+	srv.ActiveModelEntry = &pubconfig.ModelEntry{ID: "east:shared", Connection: "east", BaseURL: "https://east.invalid", Protocol: "openai"}
 	h := srv.Handler()
 
 	resp := httptest.NewRecorder()
@@ -258,6 +260,9 @@ func TestWebhookCreatesReadOnlyReviewSession(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("prompt missing %q:\n%s", want, text)
 		}
+	}
+	if header.Connection != "east:shared" || header.Model != "shared" || header.BaseURL != "https://east.invalid" || header.Protocol != "openai" {
+		t.Fatal("review session lost model route")
 	}
 	if header.ID != req.SessionID {
 		t.Errorf("header.ID = %q, want %q", header.ID, req.SessionID)
@@ -473,6 +478,7 @@ func TestServerBuildRunConfigAppliesThinkingSamplingAndImageLimits(t *testing.T)
 	srv.ThinkingLevel = agentcore.ThinkingOff
 	srv.Temperature = f64(0.2)
 	srv.TopP = f64(0.85)
+	srv.ActiveModelEntry = &pubconfig.ModelEntry{MaxOutputTokens: 400, ServiceTier: "priority"}
 	srv.ImageLimits = &pubconfig.ImageInputLimits{MaxWidthPx: 64}
 
 	cfg := srv.buildRunConfig(ReadOnlyTools(srv.Workspace), provider.NewCredentialStore(nil))
@@ -521,6 +527,9 @@ func TestServerBuildRunConfigAppliesThinkingSamplingAndImageLimits(t *testing.T)
 	}
 	if prov.calls != 1 {
 		t.Fatalf("provider calls = %d, want 1", prov.calls)
+	}
+	if prov.lastReq.Config.MaxOutputTokens != 400 || prov.lastReq.Config.ServiceTier != "priority" {
+		t.Fatal("missing output settings")
 	}
 	if prov.lastReq.Config.ThinkingLevel != agentcore.ThinkingOff {
 		t.Fatalf("request ThinkingLevel = %q, want off", prov.lastReq.Config.ThinkingLevel)

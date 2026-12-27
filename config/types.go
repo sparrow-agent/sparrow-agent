@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -452,6 +453,11 @@ type ImageInputLimits struct {
 
 // ModelEntry is one selectable model in the catalog or config.toml [[models]].
 type ModelEntry struct {
+	Connection      string `toml:"connection,omitempty" json:"connection,omitempty"`
+	WireID          string `toml:"-" json:"-"`
+	MaxOutputTokens int    `toml:"max_output_tokens,omitempty" json:"maxOutputTokens,omitempty"`
+	ServiceTier     string `toml:"service_tier,omitempty" json:"serviceTier,omitempty"`
+
 	ID            string      `toml:"id" json:"id"`
 	Label         string      `toml:"label,omitempty" json:"label,omitempty"`
 	Badge         string      `toml:"badge,omitempty" json:"badge,omitempty"`
@@ -502,24 +508,26 @@ func (m ModelEntry) ResolveSamplingParams(thinkingLevel string) (SamplingParams,
 // existing snake_case keys for 100% CLI compatibility. APIKey is excluded from
 // JSON serialization.
 type Config struct {
-	Model           string       `toml:"model,omitempty" json:"model,omitempty"`
-	BaseURL         string       `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
-	APIKey          string       `toml:"api_key,omitempty" json:"-"`
-	Credential      string       `toml:"credential,omitempty" json:"credential,omitempty"`
-	Protocol        string       `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	Provider        string       `toml:"provider,omitempty" json:"provider,omitempty"`
-	ThinkingLevel   string       `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
-	OutputFormat    string       `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
-	ContextWindow   IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
-	NoTools         bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
-	NoSkills        bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
-	Approve         bool         `toml:"approve,omitempty" json:"approve,omitempty"`
-	SystemPrompt    string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
-	AllowedTools    []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
-	DisallowedTools []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
-	Prompts         []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
-	DisabledPlugins []string     `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
-	Models          []ModelEntry `toml:"models,omitempty" json:"models,omitempty"`
+	Connections     map[string]Connection `toml:"connections,omitempty" json:"connections,omitempty"`
+	Connection      string                `toml:"connection,omitempty" json:"connection,omitempty"`
+	Model           string                `toml:"model,omitempty" json:"model,omitempty"`
+	BaseURL         string                `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	APIKey          string                `toml:"api_key,omitempty" json:"-"`
+	Credential      string                `toml:"credential,omitempty" json:"credential,omitempty"`
+	Protocol        string                `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Provider        string                `toml:"provider,omitempty" json:"provider,omitempty"`
+	ThinkingLevel   string                `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	OutputFormat    string                `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
+	ContextWindow   IntOrString           `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	NoTools         bool                  `toml:"no_tools,omitempty" json:"noTools,omitempty"`
+	NoSkills        bool                  `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
+	Approve         bool                  `toml:"approve,omitempty" json:"approve,omitempty"`
+	SystemPrompt    string                `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	AllowedTools    []string              `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
+	DisallowedTools []string              `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
+	Prompts         []string              `toml:"prompts,omitempty" json:"prompts,omitempty"`
+	DisabledPlugins []string              `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
+	Models          []ModelEntry          `toml:"models,omitempty" json:"models,omitempty"`
 
 	Memory     MemorySettings     `toml:"memory,omitempty" json:"memory,omitempty"`
 	Checkpoint CheckpointSettings `toml:"checkpoint,omitempty" json:"checkpoint,omitempty"`
@@ -600,6 +608,14 @@ func Validate(cfg Config) []Diagnostic {
 		diags = append(diags, Diagnostic{Severity: SeverityWarning, Field: field, Message: msg})
 	}
 
+	if prefix, _, ok := strings.Cut(cfg.Model, ":"); ok && cfg.Connection != "" && cfg.Connection != prefix {
+		if _, named := cfg.Connections[prefix]; named {
+			addErr("connection", "conflicting connection selectors")
+		}
+	}
+	if _, err := cfg.ConnectionModels(""); err != nil {
+		addErr("connections", err.Error())
+	}
 	// Top-level enums & values.
 	if _, err := ParseThinkingLevel(cfg.ThinkingLevel); err != nil {
 		addErr("thinking_level", err.Error())
@@ -667,12 +683,15 @@ func Validate(cfg Config) []Diagnostic {
 		if id == "" {
 			addWarn(prefix+".id", "model id is empty")
 		} else {
-			key := prov + "\x00" + id
+			key := m.Connection + "\x00" + prov + "\x00" + id
 			if first, dup := seenModels[key]; dup {
 				addWarn(prefix+".id", fmt.Sprintf("duplicate model entry (provider=%q, id=%q), already declared at models[%d]", strings.TrimSpace(m.Provider), id, first))
 			} else {
 				seenModels[key] = i
 			}
+		}
+		if err := m.ValidateOutput(); err != nil {
+			addErr(prefix, err.Error())
 		}
 		if b := strings.TrimSpace(m.Badge); b != "" && !validModelBadges[strings.ToLower(b)] {
 			addWarn(prefix+".badge", fmt.Sprintf("unknown badge %q (want preset|local|draft|custom)", b))
@@ -766,6 +785,7 @@ func cloneConfig(cfg Config) Config {
 	if cfg.DisabledPlugins != nil {
 		out.DisabledPlugins = append([]string(nil), cfg.DisabledPlugins...)
 	}
+	out.Connections = maps.Clone(cfg.Connections)
 	if cfg.Models != nil {
 		out.Models = make([]ModelEntry, len(cfg.Models))
 		for i, m := range cfg.Models {

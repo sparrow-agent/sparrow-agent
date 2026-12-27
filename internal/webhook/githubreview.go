@@ -104,6 +104,8 @@ type Server struct {
 	// feed the default runner.
 	Model        string
 	ProviderName string
+	BaseURL      string
+	Protocol     string
 	SysPrompt    string
 	// APIKey, when non-empty, overrides credential lookup for the default runner
 	// (matching --api-key / config.toml / credential ref precedence).
@@ -119,7 +121,8 @@ type Server struct {
 	Temperature *float64
 	TopP        *float64
 	// ImageLimits bounds outbound images sent to the provider (in-memory copy only).
-	ImageLimits *pubconfig.ImageInputLimits
+	ImageLimits      *pubconfig.ImageInputLimits
+	ActiveModelEntry *pubconfig.ModelEntry
 	// Runner is called (in its own goroutine) for each accepted event. Required.
 	Runner Runner
 	// MaxConcurrent bounds simultaneous review runs (<=0 uses defaultMaxConcurrent).
@@ -384,14 +387,17 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createReviewSession(req *ReviewRequest) error {
 	now := s.clock()
 	header := session.SessionHeader{
-		ID:           session.NewID(now) + "-" + rand.Text(),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		Model:        s.Model,
-		Provider:     s.ProviderName,
-		SystemPrompt: s.SysPrompt,
-		Cwd:          s.Workspace,
+		ID:        session.NewID(now) + "-" + rand.Text(),
+		CreatedAt: now,
+		UpdatedAt: now,
+		Cwd:       s.Workspace,
 	}
+	route := cli.LiveConfig{Model: s.Model, ProviderName: s.ProviderName, ThinkingLevel: s.ThinkingLevel,
+		ActiveModelEntry: s.ActiveModelEntry, BaseURL: s.BaseURL, Protocol: s.Protocol}
+	if e := s.ActiveModelEntry; e != nil && e.Connection != "" {
+		route.BaseURL, route.Protocol = e.BaseURL, e.Protocol
+	}
+	cli.SyncSession(&header, &route, s.SysPrompt)
 	msgs := agentcore.MessageList{agentcore.UserMessage{
 		RoleField: agentcore.RoleUser,
 		Content:   agentcore.ContentList{agentcore.NewTextContent(req.Prompt)},
@@ -563,7 +569,7 @@ func (s *Server) buildRunConfig(tools []agentcore.AgentTool, creds *provider.Cre
 	reminders := runtime.NewReminderRegistry(&runtime.DateReminderProvider{})
 	cfg := run.NewConfig(s.Model, s.ProviderName, s.ThinkingLevel, s.Provider, creds, reg, reminders, nil)
 	cfg.Temperature, cfg.TopP = cli.SanitizeSamplingParams(s.Temperature, s.TopP)
-	cfg.Stream = cli.WrapStreamWithImageLimits(cfg.Stream, s.ImageLimits)
+	cfg.Stream = cli.WithOutputSettings(cli.WrapStreamWithImageLimits(cfg.Stream, s.ImageLimits), s.ActiveModelEntry)
 	window := s.ContextWindow
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, s.ProviderName, s.Model, 0)

@@ -274,7 +274,7 @@ func (l *LiveConfig) StreamFn() provider.StreamFn {
 	if l == nil {
 		return nil
 	}
-	return WrapStreamWithImageLimits(provider.StreamFnFromProvider(l.Provider), l.ImageLimits())
+	return WithOutputSettings(WrapStreamWithImageLimits(provider.StreamFnFromProvider(l.Provider), l.ImageLimits()), l.ActiveModelEntry)
 }
 
 // FormatTokenCount formats a token count compactly (e.g. 1000000 -> "1M",

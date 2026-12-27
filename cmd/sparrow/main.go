@@ -196,6 +196,8 @@ type cliOptions struct {
 	contextWindowOverride int
 	defaultContextWindow  int
 	entryContextWindow    int
+	connection            string
+	connectionConfig      pubconfig.Config
 	activeModelEntry      *config.ModelConfig
 	startupWarnings       []string
 }
@@ -204,6 +206,12 @@ func main() {
 	// Best-effort cleanup of *.old binaries left behind by a Windows self-update.
 	selfupdate.CleanupOldBinary()
 
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "init", "doctor", "provider":
+			os.Exit(configCommand(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
+		}
+	}
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
@@ -237,6 +245,7 @@ func main() {
 
 	var opts cliOptions
 	flag.StringVarP(&opts.prompt, "print", "p", "", "prompt to run in headless print mode")
+	flag.StringVar(&opts.connection, "connection", "", "select a named [connections.name] gateway")
 	flag.StringVarP(&opts.model, "model", "m", "openrouter/free", "model id to run against (a well-known model name like claude-opus-4-8 or deepseek-chat auto-selects its provider when --provider/--protocol/--base-url are unset)")
 	flag.StringVarP(&opts.baseURL, "base-url", "u", "", "override provider base URL (e.g. local Ollama)")
 	flag.StringVarP(&opts.apiKey, "api-key", "k", "", "API key for the resolved provider (overrides env/config; else <PROVIDER>_API_KEY)")
@@ -312,8 +321,12 @@ func main() {
 
 	opts.changed = flag.CommandLine.Changed
 	if opts.dream || opts.githubReview {
-		applySelectedModelConfig(&opts, opts.changed, os.Getenv)
-		resolveStartupCredentials(&opts, opts.changed, os.Stderr)
+		resolved, err := resolveSessionOptions(opts, session.SessionHeader{}, opts.changed, os.Stderr)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		opts = resolved
 	}
 
 	// --version is a standalone action: print build metadata and exit.
@@ -355,6 +368,7 @@ func dispatchWithSignals(opts cliOptions) int {
 // default. Zero-valued config fields never override.
 func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(string) bool) {
 	opts.configuredBaseURL = cfg.BaseURL
+	opts.connectionConfig = cfg
 	opts.models = config.NormalizeModels(cfg.Models)
 	opts.defaultModel = cfg.DefaultModelID()
 	if cfg.Model != "" && !changed("model") {
@@ -451,6 +465,7 @@ func applySelectedModelConfig(opts *cliOptions, changed func(string) bool, env f
 	}
 	opts.entryScoped = true
 	opts.activeModelEntry = cli.CloneModelEntry(&entry)
+	opts.model = entry.RequestModel()
 	explicitProv, baseURL, protocol := cli.EffectiveEntryRouting(entry, opts.defaultBaseURL, opts.defaultProtocol, env)
 	if !changed("provider") {
 		opts.provider = explicitProv
@@ -578,7 +593,7 @@ func syncSubagentModelParams(env *run.Env, entry *config.ModelConfig, thinking a
 		imgLimits = cli.CloneImageLimits(entry.ImageLimits)
 	}
 	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
-		return cli.WrapStreamWithImageLimits(base, imgLimits)
+		return cli.WithOutputSettings(cli.WrapStreamWithImageLimits(base, imgLimits), entry)
 	})
 }
 
@@ -759,8 +774,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			env.SetSubagentThinkingLevel(live.ThinkingLevel)
 			temp, topP := live.SamplingParams()
 			imgLimits := live.ImageLimits()
+			entry := live.ActiveModelEntry
 			env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
-				return cli.WrapStreamWithImageLimits(base, imgLimits)
+				return cli.WithOutputSettings(cli.WrapStreamWithImageLimits(base, imgLimits), entry)
 			})
 		}
 		if env.BashJobs != nil {
@@ -1062,6 +1078,8 @@ func newGitHubReviewServer(
 		Workspace:     env.Cwd,
 		Model:         opts.model,
 		ProviderName:  env.ProviderName,
+		BaseURL:       opts.baseURL,
+		Protocol:      opts.protocol,
 		SysPrompt:     env.SysPrompt,
 		APIKey:        opts.apiKey,
 		Provider:      env.Provider,
@@ -1072,6 +1090,8 @@ func newGitHubReviewServer(
 		TopP:          topP,
 		ImageLimits:   imgLimits,
 		ErrOut:        errOut,
+
+		ActiveModelEntry: cli.CloneModelEntry(opts.activeModelEntry),
 	}
 	srv.Runner = srv.DefaultRunner()
 	return srv
@@ -1136,6 +1156,9 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 	fmt.Fprintf(out, "  %s <command> [args]\n\n", prog)
 	fmt.Fprintln(out, "Commands:")
 	commands := []struct{ usage, desc string }{
+		{"init [--model id]", "create config or back up and update the default model"},
+		{"doctor [--fix]", "diagnose config and credential permissions offline"},
+		{"provider list|status|models|check", "inspect providers or check a model endpoint"},
 		{"install <pkg>...", "install packages from npm: sources (e.g. npm:pi-mcp-adapter)"},
 		{"list", "list installed packages"},
 		{"uninstall <pkg>...", "uninstall installed packages"},

@@ -264,6 +264,12 @@ func mergeModelEntryOverlay(high, low config.ModelEntry) *config.ModelEntry {
 	if out.Rank == 0 && low.Rank != 0 {
 		out.Rank = low.Rank
 	}
+	if out.MaxOutputTokens == 0 {
+		out.MaxOutputTokens = low.MaxOutputTokens
+	}
+	if out.ServiceTier == "" {
+		out.ServiceTier = low.ServiceTier
+	}
 	if strings.TrimSpace(out.Credential) == "" {
 		out.Credential = low.Credential
 	}
@@ -481,13 +487,13 @@ func resolveEffectiveModelSettings(
 	}
 }
 
-func syncSubagentModelParams(env *run.Env, temp, topP *float64, limits *config.ImageInputLimits) {
+func syncSubagentModelParams(env *run.Env, temp, topP *float64, limits *config.ImageInputLimits, entry *config.ModelEntry) {
 	if env == nil {
 		return
 	}
 	imgLimits := cloneImageLimits(limits)
 	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
-		return wrapStreamWithImageLimits(base, imgLimits)
+		return cli.WithOutputSettings(wrapStreamWithImageLimits(base, imgLimits), entry)
 	})
 }
 

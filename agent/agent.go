@@ -296,7 +296,7 @@ func New(opts ...Option) (*Session, error) {
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
-	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits)
+	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits, activeEntry)
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
 		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
@@ -687,7 +687,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	resolved := resolveEffectiveModelSettings(activeEntry, c.appCfg, env.ProviderName, model, thinking, c.contextWindow, c.contextWindowSet)
 	contextWindow := resolved.contextWindow
 	env.SetSubagentContext(contextWindow, resolved.compaction)
-	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits)
+	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits, activeEntry)
 
 	var thinkingOverride agentcore.ThinkingLevel
 	if c.thinkingSet {
@@ -1122,7 +1122,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
-	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits)
+	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 }
 
 func (s *Session) wireSubagentHooks() {
@@ -1264,7 +1264,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 					}
 					scfg := provider.StreamConfig{APIKey: key, OAuth: oauth, ThinkingLevel: s.runCfg.ThinkingLevel}
 					summary, usage, err = compaction.GenerateSummaryWithUsage(
-						ctx, s.runCfg.Stream, sumModel, abandonedMsgs, reserveTokens, "", scfg,
+						ctx, cli.WithOutputSettings(s.runCfg.Stream, s.activeModelEntry), sumModel, abandonedMsgs, reserveTokens, "", scfg,
 					)
 					if err != nil {
 						return err
@@ -1530,10 +1530,11 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	activeProvider := s.env.ProviderName
 	activeModel := s.model
 	activeImageLimits := cloneImageLimits(s.activeImageLimits)
+	activeEntry := s.activeModelEntry
 	s.persistMu.Unlock()
 
 	runCfg := s.runCfg
-	runCfg.Stream = wrapStreamWithImageLimits(runCfg.Stream, activeImageLimits)
+	runCfg.Stream = cli.WithOutputSettings(wrapStreamWithImageLimits(runCfg.Stream, activeImageLimits), activeEntry)
 	baseTransformLLM := s.runCfg.TransformLLMContext
 	runCfg.TransformLLMContext = func(c context.Context, sysPrompt string, msgs agentcore.MessageList) (string, agentcore.MessageList) {
 		// Clean Model Switching: strip thinking blocks from messages produced

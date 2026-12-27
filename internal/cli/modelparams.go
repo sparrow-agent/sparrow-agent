@@ -243,3 +243,19 @@ func scaleContentList(content agentcore.ContentList, lim pubconfig.ImageInputLim
 	}
 	return out, true, nil
 }
+
+// WithOutputSettings snapshots model parameters at the same boundary as
+// sampling and image limits, so later switches cannot mutate in-flight calls.
+func WithOutputSettings(base provider.StreamFn, entry *pubconfig.ModelEntry) provider.StreamFn {
+	if base == nil || entry == nil || (entry.MaxOutputTokens == 0 && entry.ServiceTier == "") {
+		return base
+	}
+	n, tier, err := entry.MaxOutputTokens, entry.ServiceTier, entry.ValidateOutput()
+	return func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		if err != nil {
+			return nil, err
+		}
+		cfg.MaxOutputTokens, cfg.ServiceTier = n, tier
+		return base(ctx, model, llm, cfg)
+	}
+}

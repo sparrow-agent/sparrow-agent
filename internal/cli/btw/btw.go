@@ -235,7 +235,7 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 			ThinkingLevel: settings.ThinkingLevel,
 			Temperature:   temp,
 			TopP:          topP,
-			Stream:        cli.WrapStreamWithImageLimits(provider.StreamFnFromProvider(settings.Provider), imgLimits),
+			Stream:        cli.WithOutputSettings(cli.WrapStreamWithImageLimits(provider.StreamFnFromProvider(settings.Provider), imgLimits), entry),
 			GetAPIKey:     settings.creds.GetAPIKey,
 			ContextWindow: settings.window,
 			Compaction:    comp,
