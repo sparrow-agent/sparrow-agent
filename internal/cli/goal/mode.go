@@ -145,6 +145,7 @@ func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
 		if m.Plan {
 			instruction = "Read-only planning. Use only the available read-only inspection tools. Return a self-contained proposed plan for user approval. Do not implement it."
 			cfg.GetFollowUpMessages = nil
+			cfg.Reminders = cfg.Reminders.WithoutToolReminders()
 			cfg.OnTurnEnd = func(turn agentcore.TurnEndEvent) {
 				a := turn.Message
 				if len(a.ToolCalls()) == 0 && a.StopReason != agentcore.StopReasonAborted && a.StopReason != agentcore.StopReasonError && a.StopReason != agentcore.StopReasonLength {

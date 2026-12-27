@@ -280,13 +280,17 @@ func (t *GoalCompleteTool) Description() string {
 
 // Schema implements AgentTool.
 func (t *GoalCompleteTool) Schema() json.RawMessage {
+	required := `["summary"]`
+	if t.Verify != nil {
+		required = `["summary","evidence"]`
+	}
 	return json.RawMessage(`{
   "type": "object",
   "properties": {
-    "evidence": {"type": "string", "description": "Quote a successful verification result from the last tool turn. Call goal_complete alone."},
+    "evidence": {"type": "string", "minLength": 4, "description": "Quote at least four characters from a successful verification result from the last tool turn. Call goal_complete alone."},
     "summary": {"type": "string", "description": "Concise summary of what was accomplished to satisfy the goal."}
   },
-  "required": ["summary"],
+  "required": ` + required + `,
   "additionalProperties": false
 }`)
 }

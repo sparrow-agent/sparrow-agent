@@ -96,6 +96,11 @@ func TestGoalEvidence(t *testing.T) {
 			if tc.stale {
 				cfg.OnTurnEnd(agentcore.TurnEndEvent{ToolResults: []agentcore.ToolResultMessage{{ToolName: "write"}}})
 			}
+			for _, bad := range []string{`{"summary":"ok"}`, `{"summary":"ok","evidence":"x"}`} {
+				if cfg.Batch.Registry.Validate("goal_complete", []byte(bad)) == nil {
+					t.Fatal("schema accepted missing or short evidence")
+				}
+			}
 			args := []byte(`{"summary":"verified","evidence":"PASS"}`)
 			msg := agentcore.AssistantMessage{Content: agentcore.ContentList{agentcore.NewToolCallContent("id", "goal_complete", args)}}
 			if tc.mixed {

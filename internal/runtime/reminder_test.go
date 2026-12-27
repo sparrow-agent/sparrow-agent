@@ -215,3 +215,14 @@ func TestReminderRegistryDropOneShots(t *testing.T) {
 		t.Fatalf("unexpected remaining reminder: %q", got)
 	}
 }
+
+func TestWithoutToolRemindersSharesOneShots(t *testing.T) {
+	reg := NewReminderRegistry(&TodoReminderProvider{}, &MemoryReminderProvider{}, &GoalReminderProvider{}, NewOneShotReminder("submit", "context"))
+	plan := reg.WithoutToolReminders()
+	if len(plan.providers) != 1 || len(reg.providers) != 4 || len(plan.Messages(t.Context(), nil)) != 1 || len(plan.Messages(t.Context(), nil)) != 0 {
+		t.Fatal("unexpected plan reminders")
+	}
+	if _, ok := reg.providers[3].Reminder(t.Context(), nil); ok {
+		t.Fatal("hook reminder repeated")
+	}
+}
