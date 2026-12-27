@@ -496,10 +496,13 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 		return false
 	}
 
-	row := strings.Count(t.renderMarked("✻", t.theme.Spinner, t.theme.System, activitySummary(activity, t.showThinking, t.showTools), false), "\n") + 1
+	// renderActivity joins the summary, optional thought, and tool cards with a
+	// blank line ("\n\n"), so each following part starts two rows after the
+	// previous part's final row.
+	row := strings.Count(t.renderMarked("✻", t.theme.Spinner, t.theme.System, activitySummary(activity, t.showThinking, t.showTools), false), "\n") + 2
 	if t.showThinking && strings.TrimSpace(activity.thought) != "" {
 		thought := t.renderMarked(" ", t.theme.Spinner, t.theme.System, activity.thought, false)
-		row += strings.Count(thought, "\n") + 1
+		row += strings.Count(thought, "\n") + 2
 	}
 	if !t.showTools {
 		return false
@@ -514,7 +517,7 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 			return true
 		}
 		rendered := card.render(t.theme, t.width)
-		row += strings.Count(rendered, "\n") + 1
+		row += strings.Count(rendered, "\n") + 2
 	}
 	return false
 }
