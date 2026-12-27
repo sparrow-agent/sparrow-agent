@@ -59,6 +59,52 @@ func TestTranscriptStreamingConcat(t *testing.T) {
 	}
 }
 
+func TestTurnStartBeginsActivityAndKeepsPumpAlive(t *testing.T) {
+	m := NewModel(Options{})
+	m.running = true
+	m.runCh = make(chan tea.Msg)
+
+	next, cmd := m.Update(turnStartMsg{})
+	got := next.(Model)
+	if got.transcript.activeActivity != 0 {
+		t.Fatalf("activeActivity = %d, want 0", got.transcript.activeActivity)
+	}
+	if cmd == nil {
+		t.Fatal("turnStartMsg stopped the event pump")
+	}
+}
+
+func TestToggleAtRowMatchesRenderedSeparators(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(60, 20)
+	tr.addSystem("notice")
+	tr.startActivity()
+	tr.finalizeActivity(time.Second, "reasoning")
+
+	// renderAll places the second block immediately on row 1: the single
+	// separator newline also terminates the preceding one-line block.
+	if !tr.toggleAtRow(1) {
+		t.Fatal("activity header on row 1 was not toggled")
+	}
+	if tr.blocks[1].activity.expanded {
+		t.Fatal("activity should be collapsed after toggling its header")
+	}
+
+	tr.addUser("next prompt")
+	tr.startActivity()
+	tr.finalizeActivity(time.Second, "more reasoning")
+	lines := strings.Split(stripANSI(tr.renderAll()), "\n")
+	want := -1
+	for i, line := range lines {
+		if strings.Contains(line, "Thought for") && i > 1 {
+			want = i
+		}
+	}
+	if want < 0 || !tr.toggleAtRow(want) {
+		t.Fatalf("later activity header on row %d was not toggled; output:\n%s", want, strings.Join(lines, "\n"))
+	}
+}
+
 // TestTranscriptStreamingRendersBeforeFinalize verifies the builder-backed
 // streaming path is visible immediately and survives a finalize that carries no
 // authoritative text.

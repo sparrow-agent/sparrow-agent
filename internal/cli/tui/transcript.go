@@ -405,13 +405,14 @@ func (t *transcript) toggleAtRow(row int) bool {
 	line := 0
 	for i := range t.blocks {
 		rendered := t.renderBlock(t.blocks[i], i == t.activeAssistant)
-		if rendered == "" {
-			continue
-		}
-		if line > 0 {
+		// renderAll inserts one newline before every block after the first.
+		// The line count of the preceding block already accounts for that
+		// transition; only a user block's additional blank line advances the
+		// next header by one more row.
+		if i > 0 && t.blocks[i].role == roleUser {
 			line++
 		}
-		if target == line {
+		if rendered != "" && target == line {
 			return t.toggleBlock(i)
 		}
 		line += strings.Count(rendered, "\n") + 1

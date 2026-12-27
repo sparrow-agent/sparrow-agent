@@ -548,6 +548,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.remoteEcho(msg.delta)
 		return m, m.pumpNext()
 
+	case turnStartMsg:
+		m.transcript.startActivity()
+		return m, m.pumpNext()
+
 	case turnEndMsg:
 		m.transcript.finalizeActivity(msg.thoughtDuration, thinkingFromContent(msg.msg.Content))
 		m.transcript.finalizeTurn(msg.msg)
