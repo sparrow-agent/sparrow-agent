@@ -257,7 +257,7 @@ deepseek-main: sk-xxx
 - `sparrow provider list` 列出内置 Provider 和命名连接。`provider status` 和 `provider models` 离线显示凭据状态和本地模型目录。可追加 Provider 名或 `--connection east`。
 - `sparrow provider check --connection east` 会解析对应凭据（可能执行已配置的凭据命令），携带凭据请求远端模型目录，不发送对话。目录可访问不保证模型有推理权限。
 
-**命名连接**　可在配置文件顶层指定 `connection = "east"`，在 `[connections.east]` 中填写 `base_url`、`protocol`、`credential` 和可选的 `model`，完整例子见 [config.toml.example](config.toml.example)。使用 `sparrow --connection east --model shared` 启动，`/model west:shared` 切换。请给每个网关单独配置命名凭据，连接不会继承顶层密钥。会话只记录连接选择和路由，恢复时重新解析凭据。
+**命名连接**　可在配置文件顶层指定 `connection = "east"`，在 `[connections.east]` 中填写 `base_url`、`protocol`、`credential` 和可选的 `model`，完整例子见 [config.toml.example](config.toml.example)。使用 `sparrow --connection east --model shared` 启动，`/model west:shared` 切换。TUI 用 Ctrl+S 保存带连接名的默认模型时会同步更新顶层 `connection`，手工配置的两个连接名冲突时启动会报错。请给每个网关单独配置命名凭据，连接不会继承顶层密钥。会话只记录连接选择和路由，恢复时重新解析凭据。
 
 `[[models]]` 可用 `connection` 为同一模型分别指定窗口、思考等级、`max_output_tokens` 和 `service_tier`。前者限制单次生成，后者只传给 OpenAI Chat 和 Responses，优先服务可能改变计费。Anthropic 开启思考时输出上限须大于 1024，思考占用该额度。SDK 可通过 `WithModelConfig` 设置输出参数。
 

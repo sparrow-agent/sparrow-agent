@@ -244,3 +244,41 @@ func TestNamedConnectionsWireAndResume(t *testing.T) {
 		t.Fatal("ambient key could leak")
 	}
 }
+
+func TestDefaultModelUpdatesRoute(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	data := `model = "east:shared#v1" # startup
+connection = "east" # route
+[connections.east]
+base_url = "https://east.invalid"
+[connections.west]
+base_url = "https://west.invalid"
+model = "other"
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := pubconfig.NewStore(path)
+	if err := store.SetDefaultModel("west:shared"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if saved.Config.Connection != "west" || !strings.Contains(string(raw), "# route") || !strings.Contains(string(raw), "# startup") || strings.Contains(string(raw), "#v1") {
+		t.Fatal(string(raw))
+	}
+	changed := func(string) bool { return false }
+	var o cliOptions
+	applyFileConfig(&o, saved.Config, changed)
+	if err := selectConnection(&o, session.SessionHeader{}, changed); err != nil || o.model != "west:shared" {
+		t.Fatal(o.model, err)
+	}
+	o.connectionConfig.Connection = "east"
+	o.connection = ""
+	if err := selectConnection(&o, session.SessionHeader{}, changed); err == nil {
+		t.Fatal("conflicting config accepted")
+	}
+}

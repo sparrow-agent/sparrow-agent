@@ -196,7 +196,7 @@ func selectConnection(o *cliOptions, h session.SessionHeader, changed func(strin
 	}
 	if n, m, ok := strings.Cut(model, ":"); ok {
 		if _, found := c.Connections[n]; found {
-			if name != "" && n != name && changed("model") {
+			if name != "" && n != name && (changed("model") || !changed("connection")) {
 				return fmt.Errorf("conflicting connection selectors")
 			}
 			if name == "" {
