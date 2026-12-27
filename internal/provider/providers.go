@@ -129,15 +129,17 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 }
 
 type openAIRequestBody struct {
-	Model           string              `json:"model"`
-	Messages        []openAIMessage     `json:"messages"`
-	Stream          bool                `json:"stream"`
-	StreamOptions   openAIStreamOptions `json:"stream_options"`
-	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
-	Temperature     *float64            `json:"temperature,omitempty"`
-	TopP            *float64            `json:"top_p,omitempty"`
-	Tools           []openAITool        `json:"tools,omitempty"`
-	PromptCacheKey  string              `json:"prompt_cache_key,omitempty"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	ServiceTier         string              `json:"service_tier,omitempty"`
+	Model               string              `json:"model"`
+	Messages            []openAIMessage     `json:"messages"`
+	Stream              bool                `json:"stream"`
+	StreamOptions       openAIStreamOptions `json:"stream_options"`
+	ReasoningEffort     string              `json:"reasoning_effort,omitempty"`
+	Temperature         *float64            `json:"temperature,omitempty"`
+	TopP                *float64            `json:"top_p,omitempty"`
+	Tools               []openAITool        `json:"tools,omitempty"`
+	PromptCacheKey      string              `json:"prompt_cache_key,omitempty"`
 }
 
 type openAIStreamOptions struct {
@@ -192,6 +194,7 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		msgs = append(msgs, encodeOpenAIMessage(m)...)
 	}
 	body := openAIRequestBody{
+		MaxCompletionTokens: req.Config.MaxOutputTokens, ServiceTier: req.Config.ServiceTier,
 		Model:         req.Model,
 		Messages:      msgs,
 		Stream:        true,
@@ -464,6 +467,9 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		body.System = anthropicSystem(sp)
 	}
 	maxTok := maxOutputTokensFor(req)
+	if req.Config.MaxOutputTokens > 0 {
+		maxTok = req.Config.MaxOutputTokens
+	}
 	if maxTok <= 0 {
 		// Anthropic requires max_tokens. Prefer the model's declared cap; fall
 		// back to a coding-friendly default (4096 was too low and caused
@@ -479,7 +485,14 @@ func encodeAnthropicRequest(req CompletionRequest, models []Model) ([]byte, erro
 		// visible reply by lifting max_tokens above the budget when the caller's
 		// cap is too low to fit both the reasoning and a real answer.
 		if minTok := budget + anthropicResponseHeadroom; maxTok < minTok {
-			maxTok = minTok
+			if req.Config.MaxOutputTokens > 0 {
+				if maxTok <= 1024 {
+					return nil, fmt.Errorf("max_output_tokens must exceed 1024 with Anthropic thinking enabled")
+				}
+				budget = max(1024, maxTok-anthropicResponseHeadroom)
+			} else {
+				maxTok = minTok
+			}
 		}
 		body.Thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
 	} else {

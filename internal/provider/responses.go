@@ -356,7 +356,10 @@ func buildResponsesParams(req CompletionRequest) responses.ResponseNewParams {
 
 func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) responses.ResponseNewParams {
 	params := responses.ResponseNewParams{
-		Model: shared.ResponsesModel(req.Model),
+		Model: shared.ResponsesModel(req.Model), ServiceTier: responses.ResponseNewParamsServiceTier(req.Config.ServiceTier),
+	}
+	if n := req.Config.MaxOutputTokens; n > 0 {
+		params.MaxOutputTokens = openai.Int(int64(n))
 	}
 	if sp := strings.TrimSpace(req.Context.SystemPrompt); sp != "" {
 		params.Instructions = openai.String(sp)

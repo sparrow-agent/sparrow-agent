@@ -403,6 +403,9 @@ func isActiveModelChoice(entry config.ModelConfig, res cli.ConfiguredModelResolu
 	if live == nil {
 		return false
 	}
+	if live.ActiveModelEntry != nil && (entry.Connection != "" || live.ActiveModelEntry.Connection != "") {
+		return live.ActiveModelEntry.ID == entry.ID
+	}
 	matchID := live.Model == entry.ID || (resolveErr == nil && res.ModelID != "" && live.Model == res.ModelID)
 	if !matchID {
 		return false
@@ -476,10 +479,24 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			return fmt.Sprintf("model: cannot switch to %q: %v", id, err), false
 		}
 		cliKeyWins := creds != nil && creds.HasOverrideSource(res.ProviderName, "cli --api-key")
+		if entry.Connection != "" {
+			if err := entry.ValidateOutput(); err != nil {
+				return "model: " + err.Error(), false
+			}
+			if cliKeyWins && live.BaseURL != res.BaseURL {
+				return "model: cannot reuse --api-key on another connection", false
+			}
+			if !cliKeyWins && entry.Credential == "" && creds != nil && creds.InspectBaseCredential(nil, res.ProviderName, os.Getenv).Set {
+				return "model: connection needs its own credential", false
+			}
+		}
 		if entry.Credential != "" && !cliKeyWins {
 			key, err := provider.ResolveCredentialReference(provider.CredentialFilePath(), entry.Credential)
 			if err != nil {
 				return fmt.Sprintf("model: cannot switch to %q: credential %q: %v", id, entry.Credential, err), false
+			}
+			if strings.TrimSpace(key) == "" {
+				return "model: empty credential", false
 			}
 			if creds != nil {
 				creds.SetActiveOverride(res.ProviderName, key, fmt.Sprintf("config credential %q", entry.Credential))

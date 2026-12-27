@@ -31,6 +31,9 @@ type ConfiguredModelResolution struct {
 //     built-in provider defaults; other IDs fall back to defaultBaseURL and
 //     defaultProtocol so custom gateway IDs route to the top-level gateway.
 func EffectiveEntryRouting(entry config.ModelConfig, defaultBaseURL, defaultProtocol string, env func(string) string) (providerName, baseURL, protocol string) {
+	if entry.Connection != "" {
+		return entry.Provider, entry.BaseURL, entry.Protocol
+	}
 	if p := strings.TrimSpace(entry.Provider); p != "" {
 		return p, strings.TrimSpace(entry.BaseURL), strings.TrimSpace(entry.Protocol)
 	}
@@ -47,11 +50,11 @@ func EffectiveEntryRouting(entry config.ModelConfig, defaultBaseURL, defaultProt
 // ID for a configured `[[models]]` entry.
 func ResolveConfiguredModel(entry config.ModelConfig, defaultBaseURL, defaultProtocol string, env func(string) string) (ConfiguredModelResolution, error) {
 	explicitProv, baseURL, protocol := EffectiveEntryRouting(entry, defaultBaseURL, defaultProtocol, env)
-	prov, resolvedName, err := provider.ResolveProvider(entry.ID, baseURL, protocol, explicitProv, env)
+	prov, resolvedName, err := provider.ResolveProvider(entry.RequestModel(), baseURL, protocol, explicitProv, env)
 	if err != nil {
 		return ConfiguredModelResolution{}, err
 	}
-	modelID := provider.ResolvedModelID(prov, resolvedName, provider.CanonicalizeModel(entry.ID))
+	modelID := provider.ResolvedModelID(prov, resolvedName, provider.CanonicalizeModel(entry.RequestModel()))
 	return ConfiguredModelResolution{
 		Provider:     prov,
 		ProviderName: resolvedName,

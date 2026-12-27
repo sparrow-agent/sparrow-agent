@@ -251,12 +251,12 @@ var knownTopLevelKeys = []string{
 	"model", "base_url", "api_key", "credential", "protocol", "provider",
 	"thinking_level", "output_format", "context_window", "no_tools", "no_skills",
 	"approve", "system_prompt", "allowed_tools", "disallowed_tools", "prompts",
-	"disabled_plugins", "models", "memory", "checkpoint", "compaction", "dream",
+	"disabled_plugins", "connection", "connections", "models", "memory", "checkpoint", "compaction", "dream",
 }
 
 var knownSectionKeys = map[string][]string{
 	"models": {
-		"id", "label", "badge", "tags", "rank", "provider", "base_url",
+		"id", "connection", "max_output_tokens", "service_tier", "label", "badge", "tags", "rank", "provider", "base_url",
 		"protocol", "credential", "thinking_level", "context_window",
 		"sampling_params_by_thinking_level", "compaction", "image_limits",
 	},
@@ -307,6 +307,9 @@ func candidatesForKey(k toml.Key) []string {
 		return knownTopLevelKeys
 	}
 	parent := strings.Join(k[:len(k)-1], ".")
+	if k[0] == "connections" && len(k) == 3 {
+		return []string{"provider", "model", "base_url", "credential", "protocol"}
+	}
 	if c, ok := knownSectionKeys[parent]; ok {
 		return c
 	}

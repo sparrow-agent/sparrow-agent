@@ -122,10 +122,10 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	temp, topP := cli.ResolveEntrySamplingParams(p.ActiveModelEntry, thinking)
 	runCfg.Temperature = temp
 	runCfg.TopP = topP
-	runCfg.Stream = cli.WrapStreamWithImageLimits(runCfg.Stream, imgLimits)
+	runCfg.Stream = cli.WithOutputSettings(cli.WrapStreamWithImageLimits(runCfg.Stream, imgLimits), p.ActiveModelEntry)
 	env.SetSubagentContext(window, runCfg.Compaction)
 	env.SetSubagentModelParams(temp, topP, func(base provider.StreamFn) provider.StreamFn {
-		return cli.WrapStreamWithImageLimits(base, imgLimits)
+		return cli.WithOutputSettings(cli.WrapStreamWithImageLimits(base, imgLimits), p.ActiveModelEntry)
 	})
 	runCfg.SessionID = hs.header.ID
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can

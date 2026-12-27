@@ -9,6 +9,9 @@
 # Built-in provider name (e.g. "anthropic", "deepseek", "openrouter").
 # provider = "anthropic"
 
+# Select a named gateway (see [connections.*] below).
+# connection = "east"
+
 # Default model to use.
 model = "claude-opus-4-8"
 
@@ -112,6 +115,26 @@ no_skills = false
 # enabled = true          # set false to disable auto-trigger
 # interval_days = 7       # minimum days between automatic consolidations
 # recent_sessions = 20    # number of recent sessions inspected per pass
+
+# Named gateways share [[models]] settings. Select east:shared or west:shared
+# with /model. Keep each key in $SPARROW_HOME/.credentials.yaml.
+# [connections.east]
+# base_url = "https://east.example.com/v1"
+# protocol = "openai"
+# credential = "east-key"
+# model = "shared"
+#
+# [connections.west]
+# base_url = "https://west.example.com/v1"
+# protocol = "openai/resp_api"
+# credential = "west-key"
+# model = "shared"
+#
+# [[models]]
+# id = "shared"
+# connection = "east" # optional; omit for shared model settings
+# max_output_tokens = 8192
+# service_tier = "default" # OpenAI Chat and Responses
 
 # --- Curated model list for `/model` selector and custom gateways ---
 # When `model` above is unset, the first `[[models]]` entry becomes the startup

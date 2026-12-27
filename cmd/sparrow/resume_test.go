@@ -13,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
 
@@ -130,5 +133,75 @@ func TestSessionOmitsURLSecrets(t *testing.T) {
 		if bytes.Contains(raw, []byte("secret")) {
 			t.Fatal("stored credentials")
 		}
+	}
+}
+
+func TestNamedConnectionsWireAndResume(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Chdir(t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "ambient")
+	if err := os.WriteFile(provider.CredentialFilePath(), []byte("east: key-east\nwest: key-west\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pubconfig.Config{Model: "shared", Connection: "east", APIKey: "unrelated", Connections: map[string]pubconfig.Connection{}}
+	hits := make(chan string, 5)
+	for i, name := range []string{"east", "west"} {
+		tier := []string{"flex", "priority"}[i]
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var b map[string]any
+			if json.NewDecoder(r.Body).Decode(&b) != nil || b["model"] != "shared" || b["service_tier"] != tier || b["max_completion_tokens"] != float64(300+i) || r.Header.Get("Authorization") != "Bearer key-"+name {
+				t.Errorf("incorrect request for %s", name)
+			}
+			hits <- name
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		}))
+		defer srv.Close()
+		cfg.Connections[name] = pubconfig.Connection{BaseURL: srv.URL, Credential: name}
+		cfg.Models = append(cfg.Models, pubconfig.ModelEntry{ID: "shared", Connection: name, MaxOutputTokens: 300 + i, ServiceTier: tier, ThinkingLevel: "off"})
+	}
+	changed := func(string) bool { return false }
+	o := cliOptions{prompt: "q", noSkills: true, noTools: true, outputFmt: "text", changed: changed}
+	applyFileConfig(&o, cfg, changed)
+	for _, name := range []string{"east", "west", "west"} {
+		var errOut bytes.Buffer
+		if code := dispatch(t.Context(), o, io.Discard, &errOut); code != 0 {
+			t.Fatalf("%d: %s", code, errOut.String())
+		}
+		select {
+		case got := <-hits:
+			if got != name {
+				t.Fatal(got, name)
+			}
+		default:
+			t.Fatal("no request")
+		}
+		if name == "east" {
+			o.connection = "west"
+		} else {
+			o.connection = ""
+			o.continueLast = true
+		}
+	}
+	resolved, err := resolveSessionOptions(o, session.SessionHeader{}, changed, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := &cli.LiveConfig{ConfiguredModels: resolved.models}
+	creds := provider.NewCredentialStore(nil)
+	for _, name := range []string{"west", "east"} {
+		if msg, ok := prompts.SwitchModel(live, creds, name+":shared"); !ok || live.Model != "shared" || creds.GetAPIKey(t.Context(), "openai") != "key-"+name || live.ActiveModelEntry.Connection != name {
+			t.Fatal(msg)
+		}
+	}
+	o.connection = "unknown"
+	if _, err := resolveSessionOptions(o, session.SessionHeader{}, changed, io.Discard); err == nil {
+		t.Fatal("unknown connection")
+	}
+	o.connection = "east"
+	cfg.Connections["east"] = pubconfig.Connection{BaseURL: "https://other.invalid"}
+	if _, err := resolveSessionOptions(o, session.SessionHeader{}, changed, io.Discard); err == nil {
+		t.Fatal("ambient key could leak")
 	}
 }

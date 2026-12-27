@@ -250,6 +250,17 @@ deepseek-main: sk-xxx
 
 解析优先级：`--api-key` > config `api_key` > config `credential` 引用 > 环境变量。子进程（进程隔离子 Agent）默认继承**已清洗**的环境：凭证形态的变量（`*_API_KEY`/`*_TOKEN`/`*_SECRET` 等）与 `SPARROW_*` 内部变量不会传给子进程。
 
+### 初始化和诊断
+
+- `sparrow init` 创建私有配置，已有文件保持原样。`sparrow init --model ID` 在更新默认模型前备份原文件，保留注释与其他字段。
+- `sparrow doctor` 离线检查配置、命名凭据和文件权限。`--fix` 只创建缺失的默认配置，或在 Unix 上收紧配置和凭据文件权限。错误字段需手工修改。
+- `sparrow provider list` 列出内置 Provider 和命名连接。`provider status` 和 `provider models` 离线显示凭据状态和本地模型目录。可追加 Provider 名或 `--connection east`。
+- `sparrow provider check --connection east` 会解析对应凭据（可能执行已配置的凭据命令），携带凭据请求远端模型目录，不发送对话。目录可访问不保证模型有推理权限。
+
+**命名连接**　可在配置文件顶层指定 `connection = "east"`，在 `[connections.east]` 中填写 `base_url`、`protocol`、`credential` 和可选的 `model`，完整例子见 [config.toml.example](config.toml.example)。使用 `sparrow --connection east --model shared` 启动，`/model west:shared` 切换。请给每个网关单独配置命名凭据，连接不会继承顶层密钥。会话只记录连接选择和路由，恢复时重新解析凭据。
+
+`[[models]]` 可用 `connection` 为同一模型分别指定窗口、思考等级、`max_output_tokens` 和 `service_tier`。前者限制单次生成，后者只传给 OpenAI Chat 和 Responses，优先服务可能改变计费。Anthropic 开启思考时输出上限须大于 1024，思考占用该额度。SDK 可通过 `WithModelConfig` 设置输出参数。
+
 **默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`badge`、`rank`、`tags`、`provider`、`base_url`、`protocol`、`credential`、`thinking_level`、`context_window`、`sampling_params_by_thinking_level`、`compaction`、`image_limits` 字段；未配置顶层 `model` 时取第一条作为默认模型）。顶层与 `[[models]]` 均支持配置 `thinking_level`（`off|minimal|low|medium|high|xhigh|max`），解析优先级为 `--thinking-level` > `[[models]].thinking_level` > 顶层 `thinking_level` > 默认（`medium`）。顶层与 `[[models]]` 均支持配置 `context_window`（整数或 `"200K"` / `"1M"`），解析优先级为 `--context-window` > `[[models]].context_window` > 内置预置窗口 > 顶层 `context_window` > 默认 `128000`；另可通过 `[compaction].max_context` / `[checkpoint].reserved` 以及模型级 `[[models]].compaction`（`max_context` / `reserved`）收紧自动压缩触发与预留预算（压缩预算优先级：`[[models]].compaction > 全局 [compaction]/[checkpoint] > 内置默认`，并受当前生效上下文窗口含 `--context-window` 约束与换算）。模型级 `sampling_params_by_thinking_level`（按思考等级透传 `temperature` / `top_p`，在 `/model` 与 `/think` 切换时同步更新，并在推理关闭时由驱动下发）与 `image_limits`（`max_width_px` / `max_height_px` / `max_bytes`，纯 Go 对发往 Provider 的内存副本按上限缩放，不修改落盘 `.jsonl`）在 SDK（`agent.WithConfig` / `agent.WithModelConfig`）与 CLI（TUI / REPL / Headless）三条路径行为一致。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器（`Enter` 切换当前会话，`Ctrl+S` 将高亮项写入顶层 `model` 作为启动默认模型，并在列表中以 `default` 标记），在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
 
 **按模型名推断的前缀对照**（仅推断能唯一确定 Provider 的前缀；`llama-*`、`qwq-*`、`gemma-*`、`mixtral-*` 等被多家网关服务的家族，以及未命中内置 Provider 前缀的 OpenRouter 形态 `vendor/model` id，不推断，回落到 OpenRouter 默认）：
