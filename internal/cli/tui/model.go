@@ -1894,6 +1894,11 @@ func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
 	m.menu.close()
 	m.fileMenu.close()
 	m.input.Blur()
+	if m.session != nil && m.session.work.Plan {
+		m.transcript.addSystem("/btw disabled in read-only plan mode")
+		m.relayout()
+		return m, nil
+	}
 	if m.session == nil {
 		m.btw.openStatic(question, "", "", "(btw unavailable: no active session)")
 		m.relayout()

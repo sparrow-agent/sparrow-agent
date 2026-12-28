@@ -273,3 +273,24 @@ func TestTUIBtwOverlayScrollsLongAnswerAndStaysWithinHeight(t *testing.T) {
 		t.Fatalf("scroll after pgup = %d, want 0", m.btw.scroll)
 	}
 }
+
+func TestTUIBtwDisabledInPlanMode(t *testing.T) {
+	m, _ := newBtwTestModel(t, "side answer")
+	m.session.work.Plan = true
+	next, cmd := m.runSlash("/btw side question")
+	m = next.(Model)
+	if cmd != nil || m.btw.active {
+		t.Fatal("/btw should not open panel or launch request in plan mode")
+	}
+	if joined := strings.Join(blockTexts(m.transcript), "\n"); !strings.Contains(joined, "disabled in read-only plan mode") {
+		t.Fatalf("expected plan mode notice, got:\n%s", joined)
+	}
+
+	m.running = true
+	m.input.SetValue("/btw while running")
+	next, cmd = m.submitWhileRunning()
+	m = next.(Model)
+	if cmd != nil || m.btw.active || len(m.queued) != 0 {
+		t.Fatal("submitWhileRunning /btw in plan mode must not open panel, run, or queue")
+	}
+}
