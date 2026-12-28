@@ -54,6 +54,7 @@ import (
 // flattening rewrite.
 type runSession struct {
 	steering        *cli.Steering
+	reviewGate      *run.ReviewGateSession
 	work            goal.Mode
 	store           *session.Store
 	header          session.SessionHeader
@@ -289,6 +290,15 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		hookProjectDir = opts.Workspace.ToolRoot()
 	}
 	s.hookDeps = run.HookDeps{Store: store, SessionID: header.ID, ProjectDir: hookProjectDir, WarnLog: os.Stderr, ModelSettings: cli.HookModelSettingsFromLive(s.live, s.creds, opts.Tools, hookProjectDir)}
+	if opts.Review.IsEnabled() {
+		toolRoot := s.cwd
+		if opts.Workspace != nil && opts.Workspace.ToolRoot() != "" {
+			toolRoot = opts.Workspace.ToolRoot()
+		}
+		s.reviewGate = run.NewReviewGateSession(true, opts.Review.EffectiveLevel(), toolRoot, run.SnapshotRecorderFromTools(opts.Tools), func() bool {
+			return s.trust != nil && s.trust.IsTrusted(s.cwd)
+		})
+	}
 	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
 		s.baseOnEvent = n.Handle
@@ -506,6 +516,7 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 	if s.schedule != nil {
 		cfg.GetFollowUpMessages = s.schedule.FollowUpMessages
 	}
+	s.reviewGate.Install(&cfg)
 	return cfg
 }
 
@@ -791,6 +802,7 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 	s.steering = &cli.Steering{}
 	s.work.Configure(&cfg, s.agentCtx)
 	s.steering.Install(&cfg)
+	s.reviewGate.BeginRun(ctx)
 	return startRun(ctx, s.agentCtx, cfg, s.onEvent)
 }
 

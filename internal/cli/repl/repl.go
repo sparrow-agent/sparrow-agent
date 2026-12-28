@@ -29,6 +29,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/btw"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/memstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -52,6 +53,8 @@ import (
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
 // by Run and reused across every prompt in the session.
 type replDeps struct {
+	reviewGate     *run.ReviewGateSession
+	reviewCfg      config.ReviewConfig
 	pendingInputs  []pendingInput
 	resumeConfig   cli.ResumeFunc
 	overridePrompt bool
@@ -784,10 +787,15 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.schedule != nil {
 		cfg.GetFollowUpMessages = deps.schedule.FollowUpMessages
 	}
+	if deps.reviewGate == nil && deps.reviewCfg.IsEnabled() {
+		deps.reviewGate = newREPLReviewGate(deps.reviewCfg, deps.trust, deps.cwd, deps.workspace, deps.reg)
+	}
+	deps.reviewGate.Install(&cfg)
 	deps.work.Configure(&cfg, deps.agentCtx)
 	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
 	notifier := deps.notifierHandle()
 	telemetry := deps.telemetry
+	deps.reviewGate.BeginRun(ctx)
 	stream := runtime.StartRun(ctx, deps.agentCtx, cfg)
 
 	// The assistant reply is Markdown, which can only be laid out once the whole
@@ -894,6 +902,12 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		} else {
 			fmt.Fprintf(out, "error: %v\n", err)
 		}
+	}
+	for _, notice := range deps.reviewGate.DrainNotices() {
+		fmt.Fprintln(out, notice)
+	}
+	if sum := deps.reviewGate.LastSummary(); sum != "" {
+		fmt.Fprintln(out, sum)
 	}
 }
 

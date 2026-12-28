@@ -21,6 +21,7 @@ import (
 // consume most fields — they are here to lock the contract.
 type Options struct {
 	Workspace        *run.WorkspaceSession
+	Review           config.ReviewConfig
 	ResumeConfig     cli.ResumeFunc
 	OverridePrompt   bool
 	SetSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)

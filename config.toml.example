@@ -295,3 +295,22 @@ no_skills = false
 # gopls starts lazily (only when edit diagnostics are needed) and stops on exit.
 # [semantic]
 # enabled = false
+
+# [review] enables automatic delivery verification at natural run end (default off):
+# changed Go packages (detected against a per-run baseline diff, including Bash
+# edits; non-git dirs track write/edit paths only) are checked with go build and/or
+# uncached `go test -json -count=1` (+ `-race` on thorough, when supported).
+# SECURITY: go build/go test execute repository code, so checks ONLY run in
+# trusted workspaces (session --approve / /trust or persisted trust); untrusted
+# dirs are reported as skipped/unverified and never execute build/test commands.
+# Hard failures (build/test failure, removed Test functions, added t.Skip) are
+# bounced back to the agent at most 2 times per run; assertion-count heuristics
+# are soft hints only. Timeout/environment failures are reported, not bounced.
+# Only runtime_observed + Status=passed evidence matching the current content
+# CandidateSnapshotID counts as a pass; any file mutation marks prior evidence
+# stale. CLI `--review` / `--review=false` and `--review-level` override these.
+# Note: verification runs local go build/test (CPU cost) plus up to 2 extra model
+# turns per failed check when bouncing.
+# [review]
+# enabled = false
+# level = "standard" # minimal | standard | thorough

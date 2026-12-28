@@ -927,6 +927,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if notice := m.session.work.Finish(); notice != "" {
 				m.transcript.addSystem(notice)
 			}
+			for _, notice := range m.session.reviewGate.DrainNotices() {
+				m.transcript.addSystem(notice)
+			}
+			if msg.err == nil {
+				if sum := m.session.reviewGate.LastSummary(); sum != "" {
+					m.transcript.addSystem(sum)
+				}
+			}
 			m.session.sanitizeInterrupted()
 		}
 		if msg.err != nil && !wasRedirect {

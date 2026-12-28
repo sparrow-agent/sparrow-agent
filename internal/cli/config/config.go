@@ -29,6 +29,10 @@ type ModelConfig = pubconfig.ModelEntry
 // aliased to the public config.DreamSettings type.
 type DreamConfig = pubconfig.DreamSettings
 
+// ReviewConfig is the [review] TOML table for automatic delivery verification,
+// aliased to the public config.ReviewConfig type.
+type ReviewConfig = pubconfig.ReviewConfig
+
 // ParseThinkingLevel validates a configured reasoning-effort level
 // (off|minimal|low|medium|high|xhigh|max). Empty/whitespace input returns
 // ("", nil) so callers can treat an absent field as "use default".

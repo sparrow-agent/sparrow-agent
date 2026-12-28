@@ -35,6 +35,8 @@ type RunParams struct {
 	// WorkspaceApply applies isolated worktree candidate changes after the run
 	// (only succeeds without conflicts; otherwise saves a bundle and exits 1).
 	WorkspaceApply      bool
+	Review              pubconfig.ReviewConfig
+	Approve             bool
 	BaseURL, Protocol   string
 	OverridePrompt      bool
 	Mode                runtime.HeadlessMode
@@ -212,17 +214,42 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		agenttool.AllowReadRoots(env.Tools, refPaths...)
 	}
 
+	// Optional delivery gate verifies changed Go packages at natural run end in
+	// trusted workspaces only. Notices and summary go to errOut so stream-json on
+	// stdout stays clean.
+	var reviewGate *run.ReviewGateSession
+	if p.Review.IsEnabled() {
+		toolRoot := env.EffectiveToolRoot()
+		reviewGate = run.NewReviewGateSession(true, p.Review.EffectiveLevel(), toolRoot, run.SnapshotRecorderFromTools(env.Tools), func() bool {
+			return p.Approve || run.Trusted(env.Cwd)
+		})
+	}
+	reviewGate.Install(&runCfg)
+
 	cfg := runtime.HeadlessConfig{
 		Mode: p.Mode,
 		Out:  out,
 		Run:  runCfg,
 	}
 	cfg.OnEvent = onEvent
+	reviewGate.BeginRun(ctx)
 	runErr := runtime.RunHeadless(ctx, agentCtx, cfg)
+	for _, notice := range reviewGate.DrainNotices() {
+		fmt.Fprintln(errOut, notice)
+	}
+	if sum := reviewGate.LastSummary(); sum != "" {
+		fmt.Fprintln(errOut, sum)
+	}
+	reviewFailed := reviewGate.VerificationFailed()
 	if env.Workspace != nil {
 		wsHandled = true
+		autoApply := p.WorkspaceApply
+		if autoApply && reviewFailed {
+			autoApply = false
+			fmt.Fprintln(errOut, "sparrow: --workspace-apply refused because delivery review failed; candidate changes left unapplied")
+		}
 		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		summary, werr := env.CloseWorkspace(wctx, p.WorkspaceApply)
+		summary, werr := env.CloseWorkspace(wctx, autoApply)
 		cancel()
 		if summary != "" {
 			fmt.Fprintln(errOut, summary)
@@ -239,6 +266,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	}
 	if runErr != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", runErr)
+		return 1
+	}
+	if reviewFailed {
 		return 1
 	}
 	return 0
