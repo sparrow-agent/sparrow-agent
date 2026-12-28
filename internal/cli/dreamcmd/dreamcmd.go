@@ -205,16 +205,21 @@ func formatNextDue(cfg dream.Config, st dream.State, now time.Time) string {
 	if st.Due(cfg, now) {
 		return "due now"
 	}
-	if !st.LastFailure.IsZero() {
-		if rem := time.Hour - now.Sub(st.LastFailure); rem > 0 {
+	var dueAt time.Time
+	if !st.LastRunAt.IsZero() {
+		dueAt = st.LastRunAt.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
+	}
+	if !st.LastFailure.IsZero() && !dueAt.IsZero() {
+		cooldownUntil := st.LastFailure.Add(time.Hour)
+		if cooldownUntil.After(dueAt) && cooldownUntil.After(now) {
+			rem := cooldownUntil.Sub(now)
 			mins := int((rem + time.Minute - 1) / time.Minute)
 			return fmt.Sprintf("in %dm (failure cooldown)", mins)
 		}
 	}
-	if st.LastRunAt.IsZero() {
+	if dueAt.IsZero() {
 		return "manual first run required"
 	}
-	dueAt := st.LastRunAt.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
 	rem := dueAt.Sub(now)
 	date := dueAt.UTC().Format("2006-01-02")
 	switch {
