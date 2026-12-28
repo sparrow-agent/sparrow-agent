@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -74,11 +75,19 @@ func Run(args []string, out, errOut io.Writer) int {
 		return 0
 	}
 	if rootDir == "" {
-		rootDir, err = os.Getwd()
-		if err != nil {
-			fmt.Fprintf(errOut, "sparrow workspace apply: resolve cwd: %v\n", err)
+		cwd, gerr := os.Getwd()
+		if gerr != nil {
+			fmt.Fprintf(errOut, "sparrow workspace apply: resolve cwd: %v\n", gerr)
 			return 1
 		}
+		// Bundle paths are relative to the git repository TOPLEVEL (not a
+		// subdirectory cwd), so resolve the toplevel before applying.
+		top, terr := gitToplevel(cwd)
+		if terr != nil {
+			fmt.Fprintf(errOut, "sparrow workspace apply: could not resolve git toplevel from %s (%v); pass --root <repoToplevel> explicitly\n", cwd, terr)
+			return 1
+		}
+		rootDir = top
 	}
 	rootDir, err = filepath.Abs(rootDir)
 	if err != nil {
@@ -97,8 +106,21 @@ func Run(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
+func gitToplevel(dir string) (string, error) {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	top := strings.TrimSpace(string(out))
+	if top == "" {
+		return "", fmt.Errorf("empty git toplevel output")
+	}
+	return top, nil
+}
+
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: sparrow workspace apply <bundle.json> [--root <repoDir>]")
+	fmt.Fprintln(w, "usage: sparrow workspace apply <bundle.json> [--root <repoDir>]  (defaults --root to git rev-parse --show-toplevel)")
 	fmt.Fprintln(w, "  Replay a saved worktree patch bundle (saved on exit in $SPARROW_HOME/workspace-patches)")
 	fmt.Fprintln(w, "  with conflict preflight and journaled rollback; never overwrites conflicting files.")
 }

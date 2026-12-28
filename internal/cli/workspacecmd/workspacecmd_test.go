@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,5 +72,54 @@ func TestWorkspaceApplyBundleCLI(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "missing <bundle.json>") {
 		t.Fatalf("expected usage error detail, got %q", errOut.String())
+	}
+}
+
+func TestWorkspaceApplyDefaultRootResolvesGitToplevel(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	git("init")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	before := []byte("before\n")
+	bSum := sha256.Sum256(before)
+	ps := &workspace.PatchSet{
+		BaselineID: "b", CandidateID: "c",
+		Changes: []workspace.FileChange{{
+			Kind: workspace.ChangeAdd, Path: "new-at-root.txt",
+			AfterKind: workspace.KindFile, AfterBytes: []byte("root file\n"),
+		}, {
+			Kind: workspace.ChangeModify, Path: "a.txt",
+			BeforeKind: workspace.KindFile, AfterKind: workspace.KindFile, BeforeDig: hex.EncodeToString(bSum[:]), AfterBytes: []byte("after\n"),
+		}},
+	}
+	bundlePath, err := workspace.SavePatchBundle(filepath.Join(t.TempDir(), "b"), ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run from repository SUBDIRECTORY without --root: must still apply to repo top.
+	t.Chdir(sub)
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"apply", bundlePath}, &out, &errOut); code != 0 {
+		t.Fatalf("apply from subdir failed code=%d err=%s", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, "new-at-root.txt")); err != nil {
+		t.Fatalf("new file not applied at repo top: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sub, "new-at-root.txt")); !os.IsNotExist(err) {
+		t.Fatal("new file wrongly written into subdirectory")
 	}
 }
