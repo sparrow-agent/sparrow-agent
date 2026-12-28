@@ -349,3 +349,32 @@ func gitOutputBytes(ctx context.Context, dir string, args ...string) ([]byte, er
 	}
 	return stdout.Bytes(), nil
 }
+
+// IgnoredWarning lists a bounded sample without reading file contents. Skip
+// dependency trees in Git itself so large installs never fill the output.
+func IgnoredWarning(ctx context.Context, dir string) (string, error) {
+	raw, err := gitOutputBytes(ctx, dir, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(exclude,glob)**/node_modules/**", ":(exclude,glob)**/.venv/**")
+	if err != nil {
+		return "", err
+	}
+	var names []string
+	count := 0
+	for len(raw) > 0 {
+		name, rest, _ := bytes.Cut(raw, []byte{0})
+		raw = rest
+		if len(name) == 0 {
+			continue
+		}
+		count++
+		if count <= 20 {
+			names = append(names, fmt.Sprintf("%q", name))
+		}
+	}
+	if count == 0 {
+		return "", nil
+	}
+	if count > len(names) {
+		names = append(names, "...")
+	}
+	return fmt.Sprintf("WARNING: %d ignored file(s) excluded from patch/bundle and deleted on candidate cleanup: %s", count, strings.Join(names, ", ")), nil
+}

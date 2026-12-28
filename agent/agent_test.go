@@ -3,6 +3,9 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/session"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -245,5 +248,41 @@ func TestInvalidCustomToolsFailConstruction(t *testing.T) {
 				t.Fatal("New succeeded, want invalid custom-tool error")
 			}
 		})
+	}
+}
+
+func TestWorktreeCleanupOnInvalidCustomTool(t *testing.T) {
+	hermetic(t)
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		return string(out)
+	}
+	git("init")
+	git("commit", "--allow-empty", "-m", "init")
+	before := git("worktree", "list", "--porcelain")
+	store := session.NewMemoryStore()
+	_, err := store.Create(session.Header{ID: "ws-test", Cwd: dir, Model: "openrouter/free", Provider: "openrouter"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Workspace: config.WorkspaceConfig{Mode: "worktree"}}
+	opts := []agent.Option{agent.WithConfig(cfg, nil), agent.WithModel("openrouter/free"), agent.WithWorkingDir(dir), agent.WithCustomTools(publicEchoTool("READ"))}
+	for _, resume := range []bool{false, true} {
+		if resume {
+			_, err = agent.Resume(t.Context(), store, "ws-test", opts...)
+		} else {
+			_, err = agent.New(opts...)
+		}
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "read") {
+			t.Fatalf("resume=%v: %v", resume, err)
+		}
+		if after := git("worktree", "list", "--porcelain"); after != before {
+			t.Fatal(after)
+		}
 	}
 }

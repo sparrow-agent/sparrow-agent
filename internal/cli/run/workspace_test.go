@@ -437,3 +437,33 @@ func TestWorktreeCloseWaitsBackgroundJobsAndRemovesDir(t *testing.T) {
 		t.Fatalf("worktree directory still present: %v", err)
 	}
 }
+
+func TestIgnoredFilesWarning(t *testing.T) {
+	repo := wsRepo(t)
+	wsWrite(t, filepath.Join(repo, ".gitignore"), ".env.local\nnode_modules/\n.venv/\n")
+	wsGit(t, repo, "add", ".gitignore")
+	wsGit(t, repo, "commit", "-m", "ignore")
+	env := setupTestWorktreeEnv(t, repo)
+	dir := env.Workspace.Candidate.Dir
+	wsWrite(t, filepath.Join(dir, ".env.local"), "sensitive")
+	for _, name := range []string{"node_modules", ".venv"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+		wsWrite(t, filepath.Join(dir, name, "large"), "data")
+	}
+	status := env.Workspace.Status()
+	diff, err := env.Workspace.Diff(t.Context())
+	if err != nil || strings.Contains(diff, ".env.local") {
+		t.Fatal(diff, err)
+	}
+	summary, err := env.CloseWorkspace(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{status, summary} {
+		if !strings.Contains(s, "1 ignored file") || !strings.Contains(s, ".env.local") || strings.Contains(s, "large") || strings.Contains(s, "sensitive") {
+			t.Fatal(s)
+		}
+	}
+}

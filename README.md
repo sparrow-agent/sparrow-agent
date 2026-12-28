@@ -718,7 +718,8 @@ Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注�
 
 ### headless 行为与退出清理
 
-- `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的完整变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附人类可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。事后可用内置命令 **`sparrow workspace apply <bundle.json> [--root <原仓库路径>]`**（省略 `--root` 时自动解析当前目录所属 git 仓库的顶层目录，不会误写到子目录） 冲突预检后回放该 JSON 恢复包（也可在隔离会话中用 `workspace.LoadPatchBundle` + `ApplyPatchBundle` 回放）。
+- Git 忽略的未跟踪文件不进入补丁或恢复包，清理候选时会删除。交互式会话可在退出前用 `/workspace status` 检查并自行复制需要保留的文件。headless（`-p`）没有此命令入口，通常在清理后才输出退出警告，无法从恢复包找回这些文件。状态和退出摘要显示数量与前 20 个路径，跳过 node_modules 和 .venv 目录。扫描失败会保留候选。GitHub Review 服务使用独立的 PR 检出，启动固定为 direct。SDK 可通过 WithConfig 显式开启 worktree，关闭时不自动应用。
+- `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的 Git 跟踪和非忽略未跟踪变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附人类可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。事后可用内置命令 **`sparrow workspace apply <bundle.json> [--root <原仓库路径>]`**（省略 `--root` 时自动解析当前目录所属 git 仓库的顶层目录，不会误写到子目录） 冲突预检后回放该 JSON 恢复包（也可在隔离会话中用 `workspace.LoadPatchBundle` + `ApplyPatchBundle` 回放）。
 - 加上显式 `--workspace-apply` 时，运行结束后自动执行带冲突预检和日志回滚的应用：成功则退出码保持原运行结果；**冲突或应用失败时不覆盖用户文件**，同样保存恢复包到 `workspace-patches`、返回非零退出码，并**在磁盘上保留候选 worktree 目录**供手动恢复（stderr 打印保留路径）。若最终差异计算或恢复包写入本身失败，同样返回非零退出码并保留候选目录，绝不带着未保存改动删除候选。若基线本身不完整（非 git 仓库或无提交），`--workspace=worktree` 直接拒绝启动而不是静默退回 `direct`。
 - **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文并**在计算最终 diff/自动应用/保存恢复包之前**终止和回收候选后台 Bash 任务子进程（避免后台构建/格式化在快照后又写入文件），完成保存后再执行清理回调并用 `git worktree remove` 移除候选目录；若保存或自动应用失败则保留候选目录在磁盘上。持久化日志元数据保留在 `workspace-journal` 供审计。
 

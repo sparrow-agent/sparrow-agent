@@ -14,7 +14,6 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
-	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -107,7 +106,6 @@ type Session struct {
 
 	allTools             []agentcore.AgentTool
 	baseTools            []agentcore.AgentTool
-	bashJobs             *agenttool.BashJobStore
 	resumeToolUpperBound map[string]bool
 	hasResumeUpperBound  bool
 	resumeCustomTools    map[string]bool
@@ -248,16 +246,16 @@ func New(opts ...Option) (*Session, error) {
 
 	// Surface skill diagnostics on stderr as before (SetupEnv no longer prints
 	// them directly so the TUI can render its own startup warning block).
+	cleanupOnError := true
+	defer func() {
+		if cleanupOnError {
+			_ = closeSessionEnv(&env)
+		}
+	}()
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 
 	extHooks, extTools, err := resolveExtensions(c.extensions)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
@@ -266,12 +264,6 @@ func New(opts ...Option) (*Session, error) {
 
 	allTools, err := adaptCustomTools(combinedCustomTools, env.Tools)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
@@ -279,12 +271,6 @@ func New(opts ...Option) (*Session, error) {
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 
@@ -312,9 +298,8 @@ func New(opts ...Option) (*Session, error) {
 	runCfg.Temperature = resolved.temperature
 	runCfg.TopP = resolved.topP
 
-	bashJobs := env.BashJobs
-	if bashJobs == nil {
-		bashJobs = run.BashJobStoreFromTools(allPool)
+	if env.BashJobs == nil {
+		env.BashJobs = run.BashJobStoreFromTools(allPool)
 	}
 	s := &Session{
 		env:    env,
@@ -355,7 +340,6 @@ func New(opts ...Option) (*Session, error) {
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
-		bashJobs:           bashJobs,
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -376,13 +360,13 @@ func New(opts ...Option) (*Session, error) {
 			HasActiveTools: true,
 		})
 		if err != nil {
-			_ = s.Close()
 			return nil, err
 		}
 		s.id = created.ID
 		s.runCfg.SessionID = created.ID
 		s.runCfg.OnCompacted = s.handleCompacted
 	}
+	cleanupOnError = false
 	return s, nil
 }
 
@@ -591,16 +575,16 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if err != nil {
 		return nil, err
 	}
+	cleanupOnError := true
+	defer func() {
+		if cleanupOnError {
+			_ = closeSessionEnv(&env)
+		}
+	}()
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 
 	extHooks, extTools, err := resolveExtensions(c.extensions)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
@@ -609,12 +593,6 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	allTools, err := adaptCustomTools(combinedCustomTools, env.Tools)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
@@ -622,12 +600,6 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
 	if err != nil {
-		if env.Plugins != nil {
-			_ = env.Plugins.Close()
-		}
-		if env.Memory != nil {
-			_ = env.Memory.Close()
-		}
 		return nil, err
 	}
 
@@ -636,33 +608,15 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if needsFork {
 		forked, err := store.Fork(id, effectiveLeafID, session.ForkOptions{Cwd: targetDir})
 		if err != nil {
-			if env.Plugins != nil {
-				_ = env.Plugins.Close()
-			}
-			if env.Memory != nil {
-				_ = env.Memory.Close()
-			}
 			return nil, err
 		}
 		effectiveID = forked.ID
 		transcript, err = store.Get(effectiveID)
 		if err != nil {
-			if env.Plugins != nil {
-				_ = env.Plugins.Close()
-			}
-			if env.Memory != nil {
-				_ = env.Memory.Close()
-			}
 			return nil, err
 		}
 		res, err = store.ResolveBranch(effectiveID, forked.LeafID)
 		if err != nil {
-			if env.Plugins != nil {
-				_ = env.Plugins.Close()
-			}
-			if env.Memory != nil {
-				_ = env.Memory.Close()
-			}
 			return nil, err
 		}
 		effectiveLeafID = res.LeafID
@@ -670,12 +624,6 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			h.SystemPrompt = env.SysPrompt
 			return nil
 		}); err != nil {
-			if env.Plugins != nil {
-				_ = env.Plugins.Close()
-			}
-			if env.Memory != nil {
-				_ = env.Memory.Close()
-			}
 			return nil, err
 		}
 	}
@@ -733,9 +681,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	// existing on-disk lines. Keep entryIDs and effectiveLeafID strictly aligned
 	// with the repaired message list.
 	msgs, entryIDs, effectiveLeafID = repairResumedMessages(msgs, entryIDs, effectiveLeafID, time.Now().UnixMilli())
-	bashJobs := env.BashJobs
-	if bashJobs == nil {
-		bashJobs = run.BashJobStoreFromTools(allPool)
+	if env.BashJobs == nil {
+		env.BashJobs = run.BashJobStoreFromTools(allPool)
 	}
 	s := &Session{
 		env:    env,
@@ -780,7 +727,6 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
-		bashJobs:           bashJobs,
 	}
 	if len(combinedCustomTools) > 0 {
 		customNames := make(map[string]bool, len(combinedCustomTools))
@@ -840,12 +786,12 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 		appended, err := s.store.Append(s.id, overrideEntries...)
 		if err != nil {
-			_ = s.Close()
 			return nil, err
 		}
 		s.leafID = appended[len(appended)-1].ID
 	}
 
+	cleanupOnError = false
 	return s, nil
 }
 
@@ -1952,27 +1898,34 @@ func (s *Session) closeResources() error {
 	s.runCancel = nil
 	s.stateMu.Unlock()
 
+	return closeSessionEnv(&s.env)
+}
+
+func closeSessionEnv(env *run.Env) error {
 	var firstErr error
-	if s.bashJobs != nil {
-		s.bashJobs.KillAll()
+	if env.BashJobs != nil {
+		env.BashJobs.KillAll()
 	}
-	s.env.CloseSemantic()
-	s.env.CloseSwarm(nil)
-	if s.env.Workspace != nil {
+	env.CloseSemantic()
+	env.CloseSwarm(nil)
+	if env.Workspace != nil {
 		wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, werr := s.env.CloseWorkspace(wctx, false)
+		summary, werr := env.CloseWorkspace(wctx, false)
+		if summary != "" {
+			fmt.Fprintln(os.Stderr, summary)
+		}
 		cancel()
 		if werr != nil && firstErr == nil {
 			firstErr = werr
 		}
 	}
-	if s.env.Plugins != nil {
-		if err := s.env.Plugins.Close(); err != nil && firstErr == nil {
+	if env.Plugins != nil {
+		if err := env.Plugins.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if s.env.Memory != nil {
-		if err := s.env.Memory.Close(); err != nil && firstErr == nil {
+	if env.Memory != nil {
+		if err := env.Memory.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
