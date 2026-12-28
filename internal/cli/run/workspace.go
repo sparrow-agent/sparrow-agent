@@ -128,6 +128,11 @@ func (s *WorkspaceSession) Status() string {
 	if len(s.Baseline.Skipped) > 0 {
 		fmt.Fprintf(&b, "\nskipped untracked baseline files (secrets/large files excluded): %s", strings.Join(s.Baseline.Skipped, ", "))
 	}
+	if warning, err := workspace.IgnoredWarning(ctx, s.Candidate.Dir); err != nil {
+		fmt.Fprintf(&b, "\nWARNING: cannot inspect ignored files: %v", err)
+	} else if warning != "" {
+		b.WriteString("\n" + warning)
+	}
 	b.WriteString("\ncommands: /workspace status | diff | apply | discard | recover")
 	return b.String()
 }
@@ -290,6 +295,13 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 		notes = append(notes, fmt.Sprintf("candidate changes were applied to original repository (last patch %s; no remaining unapplied changes)", s.AppliedDig))
 	}
 
+	if warning, err := workspace.IgnoredWarning(ctx, s.Candidate.Dir); err != nil {
+		preserveCandidate = true
+		retErr = errors.Join(retErr, err)
+		notes = append(notes, fmt.Sprintf("cannot inspect ignored files: %v", err))
+	} else if warning != "" {
+		notes = append(notes, warning)
+	}
 	if preserveCandidate {
 		notes = append(notes, fmt.Sprintf("candidate worktree PRESERVED on disk for manual recovery (original repo left intact where conflicts failed): %s", s.Candidate.Dir))
 		return strings.Join(notes, "\n"), retErr

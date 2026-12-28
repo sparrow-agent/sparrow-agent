@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -881,6 +882,43 @@ func TestThinkingGlobalLayer(t *testing.T) {
 		got, def, _, err := resolveInteractiveThinking(&opts)
 		if err != nil || string(got) != tc.want || string(def) != tc.def {
 			t.Errorf("%+v: %s/%s, %v", tc, got, def, err)
+		}
+	}
+}
+
+func TestReviewWebhookIgnoresWorkspaceMode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("TEST_SECRET", "local")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[workspace]\nmode = \"worktree\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := cliOptions{githubWebhookAddr: "127.0.0.1:0", githubWebhookSecretEnv: "TEST_SECRET", model: "gpt-4o", provider: "openai", apiKey: "test"}
+	opts.connectionConfig.Workspace.Mode = "worktree"
+	for _, repo := range []bool{false, true} {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		git := func(args ...string) string {
+			out, err := exec.Command("git", append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...).CombinedOutput()
+			if err != nil {
+				t.Fatal(err, string(out))
+			}
+			return string(out)
+		}
+		before := ""
+		if repo {
+			git("init")
+			git("commit", "--allow-empty", "-m", "init")
+			before = git("worktree", "list", "--porcelain")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var buf bytes.Buffer
+		if code := runGitHubReview(ctx, opts, &buf); code != 0 || !strings.Contains(buf.String(), "webhook listening") {
+			t.Fatal(code, buf.String())
+		}
+		if repo && git("worktree", "list", "--porcelain") != before {
+			t.Fatal("leaked worktree")
 		}
 	}
 }

@@ -1127,11 +1127,16 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 		fmt.Fprintf(errOut, "sparrow: --github-review requires a webhook secret in $%s\n", opts.githubWebhookSecretEnv)
 		return 2
 	}
-	env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
+	// Webhook reviews manage their own per-PR checkout.
+	reviewCfg := opts.connectionConfig
+	reviewCfg.Workspace.Mode = "direct"
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins, &reviewCfg)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
+	defer env.CloseSwarm(errOut)
+	defer env.CloseSemantic()
 	if env.Plugins != nil {
 		defer env.Plugins.Close()
 	}
