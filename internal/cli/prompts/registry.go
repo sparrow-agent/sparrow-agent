@@ -569,6 +569,8 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			live.FetchedModels = nil
 			live.FetchedAt = time.Time{}
 		}
+		// Pin this fetched ID to its serving provider while preserving the
+		// original ProviderExplicit setting for unrelated child models.
 		live.ProviderName = name
 		live.Provider = prov
 		live.ActiveModelEntry = nil

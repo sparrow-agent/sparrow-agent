@@ -472,8 +472,13 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		if apiKeyArg == "" && strings.TrimSpace(c.appCfg.APIKey) != "" {
 			apiKeyArg = c.appCfg.APIKey
 		}
-		if !c.providerSet && providerArg == "" && strings.TrimSpace(c.appCfg.Provider) != "" {
-			providerArg = strings.TrimSpace(c.appCfg.Provider)
+		if configured := strings.TrimSpace(c.appCfg.Provider); !c.providerSet && configured != "" {
+			if providerArg == "" {
+				providerArg = configured
+			}
+			if strings.EqualFold(providerArg, configured) {
+				providerFromSession = false
+			}
 		}
 		if !c.noTools && c.appCfg.NoTools {
 			c.noTools = true

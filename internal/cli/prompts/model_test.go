@@ -737,3 +737,17 @@ func TestSwitchClearsFetchedCatalog(t *testing.T) {
 		t.Fatalf("stale model catalog: %s", msg)
 	}
 }
+
+func TestFetchedModelPreservesProviderSource(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		live := &cli.LiveConfig{Model: "gpt-4o", ProviderName: "openai", ProviderExplicit: explicit, FetchedModels: []string{"fetched-model"}}
+		reg := runtime.NewSlashRegistry()
+		RegisterLiveCommands(reg, live, provider.NewCredentialStore(nil))
+		if _, err := reg.ResolveOutcome("/model fetched-model"); err != nil {
+			t.Fatal(err)
+		}
+		if live.Model != "fetched-model" || live.ProviderName != "openai" || live.ProviderExplicit != explicit {
+			t.Fatalf("model=%q provider=%q explicit=%v, want explicit=%v", live.Model, live.ProviderName, live.ProviderExplicit, explicit)
+		}
+	}
+}
