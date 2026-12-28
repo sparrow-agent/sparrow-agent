@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 )
@@ -347,41 +347,15 @@ func WrapToWidth(s string, width int) string {
 	if width <= 0 {
 		return s
 	}
-
-	var out strings.Builder
-	lines := strings.Split(s, "\n")
-	for li, line := range lines {
-		if li > 0 {
-			out.WriteByte('\n')
-		}
-		wrapLine(&out, line, width)
-	}
-	return out.String()
-}
-
-// wrapLine wraps a single newline-free line into out, breaking on rune
-// boundaries so no double-width rune is ever cut in half.
-func wrapLine(out *strings.Builder, line string, width int) {
-	cur := 0 // display width accumulated on the current output line
-	first := true
-	for _, r := range line {
-		rw := runewidth.RuneWidth(r)
-		if !first && cur+rw > width {
-			out.WriteByte('\n')
-			cur = 0
-		}
-		out.WriteRune(r)
-		cur += rw
-		first = false
-	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\t", "    ")
+	return ansi.Hardwrap(s, width, true)
 }
 
 // TruncateToWidth returns s clipped to at most width display columns, appending
-// an ellipsis "…" when it removes content. Width is measured in terminal cells
-// (CJK and emoji count as two) via ui.Width, and truncation happens on rune
-// boundaries so a double-width character is never sliced. The returned string's
-// display width is guaranteed to be <= width. A non-positive width yields the
-// empty string.
+// an ellipsis "…" when space permits. ANSI escape sequences are preserved and
+// reset when truncated so styles never bleed into following cells.
 func TruncateToWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -389,40 +363,13 @@ func TruncateToWidth(s string, width int) string {
 	if ui.Width(s) <= width {
 		return s
 	}
-
-	// Reserve room for the ellipsis. If width is too small to even hold the
-	// ellipsis plus one column, fall back to fitting bare runes into width.
-	budget := width - ui.Width(ellipsis)
-	if budget <= 0 {
-		return fitRunes(s, width)
+	tail := ellipsis
+	if width <= ui.Width(ellipsis) {
+		tail = ""
 	}
-
-	var b strings.Builder
-	used := 0
-	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
-		if used+rw > budget {
-			break
-		}
-		b.WriteRune(r)
-		used += rw
+	out := ansi.Truncate(s, width, tail)
+	if strings.Contains(s, "\x1b") && !strings.HasSuffix(out, "\x1b[0m") {
+		out += "\x1b[0m"
 	}
-	b.WriteString(ellipsis)
-	return b.String()
-}
-
-// fitRunes packs as many leading runes of s as fit within width columns without
-// any ellipsis, breaking on rune boundaries.
-func fitRunes(s string, width int) string {
-	var b strings.Builder
-	used := 0
-	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
-		if used+rw > width {
-			break
-		}
-		b.WriteRune(r)
-		used += rw
-	}
-	return b.String()
+	return out
 }

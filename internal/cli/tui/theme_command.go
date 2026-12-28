@@ -78,6 +78,9 @@ func (m *Model) applyTheme(th Theme) {
 	m.input.setTheme(th)
 	m.transcript.replaceBanner(renderBanner(th, m.opts, m.cwd))
 	m.transcript.setTheme(th)
+	if m.inlineMode {
+		m.resetInlineFlushedForRedraw()
+	}
 	if m.width > 0 && m.height > 0 {
 		m.relayout()
 	}

@@ -171,6 +171,8 @@ type cliOptions struct {
 	predictPromptHistory bool
 	// statusLine is the resolved [status_line] TOML table.
 	statusLine pubconfig.StatusLineConfig
+	// inlineScroll enables optional primary-screen inline TUI mode.
+	inlineScroll bool
 	// cwd, when non-empty, is the working directory sparrow switches to before doing
 	// anything else (matches the Claude Agent SDK's cwd option / git -C). Every
 	// cwd-derived resolution — built-in tool file roots, project trust, hooks
@@ -437,6 +439,7 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	opts.predictPrompt = cfg.IsPredictPrompt()
 	opts.predictPromptHistory = cfg.IsPredictPromptHistory()
 	opts.statusLine = cfg.StatusLine
+	opts.inlineScroll = cfg.InlineScroll
 	if cfg.NoTools && !changed("no-tools") {
 		opts.noTools = true
 	}
@@ -878,6 +881,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				StatusLineRefresh:          opts.statusLine.RefreshInterval(),
 				StatusLineTimeout:          opts.statusLine.Timeout(),
 				StatusLineMirrorTranscript: opts.statusLine.EffectiveCommand() != "" && opts.statusLine.MirrorTranscript,
+				InlineScroll:               opts.inlineScroll,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)

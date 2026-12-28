@@ -31,6 +31,14 @@ model = "claude-opus-4-8"
 # memories and your recent prompts from the same project (NoRecordRecall, capped
 # and deduped) as tone reference; set predict_prompt_history = false to predict
 # from the live conversation alone. /config predict_prompt on|off toggles live.
+# Optional primary-screen inline TUI mode (default false keeps full-screen
+# AltScreen + custom viewport + mouse drag selection). When true, finalized
+# transcript blocks flush into native terminal scrollback and the terminal's own
+# scrollbar / text selection / copy handle history. Theme and /config modals
+# temporarily switch to AltScreen. Restart-effective; can also toggle via
+# /config inline_scroll on|off.
+# inline_scroll = false
+
 # predict_prompt = false
 # predict_prompt_history = true
 

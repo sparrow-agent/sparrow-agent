@@ -538,17 +538,20 @@ type Config struct {
 	// PredictPromptHistory controls whether next-prompt prediction also samples
 	// user/feedback memories and same-project recent user prompts for tone.
 	// Defaults to true when predict_prompt is enabled and this key is omitted.
-	PredictPromptHistory *bool        `toml:"predict_prompt_history,omitempty" json:"predictPromptHistory,omitempty"`
-	ContextWindow        IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
-	NoTools              bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
-	NoSkills             bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
-	Approve              bool         `toml:"approve,omitempty" json:"approve,omitempty"`
-	SystemPrompt         string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
-	AllowedTools         []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
-	DisallowedTools      []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
-	Prompts              []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
-	DisabledPlugins      []string     `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
-	Models               []ModelEntry `toml:"models,omitempty" json:"models,omitempty"`
+	PredictPromptHistory *bool `toml:"predict_prompt_history,omitempty" json:"predictPromptHistory,omitempty"`
+	// InlineScroll switches TUI to optional primary-screen inline scrollback
+	// mode (default false keeps the existing full-screen AltScreen mode).
+	InlineScroll    bool         `toml:"inline_scroll,omitempty" json:"inlineScroll,omitempty"`
+	ContextWindow   IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	NoTools         bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
+	NoSkills        bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
+	Approve         bool         `toml:"approve,omitempty" json:"approve,omitempty"`
+	SystemPrompt    string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	AllowedTools    []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
+	DisallowedTools []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
+	Prompts         []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
+	DisabledPlugins []string     `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
+	Models          []ModelEntry `toml:"models,omitempty" json:"models,omitempty"`
 
 	Memory     MemorySettings     `toml:"memory,omitempty" json:"memory,omitempty"`
 	Checkpoint CheckpointSettings `toml:"checkpoint,omitempty" json:"checkpoint,omitempty"`

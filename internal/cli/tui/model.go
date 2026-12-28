@@ -138,6 +138,13 @@ type Model struct {
 	// runInterrupted marks that the active run was interrupted by the user so
 	// OSC 7501 run-end reporting emits idle rather than error.
 	runInterrupted bool
+	// inlineMode enables optional primary-screen native scrollback rendering.
+	inlineMode         bool
+	pendingClearScreen bool
+	pendingPrint       []string
+	printDeferred      bool
+	liveWasVisible     bool
+	lastFrameHeight    int
 
 	// cwd is the launch directory, captured once at construction and reused for
 	// the git probe and the status bar's path display.
@@ -314,6 +321,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 	theme := ResolveTheme(opts.Theme, true)
 	SetMarkdownDark(theme.Dark)
 	transcript := newTranscript(theme)
+	transcript.inlineMode = opts.InlineScroll
 	transcript.showThinking = !opts.HideThinking
 	transcript.showTools = !opts.HideToolCalls
 	live.ConfigPath = defaultConfigPath()
@@ -340,6 +348,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		spinner:       newSpinner(theme),
 		recap:         newRecapState(opts.AutoRecap),
 		prediction:    newPredictionState(opts.PredictPrompt, opts.PredictPromptHistory),
+		inlineMode:    opts.InlineScroll,
 		pastes:        make(map[int]string),
 		images:        make(map[int]string),
 	}
@@ -414,6 +423,10 @@ func (m Model) Init() tea.Cmd {
 // transcript and status bar. It quits on the standard exit keys (Ctrl+C /
 // Ctrl+D).
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	return m.wrapInlineUpdate(msg)
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -508,6 +521,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.transcript.reflow()
+		if m.inlineMode {
+			m.resetInlineFlushedForRedraw()
+		}
 		return m, nil
 
 	case tea.FocusMsg:
@@ -554,6 +570,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseWheelMsg:
+		if m.inlineMode {
+			return m, nil
+		}
 		// When the /btw bottom overlay is open and the wheel scrolls over it,
 		// scroll the overlay body instead of the main transcript.
 		if m.btw.active && msg.Y >= m.transcript.viewportHeight() {
@@ -575,6 +594,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.MouseClickMsg:
+		if m.inlineMode {
+			return m, nil
+		}
 		// A left press on the scrollbar column grabs the thumb (jump + drag). A left
 		// press anywhere else begins a text selection at that cell, replacing any
 		// prior one; a bare click (no drag) leaves it empty so it clears the old
@@ -591,6 +613,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMotionMsg:
+		if m.inlineMode {
+			return m, nil
+		}
 		// While the thumb is grabbed, vertical motion drags it regardless of the
 		// cursor's column. Otherwise, motion after a left press extends the text
 		// selection to the current cell.
@@ -604,6 +629,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseReleaseMsg:
+		if m.inlineMode {
+			return m, nil
+		}
 		wasDragging := m.draggingScrollbar
 		m.draggingScrollbar = false
 		if m.sel.dragging {
@@ -832,6 +860,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case dreamDoneMsg:
 		return m.handleDreamDone(msg)
+
+	case flushScrollbackMsg:
+		m.printDeferred = false
+		return m, nil
 
 	case rebuildDoneMsg:
 		if m.session != nil {
@@ -1220,6 +1252,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+o":
 		// Expand all collapsed activity summaries and details, or collapse them all.
 		m.transcript.toggleCollapsibles()
+		if m.inlineMode {
+			m.relayout()
+			m.resetInlineFlushedForRedraw()
+		}
 		return m, nil
 	case "ctrl+d":
 		// Ctrl+D quits only when idle, no overlay is active, and both the input
@@ -1258,6 +1294,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "pgup", "pgdown":
+		if m.inlineMode {
+			return m, nil
+		}
 		// Page scrolling reaches the transcript viewport whether idle or running,
 		// so history stays readable while a run streams. Scrolling shifts the
 		// content under a screen-anchored selection, so drop the selection to avoid
@@ -2168,6 +2207,7 @@ func (m *Model) resetTranscriptForSession() {
 	m.absDirCache = nil
 	m.transcript.reset()
 	m.transcript.addBanner(renderBanner(m.theme, m.bannerOptions(), m.cwd))
+	m.resetInlineForRebuild()
 }
 
 func (m Model) applyResumeSession(targetID string) (tea.Model, tea.Cmd) {
@@ -2711,15 +2751,31 @@ func (m Model) pumpNext() tea.Cmd {
 	return nil
 }
 
-// View implements tea.Model. It renders the shell on the alt-screen: the
-// scrolling transcript filling the top rows, then the autocomplete popup (when
-// open) and the multi-line input editor, and finally the persistent status bar
-// (#386) on the very bottom row — below the input, per the layout fix. Setting
-// AltScreen on the returned View is how Bubble Tea v2 enters/leaves the alternate
-// screen buffer, so the user's scrollback is restored on quit.
+// View implements tea.Model. By default it renders the shell on the alt-screen
+// (transcript viewport, autocomplete popup, input editor, status bar). When
+// inline_scroll is enabled it renders on the primary screen (AltScreen false,
+// MouseModeNone so the terminal handles native scrollback and selection) and
+// only switches to AltScreen for full-screen modals (/theme, /config). Setting
+// AltScreen on the returned View is how Bubble Tea v2 enters/leaves the
+// alternate screen buffer.
 func (m Model) View() tea.View {
 	if m.quitting {
+		if m.inlineMode {
+			return tea.View{}
+		}
 		return tea.View{AltScreen: true}
+	}
+	if m.inlineMode {
+		mouseMode := tea.MouseModeNone
+		if m.inlineModalActive() {
+			mouseMode = tea.MouseModeCellMotion
+		}
+		return tea.View{
+			Content:     m.renderContent(),
+			AltScreen:   m.inlineModalActive(),
+			MouseMode:   mouseMode,
+			ReportFocus: true,
+		}
 	}
 
 	content := m.applySelection(m.renderContent())
@@ -2741,6 +2797,9 @@ func (m Model) renderContent() string {
 	}
 	if m.configPicker.active {
 		return m.renderConfigPickerContent()
+	}
+	if m.inlineMode {
+		return m.renderInlineContent()
 	}
 	width := m.width
 	if width <= 0 {
@@ -2899,6 +2958,7 @@ func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
+	m.input.SetWidth(m.width)
 	rows := m.height - m.statusLineHeight() - m.queuedRows()
 	if m.btw.active {
 		rows -= m.btw.panelHeight(m.theme, m.width, m.btwMaxHeight())
@@ -2926,7 +2986,6 @@ func (m *Model) relayout() {
 		rows = 0
 	}
 	m.transcript.setSize(m.width, rows)
-	m.input.SetWidth(m.width)
 }
 
 // onScrollbar reports whether the terminal cell (x, y) is the transcript's

@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/charmbracelet/x/ansi"
 )
 
 // This file renders the multi-line sub-agent status panel (SPEC 4.4, US-006): a
@@ -234,10 +232,10 @@ func (p subagentPanel) view(theme Theme, width int, now time.Time) string {
 			continue
 		}
 		cursored := p.selecting && i == p.selected
-		lines = append(lines, ansi.Truncate(row.render(theme, now, cursored), width, ellipsis))
+		lines = append(lines, TruncateToWidth(row.render(theme, now, cursored), width))
 		if cursored && p.expanded {
 			for _, out := range p.expandedLines(row, width) {
-				lines = append(lines, theme.System.Render(ansi.Truncate(out, width, "")))
+				lines = append(lines, TruncateToWidth(theme.System.Render(out), width))
 			}
 		}
 	}
@@ -271,7 +269,13 @@ func (p subagentPanel) expandedLines(row *subagentRow, width int) []string {
 // is arbitrary text/code). An empty line yields one empty segment so blank lines
 // in the output are preserved.
 func wrapToWidth(s string, width int) []string {
-	return strings.Split(ansi.Hardwrap(s, width, true), "\n")
+	if width <= 0 {
+		return []string{s}
+	}
+	if s == "" {
+		return []string{""}
+	}
+	return strings.Split(WrapToWidth(s, width), "\n")
 }
 
 // render builds one status line for a row: "{cursor}⏺ {desc} · {activity}

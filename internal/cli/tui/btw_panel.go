@@ -86,8 +86,8 @@ func (p btwPanel) copyableText() string {
 
 func (p btwPanel) buildBodyLines(theme Theme, width int) []string {
 	bodyWidth := width - 6
-	if bodyWidth < 12 {
-		bodyWidth = 12
+	if bodyWidth < 1 {
+		bodyWidth = 1
 	}
 	const indent = "    "
 
