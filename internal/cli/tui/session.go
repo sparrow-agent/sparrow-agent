@@ -626,9 +626,9 @@ func (s *runSession) btwCmd(ctx context.Context, question string, mainRunning bo
 	var warnBuf bytes.Buffer
 	settings := btw.ResolveBtwSettings(&warnBuf, s)
 	warning := strings.TrimSpace(warnBuf.String())
-	srcMsgs := s.agentCtx.Messages
-	if mainRunning {
-		srcMsgs = s.idleMsgs
+	srcMsgs := s.idleMsgs
+	if !mainRunning {
+		srcMsgs = s.agentCtx.Messages
 	}
 	msgs := make(agentcore.MessageList, len(srcMsgs))
 	copy(msgs, srcMsgs)
