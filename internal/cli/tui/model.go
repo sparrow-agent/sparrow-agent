@@ -1572,6 +1572,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		}
 		oldID := m.session.header.ID
 		newID, persistErr := m.session.clear()
+		m.statusLine.foldMetrics(nil)
 		m.cleanupStaleStatusLineMirror(oldID)
 		m.resetTranscriptForSession()
 		m.statusBar.ResetContext()
@@ -2182,6 +2183,7 @@ func (m Model) applyResumeSession(targetID string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.cleanupStaleStatusLineMirror(oldID)
+	m.statusLine.foldMetrics(msgs)
 	m.resetTranscriptForSession()
 	m.syncLiveAfterSlash(0)
 	seedTranscript(&m.transcript, msgs)

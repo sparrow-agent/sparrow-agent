@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -23,7 +24,16 @@ type statusLineMirror struct {
 	sessionID string
 	store     *session.Store
 	enabled   bool
+	gen       uint64
 }
+
+// mirrorFileState serializes mirror writes and removals and tracks a per-session
+// generation so an in-flight status command that started before a session switch
+// cleanup cannot recreate the just-removed old session mirror file.
+var mirrorFileState = struct {
+	sync.Mutex
+	gen map[string]uint64
+}{gen: make(map[string]uint64)}
 
 func statusLineMirrorRoot() string {
 	if home := os.Getenv("SPARROW_HOME"); home != "" {
@@ -52,12 +62,16 @@ func (m Model) statusLineMirror() statusLineMirror {
 	if root == "" || path == "" {
 		return statusLineMirror{}
 	}
+	mirrorFileState.Lock()
+	gen := mirrorFileState.gen[m.session.header.ID]
+	mirrorFileState.Unlock()
 	return statusLineMirror{
 		root:      root,
 		path:      path,
 		sessionID: m.session.header.ID,
 		store:     m.session.store,
 		enabled:   true,
+		gen:       gen,
 	}
 }
 
@@ -95,6 +109,11 @@ type mirrorLine struct {
 func (m statusLineMirror) write() {
 	if !m.enabled || m.path == "" || m.store == nil || m.sessionID == "" {
 		return
+	}
+	mirrorFileState.Lock()
+	defer mirrorFileState.Unlock()
+	if mirrorFileState.gen[m.sessionID] != m.gen {
+		return // session switch/exit cleanup superseded this snapshot
 	}
 	// Skip the rewrite when the persisted session file has not changed since the
 	// mirror was last written.
@@ -211,6 +230,9 @@ func (m statusLineMirror) remove() {
 	if m.path == "" || m.sessionID == "" || mirrorSessionPath(m.root, m.sessionID) != m.path {
 		return
 	}
+	mirrorFileState.Lock()
+	defer mirrorFileState.Unlock()
+	mirrorFileState.gen[m.sessionID]++
 	_ = os.Remove(m.path)
 	dir := filepath.Dir(m.path)
 	_ = os.Remove(dir) // non-empty dirs fail harmlessly

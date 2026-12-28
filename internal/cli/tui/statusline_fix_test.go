@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -107,5 +108,98 @@ func TestRunningExitCommandEmitsClearAndCleanup(t *testing.T) {
 	}
 	if s := programstatus.Sequence(programstatus.Root(programstatus.StateClear, "")); !strings.Contains(s, "state=clear") {
 		t.Fatalf("clear sequence = %q", s)
+	}
+}
+
+func TestStatusLineEnvScrubbedAndMirrorCLAUDE_CONFIG_DIRRespectsUser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell env test")
+	}
+	t.Setenv("MYAPP_API_KEY", "sk-secret-should-not-leak")
+	t.Setenv("SPARROW_PARENT_INTERNAL", "internal-value")
+
+	probe := filepath.Join(t.TempDir(), "env.json")
+	script := `python3 -c 'import os,json,sys; open(sys.argv[1],"w").write(json.dumps({"api":os.environ.get("MYAPP_API_KEY","<unset>"),"sp":os.environ.get("SPARROW_PARENT_INTERNAL","<unset>"),"sid":os.environ.get("SPARROW_SESSION_ID"),"cd":os.environ.get("CLAUDE_CONFIG_DIR","<unset>")}))' ` + probe
+
+	p := statusLinePayload{SessionID: "sess-xyz"}
+	msg := runStatusLineCmd(script, p, 1, 5*time.Second, t.TempDir(), statusLineMirror{})().(statusLineMsg)
+	if msg.err != nil {
+		t.Fatalf("statusline script error: %v", msg.err)
+	}
+	b, err := os.ReadFile(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(b)
+	for _, bad := range []string{"sk-secret-should-not-leak", "internal-value"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("scrubbed secret leaked into external command env: %s", out)
+		}
+	}
+	var got map[string]string
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["api"] != "<unset>" || got["sp"] != "<unset>" || got["sid"] != "sess-xyz" {
+		t.Fatalf("unexpected env map: %v", got)
+	}
+
+	// User-set CLAUDE_CONFIG_DIR is respected even when mirror is enabled.
+	t.Setenv("CLAUDE_CONFIG_DIR", "/user/custom/claude")
+	mirror := statusLineMirror{root: "/mirror/root", path: "/nonexistent/shown/to/cmd.jsonl", sessionID: "sess-xyz"}
+	msg2 := runStatusLineCmd(script, p, 2, 5*time.Second, t.TempDir(), mirror)().(statusLineMsg)
+	_ = mirror // mirror.write() checks store != nil and skips nil store safely
+	if msg2.err != nil {
+		t.Fatalf("second script error: %v", msg2.err)
+	}
+	b2, err := os.ReadFile(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got2 map[string]string
+	if err := json.Unmarshal(b2, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if got2["cd"] != "/user/custom/claude" {
+		t.Fatalf("user CLAUDE_CONFIG_DIR overwritten: got %q", got2["cd"])
+	}
+}
+
+func TestStatusLineStaleMirrorWriteDroppedAndClearResetsMetrics(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	m, s := newBtwTestModel(t, "answer")
+	if err := m.session.persist(); err != nil {
+		t.Fatal(err)
+	}
+	m.statusLine = newStatusLineState(Options{StatusLineCommand: "true", StatusLineMirrorTranscript: true})
+
+	mirror := m.statusLineMirror()
+	mirror.write()
+	if _, err := os.Stat(mirror.path); err != nil {
+		t.Fatalf("mirror not written: %v", err)
+	}
+	// Session switch/exit cleanup removes it and bumps generation.
+	m.cleanupCurrentStatusLineMirror()
+	if _, err := os.Stat(mirror.path); !os.IsNotExist(err) {
+		t.Fatalf("mirror should be removed: %v", err)
+	}
+	// Late in-flight write from pre-cleanup snapshot must be dropped.
+	mirror.write()
+	if _, err := os.Stat(mirror.path); !os.IsNotExist(err) {
+		t.Fatalf("stale in-flight mirror write resurrected deleted file: %v", err)
+	}
+
+	// Cached metrics reset on /clear.
+	m.statusLine.foldMetrics([]agentcore.Message{
+		agentcore.AssistantMessage{RoleField: "assistant", Usage: &agentcore.Usage{EstimatedCostUSD: 2.5}},
+	})
+	if m.statusLine.costUSD != 2.5 {
+		t.Fatal("foldMetrics setup failed")
+	}
+	_ = s
+	tm, _ := m.execSlash("/clear", true)
+	m = tm.(Model)
+	if m.statusLine.costUSD != 0 || m.statusLine.linesAdded != 0 || m.statusLine.linesRemoved != 0 {
+		t.Fatalf("/clear should reset cached status metrics, got %+v", m.statusLine)
 	}
 }

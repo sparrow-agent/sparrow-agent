@@ -19,6 +19,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // External status line limits: bounded memory per run and bounded rows so the
@@ -327,16 +328,19 @@ func runStatusLineCmd(command string, payload statusLinePayload, seq int, timeou
 		if dir != "" {
 			cmd.Dir = dir
 		}
-		env := os.Environ()
+		// Scrub credentials (*_API_KEY/*_TOKEN/*_SECRET/SPARROW_*) before spawning an
+		// external script; inject only the documented session vars (and mirror
+		// CLAUDE_CONFIG_DIR when authorized and user has not set one).
+		allow := map[string]string{
+			"SPARROW_SESSION_ID":  payload.SessionID,
+			"SPARROW_PROJECT_DIR": dir,
+		}
 		if mirror.path != "" && mirror.root != "" {
 			if _, ok := os.LookupEnv("CLAUDE_CONFIG_DIR"); !ok {
-				env = append(env, "CLAUDE_CONFIG_DIR="+mirror.root)
+				allow["CLAUDE_CONFIG_DIR"] = mirror.root
 			}
 		}
-		cmd.Env = append(env,
-			"SPARROW_SESSION_ID="+payload.SessionID,
-			"SPARROW_PROJECT_DIR="+dir,
-		)
+		cmd.Env = provider.ScrubEnv(os.Environ(), allow)
 		cmd.Stdin = bytes.NewReader(data)
 		cmd.Stderr = io.Discard
 		var out limitedBuffer
