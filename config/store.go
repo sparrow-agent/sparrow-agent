@@ -272,7 +272,7 @@ var knownTopLevelKeys = []string{
 	"model", "base_url", "api_key", "credential", "protocol", "provider",
 	"thinking_level", "output_format", "context_window", "no_tools", "no_skills",
 	"approve", "system_prompt", "allowed_tools", "disallowed_tools", "prompts",
-	"predict_prompt", "predict_prompt_history",
+	"predict_prompt", "predict_prompt_history", "status_line",
 	"disabled_plugins", "connection", "connections", "models", "memory", "checkpoint", "compaction", "dream",
 }
 
@@ -299,6 +299,9 @@ var knownSectionKeys = map[string][]string{
 	},
 	"dream": {
 		"enabled", "interval_days", "recent_sessions", "model",
+	},
+	"status_line": {
+		"type", "command", "refresh_ms", "timeout_ms", "mirror_transcript",
 	},
 }
 

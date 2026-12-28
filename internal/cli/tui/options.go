@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"time"
+
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
@@ -111,6 +113,12 @@ type Options struct {
 	PredictPrompt bool
 	// PredictPromptHistory enables historical tone sampling for prediction.
 	PredictPromptHistory bool
+	// StatusLineCommand, when non-empty, runs through the shell with a JSON
+	// payload and replaces the built-in status bar while succeeding.
+	StatusLineCommand          string
+	StatusLineRefresh          time.Duration
+	StatusLineTimeout          time.Duration
+	StatusLineMirrorTranscript bool
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {

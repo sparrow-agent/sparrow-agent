@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 )
 
@@ -112,7 +113,7 @@ func (m Model) startRecap(turns int, auto bool) (tea.Model, tea.Cmd) {
 	if auto {
 		return m, cmd
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, m.workingStatus("Recap"))
 }
 
 func (m Model) handleRecapTimer(msg recapTimerMsg) (tea.Model, tea.Cmd) {
@@ -140,11 +141,11 @@ func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
 		if errors.Is(msg.err, recap.ErrNothingToRecap) {
 			m.transcript.addSystem("recap: nothing to recap yet")
 			m.relayout()
-			return m, nil
+			return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Idle"))
 		}
 		m.transcript.addSystem("recap failed: " + msg.err.Error())
 		m.relayout()
-		return m, nil
+		return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap failed"))
 	}
 
 	m.transcript.addSystem("recap: " + msg.text)
@@ -153,5 +154,5 @@ func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.auto {
 		return m, nil
 	}
-	return m, nil
+	return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap ready"))
 }

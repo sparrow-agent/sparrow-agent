@@ -114,7 +114,7 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 		}
 		m.shutdownForExit()
 		m.quitting = true
-		return m, tea.Quit
+		return m, m.quitWithStatusClear()
 	}
 	m.queued = append(m.queued, item)
 	m.relayout()
@@ -144,7 +144,7 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 			}
 			m.shutdownForExit()
 			m.quitting = true
-			return m, tea.Quit
+			return m, m.quitWithStatusClear()
 		}
 		m.queued = append([]queuedInput{item}, m.queued...)
 	}
@@ -153,6 +153,7 @@ func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
 	}
 	if !m.redirectQueued {
 		m.redirectQueued = true
+		m.runInterrupted = true
 		if m.interruptFn != nil {
 			m.interruptFn()
 		}

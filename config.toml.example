@@ -39,6 +39,22 @@ model = "claude-opus-4-8"
 # [recap]
 # enabled = true
 
+# [status_line] configures an optional external TUI bottom status line command.
+# type defaults to "command". It runs through the shell with a Claude Code-style
+# JSON payload on stdin (session_id, model, workspace, context_window, cost,
+# thinking, terminal_width, etc.) and renders up to 6 lines of stdout (64KB cap;
+# SGR colors kept, other escape sequences stripped). Non-zero exit or timeout
+# falls back to the built-in Powerline status bar. Default refresh 2s / timeout 5s.
+# mirror_transcript (default false) is required before any Claude Code-format
+# transcript mirror is written under ~/.sparrow/statusline-claude/ or passed via
+# transcript_path / CLAUDE_CONFIG_DIR to the external command; the current
+# session's mirror file is cleaned up on session switch and normal exit.
+# [status_line]
+# command = "my-statusline"
+# refresh_ms = 2000
+# timeout_ms = 5000
+# mirror_transcript = false
+
 # Fallback context window size for unknown/custom models (integer or K/M suffix,
 # e.g. 200000, "200K", "1M"; percentages are not supported). Precedence:
 # --context-window > [[models]].context_window > built-in preset > context_window > 128000.
