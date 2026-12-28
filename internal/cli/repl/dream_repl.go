@@ -1,94 +1,48 @@
 // This file implements the manual `/dream` REPL command (SPEC §4.1, US-007):
-// it spawns the process-isolated memory-consolidation subprocess
-// (`sparrow --dream [--dream-dry-run] -C <projectDir>`), captures the single-line
-// Report JSON the child writes to stdout (SPEC §4.2), and renders it as a
-// full-table change report. `--dry-run` runs the same analysis without writing
-// (the subprocess enforces that; the command only reflects report.DryRun).
-//
-// The report renderers (RenderReportTable / RenderReportLine) live here rather
-// than in internal/dream/report.go so the presentation layer stays in the CLI
-// package and to keep dream internals conflict-free. RenderReportLine is
-// exported because the startup background trigger (#526) reuses it for its
-// one-line summary.
+// `/dream status` renders the shared status block, while bare `/dream` and
+// `/dream --dry-run` spawn the process-isolated consolidation subprocess via
+// internal/cli/dreamcmd and render its Report. Argument parsing, lock probing,
+// and report renderers are shared with TUI and /memory in dreamcmd.
 package repl
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"strings"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 )
 
 // dreamSubprocessResult is the parsed outcome of one spawn: the decoded Report
 // plus whatever the child wrote to stderr (surfaced in error messages so a
-// failing run is diagnosable). It is returned by the spawn seam so the
-// parse-and-render path can be unit-tested against canned JSON without spawning
-// a real LLM-backed dream.
+// failing run is diagnosable).
 type dreamSubprocessResult struct {
 	report dream.Report
 	stderr string
 }
 
 // spawnDream is the seam that launches the dream subprocess and decodes its
-// stdout Report. It is a package var so tests can substitute a canned stdout
-// (avoiding a real LLM-backed run — see acceptance criteria). The production
-// implementation is spawnDreamSubprocess.
+// stdout Report. Tests substitute a canned result to avoid a real LLM-backed run.
 var spawnDream = spawnDreamSubprocess
 
-// spawnDreamSubprocess runs `sparrow --dream [--dream-dry-run] -C <projectDir>` to
-// completion, capturing stdout (the single-line Report JSON, SPEC §4.2) and
-// stderr (progress/diagnostics). A non-zero exit or unparseable stdout is
-// returned as an error carrying the stderr tail so the caller can print a clear
-// failure (SPEC §6.1). It never mutates the REPL's own state.
 func spawnDreamSubprocess(ctx context.Context, projectDir string, dryRun bool) (dreamSubprocessResult, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return dreamSubprocessResult{}, fmt.Errorf("resolve sparrow executable: %w", err)
-	}
-	args := []string{"--dream"}
-	if dryRun {
-		args = append(args, "--dream-dry-run")
-	}
-	if projectDir != "" {
-		args = append(args, "-C", projectDir)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	errTail := strings.TrimSpace(stderr.String())
-	if runErr != nil {
-		// Exit 1 (or a kill/timeout) → failed (SPEC §6.1). Surface the stderr
-		// tail so the user sees why.
-		if errTail != "" {
-			return dreamSubprocessResult{stderr: errTail}, fmt.Errorf("%w: %s", runErr, errTail)
-		}
-		return dreamSubprocessResult{}, runErr
-	}
-	var report dream.Report
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &report); err != nil {
-		// Unparseable stdout is treated as failed (SPEC §6.1).
-		return dreamSubprocessResult{stderr: errTail}, fmt.Errorf("parse report: %w", err)
-	}
-	return dreamSubprocessResult{report: report, stderr: errTail}, nil
+	res, err := dreamcmd.SpawnSubprocess(ctx, projectDir, dryRun)
+	return dreamSubprocessResult{report: res.Report, stderr: res.Stderr}, err
 }
 
-// runDream handles an intercepted `/dream` (or `/dream --dry-run`) line: it
-// checks for a live lock (so a background dream already running yields the
-// "已有 dream 在运行" notice rather than a confusing empty report), spawns the
-// consolidation subprocess with a progress indication, and renders the returned
-// Report as a full table. A failed or unparseable run prints a clear error and
-// returns to the prompt without crashing the REPL (SPEC §6.1).
+// runDream handles an intercepted `/dream` (`status` or `--dry-run`) line.
 func runDream(out io.Writer, deps replDeps, line string) {
+	root := deps.memoryRoot
+	if root == "" {
+		root = dream.ResolveMemoryRoot()
+	}
+	if dreamcmd.IsStatusCommand(line) {
+		dreamcmd.RenderStatus(out, root, dreamcmd.NormalizeConfig(deps.dreamCfg), time.Now())
+		return
+	}
 	dryRun := dreamHasDryRun(line)
 
 	progress := "Dreaming… (consolidating memory)"
@@ -97,9 +51,6 @@ func runDream(out io.Writer, deps replDeps, line string) {
 	}
 	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, progress))
 
-	// Bound the subprocess so a hung LLM-backed run cannot wedge the REPL
-	// indefinitely (SPEC §6.3/§11.2: parent context timeout, default 10min). On
-	// timeout CommandContext kills the child and spawnDream surfaces a failed run.
 	ctx, cancel := context.WithTimeout(context.Background(), dreamRunTimeout)
 	defer cancel()
 	res, err := spawnDream(ctx, deps.cwd, dryRun)
@@ -112,82 +63,26 @@ func runDream(out io.Writer, deps replDeps, line string) {
 		return
 	}
 
-	RenderReportTable(out, res.report)
+	dreamcmd.RenderReportTable(out, res.report)
 }
 
 // dreamRunTimeout bounds a manual /dream subprocess (SPEC §6.3 default 10min).
 var dreamRunTimeout = 10 * time.Minute
 
-// dreamHasDryRun reports whether the /dream command line carries the --dry-run
-// flag. It accepts "--dry-run" as a standalone token so "/dream --dry-run" and
-// "/dream  --dry-run" both match, while a bare "/dream" does not.
 func dreamHasDryRun(line string) bool {
-	for _, f := range strings.Fields(line) {
-		if f == "--dry-run" {
-			return true
-		}
-	}
-	return false
+	return dreamcmd.HasDryRun(line)
 }
 
-// RenderReportTable writes the full change report (SPEC §2.2/§6.1 manual row):
-// one aligned row per counter, byte/file before→after, and any Notes. A dry-run
-// report is clearly labeled DRY-RUN and states that nothing was written.
+// RenderReportTable writes the full change report table via dreamcmd.
 func RenderReportTable(out io.Writer, r dream.Report) {
-	enabled := ui.Enabled()
-	if r.DryRun {
-		fmt.Fprintln(out, ui.Colorize(enabled, ui.Bold, "dream report [DRY-RUN — nothing written]"))
-	} else {
-		fmt.Fprintln(out, ui.Colorize(enabled, ui.Bold, "dream report"))
-	}
-	rows := []struct {
-		label string
-		value string
-	}{
-		{"merged", fmt.Sprintf("%d", r.Merged)},
-		{"deduped", fmt.Sprintf("%d", r.Deduped)},
-		{"paths-cleaned", fmt.Sprintf("%d", r.PathsCleaned)},
-		{"pruned", fmt.Sprintf("%d", r.Pruned)},
-		{"distilled", fmt.Sprintf("%d", r.Distilled)},
-		{"bytes", fmt.Sprintf("%s → %s", formatBytes(r.BytesBefore), formatBytes(r.BytesAfter))},
-		{"files", fmt.Sprintf("%d → %d", r.FilesBefore, r.FilesAfter)},
-		{"reconciled", fmt.Sprintf("indexed %d, pruned %d", r.Reconciled.Indexed, r.Reconciled.Pruned)},
-	}
-	width := 0
-	for _, row := range rows {
-		if len(row.label) > width {
-			width = len(row.label)
-		}
-	}
-	for _, row := range rows {
-		label := ui.Colorize(enabled, ui.Dim, fmt.Sprintf("  %-*s", width, row.label))
-		fmt.Fprintf(out, "%s  %s\n", label, row.value)
-	}
-	if len(r.Notes) > 0 {
-		fmt.Fprintln(out, ui.Colorize(enabled, ui.Dim, "  notes:"))
-		for _, n := range r.Notes {
-			fmt.Fprintf(out, "    - %s\n", n)
-		}
-	}
+	dreamcmd.RenderReportTable(out, r)
 }
 
-// RenderReportLine renders a compact one-line summary of a dream Report. It is
-// exported so the startup background trigger (#526) can reuse it for its
-// non-intrusive one-line notice (SPEC §6.1 background row). A dry-run report is
-// prefixed [DRY-RUN].
+// RenderReportLine renders a compact one-line summary of a dream Report via dreamcmd.
 func RenderReportLine(r dream.Report) string {
-	prefix := "dream:"
-	if r.DryRun {
-		prefix = "dream [DRY-RUN]:"
-	}
-	return fmt.Sprintf("%s merged %d, deduped %d, paths-cleaned %d, pruned %d, distilled %d, %s→%s, %d→%d files",
-		prefix, r.Merged, r.Deduped, r.PathsCleaned, r.Pruned, r.Distilled,
-		formatBytes(r.BytesBefore), formatBytes(r.BytesAfter), r.FilesBefore, r.FilesAfter)
+	return dreamcmd.RenderReportLine(r)
 }
 
-// formatBytes renders a byte count as a compact human-readable string (B/KB/MB).
-// It uses 1024-based units and one decimal place above 1KB, matching the terse
-// style of the rest of the REPL status output.
 func formatBytes(n int64) string {
 	const unit = 1024
 	if n < unit {

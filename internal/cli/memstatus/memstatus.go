@@ -12,10 +12,13 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -31,14 +34,19 @@ var scopeOrder = []memory.Scope{
 
 // RunMemory prints a colored multi-section report about persistent memory and
 // infinite context to out using DefaultCompactionSettings.
-func RunMemory(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int) {
-	RunMemoryWithSettings(out, store, memoryRoot, sessionID, msgs, contextWindow, compaction.DefaultCompactionSettings)
+func RunMemory(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int, dreamCfg ...dream.Config) {
+	RunMemoryWithSettings(out, store, memoryRoot, sessionID, msgs, contextWindow, compaction.DefaultCompactionSettings, dreamCfg...)
 }
 
 // RunMemoryWithSettings prints the persistent memory and infinite-context
-// report using explicit CompactionSettings (including any active MaxContext cap).
-func RunMemoryWithSettings(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int, settings compaction.CompactionSettings) {
+// report using explicit CompactionSettings (including any active MaxContext cap),
+// plus the shared /dream status section.
+func RunMemoryWithSettings(out io.Writer, store *memory.Store, memoryRoot, sessionID string, msgs agentcore.MessageList, contextWindow int, settings compaction.CompactionSettings, dreamCfg ...dream.Config) {
 	color := ui.Enabled()
+	cfg := dream.NewConfig(nil, 0, 0)
+	if len(dreamCfg) > 0 {
+		cfg = dreamcmd.NormalizeConfig(dreamCfg[0])
+	}
 
 	fmt.Fprintln(out)
 	printStoreSection(out, color, store, memoryRoot)
@@ -46,6 +54,8 @@ func RunMemoryWithSettings(out io.Writer, store *memory.Store, memoryRoot, sessi
 	printContextSection(out, color, msgs, contextWindow, settings)
 	fmt.Fprintln(out)
 	printCheckpointSection(out, color, memoryRoot, sessionID)
+	fmt.Fprintln(out)
+	dreamcmd.RenderStatus(out, memoryRoot, cfg, time.Now())
 }
 
 // printStoreSection prints the persistent memory store section: whether memory

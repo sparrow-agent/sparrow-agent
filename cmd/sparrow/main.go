@@ -40,6 +40,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/pkgcmd"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/repl"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/sessioncmd"
@@ -468,7 +469,7 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	// The [dream] table also has no CLI flags; normalize it (defaults applied when
 	// the table is absent) so the interactive startup trigger has a resolved
 	// Config. NewConfig treats a nil enabled as true, so dream is on by default.
-	opts.dreamCfg = dream.NewConfig(cfg.Dream.Enabled, cfg.Dream.IntervalDays, cfg.Dream.RecentSessions)
+	opts.dreamCfg = dream.NewConfig(cfg.Dream.Enabled, cfg.Dream.IntervalDays, cfg.Dream.RecentSessions).WithModel(cfg.Dream.Model)
 }
 
 // applySelectedModelConfig overlays a matching `[[models]]` entry onto opts
@@ -861,6 +862,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				HideThinking:          !opts.showThinking,
 				HideToolCalls:         !opts.showToolCalls,
 				AutoRecap:             opts.autoRecap,
+				Dream:                 opts.dreamCfg,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)
@@ -1132,15 +1134,16 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
 		return 1
 	}
-	cons, err := dream.NewLLMConsolidator(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, thinking)
+	cons, err := resolveDreamConsolidator(ctx, opts, thinking)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
 		return 1
 	}
 	r := &dream.Runner{Consolidator: cons}
 	report, err := r.Run(ctx, dream.RunOptions{
-		DryRun:     opts.dreamDryRun,
-		ProjectDir: projectDir,
+		DryRun:         opts.dreamDryRun,
+		ProjectDir:     projectDir,
+		RecentSessions: opts.dreamCfg.RecentSessions,
 	})
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
@@ -1153,6 +1156,74 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// dreamModelSettings is the resolved request tuple for the dream consolidator.
+type dreamModelSettings struct {
+	model        string
+	baseURL      string
+	protocol     string
+	providerName string
+	apiKey       string
+	thinking     agentcore.ThinkingLevel
+}
+
+func resolveDreamConsolidator(ctx context.Context, opts cliOptions, thinking agentcore.ThinkingLevel) (dream.Consolidator, error) {
+	s, err := resolveDreamModelSettings(ctx, opts, thinking)
+	if err != nil {
+		return nil, err
+	}
+	return dream.NewLLMConsolidator(s.model, s.baseURL, s.protocol, s.providerName, s.apiKey, s.thinking)
+}
+
+// resolveDreamModelSettings resolves [dream].model through the same SwitchModel
+// chain as /model (named connections and credentials, [[models]] entries, or
+// heuristic routing) on an isolated copy of the live config so parent settings
+// and credentials are not mutated. Empty [dream].model inherits opts unchanged.
+func resolveDreamModelSettings(ctx context.Context, opts cliOptions, thinking agentcore.ThinkingLevel) (dreamModelSettings, error) {
+	dreamModel := strings.TrimSpace(opts.dreamCfg.Model)
+	if dreamModel == "" {
+		return dreamModelSettings{opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, thinking}, nil
+	}
+
+	models := opts.models
+	cc := opts.connectionConfig
+	if len(cc.Connections) > 0 || cc.Connection != "" || len(cc.Models) > 0 {
+		extra := dreamModel
+		if prefix, rest, ok := strings.Cut(dreamModel, ":"); ok {
+			if _, named := cc.Connections[prefix]; named {
+				extra = rest
+			}
+		}
+		entries, err := cc.ConnectionModels(extra)
+		if err != nil {
+			return dreamModelSettings{}, fmt.Errorf("resolve [dream].model %q: %w", dreamModel, err)
+		}
+		models = config.NormalizeModels(entries)
+	}
+
+	creds := cli.NewCredentialStore(opts.provider, opts.apiKey, opts.apiKeySource, opts.activeCredential).ForSideRun()
+	side := &cli.LiveConfig{
+		Model:                 opts.model,
+		ProviderName:          opts.provider,
+		BaseURL:               opts.baseURL,
+		Protocol:              opts.protocol,
+		DefaultBaseURL:        opts.defaultBaseURL,
+		DefaultProtocol:       opts.defaultProtocol,
+		ConfiguredModels:      models,
+		ActiveCredential:      opts.activeCredential,
+		EntryScoped:           opts.entryScoped,
+		ThinkingLevel:         thinking,
+		DefaultThinkingLevel:  thinking,
+		ContextWindowOverride: opts.contextWindowOverride,
+		DefaultContextWindow:  opts.defaultContextWindow,
+		ActiveModelEntry:      opts.activeModelEntry,
+	}
+	if msg, ok := prompts.SwitchModel(side, creds, dreamModel); !ok {
+		return dreamModelSettings{}, fmt.Errorf("resolve [dream].model %q: %s", dreamModel, msg)
+	}
+	key := creds.GetAPIKey(ctx, side.ProviderName)
+	return dreamModelSettings{side.Model, side.BaseURL, side.Protocol, side.ProviderName, key, side.ThinkingLevel}, nil
 }
 
 // shouldUseTUI is the pure entry-gating predicate for the no-prompt path

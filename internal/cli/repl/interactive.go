@@ -261,6 +261,7 @@ func Run(opts Options) error {
 		msgEntryIDs:    msgEntryIDs,
 		memoryRoot:     run.MemoryRootFromTools(opts.Tools),
 		memstore:       run.MemoryStoreFromTools(opts.Tools),
+		dreamCfg:       opts.Dream,
 		snap:           run.SnapshotRecorderFromTools(opts.Tools),
 		jobs:           run.BashJobStoreFromTools(opts.Tools),
 		notifier:       plugin.NewEventNotifier(opts.Plugins, os.Stderr),

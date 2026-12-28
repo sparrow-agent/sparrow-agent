@@ -125,7 +125,7 @@ func (m Model) enqueueFromComposer() (tea.Model, tea.Cmd) {
 // interrupts the active run, and marks the run to immediately dispatch the
 // queued input as soon as cancellation completes.
 func (m Model) triggerInterruptAndRedirect() (tea.Model, tea.Cmd) {
-	if !m.running || m.rebuilding || m.shellRunning {
+	if !m.running || m.rebuilding || m.shellRunning || m.dreamCancel != nil {
 		return m, nil
 	}
 	if item, ok := m.consumeComposer(); ok {

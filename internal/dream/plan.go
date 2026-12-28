@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -30,6 +31,9 @@ type MemoryFile struct {
 	Size        int64  // byte size of the file content
 	ContentHash string // sha256 hex of the raw file content
 	Body        string // full file content (used for path extraction + tokenization)
+
+	RecallCount    int       `json:"recall_count,omitempty"`
+	LastRecalledAt time.Time `json:"last_recalled_at,omitempty"`
 }
 
 // DedupeGroup is a set of two or more files whose content is byte-identical

@@ -241,6 +241,12 @@ type Model struct {
 	rebuilding     bool
 	redirectQueued bool
 
+	// dreamCancel cancels an in-flight manual /dream subprocess. While non-nil
+	// m.running is true and Esc/Ctrl+C cancel the dream rather than the agent run.
+	dreamCancel context.CancelFunc
+	// dreamMemoryRoot overrides dream root resolution in tests.
+	dreamMemoryRoot string
+
 	// User-initiated ! / !! shell execution state (shell.go). shellCancel is
 	// kept separate from interruptFn so shell cancellation never clobbers the
 	// session's agent interrupt hook.
@@ -370,9 +376,13 @@ func formatStartupWarnings(groups ...[]string) string {
 // can show the branch/dirty state as soon as it resolves; the alt-screen is
 // requested declaratively via the AltScreen field on the View returned by View.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(fetchGitCmd(m.cwd), m.input.Focus(), func() tea.Msg {
+	cmds := []tea.Cmd{fetchGitCmd(m.cwd), m.input.Focus(), func() tea.Msg {
 		return tea.RequestBackgroundColor()
-	})
+	}}
+	if cmd := m.maybeStartBackgroundDreamCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update implements tea.Model. It tracks the terminal size, drives the minimal
@@ -780,6 +790,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.relayout()
 		return m, nil
+
+	case dreamDoneMsg:
+		return m.handleDreamDone(msg)
 
 	case rebuildDoneMsg:
 		// A manual /rebuild finished: clear the pinned "Preparing conversation
@@ -1681,6 +1694,12 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	if line == "/theme" || strings.HasPrefix(line, "/theme ") {
 		return m.runThemeCommand(line)
 	}
+	// /dream is intercepted before registry resolution (like /memory): manual,
+	// dry-run, and status run via dreamcmd without touching main context.
+	if line == "/dream" || strings.HasPrefix(line, "/dream ") {
+		clearIfInteractive()
+		return m.runDreamCommand(line)
+	}
 	// /memory is intercepted before registry resolution (like /rebuild): it
 	// prints the persistent-memory + infinite-context report, reading the live
 	// memory store, memory root, session id, and messages that a slash Action
@@ -1700,7 +1719,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			sessionID = m.session.header.ID
 			msgs = m.session.agentCtx.Messages
 		}
-		memstatus.RunMemoryWithSettings(&buf, store, memoryRoot, sessionID, msgs, window, settings)
+		memstatus.RunMemoryWithSettings(&buf, store, memoryRoot, sessionID, msgs, window, settings, m.dreamConfig())
 		m.transcript.addSystem(strings.TrimRight(buf.String(), "\n"))
 		m.relayout()
 		return m, nil
@@ -2356,6 +2375,19 @@ func (m Model) handleEsc() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.running {
+		if m.dreamCancel != nil {
+			m.dreamCancel()
+			if len(m.queued) > 0 {
+				m.restoreQueuedToComposer(m.queued)
+				m.queued = nil
+				m.transcript.addSystem("(canceling dream consolidation; queued input restored to composer)")
+				m.relayout()
+				return m, nil
+			}
+			m.transcript.addSystem("(canceling dream consolidation…)")
+			m.relayout()
+			return m, nil
+		}
 		if m.rebuilding {
 			return m, nil
 		}
@@ -2410,6 +2442,11 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.running {
 		m.redirectQueued = false
+		if m.dreamCancel != nil {
+			m.dreamCancel()
+			m.transcript.addSystem("(canceling dream consolidation…)")
+			return m, m.armQuit()
+		}
 		if m.rebuilding {
 			m.transcript.addSystem("(rebuild in progress; press Ctrl+C again to exit)")
 			return m, m.armQuit()
@@ -2469,6 +2506,9 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 
 // shutdownForExit cancels shell work and stops remote control on all quit paths.
 func (m Model) shutdownForExit() {
+	if m.dreamCancel != nil {
+		m.dreamCancel()
+	}
 	if m.shellExit != nil {
 		m.shellExit()
 	}
@@ -2842,6 +2882,12 @@ func transcriptHeight(total int) int {
 func (m Model) spinnerHint() string {
 	if !m.running {
 		return ""
+	}
+	if m.dreamCancel != nil {
+		if strings.TrimSpace(m.input.Value()) != "" {
+			return "Enter queue · Esc cancel"
+		}
+		return "Esc cancel dream"
 	}
 	if m.rebuilding {
 		if strings.TrimSpace(m.input.Value()) != "" {

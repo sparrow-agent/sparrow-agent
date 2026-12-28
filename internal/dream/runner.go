@@ -159,6 +159,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (report Report, runEr
 	if err != nil {
 		return Report{}, fmt.Errorf("dream: build plan: %w", err)
 	}
+	enrichPlanRecallStats(memoryRoot, &plan)
 
 	rep := Report{
 		DryRun:      opts.DryRun,
@@ -284,6 +285,34 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) (report Report, runEr
 	}
 
 	return rep, nil
+}
+
+// enrichPlanRecallStats attaches advisory recall counts and timestamps from an
+// existing index.db to plan.Files. It checks os.Stat first so dry-run or empty
+// roots never create index.db.
+func enrichPlanRecallStats(memoryRoot string, plan *Plan) {
+	if memoryRoot == "" || plan == nil || len(plan.Files) == 0 {
+		return
+	}
+	dbPath := filepath.Join(memoryRoot, "index.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return
+	}
+	store, err := memory.Open(dbPath, memoryRoot, "")
+	if err != nil {
+		return
+	}
+	defer store.Close()
+	stats, err := store.RecallStats()
+	if err != nil || len(stats) == 0 {
+		return
+	}
+	for i := range plan.Files {
+		if st, ok := stats[filepath.Clean(plan.Files[i].Path)]; ok {
+			plan.Files[i].RecallCount = st.Count
+			plan.Files[i].LastRecalledAt = st.LastRecalledAt
+		}
+	}
 }
 
 // isLocked reports whether err is the ErrLocked contention signal. Kept as a
