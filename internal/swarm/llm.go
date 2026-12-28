@@ -401,6 +401,13 @@ func (r *LLMResolver) resolveGeneral(fileCfg pubconfig.Config, rawModel, rawProv
 			return ResolvedLLM{}, err
 		}
 		explicitProv, baseURL, protocol := entryRouting(*entry, fileCfg.BaseURL, fileCfg.Protocol, r.env)
+		// A settings-only entry follows the live gateway, including CLI/SDK overrides.
+		if rawProvider == "" && entry.Connection == "" && entry.Provider == "" && entry.BaseURL == "" && entry.Protocol == "" && parent.BaseURL != "" {
+			baseURL, protocol = parent.BaseURL, parent.Protocol
+			if strings.TrimRight(baseURL, "/") == strings.TrimRight(fileCfg.BaseURL, "/") {
+				protocol = firstNonEmptyTrimmed(protocol, fileCfg.Protocol)
+			}
+		}
 		if rawProvider != "" {
 			explicitProv = rawProvider
 		}

@@ -48,7 +48,7 @@ func (c *subagentRuntimeConfig) buildTaskRunConfig(cwd string, policy ToolPolicy
 		return runtime.RunConfig{}, err
 	}
 	cfg := c.buildRunConfig(cwd, policy)
-	if modelEmpty && strings.TrimSpace(req.Connection) == "" && strings.TrimSpace(req.Provider) == "" {
+	if res.Source == "inherit" {
 		// Only thinking_level was overridden; keep everything else inherited.
 		cfg.ThinkingLevel = res.ThinkingLevel
 		return cfg, nil

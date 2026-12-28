@@ -185,3 +185,12 @@ func TestLLMResolverGeneralProviderUsesOwnEnvKey(t *testing.T) {
 		t.Fatal("expected missing API key error for provider without env key")
 	}
 }
+
+func TestSettingsOnlyModelUsesLiveGateway(t *testing.T) {
+	parent := ParentLLM{ProviderName: "openai", BaseURL: "https://custom.example/v1", Protocol: "openai", GetAPIKey: func(context.Context, string) string { return "live" }}
+	r := NewLLMResolver(func() ParentLLM { return parent }, pubconfig.Config{BaseURL: "https://old.example", Models: []pubconfig.ModelEntry{{ID: "X"}}}, func(string) string { return "" })
+	res, err := r.Resolve(ModelRequest{Model: "X"})
+	if err != nil || res.BaseURL != parent.BaseURL || res.Protocol != parent.Protocol || res.GetAPIKey(t.Context(), "openai") != "live" {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

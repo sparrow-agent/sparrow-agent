@@ -32,6 +32,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
@@ -1005,4 +1006,16 @@ func TestREPLBranchNamedClear(t *testing.T) {
 		}
 	}
 	t.Fatal(items, out.String())
+}
+
+func TestPlanBlocksOnlySwarmLaunch(t *testing.T) {
+	p := &replProvider{}
+	d, _ := newTestDeps(t, p)
+	d.swarmMgr = swarm.NewManager(swarm.ManagerConfig{})
+	swarm.RegisterCommand(d.slash, d.swarmMgr)
+	var out bytes.Buffer
+	err := runREPL(strings.NewReader("/plan on\n/swarm -n 2 some goal\n/swarm status\n/exit\n"), &out, d)
+	if err != nil || p.calls != 0 || !strings.Contains(out.String(), "/swarm launch disabled") || !strings.Contains(out.String(), "no workers yet") {
+		t.Fatal(err, p.calls, out.String())
+	}
 }
