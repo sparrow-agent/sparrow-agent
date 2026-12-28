@@ -107,6 +107,10 @@ type Options struct {
 	// Dream is the resolved [dream] configuration for manual /dream, /dream
 	// status, startup background consolidation, and the /memory dream section.
 	Dream dream.Config
+	// PredictPrompt enables next-prompt prefill prediction (default off).
+	PredictPrompt bool
+	// PredictPromptHistory enables historical tone sampling for prediction.
+	PredictPromptHistory bool
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {

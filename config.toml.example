@@ -25,6 +25,15 @@ model = "claude-opus-4-8"
 # show_thinking = true
 # show_tool_calls = true
 
+# Optional TUI next-prompt prediction (default off). After each successful reply
+# it runs one extra isolated LLM request and prefills an empty composer without
+# auto-sending or overwriting a draft. By default it also samples user/feedback
+# memories and your recent prompts from the same project (NoRecordRecall, capped
+# and deduped) as tone reference; set predict_prompt_history = false to predict
+# from the live conversation alone. /config predict_prompt on|off toggles live.
+# predict_prompt = false
+# predict_prompt_history = true
+
 # Generate a private one-line recap after the TUI stays unfocused. Manual
 # /recap is always available and never modifies the conversation.
 # [recap]

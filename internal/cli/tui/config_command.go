@@ -48,6 +48,18 @@ var boolConfigSettings = []boolSetting{
 		Get:         func(c config.FileConfig) bool { return c.Recap.IsEnabled() },
 	},
 	{
+		Key:         "predict_prompt",
+		Label:       "Predict next prompt",
+		Description: "Prefill empty composer with a predicted prompt after each reply (live; extra model request)",
+		Get:         func(c config.FileConfig) bool { return c.IsPredictPrompt() },
+	},
+	{
+		Key:         "predict_prompt_history",
+		Label:       "Prediction history tone",
+		Description: "Sample user/feedback memories and same-project prompts as tone reference (live)",
+		Get:         func(c config.FileConfig) bool { return c.IsPredictPromptHistory() },
+	},
+	{
 		Key:         "no_tools",
 		Label:       "Disable built-in tools",
 		Description: "Disable built-in file and shell tools (next launch)",
@@ -293,6 +305,17 @@ func (m *Model) applyBoolSettingLive(key string, value bool) {
 	case "recap.enabled":
 		m.opts.AutoRecap = value
 		m.recap.enabled = value
+	case "predict_prompt":
+		m.opts.PredictPrompt = value
+		m.prediction.enabled = value
+		m.invalidatePrediction()
+		if !value {
+			m.clearPrefilledPrediction()
+		}
+	case "predict_prompt_history":
+		m.opts.PredictPromptHistory = value
+		m.prediction.historyEnabled = value
+		m.invalidatePrediction()
 	case "show_thinking":
 		m.opts.HideThinking = !value
 		m.transcript.setShowThinking(value)

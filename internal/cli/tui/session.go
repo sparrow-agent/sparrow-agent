@@ -37,6 +37,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
+	"github.com/sparrow-agent/sparrow-agent/internal/predict"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -571,6 +572,26 @@ func (s *runSession) recapCmd(turns int, auto bool, reqSeq int) tea.Cmd {
 		defer cancel()
 		text, err := recap.Generate(ctx, cli.BuildRecapConfig(ctx, &live, s.creds), msgs)
 		return recapDoneMsg{text: text, err: err, auto: auto, turns: turns, reqSeq: reqSeq}
+	}
+}
+
+// predictPromptCmd snapshots the live request settings and conversation on the
+// tea goroutine, then runs one isolated prediction request off the UI goroutine.
+// Historical style sources are sampled only when withStyle is true, and only
+// inside the background command.
+func (s *runSession) predictPromptCmd(seq int, withStyle bool) tea.Cmd {
+	live := *s.live
+	msgs := append(agentcore.MessageList(nil), s.agentCtx.Messages...)
+	store, cwd, sessionID, mem := s.store, s.cwd, s.header.ID, s.memstore
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), predict.RequestTimeout)
+		defer cancel()
+		cfg := cli.BuildPredictConfig(ctx, &live, s.creds)
+		if withStyle {
+			cfg.Style = predict.CollectStyle(ctx, cli.PredictStyleSources(mem, store, cwd, sessionID), msgs)
+		}
+		text, err := predict.Generate(ctx, cfg, msgs)
+		return predictionDoneMsg{text: text, err: err, seq: seq}
 	}
 }
 
