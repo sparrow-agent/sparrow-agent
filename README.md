@@ -29,6 +29,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 - [插件](#插件)
 - [隔离工作区](#隔离工作区)
 - [Go 语义工具](#go-语义工具)
+- [多 Agent 编排与看板](#多-agent-编排与看板)
 - [自动交付验证](#自动交付验证)
 - [Hooks](#hooks)
 - [包管理](#包管理)
@@ -354,6 +355,8 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` > `[swarm].max_workers` > 默认 4 决定。可选参数 `model`（模型 id、`[swarm.models]` 别名、`connection:model` 或 `模型 @effort` 后缀）、`connection`、`provider`、`thinking_level`；省略或 `model="inherit"` 继承父级实时模型与思考等级。跨 provider/连接切换凭据独立解析，不借用父级网关密钥；切模型会产生额外模型调用成本 |
+| `swarm` | 多 Agent 编排协调工具（副作用工具，已加入 `trust.SideEffectTools`）：`add`/`send`/`status`/`models`/`model`/`wait`/`kill`/`title`/`board`；worker 可独立指定 `model`/`models`/`provider`/`connection`/`thinking_level` 与 `workspace`（`inherit` 默认 \| `worktree` 隔离 git worktree），支持 `n`/`tasks`/`models` 扇出（单次最多 32 个）与 `wait=false` 后台运行。worker 不含 `task`/`swarm` 嵌套工具、继承父级审批与 Hook 与工具策略，硬并发由共享信号量 `[swarm].max_workers`（`SPARROW_MAX_SUBAGENTS` 优先）约束；默认模型可用 `[swarm].default_model`。会产生多路并行模型请求成本 |
+| `swarm_board` | 共享留言板读写（纯内存消息，不直接产生文件/进程副作用）：主会话与 worker 均可 `read`/`post`；受 `--allowed-tools`/`--disallowed-tools swarm_board` 约束，Plan 模式不放行 |
 | `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
 | `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
@@ -558,9 +561,30 @@ fmt.Println(reply)
 
 ---
 
+## 多 Agent 编排与看板
+
+Sparrow 提供 `swarm` 工具、TUI/REPL 的 `/swarm` 命令以及 TUI 全屏实时看板 `/swarm board`，支持把目标拆成多个独立模型 / 独立连接的 worker 并行执行或对比：
+
+- **`/swarm` 子命令**（TUI、REPL 与 headless `-p "/swarm …"` 均支持）：
+  - `/swarm` 或 `/swarm status`：查看当前 worker 列表与默认 worker 模型。
+  - `/swarm models`：列出主模型、当前 `[swarm.models]` 别名、`[connections]` 连接及凭据是否已配置（只显示状态、绝不显示密钥）、可用的内置 Provider。
+  - `/swarm model [spec|inherit]`：查看或设置默认 worker 模型（模型 id、别名、连接名、`connection:model` 或 `@effort` 后缀；`inherit` 恢复跟随主模型）。
+  - `/swarm board [N] [--from <name>] [--kind <kind>]`、`/swarm board post [--to <t>|@t] <msg>`、`/swarm board clear`：查看/过滤、发帖、清空共享看板（文本路径）。TUI 中**裸 `/swarm board`**（不带其它参数）打开全屏实时 modal，其它 `/swarm board …` 子命令走文本输出。
+  - `/swarm kill [name|all]`（默认 `all`）终止 worker；`/swarm reset` 终止全部 worker 并清空名单与看板；`/swarm help` 查看帮助。
+  - `/swarm [flags] <goal>`：进入多 Agent 协调器。flags 包括 `-m/--model`（单个 worker 模型）、`--models m1,m2,...`（多模型面板/竞速）、`-n/--workers N`、`-w/--worktree`（每 worker 独立 worktree）、`--max-concurrency K`、`--thinking <level>`。**`--max-concurrency` 只是写入协调提示词的软约束**；真正的硬并发上限是 `[swarm].max_workers` 信号量（优先级 `SPARROW_MAX_SUBAGENTS` 环境变量 > `[swarm].max_workers` > 默认 4，与 `task` 共享同一信号量池）。
+- **看板 modal（TUI）**：三个页签 **Board**（最新消息置顶、选中高亮、Enter/Space 展开全文）、**Workers**（状态、模型、活动、耗时、分支、worktree、错误与输出）、**Models**（主模型、默认 worker 模型、别名、连接与就绪 Provider）。快捷键：`←`/`→` 或 Tab 切页、`↑`/`↓`/`PgUp`/`PgDn` 导航、`/` 过滤、`p` 发帖（支持 `@worker` 前缀）、`c` 清空看板、`k` 在 Workers 页异步终止选中 worker（不阻塞 UI）、`r` 刷新、`Esc`/`q`/`Ctrl+C` 关闭（有查询时第一次 `Esc` 只清查询）。500ms 定时刷新只更新内存快照，不在定时器里重算模型目录；支持 Bracketed Paste 直接粘贴到发帖框/过滤框，兼容主屏 inline 模式（modal 覆盖显示）。
+- **权限与嵌套边界（加固上游缺口）**：
+  - `swarm` 加入 `trust.SideEffectTools`，未受信目录按 A1 门拦截；`swarm` 与主会话 `swarm_board` 都在 `ValidateToolPolicy`/`ApplyToolPolicy` 与 `AllTools` 之前注册，`--allowed-tools`/`--disallowed-tools` 与 SDK `SetTools` 对它们照常生效。Plan 只读模式按类型白名单拒绝 `swarm`/`swarm_board`，TUI 也直接拒绝 Plan 模式下的 `/swarm` launch 目标。
+  - `ChildToolSet` 统一排除 `task`、`swarm`、`swarm_board`：`task` 子代理不能调用 `swarm` 扇出，worker 也不能再派生 `task`/`swarm`（防递归嵌套）。worker 额外拿到的 `BoardTool` 组装后会再过一次 `ApplyToolPolicy`，因此 `--disallowed-tools swarm_board` 不会被绕过（被禁后 `swarm` 工具本身照常可用）。
+  - worker 的 `RunConfig` 继承 `subagentRuntimeConfig` 的父级 `BeforeToolCall`/`AfterToolCall`（A1 审批确认与 PreToolUse/PostToolUse Hook，TUI/REPL 每轮同步到子代理上下文，headless 在 Hook 安装后同步）、Compaction 配置、工具策略与只读根限制；每个 worker 的工具与 Bash `Dir` 指向其实际工作目录，独立 worktree 内 worker 的 write/edit `ExtraRoots` 收敛为空（只能写候选 worktree）。worker 每轮结束显式执行 `RunConfig.Cleanup`（取消并回收该 worker 的后台 Bash 任务）后再发布终态并关闭 `done`。
+- **worktree 与 D3 基线对齐**：`workspace="worktree"`（或 `/swarm -w`）为每个 worker 在系统临时目录（`sparrow-swarm-*`）创建 `sparrow-swarm/<swarmID>/<name>` 分支的独立 git worktree，基于 D3 `workspace.CaptureBaseline` 冻结的**含未提交已跟踪修改与选定未跟踪文件**的基线叠加快照，而不是裸 `HEAD`。**不静默丢工作**：`kill`、`Reset` 或退出 `Close` 时先取消并回收 worker 及其后台 Bash，再检查 worktree——有未提交改动的保留目录和分支并报告路径；有额外提交但工作树干净的移除目录、保留分支并报告分支名；干净且无提交的移除目录与临时分支。`CloseNotes` / 退出 stderr 会汇总保留位置供找回。
+- **真实用量、预算与用量上报链**：worker 用量从子循环的 `MessageEndEvent`/`CompactionEvent` 中按 `SubAgentUsage` 累加真实 input/output/cache token 与 `EstimatedCostUSD`（不再用字符数估算），进度事件与状态里的 `Tokens` 为真实 token 数，同时经 `OnUsage` 汇入会话 `SetSubagentUsageHook` 上报链（使用非取消 ctx 保证 Kill 后仍上报）。`[swarm].max_tokens`（按 input+output 合计）与 `[swarm].max_cost_usd`（估算美元）限制当前 swarm 会话的累计预算（`0` 表示不限）：达到上限后正在运行的 worker 被取消并标记 `budget_limited`，后续 `add`/`send` 直接报预算耗尽错误。可在模型运行中途超限时在单次请求粒度后停止（存在一定单次超额，文档明确）。
+- **会话隔离与取消安全**：Manager 绑定会话生命周期而非仅进程——TUI `/clear`/`/new`、`/resume`、`/branch` 与 REPL `/clear`/`/resume`/`/fork`/`/clone` 切换会话时，先调用 `Reset()` 取消并等待全部旧 worker、清理 worktree（按上述保留规则）、清空名单与看板并重置新 `swarmID`，再重绑新会话的子代理 tracker（避免旧会话 worker 事件串入新会话状态文件），同时关闭已打开的 `/swarm board` modal 并使旧 tick 失效。`SwarmTool` 与 `/swarm` slash 闭包持有同一 Manager 指针原地 `Reset`，不会捕获过期会话指针。detached（`wait=false`）worker 绝不复制父轮次的 ProgressEmitter（父轮结束后 EventStream 已关闭，避免 `send on closed channel` panic），只携带 tracker 与独立生命周期 context。进程退出经 `env.CloseSwarm`（及 SDK `Session.Close`）幂等取消并等待所有 worker 后再做 worktree 清理并打印保留位置到 stderr。
+- **非沙箱边界与成本提醒**：worktree 隔离工具根和 git 分支，但不是 OS 级容器沙箱——Bash 显式使用绝对路径仍可能触及外部文件。每个 worker 每次调用都是独立的模型请求，`models`/`n`/`tasks` 扇出或后台多 worker 并行会产生成倍的模型 token 与费用消耗；建议配合 `[swarm].max_tokens`/`max_cost_usd` 与 `max_workers` 控制规模。SDK `agent` 会话同样注册 `swarm`/`swarm_board`（受工具策略约束），并在 `Session.Close()` 时回收。
+
 ## 项目信任
 
-交互模式会检查 `bash`、`write`、`edit`、`task`、`kill_bash` 和定时提醒的创建、删除操作。全屏 TUI 在未信任的目录中会向已配对的浏览器请求确认。没有确认渠道时会阻止操作，可用 `/trust once` 授权本次会话或 `/trust on` 保存信任。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
+交互模式会检查 `bash`、`write`、`edit`、`semantic_edit`、`task`、`swarm`、`kill_bash` 和定时提醒的创建、删除操作（`swarm_board` 仅为内存留言板消息，不列入副作用工具）。全屏 TUI 在未信任的目录中会向已配对的浏览器请求确认。没有确认渠道时会阻止操作，可用 `/trust once` 授权本次会话或 `/trust on` 保存信任。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
 
 - 首次在某目录启动 REPL 时会提示是否信任。
 - `--approve` / `-a` 为本次运行一次性授予会话级信任，跳过首次提示并免逐次确认。

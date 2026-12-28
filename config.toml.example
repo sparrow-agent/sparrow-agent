@@ -263,9 +263,14 @@ no_skills = false
 # Omitting model (or using "inherit") inherits the parent's live model/effort.
 # Changing models may incur additional model-token cost; credentials for each
 # connection resolve independently and are never borrowed from the parent key.
+# The `swarm` tool and `/swarm` commands use these settings too. Workers spawn in
+# the inherited tool dir or an isolated git worktree (sparrow-swarm/* branch from
+# a baseline including uncommitted changes); workers never get task/swarm tools.
 # [swarm]
-# max_workers = 4          # shared concurrency cap (SPARROW_MAX_SUBAGENTS wins)
-# default_model = ""       # optional default model spec (reserved for swarm workers)
+# max_workers = 4          # HARD concurrency semaphore cap (SPARROW_MAX_SUBAGENTS wins; shared with task)
+# default_model = ""       # optional default worker model spec ("inherit"/"" = parent model)
+# max_tokens = 0           # aggregate worker input+output token budget per session (0 = unlimited)
+# max_cost_usd = 0         # aggregate worker estimated USD budget per session (0 = unlimited)
 #
 # [swarm.models]
 # fast = "deepseek/deepseek-chat @low"

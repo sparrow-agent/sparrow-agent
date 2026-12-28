@@ -1,0 +1,325 @@
+package swarm
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+)
+
+func streamWithUsage(text string, inTok, outTok int, cost float64) provider.StreamFn {
+	return func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		s := provider.NewAssistantMessageEventStream(4)
+		msg := agentcore.AssistantMessage{
+			RoleField:  agentcore.RoleAssistant,
+			Model:      model,
+			Content:    agentcore.ContentList{agentcore.NewTextContent(text)},
+			StopReason: agentcore.StopReasonEndTurn,
+		}
+		if inTok > 0 || outTok > 0 || cost > 0 {
+			msg.Usage = &agentcore.Usage{InputTokens: inTok, OutputTokens: outTok, EstimatedCostUSD: cost}
+		}
+		go func() {
+			defer s.Close()
+			s.TryEmit(provider.StreamStartEvent{Partial: msg})
+			s.TryEmit(provider.StreamDoneEvent{Message: msg})
+			s.SetResult(msg)
+		}()
+		return s, nil
+	}
+}
+
+func TestSwarmWorkerBoardToolPolicyFilterAndRealUsage(t *testing.T) {
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent-model", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	resolver.SetStreamOverrideForTest(func(r ResolvedLLM) provider.StreamFn {
+		return func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			sawBoard := false
+			for _, tl := range llm.Tools {
+				switch tl.Name() {
+				case "swarm_board":
+					sawBoard = true
+				case "task", "swarm":
+					t.Errorf("worker received forbidden tool %q", tl.Name())
+				}
+			}
+			if sawBoard {
+				t.Errorf("worker received BoardTool despite policy filter removing it")
+			}
+			return streamWithUsage("real usage reply", 100, 50, 0.02)(ctx, model, llm, cfg)
+		}
+	})
+	var usageReports []runtime.SubAgentUsage
+	var usageMu sync.Mutex
+	mgr := NewManager(ManagerConfig{
+		RepoRoot:   t.TempDir(),
+		Resolver:   resolver,
+		ToolFilter: func(ts []agentcore.AgentTool) []agentcore.AgentTool { return applyBoardDropForTest(ts) },
+		ChildTools: func(workDir string) []agentcore.AgentTool {
+			return []agentcore.AgentTool{&agenttool.ReadTool{}}
+		},
+		OnUsage: func(_ context.Context, _, _ string, u runtime.SubAgentUsage, _ error) {
+			usageMu.Lock()
+			usageReports = append(usageReports, u)
+			usageMu.Unlock()
+		},
+	})
+	defer mgr.Close()
+
+	res, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "w1", Brief: "go", Model: "model-a"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if len(res) != 1 || res[0].Tokens != 150 || fmt.Sprintf("%.2f", res[0].CostUSD) != "0.02" {
+		t.Fatalf("expected real usage tokens=150 cost=0.02, got %+v", res)
+	}
+	snaps := mgr.Status()
+	if len(snaps) != 1 || snaps[0].Tokens != 150 {
+		t.Fatalf("Status should reflect real tokens, got %+v", snaps)
+	}
+	usageMu.Lock()
+	defer usageMu.Unlock()
+	if len(usageReports) != 1 || usageReports[0].InputTokens != 100 || usageReports[0].OutputTokens != 50 {
+		t.Fatalf("expected OnUsage reported once with real usage, got %+v", usageReports)
+	}
+}
+
+func applyBoardDropForTest(ts []agentcore.AgentTool) []agentcore.AgentTool {
+	var out []agentcore.AgentTool
+	for _, t := range ts {
+		if t.Name() != "swarm_board" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func TestSwarmTokenAndCostBudgetStopAndBlockNewWork(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		maxTokens int64
+		maxCost   float64
+	}{
+		{"token-budget", 120, 0},
+		{"cost-budget", 0, 0.25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := NewLLMResolver(func() ParentLLM {
+				return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+			}, pubconfig.Config{}, func(string) string { return "" })
+			resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+				return streamWithUsage("consumed budget", 100, 50, 0.5)
+			})
+			mgr := NewManager(ManagerConfig{
+				RepoRoot:   t.TempDir(),
+				Resolver:   resolver,
+				MaxTokens:  tc.maxTokens,
+				MaxCostUSD: tc.maxCost,
+			})
+			defer mgr.Close()
+
+			res, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "spender", Brief: "burn", Model: "model-a"})
+			if err != nil {
+				t.Fatalf("first Add should spawn worker (budget consumed during run): %v", err)
+			}
+			if res[0].State != WorkerBudgetLimited {
+				t.Fatalf("worker state = %s, want budget_limited (err=%s)", res[0].State, res[0].Error)
+			}
+			if _, err := mgr.Add(context.Background(), "c2", AddRequest{Name: "another", Brief: "more", Model: "model-a"}); err == nil || !strings.Contains(err.Error(), "budget exhausted") {
+				t.Fatalf("new Add after budget exhausted must fail with budget error, got %v", err)
+			}
+			if _, err := mgr.Send(context.Background(), "c3", "spender", "continue", true); err == nil || !strings.Contains(err.Error(), "budget exhausted") {
+				t.Fatalf("Send after budget exhausted must fail with budget error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestSwarmSemaphoreHardConcurrencyCap(t *testing.T) {
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	var active, peak atomic.Int32
+	gate := make(chan struct{})
+	resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+		return func(ctx context.Context, model string, llm provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			cur := active.Add(1)
+			for {
+				p := peak.Load()
+				if cur <= p || peak.CompareAndSwap(p, cur) {
+					break
+				}
+			}
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+			active.Add(-1)
+			return streamWithUsage("ok", 0, 0, 0)(ctx, model, llm, cfg)
+		}
+	})
+	mgr := NewManager(ManagerConfig{
+		RepoRoot: t.TempDir(),
+		Resolver: resolver,
+		Sem:      make(chan struct{}, 1),
+	})
+	defer mgr.Close()
+
+	waitFalse := false
+	if _, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "c", Brief: "work", Model: "model-a", N: 3, Wait: &waitFalse}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	// Give all three goroutines time to contend on the semaphore; peak must stay 1.
+	time.Sleep(150 * time.Millisecond)
+	close(gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := mgr.Wait(ctx, "all"); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("peak concurrent workers = %d, want hard cap 1", got)
+	}
+}
+
+func TestSwarmWorktreeUsesBaselineWithUncommittedAndPreservesOnClose(t *testing.T) {
+	repo := initTestRepo(t)
+	// Uncommitted tracked edit + untracked file before worker spawn.
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello user dirty edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "user-draft.txt"), []byte("untracked draft"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+		return streamWithUsage("ok", 0, 0, 0)
+	})
+	mgr := NewManager(ManagerConfig{RepoRoot: repo, Resolver: resolver})
+	t.Cleanup(func() { mgr.Close() })
+
+	res, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "wtd", Brief: "inspect", Workspace: "worktree"})
+	if err != nil {
+		t.Fatalf("Add worktree: %v", err)
+	}
+	wdir := res[0].WorkDir
+	if !strings.HasPrefix(res[0].Branch, "sparrow-swarm/") {
+		t.Fatalf("expected sparrow-swarm/ branch prefix, got %q", res[0].Branch)
+	}
+	b, err := os.ReadFile(filepath.Join(wdir, "README.md"))
+	if err != nil || string(b) != "hello user dirty edit\n" {
+		t.Fatalf("worker worktree missing user's uncommitted README state: %q err=%v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(wdir, "user-draft.txt")); err != nil {
+		t.Fatalf("worker worktree missing untracked baseline file: %v", err)
+	}
+	// Baseline dirty overlay makes worktree dirty relative to HEAD commit;
+	// original repo must remain untouched by worker changes.
+	if err := os.WriteFile(filepath.Join(wdir, "README.md"), []byte("worker edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origB, _ := os.ReadFile(filepath.Join(repo, "README.md"))
+	if string(origB) != "hello user dirty edit\n" {
+		t.Fatalf("worker edit leaked to original repo: %q", origB)
+	}
+
+	// Reset (session switch) preserves dirty worktree non-destructively and clears roster/board.
+	mgr.Reset()
+	if len(mgr.Status()) != 0 || len(mgr.Board(0)) != 0 {
+		t.Fatalf("Reset did not clear roster/board: %+v", mgr.Status())
+	}
+	if _, err := os.Stat(filepath.Join(wdir, "README.md")); err != nil {
+		t.Fatalf("dirty worktree file must be preserved after Reset, got %v", err)
+	}
+	mgr.Close()
+	notes := strings.Join(mgr.CloseNotes(), "\n")
+	if !strings.Contains(notes, wdir) || !strings.Contains(notes, res[0].Branch) {
+		t.Fatalf("CloseNotes should report retained worktree and branch path, got %q", notes)
+	}
+	// Test cleanup removes the retained worktree we deliberately kept.
+	cleanupRepoWorktree(t, repo, wdir, res[0].Branch)
+}
+
+func TestSwarmBackgroundBashCleanupCalledBeforeDone(t *testing.T) {
+	// Verify Manager invokes RunConfig.Cleanup on worker turn completion.
+	cleanupCalled := make(chan struct{}, 1)
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+		return streamWithUsage("finished", 0, 0, 0)
+	})
+	mgr := NewManager(ManagerConfig{
+		RepoRoot: t.TempDir(),
+		Resolver: resolver,
+		BuildRunConfig: func(workDir string, llm ResolvedLLM, tools []agentcore.AgentTool) runtime.RunConfig {
+			cfg := defaultWorkerRunConfig(llm, tools)
+			cfg.Cleanup = func() { cleanupCalled <- struct{}{} }
+			return cfg
+		},
+	})
+	defer mgr.Close()
+
+	res, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "cu", Brief: "go", Model: "model-a"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	// Add(wait=true) returns after doneCh closes, which happens after Cleanup ran.
+	_ = res
+	select {
+	case <-cleanupCalled:
+	case <-time.After(time.Second):
+		t.Fatal("RunConfig.Cleanup was not called before worker turn completion")
+	}
+}
+
+func TestSwarmFanOutLimitAndCatalogNoSecrets(t *testing.T) {
+	dir := t.TempDir()
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent-model", ProviderName: "anthropic"}
+	}, pubconfig.Config{
+		Connections: map[string]pubconfig.Connection{
+			"east": {Provider: "openai", BaseURL: "https://gateway.example.com/v1", Credential: "my-secret-cred", Model: "gpt-test"},
+		},
+		Swarm: pubconfig.SwarmSettings{Models: map[string]string{"fast": "east:gpt-test"}},
+	}, func(string) string { return "ambient-secret-value" })
+	resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+		return streamWithUsage("ok", 0, 0, 0)
+	})
+	mgr := NewManager(ManagerConfig{RepoRoot: dir, Resolver: resolver})
+	defer mgr.Close()
+
+	_, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "big", Brief: "x", N: 50})
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("expected fan-out cap error, got %v", err)
+	}
+	cat := mgr.Resolver().FormatCatalog("")
+	for _, secret := range []string{"ambient-secret-value"} {
+		if strings.Contains(cat, secret) {
+			t.Fatalf("catalog leaked secret %q: %s", secret, cat)
+		}
+	}
+	if !strings.Contains(cat, "fast") || !strings.Contains(cat, "east") {
+		t.Fatalf("catalog missing alias/connection info: %s", cat)
+	}
+}
+
+func cleanupRepoWorktree(t *testing.T, repo, dir, branch string) {
+	t.Helper()
+	_ = RemoveWorktree(context.Background(), repo, dir, branch, true)
+}

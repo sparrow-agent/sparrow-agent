@@ -27,6 +27,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
 
@@ -52,6 +53,7 @@ type Model struct {
 	themePicker themePicker
 	// configPicker is the interactive /config boolean-settings modal.
 	configPicker configPicker
+	swarmBoard   swarmBoard
 	// btw is the bottom /btw overlay panel, isolated from the main transcript.
 	btw       btwPanel
 	btwSeq    uint64
@@ -654,6 +656,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the whole clipboard payload as one message. A multi-line paste is
 		// collapsed to a compact placeholder (expanded at submit); a single-line
 		// paste is inserted verbatim. Allowed both idle and while running.
+		if m.swarmBoard.active {
+			m.swarmBoard.pasteText(msg.Content)
+			m.relayout()
+			return m, nil
+		}
 		if !m.hasModalPicker() {
 			return m.handlePaste(msg.Content)
 		}
@@ -662,6 +669,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ClipboardMsg:
 		// OSC52 clipboard read reply (from tea.ReadClipboard on Ctrl+V / Cmd+V).
 		// Route through the same collapse-or-insert path as bracketed paste.
+		if m.swarmBoard.active {
+			m.swarmBoard.pasteText(msg.Content)
+			m.relayout()
+			return m, nil
+		}
 		if !m.hasModalPicker() {
 			return m.handlePaste(msg.Content)
 		}
@@ -681,6 +693,26 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
+
+	case swarmBoardTickMsg:
+		if m.swarmBoard.active && msg.seq == m.swarmBoard.seq {
+			m.swarmBoard.refresh()
+			m.relayout()
+			return m, m.tickSwarmBoard(msg.seq)
+		}
+		return m, nil
+
+	case swarmBoardKillDoneMsg:
+		if m.swarmBoard.active {
+			if msg.err != nil {
+				m.swarmBoard.notice = "kill failed: " + msg.err.Error()
+			} else if msg.notice != "" {
+				m.swarmBoard.notice = msg.notice
+			}
+			m.swarmBoard.refresh()
+			m.relayout()
+		}
+		return m, nil
 
 	case spinnerTickMsg:
 		// Advance the working animation and schedule the next frame, but only while
@@ -1060,6 +1092,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.btw.active {
 		return m.handleBtwPanelKey(msg)
+	}
+	if m.swarmBoard.active {
+		return m.handleSwarmBoardKey(msg)
 	}
 	if !m.running && m.themePicker.active {
 		return m.handleThemePickerKey(msg)
@@ -1561,6 +1596,21 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.menu.close()
 			m.fileMenu.close()
 			m.syncStatusHint()
+		}
+	}
+	if strings.TrimSpace(line) == "/swarm board" {
+		clearIfInteractive()
+		return m.runSwarmBoardCommand(line)
+	}
+	if line == "/swarm" || strings.HasPrefix(line, "/swarm ") {
+		if m.session != nil && m.session.work.Plan {
+			sub := strings.TrimSpace(strings.TrimPrefix(line, "/swarm"))
+			if cmd, err := swarm.ParseCommand(sub); err == nil && cmd.Kind == swarm.CmdLaunch {
+				clearIfInteractive()
+				m.transcript.addSystem("/swarm launch disabled in read-only plan mode")
+				m.relayout()
+				return m, nil
+			}
 		}
 	}
 	if line == "/btw" || strings.HasPrefix(line, "/btw ") {
@@ -2192,7 +2242,7 @@ func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) hasModalPicker() bool {
-	return m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active
+	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active
 }
 
 func (m Model) bannerOptions() Options {
@@ -2213,6 +2263,7 @@ func (m Model) bannerOptions() Options {
 }
 
 func (m *Model) resetTranscriptForSession() {
+	m.swarmBoard.close()
 	m.statusLine.resetSession()
 	m.invalidateRecap()
 	m.invalidatePrediction()
@@ -2650,6 +2701,9 @@ func (m Model) shutdownForExit() {
 	}
 	if m.session != nil {
 		m.session.stopRemote()
+		if m.session.swarmMgr != nil {
+			m.session.swarmMgr.Close()
+		}
 	}
 }
 
@@ -2810,6 +2864,9 @@ func (m Model) View() tea.View {
 // with applySelection for display, and selectedText reuses it to extract the
 // copied text from the exact rows the user sees.
 func (m Model) renderContent() string {
+	if m.swarmBoard.active {
+		return m.renderSwarmBoardContent()
+	}
 	if m.themePicker.active {
 		return m.renderThemePickerContent()
 	}

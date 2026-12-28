@@ -610,6 +610,10 @@ type SwarmSettings struct {
 	MaxWorkers   int               `toml:"max_workers,omitempty" json:"maxWorkers,omitempty"`
 	DefaultModel string            `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       map[string]string `toml:"models,omitempty" json:"models,omitempty"`
+	// MaxTokens bounds aggregate worker input+output tokens per swarm manager
+	// session (0 = unlimited). MaxCostUSD bounds aggregate estimated USD cost.
+	MaxTokens  int64   `toml:"max_tokens,omitempty" json:"maxTokens,omitempty"`
+	MaxCostUSD float64 `toml:"max_cost_usd,omitempty" json:"maxCostUsd,omitempty"`
 }
 
 // Status line defaults and bounds.
@@ -808,6 +812,12 @@ func Validate(cfg Config) []Diagnostic {
 	}
 	if cfg.Swarm.MaxWorkers < 0 {
 		addErr("swarm.max_workers", "swarm.max_workers cannot be negative")
+	}
+	if cfg.Swarm.MaxTokens < 0 {
+		addErr("swarm.max_tokens", "swarm.max_tokens cannot be negative")
+	}
+	if cfg.Swarm.MaxCostUSD < 0 || math.IsNaN(cfg.Swarm.MaxCostUSD) || math.IsInf(cfg.Swarm.MaxCostUSD, 0) {
+		addErr("swarm.max_cost_usd", "swarm.max_cost_usd must be a finite non-negative number")
 	}
 	if wm := strings.ToLower(strings.TrimSpace(cfg.Workspace.Mode)); wm != "" && wm != "direct" && wm != "worktree" {
 		addErr("workspace.mode", fmt.Sprintf("invalid workspace.mode %q (want direct|worktree)", cfg.Workspace.Mode))

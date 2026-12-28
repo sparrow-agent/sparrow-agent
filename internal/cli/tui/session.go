@@ -43,6 +43,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
@@ -54,6 +55,7 @@ import (
 // flattening rewrite.
 type runSession struct {
 	steering        *cli.Steering
+	swarmMgr        *swarm.Manager
 	reviewGate      *run.ReviewGateSession
 	work            goal.Mode
 	store           *session.Store
@@ -278,6 +280,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	trust.RegisterCommand(s.slash, mgr, cwd)
 	run.RegisterHooksCommand(s.slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
 	run.RegisterWorkspaceCommand(s.slash, opts.Workspace)
+	s.swarmMgr = run.SwarmFromTools(opts.Tools)
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated
 	// hook set, build the dispatcher, dispatch SessionStart once, and compose the
@@ -320,6 +323,11 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 // source ("startup", "clear", or "resume"), and rebuilds onEvent so
 // SessionEnd/PreCompact hooks observe the new session ID.
 func (s *runSession) rebindSessionHooks(source string) {
+	// Cancel/wait all swarm workers and clean isolated worktrees from the old
+	// chat session before rebinding the sub-agent tracker to the new session ID.
+	if s.swarmMgr != nil && source != "startup" {
+		s.swarmMgr.Reset()
+	}
 	s.hookDeps.SessionID = s.header.ID
 	s.subagentTracker = subagentstatus.Rebind(s.subagentTracker, s.hookDeps.SessionID, s.cwd)
 	if s.reminders != nil {

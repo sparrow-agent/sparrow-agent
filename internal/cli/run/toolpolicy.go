@@ -319,14 +319,16 @@ func nameSet(names []string) map[string]struct{} {
 	return set
 }
 
-// ChildToolSet builds the tool set for a task sub-agent: the builtins with
-// "task" removed (the nesting guard capping delegation depth at one), narrowed by
-// the parent's policy.
+// ChildToolSet builds the tool set for a task sub-agent or swarm worker: the
+// builtins with "task", "swarm" and "swarm_board" removed (the nesting guard
+// preventing recursive delegation/swarm fan-out), narrowed by the parent's
+// policy. Swarm workers append their own BoardTool and pass it through
+// ApplyToolPolicy again.
 //
 // Inheriting the policy is load-bearing, not a nicety. A child that ignored it
 // would be a one-line escape from the boundary: under --disallowed-tools bash the
 // model could dispatch a sub-agent and run bash there instead. Any future spawn
 // path must route through here for the same reason.
 func ChildToolSet(cwd string, policy ToolPolicy) []agentcore.AgentTool {
-	return ApplyToolPolicy(BuiltinToolsExcept(cwd, false, "task"), policy)
+	return ApplyToolPolicy(BuiltinToolsExcept(cwd, false, "task", "swarm", "swarm_board"), policy)
 }

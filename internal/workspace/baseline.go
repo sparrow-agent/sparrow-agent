@@ -231,6 +231,13 @@ func computeBaselineID(b *Baseline) string {
 
 // applyBaselineOverlay overlays the baseline's dirty/untracked state onto a
 // fresh checkout, handling file<->directory transitions and exact modes.
+// ApplyBaselineOverlay applies an immutable baseline's dirty-tracked, selected
+// untracked, deleted and mode/symlink state onto dstDir (used by swarm worker
+// worktrees so workers start from the same frozen baseline as the session).
+func ApplyBaselineOverlay(b *Baseline, dstDir string) error {
+	return applyBaselineOverlay(b, dstDir)
+}
+
 func applyBaselineOverlay(b *Baseline, dstDir string) error {
 	keys := make([]string, 0, len(b.Files))
 	for k := range b.Files {

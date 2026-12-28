@@ -46,6 +46,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
@@ -53,17 +54,19 @@ import (
 // replDeps bundles the collaborators a REPL run needs. They are assembled once
 // by Run and reused across every prompt in the session.
 type replDeps struct {
-	reviewGate     *run.ReviewGateSession
-	reviewCfg      config.ReviewConfig
-	pendingInputs  []pendingInput
-	resumeConfig   cli.ResumeFunc
-	overridePrompt bool
-	store          *session.Store
-	header         session.SessionHeader
-	agentCtx       *agentcore.AgentContext
-	baseSysPrompt  string
-	live           *cli.LiveConfig
-	reg            *agenttool.ToolRegistry
+	swarmMgr         *swarm.Manager
+	setSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
+	reviewGate       *run.ReviewGateSession
+	reviewCfg        config.ReviewConfig
+	pendingInputs    []pendingInput
+	resumeConfig     cli.ResumeFunc
+	overridePrompt   bool
+	store            *session.Store
+	header           session.SessionHeader
+	agentCtx         *agentcore.AgentContext
+	baseSysPrompt    string
+	live             *cli.LiveConfig
+	reg              *agenttool.ToolRegistry
 	// reminders holds the per-turn system-reminder providers (US-002). It is nil
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.
@@ -222,6 +225,9 @@ func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 // and status lines to out (os.Stdout). It is the interactive replacement for the
 // bubbletea program.
 func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
+	if sm := deps.swarmMgr; sm != nil {
+		defer sm.Close()
+	}
 	if deps.goal == nil {
 		deps.goal = agenttool.NewGoalState()
 	}
@@ -781,6 +787,11 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.dispatcher != nil {
 		run.InstallSeams(&cfg, deps.dispatcher, deps.hookDeps)
 	}
+	// Propagate this turn's parent approval + hook chain to child sub-agents and
+	// swarm workers (mirrors the TUI's per-turn setSubagentHooks call).
+	if deps.setSubagentHooks != nil {
+		deps.setSubagentHooks(cfg.Batch.BeforeToolCall, cfg.Batch.AfterToolCall)
+	}
 	// Due session-local reminders ride the follow-up seam (issue #565): when the
 	// run is about to settle, the scheduler queues each due reminder as a normal
 	// user turn. A nil scheduler (no schedule_* tools) leaves the seam unwired.
@@ -1119,6 +1130,9 @@ func pathCommandArg(line, cmd string) string {
 }
 
 func runClear(out io.Writer, deps *replDeps) {
+	if deps.swarmMgr != nil {
+		deps.swarmMgr.Reset()
+	}
 	cli.PersistTurn(out, deps)
 	now := time.Now().UTC()
 	newID := cli.NextUniqueSessionID(deps.store, deps.header.ID, now)
@@ -1644,6 +1658,9 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 		deps.reminders.DropOneShots()
 	}
 	deps.lastResumeIDs = nil
+	if deps.swarmMgr != nil {
+		deps.swarmMgr.Reset()
+	}
 	deps.hookDeps.SessionID = h.ID
 	deps.subagentTracker = subagentstatus.Rebind(deps.subagentTracker, h.ID, deps.cwd)
 	if deps.dispatcher != nil {
