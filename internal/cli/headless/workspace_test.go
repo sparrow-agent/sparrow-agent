@@ -84,6 +84,10 @@ func setupHeadlessWSRepo(t *testing.T) string {
 }
 
 func runHeadlessWS(t *testing.T, repo string, autoApply bool, beforeFinal func()) (int, string) {
+	return runHeadlessWSDir(t, repo, autoApply, beforeFinal)
+}
+
+func runHeadlessWSDir(t *testing.T, repo string, autoApply bool, beforeFinal func()) (int, string) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("SPARROW_HOME", home)
@@ -106,9 +110,7 @@ func runHeadlessWS(t *testing.T, repo string, autoApply bool, beforeFinal func()
 		ThinkingLevel:  "off",
 	}, &out, &errOut)
 	if env.Workspace != nil && env.Workspace.Candidate != nil {
-		if _, err := os.Stat(env.Workspace.Candidate.Dir); !os.IsNotExist(err) {
-			t.Fatalf("candidate worktree dir still exists after headless Run: %v", err)
-		}
+		t.Cleanup(func() { _ = os.RemoveAll(env.Workspace.Candidate.Dir) })
 	}
 	return code, errOut.String()
 }
@@ -119,6 +121,7 @@ func TestHeadlessWorktreeDefaultKeepsOriginalAndSavesBundle(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderrText)
 	}
+	assertNoCandidateDirs(t, stderrText)
 	if got := readWSFile(t, filepath.Join(repo, "a.txt")); got != "HEAD CONTENT\n" {
 		t.Fatalf("original file changed without apply: %q", got)
 	}
@@ -145,6 +148,7 @@ func TestHeadlessWorktreeAutoApplySucceedsAndConflictRefuses(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("auto-apply exit = %d stderr=%s", code, stderrText)
 	}
+	assertNoCandidateDirs(t, stderrText)
 	if got := readWSFile(t, filepath.Join(repo, "a.txt")); got != "CANDIDATE CONTENT\n" {
 		t.Fatalf("auto-apply did not update original: %q", got)
 	}
@@ -161,6 +165,19 @@ func TestHeadlessWorktreeAutoApplySucceedsAndConflictRefuses(t *testing.T) {
 	}
 	if got := readWSFile(t, filepath.Join(repo2, "a.txt")); got != "EXTERNAL DURING RUN\n" {
 		t.Fatalf("conflict overwrote external edit: %q", got)
+	}
+	// Conflict auto-apply must PRESERVE the candidate directory path on disk.
+	if !strings.Contains(stderr2, "candidate worktree PRESERVED on disk") {
+		t.Fatalf("conflict stderr should report preserved candidate dir: %s", stderr2)
+	}
+}
+
+func assertNoCandidateDirs(t *testing.T, stderrText string) {
+	t.Helper()
+	for _, line := range strings.Split(stderrText, "\n") {
+		if strings.Contains(line, "candidate worktree PRESERVED") {
+			t.Fatalf("unexpected preserved candidate on success path: %s", line)
+		}
 	}
 }
 

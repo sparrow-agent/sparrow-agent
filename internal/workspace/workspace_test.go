@@ -406,3 +406,31 @@ func TestRenamePatchPairingAndApply(t *testing.T) {
 		t.Fatalf("rename target content = %q", got)
 	}
 }
+
+func TestAddedSymlinkRollbackRemovesPath(t *testing.T) {
+	repo := initWorkspaceRepo(t)
+	journalDir := t.TempDir()
+	target := "link-target"
+	sumBytes := sha256.Sum256([]byte("symlink:" + target))
+	afterDig := hex.EncodeToString(sumBytes[:])
+	before := readFile(t, filepath.Join(repo, "tracked.txt"))
+	bsum := sha256.Sum256([]byte(before))
+	ps := &PatchSet{
+		BaselineID: "b", CandidateID: "c",
+		Changes: []FileChange{
+			{Kind: ChangeModify, Path: "tracked.txt", BeforeKind: KindFile, AfterKind: KindFile, BeforeMode: 0o644, AfterMode: 0o644, BeforeDig: hex.EncodeToString(bsum[:]), BeforeBytes: []byte(before), AfterBytes: []byte("mod\n")},
+			{Kind: ChangeSymlink, Path: "new-sym", AfterKind: KindSymlink, AfterMode: 0o777, AfterLink: target, AfterDig: afterDig},
+			{Kind: ChangeSymlink, Path: "bad-sym", AfterKind: KindSymlink, AfterLink: "x\x00y"},
+		},
+	}
+	// Preflight for bad-sym passes; apply fails at bad-sym after tracked.txt and new-sym succeeded.
+	if _, err := ApplyWithJournal(repo, ps, journalDir); err == nil {
+		t.Fatal("expected failure on bad-sym")
+	}
+	if _, err := os.Lstat(filepath.Join(repo, "new-sym")); !os.IsNotExist(err) {
+		t.Fatalf("rolled-back added symlink left a file behind (want removed): err=%v", err)
+	}
+	if got := readFile(t, filepath.Join(repo, "tracked.txt")); got != before {
+		t.Fatalf("tracked.txt not rolled back: %q", got)
+	}
+}

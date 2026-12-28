@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,37 +16,52 @@ import (
 
 // WorkspaceSession owns one immutable-baseline candidate worktree and its
 // explicit apply/discard/recover/exit lifecycle. Methods are goroutine-safe.
+// OrigRoot and Candidate.Dir are both git repository top-level roots so patch
+// paths and baseline-relative paths line up even when launched from a subdir.
 type WorkspaceSession struct {
 	mu sync.Mutex
 
 	OrigRoot    string
 	Manager     *workspace.Manager
-	Baseline    *workspace.Baseline
+	Baseline    *workspace.Baseline // initial immutable baseline (never mutated)
 	Candidate   *workspace.Candidate
 	Applied     bool
 	AppliedDig  string
 	Closed      bool
 	lastSummary string
 
-	journalDir string
-	bundleDir  string
-	snap       *agenttool.FileSnapshotRecorder
+	appliedBaseline *workspace.Baseline // expected original state for remaining diffs
+	journalDir      string
+	bundleDir       string
+	snap            *agenttool.FileSnapshotRecorder
 }
 
-func newWorkspaceSession(origRoot string, mgr *workspace.Manager, base *workspace.Baseline, cand *workspace.Candidate) *WorkspaceSession {
+func newWorkspaceSession(origRepoTop string, mgr *workspace.Manager, base *workspace.Baseline, cand *workspace.Candidate) *WorkspaceSession {
 	cfgDir := ConfigDir()
 	return &WorkspaceSession{
-		OrigRoot:   origRoot,
-		Manager:    mgr,
-		Baseline:   base,
-		Candidate:  cand,
-		journalDir: filepath.Join(cfgDir, "workspace-journal"),
-		bundleDir:  filepath.Join(cfgDir, "workspace-patches"),
+		OrigRoot:        origRepoTop,
+		Manager:         mgr,
+		Baseline:        base,
+		Candidate:       cand,
+		appliedBaseline: cloneBaselineShallow(base),
+		journalDir:      filepath.Join(cfgDir, "workspace-journal"),
+		bundleDir:       filepath.Join(cfgDir, "workspace-patches"),
 	}
 }
 
-// ToolRoot returns the candidate directory where session file and shell tools
-// execute. After Close it still returns the former path for diagnostics.
+func cloneBaselineShallow(b *workspace.Baseline) *workspace.Baseline {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	cp.Files = make(map[string]workspace.FileState, len(b.Files))
+	for k, v := range b.Files {
+		cp.Files[k] = v
+	}
+	return &cp
+}
+
+// ToolRoot returns the candidate worktree root directory.
 func (s *WorkspaceSession) ToolRoot() string {
 	if s == nil || s.Candidate == nil {
 		return ""
@@ -53,28 +69,41 @@ func (s *WorkspaceSession) ToolRoot() string {
 	return s.Candidate.Dir
 }
 
-// mapToolDir maps a directory inside the original project root onto the
+// mapToolDir maps a directory inside the original repository onto the
 // corresponding directory inside the candidate worktree.
 func (s *WorkspaceSession) mapToolDir(dir string) string {
 	root := s.ToolRoot()
 	if root == "" || strings.TrimSpace(dir) == "" {
 		return root
 	}
-	rel, err := filepath.Rel(s.OrigRoot, dir)
+	// Normalize symlink paths (e.g. macOS /var -> /private/var) before Rel.
+	canon := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	origRoot := canon(s.OrigRoot)
+	inDir := canon(dir)
+	rel, err := filepath.Rel(origRoot, inDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return root
 	}
 	return filepath.Join(root, rel)
 }
 
+// diffLocked returns remaining unapplied changes: candidate - appliedBaseline.
 func (s *WorkspaceSession) diffLocked(ctx context.Context) (*workspace.PatchSet, error) {
 	if s.Candidate == nil {
 		return nil, fmt.Errorf("workspace: no candidate")
 	}
-	return workspace.DiffAgainstBaseline(ctx, s.Baseline, s.Candidate.Dir, s.Candidate.ID)
+	base := s.appliedBaseline
+	if base == nil {
+		base = s.Baseline
+	}
+	return workspace.DiffAgainstBaseline(ctx, base, s.Candidate.Dir, s.Candidate.ID)
 }
 
-// Status returns a concise text summary of the candidate workspace.
 func (s *WorkspaceSession) Status() string {
 	if s == nil {
 		return "workspace: direct mode (no isolated candidate)"
@@ -89,10 +118,10 @@ func (s *WorkspaceSession) Status() string {
 	}
 	state := "not applied (original repository unchanged by candidate)"
 	if s.Applied {
-		state = fmt.Sprintf("applied to original (patch %s)", s.AppliedDig)
+		state = fmt.Sprintf("applied to original at least once (last patch %s); below are remaining unapplied changes", s.AppliedDig)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "workspace mode: worktree\noriginal repo: %s\ncandidate dir: %s\nbaseline: %s\nchanges vs baseline: %d file(s)\nstate: %s", s.OrigRoot, s.Candidate.Dir, s.Baseline.ID, len(ps.Changes), state)
+	fmt.Fprintf(&b, "workspace mode: worktree\noriginal repo root: %s\ncandidate root: %s\nbaseline: %s\nunapplied changes: %d file(s)\nstate: %s", s.OrigRoot, s.Candidate.Dir, s.Baseline.ID, len(ps.Changes), state)
 	if s.Closed {
 		b.WriteString(" (closed)")
 	}
@@ -103,7 +132,6 @@ func (s *WorkspaceSession) Status() string {
 	return b.String()
 }
 
-// Diff returns the human-readable patch preview (candidate - baseline).
 func (s *WorkspaceSession) Diff(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("workspace: not in worktree mode")
@@ -118,23 +146,36 @@ func (s *WorkspaceSession) Diff(ctx context.Context) (string, error) {
 }
 
 func (s *WorkspaceSession) applyLocked(ctx context.Context) (string, error) {
-	if s.Applied {
-		return fmt.Sprintf("workspace changes already applied to original repository (patch %s)", s.AppliedDig), nil
-	}
 	ps, err := s.diffLocked(ctx)
 	if err != nil {
 		return "", err
 	}
 	if ps.IsEmpty() {
-		return "candidate workspace has no changes to apply", nil
+		return "candidate workspace has no unapplied changes to apply", nil
 	}
 	rec, err := workspace.ApplyWithJournal(s.OrigRoot, ps, s.journalDir)
 	if err != nil {
-		msg := fmt.Sprintf("apply failed (conflicts are never overwritten; any partial writes were rolled back): %v", err)
+		msg := fmt.Sprintf("apply failed (conflicts are never overwritten; partial writes rolled back when possible): %v", err)
 		if rec != nil && !rec.RolledBack {
 			msg += fmt.Sprintf(" — journal %s incomplete; run /workspace recover or inspect %s", rec.ID, s.journalDir)
 		}
 		return msg, err
+	}
+	// Advance appliedBaseline to the just-applied After states so further edits
+	// and subsequent applies compute exact deltas against current original state.
+	if s.appliedBaseline == nil {
+		s.appliedBaseline = cloneBaselineShallow(s.Baseline)
+	}
+	for _, c := range ps.Changes {
+		switch c.Kind {
+		case workspace.ChangeRename:
+			s.appliedBaseline.Files[c.OldPath] = workspace.FileState{RelPath: c.OldPath, Deleted: true}
+			s.appliedBaseline.Files[c.Path] = afterFileState(c)
+		case workspace.ChangeDelete:
+			s.appliedBaseline.Files[c.Path] = workspace.FileState{RelPath: c.Path, Deleted: true}
+		default:
+			s.appliedBaseline.Files[c.Path] = afterFileState(c)
+		}
 	}
 	s.Applied = true
 	s.AppliedDig = rec.PatchDigest
@@ -143,8 +184,13 @@ func (s *WorkspaceSession) applyLocked(ctx context.Context) (string, error) {
 	return msg, nil
 }
 
-// Apply explicitly applies candidate changes back to the original repository
-// with conflict preflight and journaled rollback. Never overwrites conflicts.
+func afterFileState(c workspace.FileChange) workspace.FileState {
+	return workspace.FileState{
+		RelPath: c.Path, Kind: c.AfterKind, Mode: c.AfterMode, Digest: c.AfterDig,
+		LinkTarget: c.AfterLink, Size: int64(len(c.AfterBytes)), Binary: c.Binary, Content: c.AfterBytes,
+	}
+}
+
 func (s *WorkspaceSession) Apply(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("workspace: not in worktree mode")
@@ -157,8 +203,6 @@ func (s *WorkspaceSession) Apply(ctx context.Context) (string, error) {
 	return s.applyLocked(ctx)
 }
 
-// Discard resets the candidate worktree back to the frozen baseline. Allowed
-// only before the candidate has been applied to the original repository.
 func (s *WorkspaceSession) Discard(ctx context.Context) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("workspace: not in worktree mode")
@@ -175,14 +219,11 @@ func (s *WorkspaceSession) Discard(ctx context.Context) (string, error) {
 		return fmt.Sprintf("discard failed: %v", err), err
 	}
 	if s.snap != nil {
-		// The reset rewrote candidate files itself; clear prior version
-		// observations so A3 does not flag the reset as an external edit.
 		s.snap.Reset()
 	}
 	return "candidate workspace reset to frozen baseline; original repository unchanged", nil
 }
 
-// Recover rolls back interrupted journaled applies for the original repo.
 func (s *WorkspaceSession) Recover(ctx context.Context) (string, error) {
 	restored, err := workspace.RecoverIncomplete(s.journalDir, s.OrigRoot)
 	if err != nil {
@@ -194,10 +235,11 @@ func (s *WorkspaceSession) Recover(ctx context.Context) (string, error) {
 	return fmt.Sprintf("recovered interrupted workspace apply: restored %d file(s): %s", len(restored), strings.Join(restored, ", ")), nil
 }
 
-// Close performs final cleanup once. Unapplied non-empty candidate changes are
-// either applied (autoApply=true, refusing on conflict) or saved losslessly to
-// a timestamped bundle before background jobs are stopped and worktrees
-// removed. Calling Close again is a no-op returning the recorded summary.
+// Close performs final cleanup once. Remaining unapplied changes are saved
+// losslessly (or applied when autoApply=true) BEFORE destroying the candidate.
+// If diffing, applying or bundle-saving fails, Close returns a non-nil error
+// AND preserves the candidate worktree on disk so changes can never be silently
+// lost. Repeated Close calls after a completed cleanup are no-ops.
 func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary string, retErr error) {
 	if s == nil {
 		return "", nil
@@ -213,23 +255,38 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 	}()
 
 	var notes []string
+	preserveCandidate := false
 	ps, diffErr := s.diffLocked(ctx)
 	if diffErr != nil {
-		notes = append(notes, fmt.Sprintf("final candidate diff failed: %v", diffErr))
+		notes = append(notes, fmt.Sprintf("final candidate diff failed (candidate preserved): %v", diffErr))
+		retErr = errors.Join(retErr, fmt.Errorf("workspace final diff failed: %w", diffErr))
+		preserveCandidate = true
 	}
-	if !s.Applied && ps != nil && !ps.IsEmpty() {
+	if !preserveCandidate && ps != nil && !ps.IsEmpty() {
 		if autoApply {
 			msg, aerr := s.applyLocked(ctx)
 			notes = append(notes, msg)
 			if aerr != nil {
-				notes = append(notes, s.saveBundleNoteLocked(ps))
-				retErr = fmt.Errorf("workspace auto-apply failed: %w", aerr)
+				bundleNote, berr := s.saveBundleLocked(ps)
+				notes = append(notes, bundleNote)
+				retErr = errors.Join(retErr, fmt.Errorf("workspace auto-apply failed: %w", aerr), berr)
+				preserveCandidate = true
 			}
 		} else {
-			notes = append(notes, s.saveBundleNoteLocked(ps))
+			bundleNote, berr := s.saveBundleLocked(ps)
+			notes = append(notes, bundleNote)
+			if berr != nil {
+				retErr = errors.Join(retErr, berr)
+				preserveCandidate = true
+			}
 		}
-	} else if s.Applied {
-		notes = append(notes, fmt.Sprintf("candidate changes were already applied to original repository (patch %s)", s.AppliedDig))
+	} else if !preserveCandidate && s.Applied {
+		notes = append(notes, fmt.Sprintf("candidate changes were applied to original repository (last patch %s; no remaining unapplied changes)", s.AppliedDig))
+	}
+
+	if preserveCandidate {
+		notes = append(notes, fmt.Sprintf("candidate worktree PRESERVED on disk for manual recovery (original repo left intact where conflicts failed): %s", s.Candidate.Dir))
+		return strings.Join(notes, "\n"), retErr
 	}
 
 	if err := s.Manager.Destroy(ctx, s.Candidate); err != nil {
@@ -244,15 +301,15 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 	return strings.Join(notes, "\n"), retErr
 }
 
-func (s *WorkspaceSession) saveBundleNoteLocked(ps *workspace.PatchSet) string {
+func (s *WorkspaceSession) saveBundleLocked(ps *workspace.PatchSet) (string, error) {
 	if s.bundleDir == "" {
-		return "unapplied candidate changes were discarded (no bundle directory configured)"
+		return "bundle directory is empty (no bundle saved)", errors.New("workspace: bundle directory not configured")
 	}
 	path, err := workspace.SavePatchBundle(s.bundleDir, ps)
 	if err != nil {
-		return fmt.Sprintf("could not save unapplied patch bundle: %v", err)
+		return fmt.Sprintf("failed to save unapplied patch bundle: %v", err), err
 	}
-	return fmt.Sprintf("unapplied candidate changes saved before cleanup (original repo not overwritten): %s (preview: %s)", path, strings.TrimSuffix(path, ".json")+".patch")
+	return fmt.Sprintf("unapplied candidate changes saved (original repo not overwritten): %s (preview: %s)", path, strings.TrimSuffix(path, ".json")+".patch"), nil
 }
 
 // RegisterWorkspaceCommand installs /workspace when an isolated session exists.

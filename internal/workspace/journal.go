@@ -310,7 +310,9 @@ func restoreBeforeEntry(root string, c FileChange, journalDir string) error {
 	if err != nil {
 		return err
 	}
-	if c.Kind == ChangeAdd && c.BeforeKind == "" {
+	if c.BeforeKind == "" {
+		// Added in candidate (any change kind: file, symlink, type change) ->
+		// rollback removes the newly introduced path rather than writing a file.
 		return os.RemoveAll(dst)
 	}
 	beforeData := c.BeforeBytes

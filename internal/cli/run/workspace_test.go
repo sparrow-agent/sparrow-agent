@@ -235,7 +235,7 @@ func TestWorktreeDiscardAndExitBundleWithoutApply(t *testing.T) {
 	}
 	// Locate saved JSON bundle path from summary.
 	for _, line := range strings.Split(summary, "\n") {
-		if strings.Contains(line, "saved before cleanup:") {
+		if strings.Contains(line, "unapplied candidate changes saved") {
 			path := strings.Fields(strings.SplitN(line, ": ", 2)[1])[0]
 			ps, lerr := workspace.LoadPatchBundle(path)
 			if lerr != nil || ps.IsEmpty() {
@@ -269,9 +269,139 @@ func TestWorktreeExitAutoApplyConflictReturnsErrorAndKeepsOriginal(t *testing.T)
 	if got := wsRead(t, filepath.Join(repo, "tracked.txt")); got != "EXTERNAL USER CHANGE\n" {
 		t.Fatalf("conflicting auto-apply overwrote external edit: %q", got)
 	}
-	if _, err := os.Stat(cdir); !os.IsNotExist(err) {
-		t.Fatalf("candidate dir not cleaned after failed auto-apply: %v", err)
+	// Failed auto-apply preserves candidate on disk AND saves a bundle (no loss).
+	if _, err := os.Stat(cdir); err != nil {
+		t.Fatalf("candidate dir must be PRESERVED after failed auto-apply: %v", err)
 	}
+}
+
+func TestWorktreeSequentialApplyAndDeltaBundle(t *testing.T) {
+	repo := wsRepo(t)
+	env := setupTestWorktreeEnv(t, repo)
+	wsWriteFile := func(s string) {
+		if wr, err := writeToolCall(env.Tools, "tracked.txt", s); err != nil || wr.IsError {
+			t.Fatalf("write %q: %v", s, err)
+		}
+	}
+	wsWriteFile("v1\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := env.Workspace.Apply(ctx); err != nil {
+		t.Fatalf("apply 1: %v", err)
+	}
+	if got := wsRead(t, filepath.Join(repo, "tracked.txt")); got != "v1\n" {
+		t.Fatalf("after apply1 = %q", got)
+	}
+	// Second edit + second Apply works (no false already-applied early exit).
+	wsWriteFile("v2\n")
+	if _, err := env.Workspace.Apply(ctx); err != nil {
+		t.Fatalf("apply 2: %v", err)
+	}
+	if got := wsRead(t, filepath.Join(repo, "tracked.txt")); got != "v2\n" {
+		t.Fatalf("after apply2 = %q", got)
+	}
+	// Third edit left unapplied at Close -> bundle carries only v2->v3 delta and
+	// can be applied cleanly on top of original (which has v2).
+	wsWriteFile("v3\n")
+	summary, err := env.CloseWorkspace(ctx, false)
+	if err != nil {
+		t.Fatalf("Close: %v %s", err, summary)
+	}
+	if got := wsRead(t, filepath.Join(repo, "tracked.txt")); got != "v2\n" {
+		t.Fatalf("non-auto Close modified original: %q", got)
+	}
+	var bundlePath string
+	for _, line := range strings.Split(summary, "\n") {
+		if strings.Contains(line, "unapplied candidate changes saved") {
+			bundlePath = strings.Fields(strings.SplitN(line, ": ", 2)[1])[0]
+		}
+	}
+	if bundlePath == "" {
+		t.Fatalf("no delta bundle saved after prior apply: %s", summary)
+	}
+	ps, err := workspace.LoadPatchBundle(bundlePath)
+	if err != nil || ps.IsEmpty() {
+		t.Fatalf("load delta bundle: %v", err)
+	}
+	if _, err := workspace.ApplyPatchBundle(repo, ps, filepath.Join(t.TempDir(), "j")); err != nil {
+		t.Fatalf("apply post-apply delta bundle on top of v2: %v", err)
+	}
+	if got := wsRead(t, filepath.Join(repo, "tracked.txt")); got != "v3\n" {
+		t.Fatalf("delta bundle apply result = %q, want v3", got)
+	}
+}
+
+func TestWorktreeClosePreservesCandidateWhenBundleSaveFails(t *testing.T) {
+	env := setupTestWorktreeEnv(t, wsRepo(t))
+	if _, err := writeToolCall(env.Tools, "tracked.txt", "work to preserve\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Point bundleDir under an existing regular file so MkdirAll fails (ENOTDIR).
+	blocker := filepath.Join(t.TempDir(), "regular-file")
+	wsWrite(t, blocker, "not a dir")
+	env.Workspace.bundleDir = filepath.Join(blocker, "bundles")
+	cdir := env.Workspace.Candidate.Dir
+
+	summary, err := env.CloseWorkspace(context.Background(), false)
+	if err == nil {
+		t.Fatalf("expected non-nil error when bundle save fails, summary=%s", summary)
+	}
+	if _, serr := os.Stat(cdir); serr != nil {
+		t.Fatalf("candidate must NOT be destroyed when bundle save failed: %v", serr)
+	}
+	if got := wsRead(t, filepath.Join(cdir, "tracked.txt")); got != "work to preserve\n" {
+		t.Fatalf("candidate content lost: %q", got)
+	}
+}
+
+func TestWorktreeFromSubdirectoryAlignsOrigRootAndPatches(t *testing.T) {
+	repo := wsRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsWrite(t, filepath.Join(sub, "inner.txt"), "base inner\n")
+	wsGit(t, repo, "add", "sub/inner.txt")
+	wsGit(t, repo, "commit", "-m", "add sub file")
+
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	cfg := pubconfig.Config{Workspace: pubconfig.WorkspaceConfig{Mode: "worktree"}}
+	// Launch with workingDir = repo/sub (repository subdirectory).
+	env, err := SetupEnvWithDisabledPluginsAndConfig("gpt-4o", "", "", "openai", "k", false, true, "", nil, false, ToolPolicy{}, sub, nil, &cfg)
+	if err != nil {
+		t.Fatalf("SetupEnv from subdir: %v", err)
+	}
+	defer func() {
+		if env.BashJobs != nil {
+			env.BashJobs.KillAll()
+		}
+	}()
+	candTop := env.Workspace.ToolRoot()
+	// OrigRoot is the repo toplevel, aligned with candidate root.
+	if env.Workspace.OrigRoot != env.Workspace.Baseline.RepoRoot {
+		t.Fatalf("OrigRoot = %q, baseline root = %q", env.Workspace.OrigRoot, env.Workspace.Baseline.RepoRoot)
+	}
+	// Write path relative to candidate root (as model sees candidate root in prompt).
+	wr, werr := writeToolCall(env.Tools, "sub/inner.txt", "EDITED INNER\n")
+	if werr != nil || wr.IsError {
+		t.Fatalf("write in candidate: %v %s", werr, agentcore.ContentToText(wr.Content))
+	}
+	// mapToolDir maps original launch subdir correctly into candidate subdir.
+	if got := env.Workspace.mapToolDir(sub); got != filepath.Join(candTop, "sub") {
+		t.Fatalf("mapToolDir(sub) = %q, want %q", got, filepath.Join(candTop, "sub"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := env.Workspace.Apply(ctx); err != nil {
+		t.Fatalf("Apply from subdir session: %v", err)
+	}
+	if got := wsRead(t, filepath.Join(sub, "inner.txt")); got != "EDITED INNER\n" {
+		t.Fatalf("original sub/inner.txt after apply = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(sub, "sub")); !os.IsNotExist(err) {
+		t.Fatal("erroneous sub/sub path was created in original")
+	}
+	_, _ = env.CloseWorkspace(ctx, false)
 }
 
 func TestWorktreeCloseWaitsBackgroundJobsAndRemovesDir(t *testing.T) {

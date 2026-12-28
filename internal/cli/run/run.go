@@ -448,7 +448,9 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		if cerr != nil {
 			return Env{}, cerr
 		}
-		wsSession = newWorkspaceSession(cwd, mgr, baseline, cand)
+		// Anchor OrigRoot at the git repository toplevel (Baseline.RepoRoot) so
+		// candidate worktree paths and patch paths align even when --cwd is a subdir.
+		wsSession = newWorkspaceSession(baseline.RepoRoot, mgr, baseline, cand)
 		toolCwd = cand.Dir
 	}
 	tools := BuiltinTools(toolCwd, noTools)

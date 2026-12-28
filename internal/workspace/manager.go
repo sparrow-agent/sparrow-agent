@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -81,10 +82,21 @@ func (m *Manager) CreateCandidate(ctx context.Context, label string) (*Candidate
 }
 
 func (m *Manager) createAt(ctx context.Context, label, dirOverride string) (*Candidate, error) {
-	id := fmt.Sprintf("cand-%d-%s", m.seq.Add(1), sanitizeLabel(label))
-	dir := dirOverride
-	if dir == "" {
-		dir = filepath.Join(m.BaseDir, m.Baseline.ID+"-"+id)
+	var id, dir string
+	for attempt := 0; attempt < 10; attempt++ {
+		id = fmt.Sprintf("cand-%d-%s-%s", m.seq.Add(1), uniqueSuffix(), sanitizeLabel(label))
+		dir = dirOverride
+		if dir == "" {
+			dir = filepath.Join(m.BaseDir, m.Baseline.ID+"-"+id)
+		}
+		if _, err := os.Lstat(dir); os.IsNotExist(err) {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("workspace: stat candidate dir: %w", err)
+		}
+		if dirOverride != "" {
+			return nil, fmt.Errorf("workspace: candidate path already exists: %s", dir)
+		}
 	}
 	if _, err := gitOutput(ctx, m.Baseline.RepoRoot, "worktree", "add", "--detach", dir, m.Baseline.BaseCommit); err != nil {
 		return nil, fmt.Errorf("workspace: create worktree: %w", err)
@@ -238,6 +250,14 @@ func (m *Manager) DestroyAll(ctx context.Context) {
 	for _, c := range all {
 		_ = m.Destroy(ctx, c)
 	}
+}
+
+func uniqueSuffix() string {
+	var b [6]byte
+	if _, err := crand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano())
 }
 
 func sanitizeLabel(s string) string {
