@@ -37,6 +37,7 @@ var SideEffectTools = map[string]bool{
 	"bash":            true,
 	"write":           true,
 	"edit":            true,
+	"semantic_edit":   true,
 	"task":            true,
 	"kill_bash":       true,
 	"schedule_create": true,

@@ -112,10 +112,10 @@ func sameLargeFile(a, b os.FileInfo) bool {
 // observation and the exact bytes on which an edit computed its replacement.
 // Publish the snapshot and change notification only after a successful write.
 func (r *FileSnapshotRecorder) mutate(ctx context.Context, path string, original, updated []byte, edit bool) (err error) {
-	if r != nil && r.OnChange != nil {
+	if r != nil {
 		defer func() {
 			if err == nil {
-				r.OnChange(path)
+				r.notifyChange(path)
 			}
 		}()
 	}

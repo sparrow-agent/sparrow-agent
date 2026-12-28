@@ -1956,6 +1956,7 @@ func (s *Session) closeResources() error {
 	if s.bashJobs != nil {
 		s.bashJobs.KillAll()
 	}
+	s.env.CloseSemantic()
 	if s.env.Workspace != nil {
 		wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, werr := s.env.CloseWorkspace(wctx, false)

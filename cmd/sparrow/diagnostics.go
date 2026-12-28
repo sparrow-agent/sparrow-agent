@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -316,6 +317,11 @@ func doctor(path string, fix bool, out io.Writer) int {
 		for _, ref := range refs {
 			if ref != "" && !provider.InspectNamedCredential(provider.CredentialFilePath(), ref).Set {
 				report("missing named credential or environment reference")
+			}
+		}
+		if c.Semantic.IsEnabled() {
+			if _, err := exec.LookPath("gopls"); err != nil {
+				fmt.Fprintln(out, "warning: semantic.enabled=true but gopls not found on PATH; parser tools still work and diagnostics are marked unavailable")
 			}
 		}
 	}

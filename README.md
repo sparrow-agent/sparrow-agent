@@ -28,6 +28,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 - [提示词模板](#提示词模板)
 - [插件](#插件)
 - [隔离工作区](#隔离工作区)
+- [Go 语义工具](#go-语义工具)
 - [Hooks](#hooks)
 - [包管理](#包管理)
 - [自更新](#自更新)
@@ -189,6 +190,7 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--cwd` | `-C` | `""` | 在指定目录下运行（类似 `git -C`）：工具文件根、项目信任、Hooks 与项目配置均相对该目录解析 |
 | `--workspace` | — | 配置值或 `direct` | 候选工作区模式：`direct`（直接在项目目录执行）或 `worktree`（从不可变基线派生独立 git worktree，覆盖 `[workspace].mode`） |
 | `--workspace-apply` | — | `false` | 配合 `-p` 与 `--workspace=worktree`：运行结束后自动把候选改动应用回原目录（冲突则不覆盖、保留恢复包并返回非零退出码） |
+| `--semantic` / `--no-semantic` | — | 配置值（默认 `false`） | 单次运行开启 / 关闭 Go 语义工具（覆盖 `[semantic].enabled`；两者同传报错） |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
@@ -645,6 +647,28 @@ Review the PR at $1. Focus on:
 - **容错发现与禁用**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现；也可在 `config.toml` 顶层配置 `disabled_plugins = ["plugin-name"]`（按文件名或完整路径匹配）按需禁用特定插件。
 
 ---
+
+## Go 语义工具
+
+Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注册任何语义工具、不建索引、也不启动任何语言服务器进程）。可通过 `config.toml` 的 `[semantic] enabled = true` 或单次 CLI `--semantic`（`--no-semantic` 覆盖关闭）按需启用：
+
+| 工具 | 层级与实现 | 作用与边界 |
+|---|---|---|
+| `repo_map` | L0（`go/parser`，纯标准库，无需 gopls） | 按 token 预算输出目录下非测试 `.go` 文件的顶层声明签名大纲；跳过 `.git`/`vendor`/`node_modules`/`testdata` |
+| `symbol_inspect` | L0（`go/parser`） | 返回指定符号的实现源码、文档中的行为约束线索、同包相关测试文件与未验证假设、估算 token 成本 |
+| `blast_radius` | L1（`go/types` 包内静态引用分析） | 给出包内调用方与优先运行的相关测试建议，并显式携带 `confidence`（low/medium/high）、`incomplete` 和 `unresolved`（接口动态分派、反射、跨包调用等） |
+
+四个工具（含下方 `semantic_edit`）都在 `--allowed-tools`/`--disallowed-tools` 过滤和 SDK `SetTools` 动态工具管理之前注册，因此工具白名单/黑名单照常生效。**Plan 只读计划模式**只放行前三个带显式只读标记的工具，`semantic_edit` 与 `bash`/`write`/`edit`/`task`/`swarm` 一样被类型白名单拒绝。
+
+- **路径根边界**：所有四个语义工具（含 `semantic_edit`）的 `file`/`dir` 都通过文件工具共享的物理路径边界（`resolveWithin`，含符号链接解析）校验，越出工作区根目录的路径和符号链接一律拒绝。在 `--workspace=worktree` 模式下根目录为候选目录，语义编辑同样发生在候选内。
+- **`semantic_edit`**（副作用工具，已加入 `trust.SideEffectTools`）：按 `symbol_path`（如 `func:Add`、`func:(*Svc).Run`、`type:Config`）替换一个顶层声明。`func:Name` 只匹配顶层函数、永不误配同名方法 `(*Svc).Run`；不带前缀的裸名字若同时命中函数/方法或多个声明会 fail-closed 并报出候选精确路径供重试。**为防止静默删除同组兄弟声明，`type (...)`/`const (...)`/`var (...)` 多 spec 分组块或多名字声明（`var a, b = ...`）会明确拒绝替换（提示改用 `edit`）；replacement 必须恰好是一个声明**。写入前依次校验：文件路径与 `.go` 后缀、读取当前字节并核对可选的 `expected_digest`（SHA-256，可带 `sha256:` 前缀）、原文与替换后源码都通过 `go/parser` 语法解析；随后走 A3 统一的版本化原子写入（外部修改或并发版本不一致时拒绝并提示重新读取），保留原文件权限、写入回滚快照并触发变更监听，返回 diff/路径结果。相关测试与 `blast_radius` 的目录扫描只读取常规文件，**不跟随任何符号链接 `.go`/`_test.go` 文件**。`gopls` 启动初始化与并发 `CheckFile` 的版本递增/发送顺序均已串行化。
+- **LSP 帧格式与诊断可信度**：`internal/jsonrpc` 保留默认按行分帧供 MCP/插件/子任务使用，新增可选 `Content-Length` Header 分帧、双向请求与通知分发以及请求取消通知。`semantic_edit` 在写完并经 `gopls` 检查时返回诊断状态标签：
+  - `complete`：收到匹配当前文档版本（或省略版本时经过静默窗口确认）的 `publishDiagnostics`，才列出错误；版本过期的诊断直接丢弃，绝不冒充本轮 clean 结果。
+  - `pending`：语言服务器在超时内未确认该版本（或取消）——**绝不表示 0 错误**。
+  - `unknown`：本机无 `gopls` 或无法启动语言服务器——前三个 parser/types 工具照常工作，`semantic_edit` 仍正常完成 parser 与 A3 版本检查并明确输出 `[diagnostics: unknown (gopls unavailable...)]`。
+- **资源与授权**：`gopls` 按需懒启动（子进程环境经 `provider.ScrubEnv` 去除 `*_API_KEY`/`*_TOKEN`/`SPARROW_*` 等敏感与内部变量，保留 `PATH`/`HOME` 等运行所需变量），每个工作区只使用一个长生命周期实例，在 CLI 会话退出或 SDK `Session.Close()` 时以有界超时发送 `shutdown`/`exit` 并强制回收进程。启用语义工具本身没有额外模型请求（只有工具调用本身的模型上下文成本）；`semantic_edit` 仍需通过常规工具审批（未受信目录按 A1 门拦截）。`sparrow doctor` 会在 `[semantic].enabled=true` 且未找到 `gopls` 时给出非阻塞提示。
+
+> `blast_radius` 是 L1 静态近似：**只能用于决定优先运行哪些测试，绝不能单独作为跳过其它测试的依据**。动态接口调用、反射、`go:build` 标签与跨包调用都可能不在其覆盖内。
 
 ## 隔离工作区
 

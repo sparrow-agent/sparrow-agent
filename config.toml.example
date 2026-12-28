@@ -281,3 +281,17 @@ no_skills = false
 # CLI --workspace=direct|worktree overrides this setting for one launch.
 # [workspace]
 # mode = "direct"
+
+# [semantic] enables optional task-aware Go semantic tools (default off):
+#   repo_map         (L0 go/parser declaration outline, token budgeted)
+#   symbol_inspect   (L0 symbol implementation/doc notes + related package tests)
+#   blast_radius     (L1 go/types package-local callers + test prioritization;
+#                     always reports confidence/unresolved and is NEVER a reason to skip tests)
+#   semantic_edit    (root-bounded symbol replacement, syntax-checked before write,
+#                     version-checked through A3 snapshots and gated by SideEffectTools approval)
+# Without gopls on PATH the three parser/types tools still work and semantic_edit
+# explicitly reports diagnostics as unavailable. LSP uses Content-Length JSON-RPC
+# framing; timeout/pending diagnostics are never reported as zero errors.
+# gopls starts lazily (only when edit diagnostics are needed) and stops on exit.
+# [semantic]
+# enabled = false

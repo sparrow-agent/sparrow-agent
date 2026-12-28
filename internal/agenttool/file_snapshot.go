@@ -52,13 +52,42 @@ type FileSnapshotRecorder struct {
 	mu sync.Mutex
 	// OnChange is optional, set before use. It receives the canonical path
 	// after successful mutations and restores, outside the journal lock.
-	OnChange func(string)
-	epoch    uint64
-	versions map[string]*observation
-	pending  map[string]fileSnapshot // absolute path -> first snapshot this turn
-	order    []string                // first-touch order within the turn
-	points   []RestorePoint
-	nextSeq  int
+	OnChange  func(string)
+	listeners []func(string)
+	epoch     uint64
+	versions  map[string]*observation
+	pending   map[string]fileSnapshot // absolute path -> first snapshot this turn
+	order     []string                // first-touch order within the turn
+	points    []RestorePoint
+	nextSeq   int
+}
+
+// AddChangeListener registers an additional listener invoked with the
+// canonical path after successful mutations and restores (in addition to the
+// single OnChange callback). Listeners run outside the journal lock.
+func (r *FileSnapshotRecorder) AddChangeListener(fn func(string)) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.listeners = append(r.listeners, fn)
+	r.mu.Unlock()
+}
+
+func (r *FileSnapshotRecorder) notifyChange(path string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	cb := r.OnChange
+	listeners := append([]func(string){}, r.listeners...)
+	r.mu.Unlock()
+	if cb != nil {
+		cb(path)
+	}
+	for _, fn := range listeners {
+		fn(path)
+	}
 }
 
 // NewFileSnapshotRecorder returns an empty recorder ready to record the first
@@ -170,13 +199,11 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 		return "", nil, nil, fmt.Errorf("no restore points")
 	}
 	var changed []string
-	if r.OnChange != nil {
-		defer func() {
-			for _, path := range changed {
-				r.OnChange(path)
-			}
-		}()
-	}
+	defer func() {
+		for _, path := range changed {
+			r.notifyChange(path)
+		}
+	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if idx < 0 || idx >= len(r.points) {
