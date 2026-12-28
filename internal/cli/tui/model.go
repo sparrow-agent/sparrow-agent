@@ -2002,7 +2002,7 @@ func (m Model) btwMaxHeightFor(width, height int) int {
 	if height <= 0 {
 		height = 24
 	}
-	avail := height - 1
+	avail := height - 1 - m.queuedRows()
 	if m.running {
 		avail -= 3 + m.subagents.lineCount(width)
 	}

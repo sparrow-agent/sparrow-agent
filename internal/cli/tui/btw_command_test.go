@@ -297,3 +297,20 @@ func TestTUIBtwDisabledInPlanMode(t *testing.T) {
 		t.Fatal("submitWhileRunning /btw in plan mode must not open panel, run, or queue")
 	}
 }
+
+func TestTUIBtwPanelReservesQueuedRowsHeight(t *testing.T) {
+	lines := make([]string, 40)
+	for i := range lines {
+		lines[i] = "long side answer line"
+	}
+	m, _ := newBtwTestModel(t, strings.Join(lines, "\n"))
+	m.queued = []queuedInput{{raw: "one"}, {raw: "two"}, {raw: "three"}}
+	m.relayout()
+	next, cmd := m.runSlash("/btw long")
+	m = next.(Model)
+	m = apply(t, m, cmd())
+	view := m.View().Content
+	if got := strings.Count(view, "\n") + 1; got > 24 {
+		t.Fatalf("view rendered %d lines with queued inputs, want <= 24", got)
+	}
+}

@@ -675,16 +675,20 @@ func (s *runSession) btwCmd(ctx context.Context, question string, mainRunning bo
 		getAPIKey = creds.GetAPIKey
 	}
 
+	cfg := runtime.RunConfig{
+		LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Temperature: temp, TopP: topP, Stream: streamFn, GetAPIKey: getAPIKey, ContextWindow: ctxWindow, Compaction: comp},
+		Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
+		Reminders:  s.reminders,
+	}
+	cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
+	if s.dispatcher != nil {
+		run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
+	}
+	if s.setSubagentHooks != nil {
+		s.setSubagentHooks(cfg.Batch.BeforeToolCall, cfg.Batch.AfterToolCall)
+	}
+
 	return func() tea.Msg {
-		cfg := runtime.RunConfig{
-			LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Temperature: temp, TopP: topP, Stream: streamFn, GetAPIKey: getAPIKey, ContextWindow: ctxWindow, Compaction: comp},
-			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
-			Reminders:  s.reminders,
-		}
-		cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
-		if s.dispatcher != nil {
-			run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
-		}
 		stream := runtime.StartRun(ctx, side, cfg)
 		var out strings.Builder
 		var turnErr string
