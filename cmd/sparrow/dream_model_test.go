@@ -173,3 +173,39 @@ func TestDreamInheritsParentEnvModelAndIsolatesCredentials(t *testing.T) {
 		t.Fatal("expected invalid parent thinking level error")
 	}
 }
+
+func TestDreamParentEntryScopedHeuristicRestoresDefaultURL(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	opts := cliOptions{
+		model: "config-model", baseURL: "https://config.example.com/v1", protocol: "openai", provider: "openai",
+		defaultBaseURL: "https://config.example.com/v1", defaultProtocol: "openai", entryScoped: false,
+	}
+	parent := dreamcmd.ParentModel{
+		Model: "conn-entry-model", BaseURL: "https://conn-b.example.com/v1", Protocol: "openai",
+		Provider: "openai", APIKey: "sk-conn-b", APIKeySource: "parent session",
+		EntryScoped: true, DefaultBaseURL: "https://config.example.com/v1", DefaultProtocol: "openai",
+	}
+	envMap := map[string]string{}
+	for _, kv := range parent.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	thinking := agentcore.ThinkingMedium
+	if err := applyDreamParentFromEnv(&opts, &thinking, func(k string) string { return envMap[k] }); err != nil {
+		t.Fatal(err)
+	}
+	if !opts.entryScoped {
+		t.Fatal("expected entryScoped to be synced from parent")
+	}
+	// Non-empty [dream].model with a built-in heuristic model id must leave the
+	// connection URL and use the startup DefaultBaseURL just like /model.
+	opts.dreamCfg = dream.NewConfig(nil, 0, 0).WithModel("gpt-4o-mini")
+	got, err := resolveDreamModelSettings(context.Background(), opts, thinking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.baseURL != "https://config.example.com/v1" {
+		t.Fatalf("heuristic [dream].model should use DefaultBaseURL when leaving entry-scoped model, got %s", got.baseURL)
+	}
+}

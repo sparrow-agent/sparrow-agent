@@ -1199,6 +1199,7 @@ func applyDreamParentFromEnv(opts *cliOptions, thinking *agentcore.ThinkingLevel
 	opts.apiKey = pm.APIKey
 	opts.apiKeySource = pm.APIKeySource
 	opts.activeCredential = pm.ActiveCredential
+	opts.entryScoped = pm.EntryScoped
 	if pm.DefaultBaseURL != "" {
 		opts.defaultBaseURL = pm.DefaultBaseURL
 	}

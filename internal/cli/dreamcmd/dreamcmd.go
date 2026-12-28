@@ -43,6 +43,7 @@ const (
 	envParentThinking     = "SPARROW_DREAM_PARENT_THINKING_LEVEL"
 	envParentDefaultURL   = "SPARROW_DREAM_PARENT_DEFAULT_BASE_URL"
 	envParentDefaultProto = "SPARROW_DREAM_PARENT_DEFAULT_PROTOCOL"
+	envParentEntryScoped  = "SPARROW_DREAM_PARENT_ENTRY_SCOPED"
 )
 
 // ParentModel is the interactive session's live model tuple passed to the
@@ -59,6 +60,7 @@ type ParentModel struct {
 	ThinkingLevel    string
 	DefaultBaseURL   string
 	DefaultProtocol  string
+	EntryScoped      bool
 }
 
 // NewParentModel snapshots the live session's current model tuple and resolves
@@ -83,12 +85,17 @@ func NewParentModel(ctx context.Context, live *cli.LiveConfig, creds *provider.C
 		pm.APIKey = creds.GetAPIKey(ctx, live.ProviderName)
 	}
 	switch {
+	case creds != nil && (creds.HasActiveOverrideSource(live.ProviderName, "cli --api-key") || (pm.ActiveCredential == "" && creds.HasOverrideSource(live.ProviderName, "cli --api-key"))):
+		// Global or entry-scoped CLI --api-key: pass as a global override with
+		// its source label so ForSideRun keeps the key and SwitchModel keeps
+		// the cross-connection CLI-key guard.
+		pm.APIKeySource = "cli --api-key"
+		pm.ActiveCredential = ""
 	case pm.ActiveCredential != "":
 		pm.APIKeySource = fmt.Sprintf("config credential %q", pm.ActiveCredential)
-	case creds != nil && creds.HasOverrideSource(live.ProviderName, "cli --api-key"):
-		pm.APIKeySource = "cli --api-key"
 	default:
 		pm.APIKeySource = "parent session"
+		pm.ActiveCredential = ""
 	}
 	return pm
 }
@@ -106,7 +113,15 @@ func (p ParentModel) Environ() []string {
 		envParentThinking + "=" + p.ThinkingLevel,
 		envParentDefaultURL + "=" + p.DefaultBaseURL,
 		envParentDefaultProto + "=" + p.DefaultProtocol,
+		envParentEntryScoped + "=" + boolFlag(p.EntryScoped),
 	}
+}
+
+func boolFlag(v bool) string {
+	if v {
+		return "1"
+	}
+	return ""
 }
 
 // appendParentEnv returns base with any stale SPARROW_DREAM_PARENT_* entries
@@ -115,7 +130,7 @@ func appendParentEnv(base []string, parent *ParentModel) []string {
 	if parent == nil {
 		return base
 	}
-	out := make([]string, 0, len(base)+10)
+	out := make([]string, 0, len(base)+len(parent.Environ()))
 	for _, entry := range base {
 		name, _, ok := strings.Cut(entry, "=")
 		if ok && strings.HasPrefix(name, "SPARROW_DREAM_PARENT_") {
@@ -150,6 +165,7 @@ func ParentModelFromEnv(getenv func(string) string) *ParentModel {
 		ThinkingLevel:    strings.TrimSpace(getenv(envParentThinking)),
 		DefaultBaseURL:   getenv(envParentDefaultURL),
 		DefaultProtocol:  getenv(envParentDefaultProto),
+		EntryScoped:      getenv(envParentEntryScoped) == "1",
 	}
 }
 

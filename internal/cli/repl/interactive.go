@@ -7,6 +7,7 @@ package repl
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -235,7 +237,7 @@ func Run(opts Options) error {
 	// completion. The dream state/lock live under dream.ResolveMemoryRoot (the
 	// same root the subprocess consolidates), independent of whether the memory
 	// tool is wired into this session. Not-due / disabled is a cheap no-op.
-	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream)
+	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream, dreamcmd.NewParentModel(context.Background(), live, creds))
 
 	return runREPL(os.Stdin, os.Stdout, replDeps{
 		store:          store,

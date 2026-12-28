@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 )
@@ -35,7 +36,7 @@ var dreamStartupScheduler dream.Scheduler
 // safe for a late async line (the REPL uses os.Stdout, where a one-line notice
 // simply appears in scrollback). It is a no-op when memoryRoot is empty (dream
 // state has nowhere to live) or dream is disabled/not due.
-func maybeStartBackgroundDream(out io.Writer, memoryRoot, projectDir string, cfg dream.Config) bool {
+func maybeStartBackgroundDream(out io.Writer, memoryRoot, projectDir string, cfg dream.Config, parent *dreamcmd.ParentModel) bool {
 	if memoryRoot == "" {
 		return false
 	}
@@ -48,7 +49,7 @@ func maybeStartBackgroundDream(out io.Writer, memoryRoot, projectDir string, cfg
 			// LLM-backed pass is killed rather than leaking a goroutine forever.
 			ctx, cancel := context.WithTimeout(ctx, dreamRunTimeout)
 			defer cancel()
-			res, err := spawnDream(ctx, dir, false, nil)
+			res, err := spawnDream(ctx, dir, false, parent)
 			return res.report, err
 		},
 		OnReport: func(r dream.Report) {

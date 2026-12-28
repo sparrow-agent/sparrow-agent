@@ -141,7 +141,7 @@ func TestParentModelEnvRoundTripAndDedup(t *testing.T) {
 		Model: "live-model", BaseURL: "https://live.example/v1", Protocol: "openai",
 		Provider: "openai", APIKey: "sk-live-secret", APIKeySource: "cli --api-key",
 		ActiveCredential: "", ThinkingLevel: "high",
-		DefaultBaseURL: "https://default.example/v1", DefaultProtocol: "openai",
+		DefaultBaseURL: "https://default.example/v1", DefaultProtocol: "openai", EntryScoped: true,
 	}
 	base := []string{"PATH=/usr/bin", "SPARROW_DREAM_PARENT_MODEL=stale", "HOME=/tmp"}
 	env := appendParentEnv(base, pm)
@@ -157,8 +157,8 @@ func TestParentModelEnvRoundTripAndDedup(t *testing.T) {
 		}
 		kv[k] = v
 	}
-	if count != 10 {
-		t.Fatalf("expected 10 parent env vars without stale duplicates, got %d: %v", count, env)
+	if count != 11 {
+		t.Fatalf("expected 11 parent env vars without stale duplicates, got %d: %v", count, env)
 	}
 	got := ParentModelFromEnv(func(k string) string { return kv[k] })
 	if got == nil || *got != *pm {
@@ -191,5 +191,15 @@ func TestNewParentModelCredentialSources(t *testing.T) {
 	pm = NewParentModel(context.Background(), live, creds)
 	if pm.APIKey != "sk-cli" || pm.APIKeySource != "cli --api-key" {
 		t.Fatalf("cli --api-key source should be preserved: %+v", pm)
+	}
+}
+
+func TestNewParentModelScopedCLIKeyPreserved(t *testing.T) {
+	live := &cli.LiveConfig{Model: "m1", ProviderName: "openai", BaseURL: "https://conn.example/v1", Protocol: "openai", ActiveCredential: "conn-model"}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetActiveOverride("openai", "sk-scoped-cli", "cli --api-key")
+	pm := NewParentModel(context.Background(), live, creds)
+	if pm.APIKey != "sk-scoped-cli" || pm.APIKeySource != "cli --api-key" || pm.ActiveCredential != "" {
+		t.Fatalf("scoped CLI key must be carried as global cli --api-key override: %+v", pm)
 	}
 }
