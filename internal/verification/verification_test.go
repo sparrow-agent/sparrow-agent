@@ -201,13 +201,14 @@ func TestWriteArtifactEmptyDirWritesNothing(t *testing.T) {
 }
 
 func TestBuildVerifierMultiPackage(t *testing.T) {
-	// Two explicit main packages + two explicit library packages must all build
-	// cleanly with `-o os.DevNull` and never write executables into WorkingDir.
+	// Two explicit main packages + two library packages + a test-only directory
+	// must all build cleanly per package without writing into WorkingDir.
 	dir := writeTempGoMod(t, map[string]string{
-		"lib1/l1.go":       "package lib1\nfunc V() int { return 1 }\n",
-		"lib2/l2.go":       "package lib2\nfunc V() int { return 2 }\n",
-		"cmd/app1/main.go": "package main\nfunc main() {}\n",
-		"cmd/app2/main.go": "package main\nfunc main() {}\n",
+		"lib1/l1.go":         "package lib1\nfunc V() int { return 1 }\n",
+		"lib2/l2.go":         "package lib2\nfunc V() int { return 2 }\n",
+		"cmd/app1/main.go":   "package main\nfunc main() {}\n",
+		"cmd/app2/main.go":   "package main\nfunc main() {}\n",
+		"testonly/t_test.go": "package testonly\nimport \"testing\"\nfunc TestX(t *testing.T) {}\n",
 	})
 	for _, args := range [][]string{
 		{"./cmd/app1", "./cmd/app2", "./lib1", "./lib2"},

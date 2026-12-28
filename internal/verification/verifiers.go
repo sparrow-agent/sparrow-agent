@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -15,64 +16,133 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
-// BuildVerifier runs `go build -o os.DevNull` on target packages (default
-// "./...") so compilation is verified without ever writing binaries into the
-// repository (for both main and non-main packages).
+// BuildVerifier compiles target Go packages one by one with
+// `go build -o <tempFile> <pkg>` and removes each temporary output immediately,
+// so verification never writes executables or archives into the repository.
+// Package patterns (e.g. "./...") are expanded with `go list` filtering to
+// packages that have non-test Go files.
 type BuildVerifier struct{}
 
 func (BuildVerifier) Kind() string { return "build" }
 
 func (v BuildVerifier) Run(ctx context.Context, req VerifyRequest) ([]Evidence, error) {
-	// Discard binary outputs so `go build` acts as a compile-only check and
-	// never writes executables into the repository, for any number of packages.
-	args := []string{"build", "-o", os.DevNull}
-	if len(req.Criterion.Args) > 0 {
-		args = append(args, req.Criterion.Args...)
-	} else {
-		args = append(args, "./...")
-	}
-	return runSimpleCommand(ctx, v.Kind(), req, "go", args, 0, "")
-}
-
-func runSimpleCommand(ctx context.Context, kind string, req VerifyRequest, bin string, args []string, expectExit int, mustContain string) ([]Evidence, error) {
 	started := time.Now().UTC()
-	cmd := exec.CommandContext(ctx, bin, args...)
-	procgroup.Configure(cmd)
-	cmd.Dir = req.WorkingDir
-	cmd.Env = append(provider.ScrubEnv(os.Environ(), nil), req.Env...)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err := cmd.Run()
-	finished := time.Now().UTC()
+	baseEnv := append(provider.ScrubEnv(os.Environ(), nil), req.Env...)
 
-	exitCode := 0
-	if err != nil {
-		exitCode = -1
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			exitCode = ee.ExitCode()
+	targets := req.Criterion.Args
+	if len(targets) == 0 {
+		targets = []string{"./..."}
+	}
+
+	finished := func() time.Time { return time.Now().UTC() }
+
+	// Expand package arguments to concrete import paths with non-test Go files.
+	// `go list` type-checks imports only for load; package syntax/type errors do
+	// not fail plain `go list` of the pattern itself (compilation runs below).
+	listArgs := append([]string{"list", "-f", "{{if .GoFiles}}{{.ImportPath}}{{end}}"}, targets...)
+	listCmd := exec.CommandContext(ctx, "go", listArgs...)
+	procgroup.Configure(listCmd)
+	listCmd.Dir = req.WorkingDir
+	listCmd.Env = baseEnv
+	var listOut, listErr bytes.Buffer
+	listCmd.Stdout = &listOut
+	listCmd.Stderr = &listErr
+	listRunErr := listCmd.Run()
+
+	var pkgs []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(listOut.String(), "\n") {
+		p := strings.TrimSpace(line)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			pkgs = append(pkgs, p)
 		}
 	}
-	artDig, artPath := WriteArtifact(req.ArtifactDir, kind+"-"+req.Criterion.ID, out.Bytes())
 
-	status := StatusPassed
-	summary := fmt.Sprintf("exited %d", exitCode)
+	rawLog := new(bytes.Buffer)
+	var (
+		status    Status
+		summary   string
+		exitCode  int
+		scopeArgs = strings.Join(targets, " ")
+	)
+
 	switch {
+	case listRunErr != nil:
+		exitCode = 1
+		var ee *exec.ExitError
+		if !errors.As(listRunErr, &ee) {
+			status = StatusInfrastructureError
+		} else {
+			status = StatusFailed
+		}
+		summary = compactOutput(listErr.String())
+		if summary == "(no output)" {
+			summary = listRunErr.Error()
+		}
 	case ctx.Err() != nil:
 		status = StatusCancelled
 		summary = fmt.Sprintf("cancelled/timeout: %v", ctx.Err())
-	case exitCode == -1 && err != nil:
-		status = StatusInfrastructureError
-		summary = fmt.Sprintf("could not execute %q: %v", bin, err)
-	case exitCode != expectExit:
-		status = StatusFailed
-		summary = fmt.Sprintf("exited %d (want %d): %s", exitCode, expectExit, compactOutput(out.String()))
-	case mustContain != "" && !strings.Contains(out.String(), mustContain):
-		status = StatusFailed
-		summary = fmt.Sprintf("output missing required text %q", mustContain)
+	case len(pkgs) == 0:
+		status = StatusPassed
+		summary = "no non-test Go packages matched target"
+	default:
+		outDir, err := os.MkdirTemp("", "sparrow-build-out-")
+		if err != nil {
+			status = StatusInfrastructureError
+			summary = fmt.Sprintf("create temp build output dir: %v", err)
+			break
+		}
+		defer os.RemoveAll(outDir)
+		outFile := filepath.Join(outDir, "out")
+
+		var failSummaries []string
+		status = StatusPassed
+		for _, pkg := range pkgs {
+			if ctx.Err() != nil {
+				status = StatusCancelled
+				summary = fmt.Sprintf("cancelled/timeout: %v", ctx.Err())
+				break
+			}
+			args := []string{"build", "-o", outFile, pkg}
+			cmd := exec.CommandContext(ctx, "go", args...)
+			procgroup.Configure(cmd)
+			cmd.Dir = req.WorkingDir
+			cmd.Env = baseEnv
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			runErr := cmd.Run()
+			_ = os.Remove(outFile)
+			fmt.Fprintf(rawLog, "== go build %s ==\n%s\n", pkg, out.String())
+
+			if runErr != nil {
+				ee := &exec.ExitError{}
+				if !errors.As(runErr, &ee) {
+					if status != StatusFailed {
+						status = StatusInfrastructureError
+					}
+					failSummaries = append(failSummaries, fmt.Sprintf("%s: could not run go build: %v", pkg, runErr))
+				} else {
+					status = StatusFailed
+					if exitCode == 0 {
+						exitCode = ee.ExitCode()
+					}
+					failSummaries = append(failSummaries, fmt.Sprintf("%s: %s", pkg, compactOutput(out.String())))
+				}
+			}
+		}
+		if status == StatusPassed {
+			summary = fmt.Sprintf("go build passed for %d package(s) (outputs discarded)", len(pkgs))
+		} else if summary == "" {
+			summary = strings.Join(failSummaries, " | ")
+			if len(summary) > 900 {
+				summary = summary[:900] + "…"
+			}
+		}
 	}
 
+	artDig, artPath := WriteArtifact(req.ArtifactDir, v.Kind()+"-"+req.Criterion.ID, rawLog.Bytes())
 	ev := Evidence{
 		BaseSnapshotID:      req.BaseSnapshotID,
 		CandidateSnapshotID: req.CandidateSnapshotID,
@@ -81,17 +151,17 @@ func runSimpleCommand(ctx context.Context, kind string, req VerifyRequest, bin s
 		CriterionID:         req.Criterion.ID,
 		Provenance:          ProvenanceRuntimeObserved,
 		Status:              status,
-		Executor:            kind,
-		Argv:                append([]string{bin}, args...),
+		Executor:            v.Kind(),
+		Argv:                append([]string{"go", "build"}, targets...),
 		WorkingDir:          req.WorkingDir,
-		EnvironmentDigest:   EnvironmentDigest(cmd.Env),
+		EnvironmentDigest:   EnvironmentDigest(baseEnv),
 		ToolchainVersion:    runtime.Version(),
 		ExitCode:            exitCode,
 		StartedAt:           started,
-		FinishedAt:          finished,
+		FinishedAt:          finished(),
 		ArtifactDigest:      artDig,
 		ArtifactPath:        artPath,
-		Scope:               strings.Join(append([]string{bin}, args...), " "),
+		Scope:               scopeArgs,
 		Summary:             summary,
 	}
 	return []Evidence{ev}, nil

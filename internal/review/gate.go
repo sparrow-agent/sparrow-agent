@@ -73,6 +73,7 @@ type GateOutcome struct {
 type DeliveryGate struct {
 	mu            sync.Mutex
 	cfg           GateConfig
+	snap          *agenttool.FileSnapshotRecorder
 	evidence      *verification.EvidenceStore
 	base          *workspace.Baseline
 	mutated       map[string]struct{}
@@ -108,6 +109,7 @@ func NewDeliveryGate(cfg GateConfig) *DeliveryGate {
 	}
 	g := &DeliveryGate{
 		cfg:      cfg,
+		snap:     cfg.Snap,
 		evidence: evStore,
 		mutated:  make(map[string]struct{}),
 		onNotice: cfg.OnNotice,
@@ -357,9 +359,9 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 		return evs, ok
 	}
 
-	// `go build <dir>` fails with "no non-test Go files" on directories holding
-	// only *_test.go. Exclude those from go build only; go test still receives
-	// every affected package (and handles test-only dirs natively).
+	// `go build <explicitDir>` fails with "no non-test Go files" on directories
+	// holding only *_test.go. Exclude those from build target list (BuildVerifier
+	// also filters per package); go test still receives every affected package.
 	var buildPkgs []string
 	for _, p := range pkgs {
 		if hasNonTestGoFiles(cwd, p) {
@@ -557,6 +559,11 @@ func (g *DeliveryGate) collectCandidate(ctx context.Context) (*workspace.PatchSe
 				}
 				changes = append(changes, ch)
 				pathSet[ch.Path] = struct{}{}
+				// Include the rename source path too so the old package is
+				// rebuilt/retested after cross-package file moves.
+				if ch.OldPath != "" && !strings.HasPrefix(ch.OldPath, "..") {
+					pathSet[ch.OldPath] = struct{}{}
+				}
 			}
 			scopedPS = &workspace.PatchSet{BaselineID: base.ID, CandidateID: "candidate", Changes: changes}
 		}
@@ -577,9 +584,20 @@ func (g *DeliveryGate) collectCandidate(ctx context.Context) (*workspace.PatchSe
 			if err != nil {
 				continue
 			}
+			// Use the A3 snapshot recorder's pre-mutation content so AST risk
+			// checks (test weakening, directives, API changes) see real diffs
+			// in non-git directories for write/edit/semantic_edit mutations.
+			before, existed, ok := g.snap.PreChangeContent(filepath.Join(cwd, filepath.FromSlash(p)))
+			if !ok {
+				before, existed = data, true
+			}
+			kind := workspace.ChangeModify
+			if !existed {
+				kind = workspace.ChangeAdd
+			}
 			changes = append(changes, workspace.FileChange{
-				Kind: workspace.ChangeModify, Path: p,
-				BeforeBytes: data, AfterBytes: data,
+				Kind: kind, Path: p,
+				BeforeBytes: before, AfterBytes: data,
 			})
 		}
 		if len(changes) > 0 {
@@ -663,6 +681,8 @@ func affectedGoPackages(cwd string, relPaths []string) []string {
 }
 
 func hasNonTestGoFiles(cwd, pkgPattern string) bool {
+	// `...` patterns never produce "no non-test Go files" from go build, and
+	// BuildVerifier additionally filters `go list` to .GoFiles > 0 per package.
 	if strings.Contains(pkgPattern, "...") {
 		return true
 	}

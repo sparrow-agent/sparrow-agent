@@ -457,3 +457,48 @@ func TestDeliveryGateTestOnlyDirectoryDoesNotFailBuild(t *testing.T) {
 		t.Fatalf("unexpected build error summary: %s", g.LastSummary())
 	}
 }
+
+func TestDeliveryGateNonGitSnapshotRiskDiffAndRenamePackages(t *testing.T) {
+	// Non-git directory: write via Snap so PreChangeContent supplies real before
+	// bytes; weakening a test in a non-git dir must trigger test_weakened bounce.
+	nonGit := canonicalPath(t.TempDir())
+	for k, v := range map[string]string{
+		"go.mod":       "module example.com/ng\n\ngo 1.24\n",
+		"math.go":      "package ng\nfunc Add(a, b int) int { return a + b }\n",
+		"math_test.go": "package ng\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(nonGit, k), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := agenttool.NewFileSnapshotRecorder()
+	g := NewDeliveryGate(trustedGate(GateConfig{Cwd: nonGit, Level: "standard", MaxRetries: 2, Snap: snap}))
+	g.BeginRun(context.Background())
+	origTest := "package ng\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n"
+	weakTest := "package ng\nimport \"testing\"\nfunc TestAdd(t *testing.T) { t.Skip(\"skip\") }\n"
+	if err := snap.WriteChecked(context.Background(), filepath.Join(nonGit, "math_test.go"), []byte(origTest), []byte(weakTest)); err != nil {
+		t.Fatalf("WriteChecked: %v", err)
+	}
+	guidance, block := g.Check(context.Background())
+	if !block || !strings.Contains(guidance, "test_weakened") {
+		t.Fatalf("non-git Snap mutation should detect test_weakened via pre-image diff, block=%v guidance=%s", block, guidance)
+	}
+
+	// Git rename across packages: OldPath package must be included in pkgs.
+	dir := initGateTestRepo(t, map[string]string{
+		"go.mod":    "module example.com/gate\n\ngo 1.24\n",
+		"p1/a.go":   "package p1\nfunc Helper() int { return 1 }\n",
+		"p1/b.go":   "package p1\nvar X = Helper()\n",
+		"p2/doc.go": "package p2\n",
+	})
+	g2 := NewDeliveryGate(trustedGate(GateConfig{Cwd: dir, Level: "minimal", MaxRetries: 2}))
+	g2.BeginRun(context.Background())
+	if err := os.Rename(filepath.Join(dir, "p1/a.go"), filepath.Join(dir, "p2/a.go")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, pkgs, _ := g2.collectCandidate(context.Background())
+	joined := strings.Join(pkgs, ",")
+	if !strings.Contains(joined, "./p1") || !strings.Contains(joined, "./p2") {
+		t.Fatalf("rename across packages must include both old and new package dirs, got %v", pkgs)
+	}
+}
