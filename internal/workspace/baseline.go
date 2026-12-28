@@ -376,5 +376,5 @@ func IgnoredWarning(ctx context.Context, dir string) (string, error) {
 	if count > len(names) {
 		names = append(names, "...")
 	}
-	return fmt.Sprintf("WARNING: %d ignored file(s) excluded from patch/bundle and deleted on candidate cleanup; copy out before exit: %s", count, strings.Join(names, ", ")), nil
+	return fmt.Sprintf("WARNING: %d ignored file(s) excluded from patch/bundle and deleted on candidate cleanup: %s", count, strings.Join(names, ", ")), nil
 }
