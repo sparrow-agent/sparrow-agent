@@ -42,6 +42,9 @@ jobs:
       - name: Test release note links
         run: bash scripts/extract-release-notes_test.sh
 
+      - name: Test pigo release watcher
+        run: bash scripts/watch-pigo-release_test.sh
+
       - name: Test AI review trigger guard
         run: bash scripts/check-ai-review-trigger_test.sh
 
