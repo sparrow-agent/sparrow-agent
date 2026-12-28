@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -94,6 +95,9 @@ func TestSwarmWorkerBoardToolPolicyFilterAndRealUsage(t *testing.T) {
 	if len(usageReports) != 1 || usageReports[0].InputTokens != 100 || usageReports[0].OutputTokens != 50 {
 		t.Fatalf("expected OnUsage reported once with real usage, got %+v", usageReports)
 	}
+	if usageReports[0].Provider == "" || usageReports[0].Model != "model-a" {
+		t.Fatalf("expected OnUsage Provider and Model populated, got %+v", usageReports[0])
+	}
 }
 
 func applyBoardDropForTest(ts []agentcore.AgentTool) []agentcore.AgentTool {
@@ -113,14 +117,17 @@ func TestSwarmTokenAndCostBudgetStopAndBlockNewWork(t *testing.T) {
 		maxCost   float64
 	}{
 		{"token-budget", 120, 0},
-		{"cost-budget", 0, 0.25},
+		// maxCost 0.0005 USD: with default fallback rates ($3/$15 per MTok),
+		// 100 input + 50 output tokens = $0.00105 > $0.0005 budget — and stream
+		// reports ONLY tokens (EstimatedCostUSD = 0), matching real providers.
+		{"cost-budget-token-only-usage", 0, 0.0005},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resolver := NewLLMResolver(func() ParentLLM {
 				return ParentLLM{Model: "parent", ProviderName: "anthropic"}
 			}, pubconfig.Config{}, func(string) string { return "" })
 			resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
-				return streamWithUsage("consumed budget", 100, 50, 0.5)
+				return streamWithUsage("consumed budget", 100, 50, 0)
 			})
 			mgr := NewManager(ManagerConfig{
 				RepoRoot:   t.TempDir(),
@@ -322,4 +329,55 @@ func TestSwarmFanOutLimitAndCatalogNoSecrets(t *testing.T) {
 func cleanupRepoWorktree(t *testing.T, repo, dir, branch string) {
 	t.Helper()
 	_ = RemoveWorktree(context.Background(), repo, dir, branch, true)
+}
+
+func TestSwarmCostEstimateUsesEntryPricesAndInspectWorktreeFailsClosed(t *testing.T) {
+	u := agentcore.Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000}
+	if got := additionalUsageCostUSD(u, &pubconfig.ModelEntry{InputPricePerMillion: 2, OutputPricePerMillion: 10}); got != 12 {
+		t.Fatalf("custom entry price estimate = %v, want 12", got)
+	}
+	// Provider-reported EstimatedCostUSD is handled by SubAgentUsage.Add itself
+	// (additional delta must be 0 to avoid double counting).
+	u.EstimatedCostUSD = 0.42
+	if got := additionalUsageCostUSD(u, nil); got != 0 {
+		t.Fatalf("additional cost delta when provider reported cost = %v, want 0", got)
+	}
+
+	// rev-list failure (nonexistent base commit SHA) must report dirty=true so
+	// cleanup never branch -D's a branch with potentially valuable commits.
+	repo := initTestRepo(t)
+	// Spawn worker in worktree, then point its recorded baseSHA at a nonexistent
+	// commit so rev-list fails during cleanup inspection.
+	resolver2 := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	resolver2.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn { return fakeTextStream("done") })
+	mgr2 := NewManager(ManagerConfig{RepoRoot: repo, Resolver: resolver2})
+	defer mgr2.Close()
+	res, err := mgr2.Add(context.Background(), "c1", AddRequest{Name: "revw", Brief: "x", Workspace: "worktree"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	wdir, wbranch := res[0].WorkDir, res[0].Branch
+	mgr2.mu.Lock()
+	mgr2.workers["revw"].baseSHA = "ffffffffffffffffffffffffffffffffffffffff"
+	mgr2.mu.Unlock()
+
+	notes, err := mgr2.Kill("revw")
+	if err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "kept") {
+		t.Fatalf("rev-list failure must keep worktree/branch, got notes=%v", notes)
+	}
+	if _, err := os.Stat(wdir); err != nil {
+		t.Fatalf("worktree must still exist after failed rev-list, got %v", err)
+	}
+	// Branch must not have been deleted.
+	gitCheck := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+wbranch)
+	gitCheck.Dir = repo
+	if err := gitCheck.Run(); err != nil {
+		t.Fatalf("branch %s was deleted despite rev-list failure", wbranch)
+	}
+	cleanupRepoWorktree(t, repo, wdir, wbranch)
 }

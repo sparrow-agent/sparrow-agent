@@ -103,11 +103,17 @@ func InspectWorktree(ctx context.Context, dir, baseSHA string) (dirty bool, comm
 		dirty = true
 	}
 	if baseSHA != "" {
-		if out, err := gitOutput(ctx, dir, "rev-list", "--count", baseSHA+"..HEAD"); err == nil {
-			if n, convErr := strconv.Atoi(strings.TrimSpace(out)); convErr == nil {
-				commits = n
-			}
+		out, err := gitOutput(ctx, dir, "rev-list", "--count", baseSHA+"..HEAD")
+		if err != nil {
+			// Fail closed on rev-list error: preserving a branch/worktree we could
+			// not inspect is always safer than `branch -D` on an unknown commit set.
+			return true, 0, "commit count check failed (worktree and branch preserved)"
 		}
+		n, convErr := strconv.Atoi(strings.TrimSpace(out))
+		if convErr != nil {
+			return true, 0, "commit count parse failed (worktree and branch preserved)"
+		}
+		commits = n
 	}
 	var parts []string
 	if commits > 0 {

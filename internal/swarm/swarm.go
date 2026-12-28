@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -33,6 +34,11 @@ const (
 
 const (
 	maxSwarmFanOut = 32
+	// Default estimated USD price per 1M tokens used when provider reports no
+	// EstimatedCostUSD and the model entry has no explicit price fields. These
+	// are budgeting estimates, never billing statements.
+	defaultInputPricePerMillion  = 3.0
+	defaultOutputPricePerMillion = 15.0
 )
 
 // BoardEntry is one immutable message on the swarm's shared message board.
@@ -1148,6 +1154,7 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 		errMsg     string
 		failed     bool
 		semHeld    bool
+		llm        ResolvedLLM
 		turnUsage  runtime.SubAgentUsage
 		cleanupRun func()
 		runErr     error
@@ -1188,6 +1195,8 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 		m.finishWorker(w, output, errMsg, failed, budgetLimited, budgetReason)
 
 		if m.onUsage != nil {
+			turnUsage.Provider = llm.ProviderName
+			turnUsage.Model = llm.Model
 			uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			usageErr := runErr
 			if usageErr == nil && (failed || budgetLimited) && errMsg != "" {
@@ -1202,7 +1211,7 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 	tracker := subagentstatus.TrackerFromContext(ctx)
 	progressID := progressLabel(toolCallID, w.name)
 	m.mu.Lock()
-	llm := w.llm
+	llm = w.llm
 	m.mu.Unlock()
 
 	if tracker != nil {
@@ -1255,8 +1264,15 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 
 			m.mu.Lock()
 			if hasUsage {
+				costDelta := additionalUsageCostUSD(u, llm.Entry)
 				w.usage.Add(u)
+				w.usage.EstimatedCostUSD += costDelta
+				if w.usage.Provider == "" {
+					w.usage.Provider = llm.ProviderName
+					w.usage.Model = llm.Model
+				}
 				turnUsage.Add(u)
+				turnUsage.EstimatedCostUSD += costDelta
 			}
 			w.usage.Turns += turns
 			turnUsage.Turns += turns
@@ -1350,6 +1366,29 @@ func emitProgressSafe(emitCtx context.Context, progressID, desc, model, activity
 		Tokens:      tokens,
 		Done:        done,
 	})
+}
+
+// additionalUsageCostUSD returns the cost delta to add ON TOP of
+// SubAgentUsage.Add(u): 0 when the provider already reported EstimatedCostUSD
+// (Add includes it), else an estimate from the model entry's configured
+// per-million prices (or the documented default rates). Input plus cache
+// tokens are counted at the input rate so cache-heavy turns cannot bypass a
+// cost budget.
+func additionalUsageCostUSD(u agentcore.Usage, entry *pubconfig.ModelEntry) float64 {
+	if u.EstimatedCostUSD > 0 {
+		return 0
+	}
+	inRate, outRate := defaultInputPricePerMillion, defaultOutputPricePerMillion
+	if entry != nil {
+		if entry.InputPricePerMillion > 0 {
+			inRate = entry.InputPricePerMillion
+		}
+		if entry.OutputPricePerMillion > 0 {
+			outRate = entry.OutputPricePerMillion
+		}
+	}
+	inTok := float64(u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens)
+	return (inTok*inRate + float64(u.OutputTokens)*outRate) / 1_000_000
 }
 
 func workerUsageEvent(ev agentcore.AgentEvent) (agentcore.Usage, bool, int) {

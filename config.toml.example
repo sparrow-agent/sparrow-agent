@@ -179,6 +179,8 @@ no_skills = false
 # id = "shared"
 # connection = "east" # optional; omit for shared model settings
 # max_output_tokens = 8192
+# input_price_per_million = 3        # optional estimated USD per 1M input tokens (for swarm cost budget)
+# output_price_per_million = 15      # optional estimated USD per 1M output tokens (for swarm cost budget)
 # service_tier = "default" # OpenAI Chat and Responses
 
 # --- Curated model list for `/model` selector and custom gateways ---
@@ -270,7 +272,10 @@ no_skills = false
 # max_workers = 4          # HARD concurrency semaphore cap (SPARROW_MAX_SUBAGENTS wins; shared with task)
 # default_model = ""       # optional default worker model spec ("inherit"/"" = parent model)
 # max_tokens = 0           # aggregate worker input+output token budget per session (0 = unlimited)
-# max_cost_usd = 0         # aggregate worker estimated USD budget per session (0 = unlimited)
+# max_cost_usd = 0         # aggregate worker estimated USD budget per session (0 = unlimited).
+#                          # Uses provider EstimatedCostUSD when reported; otherwise estimates from
+#                          # the [[models]] entry's input_price_per_million / output_price_per_million
+#                          # (USD per 1M tokens) or default rates ($3 / $15 per 1M tokens).
 #
 # [swarm.models]
 # fast = "deepseek/deepseek-chat @low"

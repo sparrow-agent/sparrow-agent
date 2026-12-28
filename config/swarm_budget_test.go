@@ -26,3 +26,15 @@ func TestSwarmBudgetConfigDecodeAndValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestModelEntryPriceFieldsValidate(t *testing.T) {
+	if diags := Validate(Config{Models: []ModelEntry{{ID: "m", InputPricePerMillion: -1}}}); len(diags) == 0 {
+		t.Fatal("expected negative input_price_per_million to fail Validate")
+	}
+	if diags := Validate(Config{Models: []ModelEntry{{ID: "m", OutputPricePerMillion: -0.5}}}); len(diags) == 0 {
+		t.Fatal("expected negative output_price_per_million to fail Validate")
+	}
+	if diags := Validate(Config{Models: []ModelEntry{{ID: "m", InputPricePerMillion: 2, OutputPricePerMillion: 8}}}); len(diags) != 0 {
+		t.Fatalf("valid prices should pass: %+v", diags)
+	}
+}
