@@ -199,3 +199,33 @@ func TestLSPClientHeaderProtocolAndPendingTimeout(t *testing.T) {
 		t.Fatalf("didChange timeout should return DiagnosticPending, got state=%s err=%v", state2, err)
 	}
 }
+
+func TestBlastInterfaceDispatch(t *testing.T) {
+	root := t.TempDir()
+	src := `package sample
+type Runner interface{ Run() }
+type Concrete struct{}
+func (Concrete) Run(){}
+func Run(){}
+func use(r Runner){r.Run()}
+func direct(c Concrete){c.Run(); Run()}
+`
+	if err := os.WriteFile(filepath.Join(root, "sample.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "other"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "other", "caller.go"), []byte(`package other
+import "example/sample"
+func call(){sample.Run()}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := AnalyzeBlastRadius(root, []SymbolRef{{File: "sample.go", Path: "func:Run"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Incomplete || len(r.Unresolved) != 1 || r.Unresolved[0].Line != 6 || r.Unresolved[0].Symbol != "Run" || !strings.Contains(r.Unresolved[0].Reason, "interface") {
+		t.Fatalf("%+v", r)
+	}
+}
