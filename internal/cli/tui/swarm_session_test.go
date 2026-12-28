@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 )
@@ -33,9 +34,26 @@ func TestSwarmSessionRebindResetsWorkersAndClosesModal(t *testing.T) {
 	m.height = 24
 	m.swarmBoard = newSwarmBoard(mgr, 1)
 	m.inlineMode = true
-	if out := m.renderContent(); len(out) == 0 {
-		t.Fatal("expected swarm board rendered before inline content")
+	if !m.inlineModalActive() {
+		t.Fatal("swarmBoard modal must be reported by inlineModalActive in inline mode")
 	}
+	view := m.View()
+	if !view.AltScreen || len(view.Content) == 0 {
+		t.Fatalf("inline View() with swarmBoard open must use AltScreen full modal, got %+v", view)
+	}
+	// Drive open and close through m.Update (wrapInlineUpdate path) to verify
+	// inline mode switches cleanly to modal and back without stale ticks.
+	next, _ := m.Update(swarmBoardTickMsg{seq: m.swarmBoard.seq})
+	m = next.(Model)
+	closed, _ := m.handleSwarmBoardKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = closed.(Model)
+	if m.swarmBoard.active {
+		t.Fatal("Esc should close board modal")
+	}
+	if v := m.View(); v.AltScreen {
+		t.Fatal("inline View() must return to AltScreen=false after closing swarmBoard modal")
+	}
+	m.swarmBoard = newSwarmBoard(mgr, m.swarmBoard.seq+1)
 	m.resetTranscriptForSession()
 	if m.swarmBoard.active {
 		t.Fatal("session transcript reset must close open swarm board modal")

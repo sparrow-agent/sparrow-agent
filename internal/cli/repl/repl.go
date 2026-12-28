@@ -787,11 +787,6 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.dispatcher != nil {
 		run.InstallSeams(&cfg, deps.dispatcher, deps.hookDeps)
 	}
-	// Propagate this turn's parent approval + hook chain to child sub-agents and
-	// swarm workers (mirrors the TUI's per-turn setSubagentHooks call).
-	if deps.setSubagentHooks != nil {
-		deps.setSubagentHooks(cfg.Batch.BeforeToolCall, cfg.Batch.AfterToolCall)
-	}
 	// Due session-local reminders ride the follow-up seam (issue #565): when the
 	// run is about to settle, the scheduler queues each due reminder as a normal
 	// user turn. A nil scheduler (no schedule_* tools) leaves the seam unwired.
@@ -804,6 +799,13 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	deps.reviewGate.Install(&cfg)
 	deps.work.Configure(&cfg, deps.agentCtx)
 	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
+	// Must run AFTER watchRunInput (its outer call wraps cfg.Batch.BeforeToolCall
+	// with inputMu/stop/start terminal-reader serialization and q.Install wires
+	// steering): otherwise child/swarm workers would bypass inputMu and read
+	// deps.in concurrently with the steer reader or main editor.
+	if deps.setSubagentHooks != nil {
+		deps.setSubagentHooks(cfg.Batch.BeforeToolCall, cfg.Batch.AfterToolCall)
+	}
 	notifier := deps.notifierHandle()
 	telemetry := deps.telemetry
 	deps.reviewGate.BeginRun(ctx)
