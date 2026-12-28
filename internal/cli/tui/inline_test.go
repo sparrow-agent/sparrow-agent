@@ -1,0 +1,221 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+)
+
+func newInlineTestModel(t *testing.T, width, height int) Model {
+	t.Helper()
+	m := NewModel(Options{
+		InlineScroll: true,
+		Dream:        dream.NewConfig(nil, 7, 20),
+	})
+	m.width = width
+	m.height = height
+	m.cwd = t.TempDir()
+	m.transcript.setSize(width, height/2)
+	m.relayout()
+	return m
+}
+
+func TestTranscriptInlineCommittedVsLiveBoundary(t *testing.T) {
+	tr := newTranscript(ResolveTheme("dark", false))
+	tr.inlineMode = true
+	tr.setSize(40, 20)
+	tr.addSystem("first notice")
+	tr.addUser("hello")
+	tr.appendDelta("streaming partial")
+
+	if !tr.hasCommitted() {
+		t.Fatal("expected committed prefix before streaming assistant")
+	}
+	drained := tr.drainCommitted()
+	if !strings.Contains(drained, "first notice") || strings.Contains(drained, "streaming partial") {
+		t.Fatalf("drained wrong prefix: %q", drained)
+	}
+	if tr.hasCommitted() {
+		t.Fatal("streaming assistant must remain mutable in live region")
+	}
+	live := tr.liveView(10)
+	if !strings.Contains(live, "streaming partial") {
+		t.Fatalf("live view missing streaming tail: %q", live)
+	}
+	// Flushed blocks never reappear in liveView.
+	if strings.Contains(live, "first notice") {
+		t.Fatalf("already-flushed block duplicated into liveView: %q", live)
+	}
+
+	tr.finalizeTurn(agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("streaming partial final")},
+		StopReason: agentcore.StopReasonEndTurn,
+	})
+	drained2 := tr.drainCommitted()
+	if !strings.Contains(drained2, "streaming partial final") || tr.hasLiveContent() {
+		t.Fatalf("finalized assistant not drained cleanly: drained=%q live=%q", drained2, tr.liveView(10))
+	}
+	if tr.flushed != len(tr.blocks) {
+		t.Fatalf("flushed=%d len=%d mismatch", tr.flushed, len(tr.blocks))
+	}
+}
+
+func TestInlineUpdateFlushDeferShrinkAndModal(t *testing.T) {
+	m := newInlineTestModel(t, 60, 20)
+	// Full-screen model wrapper must not touch inline fields.
+	fs := NewModel(Options{})
+	fs.width = 60
+	fs.height = 20
+	fs.transcript.addSystem("plain")
+	tm, _ := fs.Update(struct{}{})
+	fs = tm.(Model)
+	if len(fs.pendingPrint) != 0 || fs.lastFrameHeight != 0 || fs.transcript.flushed != 0 {
+		t.Fatal("full-screen mode touched inline flush state")
+	}
+
+	m.transcript.addSystem("first system line")
+	// Initial frame had lastFrameHeight=0 so flush runs without defer.
+	tm, cmd := m.Update(struct{}{})
+	m = tm.(Model)
+	if m.transcript.flushed != 1 || len(m.pendingPrint) != 0 || cmd == nil {
+		t.Fatalf("expected immediate flush of committed block, flushed=%d pending=%d cmdNil=%v", m.transcript.flushed, len(m.pendingPrint), cmd == nil)
+	}
+	firstFrameH := m.lastFrameHeight
+
+	// Simulate a tall live frame then a shrinking frame with new committed block:
+	// feed a WindowSizeMsg that grows input/spinner area or directly seed prior frame.
+	m.transcript.appendDelta(strings.Repeat("live streaming content line\n", 10))
+	tm, _ = m.Update(struct{}{})
+	m = tm.(Model)
+	tallFrameH := m.lastFrameHeight
+	if tallFrameH <= firstFrameH {
+		t.Fatalf("expected frame to grow with live content: %d -> %d", firstFrameH, tallFrameH)
+	}
+	// Finish the assistant turn so blocks commit while frame height shrinks (live block removed).
+	m.transcript.finalizeTurn(agentcore.AssistantMessage{
+		RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("done")},
+		StopReason: agentcore.StopReasonEndTurn,
+	})
+	// Shrink via clearing a multi-line composer draft or finishing streaming (liveView shrinks):
+	tm, cmd = m.Update(struct{}{})
+	m = tm.(Model)
+	// Whether defer timer scheduled or flushed, state must stay consistent (never lose committed block).
+	if m.transcript.flushed != len(m.transcript.blocks) && len(m.pendingPrint) == 0 && !m.printDeferred {
+		t.Fatalf("committed block lost: flushed=%d len=%d", m.transcript.flushed, len(m.transcript.blocks))
+	}
+	if m.printDeferred {
+		tm, _ = m.Update(flushScrollbackMsg{})
+		m = tm.(Model)
+		if m.printDeferred {
+			t.Fatal("flushScrollbackMsg should clear printDeferred")
+		}
+	}
+	_ = cmd
+
+	// View defaults in inline vs full-screen + modal switch to AltScreen.
+	m.themePicker.active = true
+	if !m.View().AltScreen {
+		t.Fatal("inline modal should temporarily switch to AltScreen")
+	}
+	m.themePicker.active = false
+	v := m.View()
+	if v.AltScreen || v.MouseMode != tea.MouseModeNone {
+		t.Fatalf("inline main View should have AltScreen=false and MouseModeNone, got Alt=%v Mouse=%v", v.AltScreen, v.MouseMode)
+	}
+
+	// Quitting flushes buffered prints without requesting ClearScreen.
+	m.pendingClearScreen = true
+	m.pendingPrint = []string{"tail before quit"}
+	m.quitting = true
+	tm, qcmd := m.Update(struct{}{})
+	m = tm.(Model)
+	if len(m.pendingPrint) != 0 || m.pendingClearScreen || qcmd == nil {
+		t.Fatalf("quit should flush prints without screen clear: pending=%v clear=%v cmdNil=%v", m.pendingPrint, m.pendingClearScreen, qcmd == nil)
+	}
+}
+
+func TestInlineCtrlOResetClearsStalePendingAndInlineHeightCap(t *testing.T) {
+	m := newInlineTestModel(t, 30, 8)
+	m.transcript.addSystem("one")
+	tm, _ := m.Update(struct{}{})
+	m = tm.(Model)
+	if m.transcript.flushed == 0 {
+		t.Fatal("expected first system block flushed")
+	}
+	// Seed stale buffered print that must be dropped on redraw toggle.
+	m.pendingPrint = []string{"STALE_BUFFERED_TEXT"}
+	key := tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl}
+	tm, _ = m.Update(key)
+	m = tm.(Model)
+	for _, p := range m.pendingPrint {
+		if strings.Contains(p, "STALE_BUFFERED_TEXT") {
+			t.Fatalf("stale pre-toggle print survived Ctrl+O redraw: %v", m.pendingPrint)
+		}
+	}
+
+	// Huge streaming tail on tiny terminal must cap inline frame within terminal height.
+	m2 := newInlineTestModel(t, 30, 8)
+	m2.transcript.appendDelta(strings.Repeat("streaming line with some length\n", 40))
+	m2.relayout()
+	frame := m2.renderContent()
+	lines := strings.Count(frame, "\n") + 1
+	if lines > 8 {
+		t.Fatalf("inline frame overflowed tiny terminal: got %d lines > 8", lines)
+	}
+	for _, ln := range strings.Split(frame, "\n") {
+		if w := ui.Width(ln); w > 30 {
+			t.Fatalf("inline frame line exceeds width 30: w=%d %q", w, ln)
+		}
+	}
+
+	// Session reset resets flushed index and requests clear.
+	m2.transcript.flushed = 3
+	m2.resetTranscriptForSession()
+	if m2.transcript.flushed != 0 || !m2.pendingClearScreen {
+		t.Fatal("resetTranscriptForSession should reset inline flush cursor and request clear")
+	}
+}
+
+func TestInlineConfigRestartEffectiveAndSplitChunks(t *testing.T) {
+	m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
+	m.configPath = t.TempDir() + "/config.toml"
+	tm, _ := m.runConfigCommand("/config inline_scroll on")
+	m = tm.(Model)
+	if m.inlineMode || m.transcript.inlineMode {
+		t.Fatal("inline_scroll is restart-effective and must not hot-switch running model")
+	}
+	// Loaded config reflects saved value.
+	cfgLoaded := false
+	for _, s := range boolConfigSettings {
+		if s.Key == "inline_scroll" {
+			cfgFile, err := config.LoadFileConfig(m.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfgLoaded = s.Get(cfgFile)
+		}
+	}
+	if !cfgLoaded {
+		t.Fatal("inline_scroll = true not persisted/loaded")
+	}
+
+	chunks := splitInlineScrollbackChunks("l1\nl2\nl3\nl4\n", 2)
+	if len(chunks) != 2 || chunks[0] != "l1\nl2" || chunks[1] != "l3\nl4" {
+		t.Fatalf("unexpected chunk split: %q", chunks)
+	}
+	for _, c := range chunks {
+		if strings.HasSuffix(c, "\n") || strings.Count(c, "\n")+1 > 2 {
+			t.Fatalf("chunk trailing newline or exceeds maxLines: %q", c)
+		}
+	}
+	if got := strings.Join(chunks, "\n"); got != "l1\nl2\nl3\nl4" {
+		t.Fatalf("chunk reassembly lost content: %q", got)
+	}
+}

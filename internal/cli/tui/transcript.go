@@ -8,6 +8,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -121,6 +122,13 @@ type transcript struct {
 	// auto-scroll correct across height changes (setSize resizes the viewport
 	// before reflow runs, which would make an AtBottom() sample read false).
 	follow bool
+
+	// flushed is the index of the first block in blocks not yet flushed into
+	// native terminal scrollback via tea.Println (inline mode only).
+	// Invariant: 0 <= flushed <= len(blocks).
+	flushed int
+	// inlineMode skips the custom scrollbar column and flushes finalized blocks.
+	inlineMode bool
 }
 
 // newTranscript builds an empty transcript with the given theme. The viewport
@@ -141,6 +149,7 @@ func newTranscript(theme Theme) transcript {
 // fresh or resumed session.
 func (t *transcript) reset() {
 	t.blocks = nil
+	t.flushed = 0
 	t.activeAssistant = -1
 	t.follow = true
 	t.vp.GotoTop()
@@ -716,7 +725,7 @@ func (t *transcript) reflow() {
 	// A narrower width never reduces the line count, so if the full-width layout
 	// already overflows it still overflows at totalWidth-1: reserve the scrollbar
 	// column and re-lay the blocks so the body never sits under the bar.
-	if t.totalWidth > 0 && t.vp.TotalLineCount() > t.vp.Height() {
+	if !t.inlineMode && t.totalWidth > 0 && t.vp.TotalLineCount() > t.vp.Height() {
 		t.width = t.totalWidth - 1
 		t.vp.SetWidth(t.width)
 		t.vp.SetContent(t.renderAll())
@@ -966,4 +975,116 @@ func (t transcript) systemMarker(text string) (string, lipgloss.Style, lipgloss.
 	default:
 		return "›", t.theme.System, t.theme.System
 	}
+}
+
+// blockMutable reports whether blocks[index] is still changing (streaming
+// assistant reply, active activity group, or running tool card) and therefore
+// must stay in the live inline tail rather than being flushed to scrollback.
+func (t transcript) blockMutable(index int) bool {
+	if index < 0 || index >= len(t.blocks) {
+		return false
+	}
+	blk := t.blocks[index]
+	switch blk.role {
+	case roleAssistant:
+		return index == t.activeAssistant || blk.stream != nil
+	case roleActivity:
+		if index == t.activeActivity {
+			return true
+		}
+		if blk.activity != nil {
+			for _, card := range blk.activity.tools {
+				if card != nil && card.state == cardRunning {
+					return true
+				}
+			}
+		}
+		return false
+	case roleTool:
+		return blk.card != nil && blk.card.state == cardRunning
+	default:
+		return false
+	}
+}
+
+// hasCommitted reports whether at least one unflushed block is finalized and
+// ready to be emitted into native terminal scrollback.
+func (t transcript) hasCommitted() bool {
+	return t.flushed < len(t.blocks) && !t.blockMutable(t.flushed)
+}
+
+// hardwrapInlineLines ANSI- and CJK-safely hard-wraps over-wide lines to width
+// so Bubble Tea's insertAbove line-offset accounting stays exact.
+func hardwrapInlineLines(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		if ansi.StringWidth(ln) > width {
+			lines[i] = ansi.Hardwrap(ln, width, true)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// drainCommitted renders and consumes the contiguous prefix of finalized
+// blocks starting at t.flushed, stopping at the first still-mutable block.
+// Empty renders are skipped without emitting blank lines.
+func (t *transcript) drainCommitted() string {
+	t.width = t.totalWidth
+	var parts []string
+	stop := t.flushed
+	for i := t.flushed; i < len(t.blocks); i++ {
+		if t.blockMutable(i) {
+			break
+		}
+		rendered := t.renderBlockCached(i)
+		stop = i + 1
+		if rendered == "" {
+			continue
+		}
+		parts = append(parts, rendered)
+	}
+	t.flushed = stop
+	if len(parts) == 0 {
+		return ""
+	}
+	return hardwrapInlineLines(strings.Join(parts, "\n\n"), t.width) + "\n"
+}
+
+// hasLiveContent reports whether any unflushed block renders non-empty content.
+func (t *transcript) hasLiveContent() bool {
+	t.width = t.totalWidth
+	for i := t.flushed; i < len(t.blocks); i++ {
+		if t.renderBlockCached(i) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// liveView renders only unflushed blocks for the live inline region above the
+// composer/spinner, hard-wrapping over-wide lines and capping output to the
+// bottom maxRows lines so the inline frame never overflows terminal height.
+func (t *transcript) liveView(maxRows int) string {
+	t.width = t.totalWidth
+	var parts []string
+	for i := t.flushed; i < len(t.blocks); i++ {
+		if rendered := t.renderBlockCached(i); rendered != "" {
+			parts = append(parts, rendered)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	joined := hardwrapInlineLines(strings.Join(parts, "\n\n"), t.width)
+	if maxRows > 0 {
+		lines := strings.Split(joined, "\n")
+		if len(lines) > maxRows {
+			lines = lines[len(lines)-maxRows:]
+			joined = strings.Join(lines, "\n")
+		}
+	}
+	return joined
 }

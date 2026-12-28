@@ -119,6 +119,9 @@ type Options struct {
 	StatusLineRefresh          time.Duration
 	StatusLineTimeout          time.Duration
 	StatusLineMirrorTranscript bool
+	// InlineScroll opts into primary-screen native scrollback rendering.
+	// Default false preserves full-screen AltScreen + viewport + mouse selection.
+	InlineScroll bool
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {

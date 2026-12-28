@@ -48,6 +48,12 @@ var boolConfigSettings = []boolSetting{
 		Get:         func(c config.FileConfig) bool { return c.Recap.IsEnabled() },
 	},
 	{
+		Key:         "inline_scroll",
+		Label:       "Inline native scrollback",
+		Description: "Render TUI on primary screen with native terminal scrollback (next launch)",
+		Get:         func(c config.FileConfig) bool { return c.InlineScroll },
+	},
+	{
 		Key:         "predict_prompt",
 		Label:       "Predict next prompt",
 		Description: "Prefill empty composer with a predicted prompt after each reply (live; extra model request)",
@@ -319,9 +325,15 @@ func (m *Model) applyBoolSettingLive(key string, value bool) {
 	case "show_thinking":
 		m.opts.HideThinking = !value
 		m.transcript.setShowThinking(value)
+		if m.inlineMode {
+			m.resetInlineFlushedForRedraw()
+		}
 	case "show_tool_calls":
 		m.opts.HideToolCalls = !value
 		m.transcript.setShowTools(value)
+		if m.inlineMode {
+			m.resetInlineFlushedForRedraw()
+		}
 	}
 }
 
