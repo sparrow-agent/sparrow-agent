@@ -23,10 +23,8 @@ type BuildVerifier struct{}
 func (BuildVerifier) Kind() string { return "build" }
 
 func (v BuildVerifier) Run(ctx context.Context, req VerifyRequest) ([]Evidence, error) {
-	// cmd/go special-cases base.IsNull(BuildO) (os.DevNull, and case-insensitive
-	// "NUL" on Windows) by resetting BuildO to "" — a compile-only build that
-	// writes NO binary and supports any number of packages (see
-	// cmd/go/internal/work/build.go). Verified by TestBuildVerifierMultiPackage.
+	// Discard binary outputs so `go build` acts as a compile-only check and
+	// never writes executables into the repository, for any number of packages.
 	args := []string{"build", "-o", os.DevNull}
 	if len(req.Criterion.Args) > 0 {
 		args = append(args, req.Criterion.Args...)
