@@ -42,6 +42,12 @@ var boolConfigSettings = []boolSetting{
 		Get:         func(c config.FileConfig) bool { return c.IsShowToolCalls() },
 	},
 	{
+		Key:         "recap.enabled",
+		Label:       "Auto recap",
+		Description: "Generate a background recap when the terminal loses focus (live)",
+		Get:         func(c config.FileConfig) bool { return c.Recap.IsEnabled() },
+	},
+	{
 		Key:         "no_tools",
 		Label:       "Disable built-in tools",
 		Description: "Disable built-in file and shell tools (next launch)",
@@ -284,6 +290,9 @@ func (m *Model) toggleConfigPicker() {
 
 func (m *Model) applyBoolSettingLive(key string, value bool) {
 	switch key {
+	case "recap.enabled":
+		m.opts.AutoRecap = value
+		m.recap.enabled = value
 	case "show_thinking":
 		m.opts.HideThinking = !value
 		m.transcript.setShowThinking(value)
@@ -373,6 +382,7 @@ func (m Model) configPickerView(width, height int) []string {
 		lines = append(lines, m.configInfoLines(width, []configInfoRow{
 			{"Config file", m.userConfigPath()},
 			{"Session", sessionID},
+			{"Auto recap", onOff(m.recap.enabled)},
 			{"Show thinking", onOff(m.transcript.showThinking)},
 			{"Show tool calls", onOff(m.transcript.showTools)},
 			{"Theme", m.theme.Name},

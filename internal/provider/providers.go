@@ -130,6 +130,7 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 
 type openAIRequestBody struct {
 	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	MaxTokens           int                 `json:"max_tokens,omitempty"`
 	ServiceTier         string              `json:"service_tier,omitempty"`
 	Model               string              `json:"model"`
 	Messages            []openAIMessage     `json:"messages"`
@@ -194,7 +195,7 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		msgs = append(msgs, encodeOpenAIMessage(m)...)
 	}
 	body := openAIRequestBody{
-		MaxCompletionTokens: maxOutputTokensFor(req), ServiceTier: req.Config.ServiceTier,
+		ServiceTier:   req.Config.ServiceTier,
 		Model:         req.Model,
 		Messages:      msgs,
 		Stream:        true,
@@ -213,6 +214,13 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		body.Temperature = req.Config.Temperature
 		body.TopP = req.Config.TopP
 	}
+	if maxTok := maxOutputTokensFor(req); maxTok > 0 {
+		if openAIMaxTokensField(req.Model) == "max_completion_tokens" {
+			body.MaxCompletionTokens = maxTok
+		} else {
+			body.MaxTokens = maxTok
+		}
+	}
 	if tools := encodeOpenAITools(req.Context.Tools); len(tools) > 0 {
 		body.Tools = tools
 	}
@@ -220,6 +228,20 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 		body.PromptCacheKey = key
 	}
 	return json.Marshal(body)
+}
+
+// openAIMaxTokensField picks the Chat Completions token-limit field. DeepSeek
+// gateways expect the legacy max_tokens field; OpenAI reasoning models and other
+// OpenAI-compatible endpoints keep max_completion_tokens.
+func openAIMaxTokensField(model string) string {
+	id := model
+	if i := strings.LastIndex(id, "/"); i >= 0 {
+		id = id[i+1:]
+	}
+	if strings.HasPrefix(strings.ToLower(id), "deepseek") {
+		return "max_tokens"
+	}
+	return "max_completion_tokens"
 }
 
 // openAIReasoningEffort maps the unified ThinkingLevel onto the OpenAI

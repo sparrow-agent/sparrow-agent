@@ -785,6 +785,7 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		{"plan", "[task|on|off|status|proceed|goal]", "toggle read-only planning (Shift+Tab) or approve a draft"},
 		{"goal", "", "run autonomously toward a goal: /goal [--tokens N] <objective> | pause | resume | cancel | clear"},
 		{"btw", "", "ask a quick side question without touching the main conversation: /btw <question> (bare /btw reopens the last one)"},
+		{"recap", "", "summarize the current session without changing or persisting it"},
 		{"dream", "", "consolidate memory now (dedupe, merge, prune, distill); /dream --dry-run previews without writing"},
 		{"remote-control", "", "mirror this session to a phone/browser on your LAN: /remote-control [stop|status]"},
 	} {
