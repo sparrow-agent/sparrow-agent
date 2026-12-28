@@ -228,3 +228,31 @@ no_skills = false
 # max_width_px = 1568
 # max_height_px = 1568
 # max_bytes = 2097152        # 2 MiB
+
+# [hooks] configures lifecycle hooks (PreToolUse, PostToolUse, UserPromptSubmit,
+# Stop, SubagentStop, SessionStart, SessionEnd, PreCompact, Notification).
+# Each event holds an array of matcher groups; a group has an optional
+# `matcher` (tool-name pattern; empty/"*" matches all) and a `hooks` array.
+# A hook is one of:
+#   type = "command"  + command = "..."   shell command (default; exit 2 = block)
+#   type = "prompt"   + prompt  = "..."   one isolated model request (extra tokens)
+#   type = "agent"    + prompt  = "..."   restricted read-only sub-agent evaluation
+# `timeout` (seconds, default 60) bounds each hook. Layers append-merge in order:
+# global config.json < this file's [hooks] < trusted project .sparrow/config.json.
+# Use /hooks [event|text] in a session to inspect effective hooks and sources.
+# Model hooks follow live model switches, skip fail-open on timeout/parse error,
+# never recurse into hooks, and never bypass tool approval gates.
+# [hooks]
+# [[hooks.PreToolUse]]
+# matcher = "bash"
+# [[hooks.PreToolUse.hooks]]
+# type = "command"
+# command = "~/.sparrow/hooks/block-rm-rf.sh"
+# timeout = 10
+#
+# [[hooks.PostToolUse]]
+# matcher = "write|edit"
+# [[hooks.PostToolUse.hooks]]
+# type = "prompt"
+# prompt = 'Answer only {"decision":"approve"} or {"decision":"block","reason":"..."} for secret leaks.'
+# timeout = 30

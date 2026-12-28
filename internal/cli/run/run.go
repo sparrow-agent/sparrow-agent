@@ -885,40 +885,20 @@ func ResolveThinkingWithGlobal(cliLevel, globalLevel string) (agentcore.Thinking
 	return cfg.ThinkingLevel, nil
 }
 
-// ResolveHookSet resolves the effective hook set through the same layered config
-// chain as ResolveThinkingLevel (default < global < project < env), with one
-// difference required by FR-14: the project layer (./.sparrow/config.json under
-// cwd) is only merged when the directory is trusted. An untrusted directory
+// ResolveHookSet resolves the effective hook set through the append-merged hook
+// layers: global config.json, global config.toml [hooks], then trusted project
+// config.json. The project layer (./.sparrow/config.json under cwd) is only
+// merged when the directory is trusted. An untrusted directory
 // therefore contributes no hooks, so a checked-out repo cannot run arbitrary
 // commands until the user trusts it. A malformed layer file is a hard error,
 // surfaced to the caller. The returned set is empty (len 0) when no layer
 // defines hooks, which InstallHooks treats as "no hooks" (FR-18).
 func ResolveHookSet(cwd string, trusted bool) (hooks.HookSet, error) {
-	def := runtime.DefaultConfigLayer()
-	layers := []*runtime.ConfigLayer{&def}
-
-	if dir := ConfigDir(); dir != "" {
-		global, err := runtime.LoadConfigLayer(filepath.Join(dir, "config.json"))
-		if err != nil {
-			return nil, err
-		}
-		layers = append(layers, global)
-	}
-	if trusted {
-		project, err := runtime.LoadConfigLayer(filepath.Join(cwd, ".sparrow", "config.json"))
-		if err != nil {
-			return nil, err
-		}
-		layers = append(layers, project)
-	}
-	env := runtime.EnvConfigLayer(os.Getenv)
-	layers = append(layers, &env)
-
-	cfg, err := runtime.ResolveConfig(layers...)
+	layers, err := ResolveHookLayers(cwd, trusted)
 	if err != nil {
 		return nil, err
 	}
-	return cfg.Hooks, nil
+	return MergeHookLayers(layers), nil
 }
 
 // Trusted reports whether cwd is a trusted directory per the shared trust store

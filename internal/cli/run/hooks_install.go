@@ -32,6 +32,9 @@ type HookDeps struct {
 	SessionID  string
 	ProjectDir string
 	WarnLog    io.Writer
+	// ModelSettings, when non-nil, binds prompt/agent hooks to the live model.
+	// BuildDispatcher installs it before SessionStart can be dispatched.
+	ModelSettings func() HookModelSettings
 }
 
 // InstallHooks builds the Dispatcher for a run from the resolved hook set and
@@ -65,6 +68,9 @@ func BuildDispatcher(set hooks.HookSet, deps HookDeps) *hooks.Dispatcher {
 		warn = os.Stderr
 	}
 	d := hooks.NewDispatcher(set, deps.ProjectDir, warn)
+	if d != nil && deps.ModelSettings != nil {
+		InstallModelEvaluator(d, deps.ModelSettings)
+	}
 	if d != nil && deps.Store != nil {
 		dir := deps.Store.Dir()
 		d.TranscriptPath = func(id string) string { return filepath.Join(dir, session.FileName(id)) }

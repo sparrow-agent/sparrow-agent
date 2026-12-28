@@ -274,7 +274,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// layer disables hooks with a warning rather than aborting an interactive
 	// session. deps.dispatcher stays nil when no hooks are configured (FR-18), so
 	// streamRun skips all hook work.
-	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out}
+	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out, ModelSettings: cli.HookModelSettingsFromLive(deps.live, deps.creds, deps.agentCtx.Tools, deps.cwd)}
 	trusted := deps.trust != nil && deps.trust.IsTrusted(deps.cwd)
 	if set, err := run.ResolveHookSet(deps.cwd, trusted); err != nil {
 		fmt.Fprintf(out, "sparrow: hooks disabled: %v\n", err)

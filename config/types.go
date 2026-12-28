@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
@@ -559,6 +561,7 @@ type Config struct {
 	Dream      DreamSettings      `toml:"dream,omitempty" json:"dream,omitempty"`
 	Recap      RecapSettings      `toml:"recap,omitempty" json:"recap,omitempty"`
 	StatusLine StatusLineConfig   `toml:"status_line,omitempty" json:"statusLine,omitempty"`
+	Hooks      hooks.HookSet      `toml:"hooks,omitempty" json:"hooks,omitempty"`
 }
 
 // Status line defaults and bounds.
@@ -755,6 +758,15 @@ func Validate(cfg Config) []Diagnostic {
 			addErr("compaction.max_context", err.Error())
 		}
 	}
+	for _, ev := range slices.Sorted(maps.Keys(cfg.Hooks)) {
+		for _, m := range cfg.Hooks[ev] {
+			for _, h := range m.Hooks {
+				if err := h.Validate(); err != nil {
+					addErr("hooks."+ev, err.Error())
+				}
+			}
+		}
+	}
 
 	// Plaintext api_key warning.
 	if strings.TrimSpace(cfg.APIKey) != "" {
@@ -927,6 +939,24 @@ func cloneConfig(cfg Config) Config {
 	if cfg.Dream.Enabled != nil {
 		v := *cfg.Dream.Enabled
 		out.Dream.Enabled = &v
+	}
+	if cfg.Hooks != nil {
+		out.Hooks = make(hooks.HookSet, len(cfg.Hooks))
+		for ev, matchers := range cfg.Hooks {
+			cp := make([]hooks.HookMatcherConfig, len(matchers))
+			for i, m := range matchers {
+				cp[i].Matcher = m.Matcher
+				cp[i].Hooks = make([]hooks.HookConfig, len(m.Hooks))
+				for j, h := range m.Hooks {
+					cp[i].Hooks[j] = h
+					if h.Timeout != nil {
+						t := *h.Timeout
+						cp[i].Hooks[j].Timeout = &t
+					}
+				}
+			}
+			out.Hooks[ev] = cp
+		}
 	}
 	return out
 }
