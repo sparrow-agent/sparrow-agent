@@ -48,6 +48,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/subagentscmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/tui"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/workspacecmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -237,6 +238,9 @@ func main() {
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
+	if len(os.Args) > 1 && os.Args[1] == "workspace" {
+		os.Exit(workspacecmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "subagents" {
 		os.Exit(subagentscmd.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -1360,6 +1364,7 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 		{"session export <session-id>", "export a session as md, json, or html"},
 		{"session list [--project|--all]", "list stored interactive sessions"},
 		{"subagents [--json] [--all]", "show sub-agent snapshots (also --pane <p>, --session <id>)"},
+		{"workspace apply <bundle.json>", "replay a saved worktree patch bundle (optional --root <repoDir>)"},
 	}
 	for _, c := range commands {
 		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)

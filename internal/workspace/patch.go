@@ -346,7 +346,8 @@ func stateFromDisk(root, rel string) (FileState, bool, error) {
 	return fs, true, nil
 }
 
-// SavePatchBundle writes a lossless JSON bundle plus a readable .patch preview
+// SavePatchBundle writes a lossless JSON bundle (replay with `sparrow workspace
+// apply <bundle.json>`) plus a human-readable .patch preview
 // into dir (0700, files 0600) and returns the JSON bundle path.
 func SavePatchBundle(dir string, ps *PatchSet) (string, error) {
 	if ps == nil {

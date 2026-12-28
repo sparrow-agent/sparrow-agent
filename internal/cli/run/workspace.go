@@ -254,6 +254,12 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 		s.lastSummary = summary
 	}()
 
+	// Stop and reap candidate background jobs BEFORE computing the final diff,
+	// so a late background write cannot slip between diff/bundle and Destroy.
+	qctx, qcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	s.Manager.Quiesce(qctx, s.Candidate)
+	qcancel()
+
 	var notes []string
 	preserveCandidate := false
 	ps, diffErr := s.diffLocked(ctx)

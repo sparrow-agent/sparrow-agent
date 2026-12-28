@@ -190,6 +190,31 @@ func (m *Manager) FreezeCandidate(ctx context.Context, cand *Candidate) (*PatchS
 	return ps, snapID, nil
 }
 
+// Quiesce stops accepting new work on the candidate, cancels its context and
+// closes and waits for its background Bash jobs to be reaped (bounded by ctx).
+// It is idempotent and used both before final diff/cleanup and by Destroy.
+func (m *Manager) Quiesce(ctx context.Context, cand *Candidate) {
+	if cand == nil {
+		return
+	}
+	cand.mu.Lock()
+	cand.accepting = false
+	cancel := cand.Cancel
+	cand.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if cand.Jobs != nil {
+		waitCtx := ctx
+		if waitCtx == nil {
+			var c context.CancelFunc
+			waitCtx, c = context.WithTimeout(context.Background(), 5*time.Second)
+			defer c()
+		}
+		cand.Jobs.CloseAndWait(waitCtx)
+	}
+}
+
 // Destroy stops the candidate in strict order: stop accepting work, cancel
 // workspace context (workers and background job roots), kill and wait for
 // background jobs to be reaped, run cleanup hooks, remove worktree & dir.
@@ -208,18 +233,7 @@ func (m *Manager) Destroy(ctx context.Context, cand *Candidate) error {
 	cand.onClose = nil
 	cand.mu.Unlock()
 
-	if cand.Cancel != nil {
-		cand.Cancel()
-	}
-	waitCtx := ctx
-	if waitCtx == nil {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-	}
-	if cand.Jobs != nil {
-		cand.Jobs.CloseAndWait(waitCtx)
-	}
+	m.Quiesce(ctx, cand)
 	for _, fn := range cleanups {
 		fn()
 	}

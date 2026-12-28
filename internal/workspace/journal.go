@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,6 +100,12 @@ func ApplyWithJournal(targetDir string, ps *PatchSet, journalDir string) (*Journ
 	if ps == nil || ps.IsEmpty() {
 		return &JournalRecord{TargetDir: targetDir, AppliedAt: time.Now().UTC(), Completed: true}, nil
 	}
+	// Normalize missing digests on a copy so callers constructing PatchSets by
+	// hand (rather than via DiffAgainstBaseline) still get exact verification.
+	cp := *ps
+	cp.Changes = append([]FileChange(nil), ps.Changes...)
+	normalizeChangeDigests(cp.Changes)
+	ps = &cp
 	conflicts, err := PreflightCheck(targetDir, ps)
 	if err != nil {
 		return nil, err
@@ -192,6 +200,33 @@ func ApplyWithJournal(targetDir string, ps *PatchSet, journalDir string) (*Journ
 	}
 	_ = os.RemoveAll(blobDir)
 	return rec, nil
+}
+
+func normalizeChangeDigests(changes []FileChange) {
+	for i := range changes {
+		c := &changes[i]
+		if c.AfterKind == "" && c.Kind != ChangeDelete {
+			c.AfterKind = KindFile
+		}
+		if c.AfterDig == "" && c.Kind != ChangeDelete {
+			if c.AfterKind == KindSymlink {
+				s := sha256.Sum256([]byte("symlink:" + c.AfterLink))
+				c.AfterDig = hex.EncodeToString(s[:])
+			} else {
+				s := sha256.Sum256(c.AfterBytes)
+				c.AfterDig = hex.EncodeToString(s[:])
+			}
+		}
+		if c.BeforeKind != "" && c.BeforeDig == "" {
+			if c.BeforeKind == KindSymlink {
+				s := sha256.Sum256([]byte("symlink:" + c.BeforeLink))
+				c.BeforeDig = hex.EncodeToString(s[:])
+			} else {
+				s := sha256.Sum256(c.BeforeBytes)
+				c.BeforeDig = hex.EncodeToString(s[:])
+			}
+		}
+	}
 }
 
 func formatConflicts(conflicts []Conflict) error {

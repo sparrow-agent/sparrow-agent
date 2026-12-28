@@ -666,9 +666,9 @@ Review the PR at $1. Focus on:
 
 ### headless 行为与退出清理
 
-- `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的完整变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。
+- `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的完整变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附人类可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。事后可用内置命令 **`sparrow workspace apply <bundle.json> [--root <原仓库路径>]`** 冲突预检后回放该 JSON 恢复包（也可在隔离会话中用 `workspace.LoadPatchBundle` + `ApplyPatchBundle` 回放）。
 - 加上显式 `--workspace-apply` 时，运行结束后自动执行带冲突预检和日志回滚的应用：成功则退出码保持原运行结果；**冲突或应用失败时不覆盖用户文件**，同样保存恢复包到 `workspace-patches`、返回非零退出码，并**在磁盘上保留候选 worktree 目录**供手动恢复（stderr 打印保留路径）。若最终差异计算或恢复包写入本身失败，同样返回非零退出码并保留候选目录，绝不带着未保存改动删除候选。若基线本身不完整（非 git 仓库或无提交），`--workspace=worktree` 直接拒绝启动而不是静默退回 `direct`。
-- **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文、终止并等待候选后台 Bash 任务子进程退出/回收，再关闭清理回调并用 `git worktree remove` 移除候选目录；TUI/REPL 未应用的非空改动会先落盘到 `workspace-patches` 再清理。持久化日志元数据保留在 `workspace-journal` 供审计。
+- **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文并**在计算最终 diff/自动应用/保存恢复包之前**终止和回收候选后台 Bash 任务子进程（避免后台构建/格式化在快照后又写入文件），完成保存后再执行清理回调并用 `git worktree remove` 移除候选目录；若保存或自动应用失败则保留候选目录在磁盘上。持久化日志元数据保留在 `workspace-journal` 供审计。
 
 > **隔离边界说明**：worktree 提供的是**工具根目录与工作目录隔离**和可恢复的文件补丁应用，不是操作系统级容器沙箱。文件工具通过路径边界与可写根限制在候选内；但模型若在 `bash` 命令里显式写绝对路径（如 `/原仓库/...`）或访问网络，shell 本身仍具有当前用户权限。请始终在受信/经审批的权限模式下使用。`--workspace=worktree` 不能与 `--no-tools` 同用（没有内置工具就没有候选执行载体）。
 
