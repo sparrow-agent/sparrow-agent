@@ -42,6 +42,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
@@ -52,16 +53,17 @@ import (
 // (curLeaf / persisted) so each turn is persisted as a branch rather than a
 // flattening rewrite.
 type runSession struct {
-	steering  *cli.Steering
-	work      goal.Mode
-	store     *session.Store
-	header    session.SessionHeader
-	agentCtx  *agentcore.AgentContext
-	live      *cli.LiveConfig
-	reg       *agenttool.ToolRegistry
-	reminders *runtime.ReminderRegistry
-	schedule  *agenttool.Schedule
-	creds     *provider.CredentialStore
+	steering        *cli.Steering
+	work            goal.Mode
+	store           *session.Store
+	header          session.SessionHeader
+	agentCtx        *agentcore.AgentContext
+	live            *cli.LiveConfig
+	reg             *agenttool.ToolRegistry
+	reminders       *runtime.ReminderRegistry
+	schedule        *agenttool.Schedule
+	creds           *provider.CredentialStore
+	subagentTracker *subagentstatus.Tracker
 
 	// cwd is the directory sparrow was launched in, captured once at session
 	// assembly. It is the trust key and the /status environment display.
@@ -254,6 +256,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		reminders:        run.TodoReminders(opts.Tools),
 		schedule:         agenttool.ScheduleFromTools(opts.Tools),
 		creds:            creds,
+		subagentTracker:  subagentstatus.New(header.ID, cwd),
 		cwd:              cwd,
 		trust:            mgr,
 		slash:            slash,
@@ -303,6 +306,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 // SessionEnd/PreCompact hooks observe the new session ID.
 func (s *runSession) rebindSessionHooks(source string) {
 	s.hookDeps.SessionID = s.header.ID
+	s.subagentTracker = subagentstatus.Rebind(s.subagentTracker, s.hookDeps.SessionID, s.cwd)
 	if s.reminders != nil {
 		s.reminders.DropOneShots()
 	}
@@ -478,6 +482,7 @@ func (s *runSession) buildConfig() runtime.RunConfig {
 		},
 		Reminders:   s.reminders,
 		SessionID:   s.header.ID,
+		Subagents:   s.subagentTracker,
 		MemoryRoot:  s.memoryRoot,
 		OnCompacted: s.handleCompacted,
 	}

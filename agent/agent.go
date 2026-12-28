@@ -231,10 +231,16 @@ func New(opts ...Option) (*Session, error) {
 	if c.appCfg != nil {
 		disabledPlugins = c.appCfg.DisabledPlugins
 	}
-	env, err := run.SetupEnvWithDisabledPlugins(
+	// SDK hermetic default: task/swarm model and worker settings come only from
+	// WithConfig's Config (or zero config), never the host's config.toml.
+	var swarmCfg config.Config
+	if c.appCfg != nil {
+		swarmCfg = *c.appCfg
+	}
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(
 		c.model, c.baseURL, c.protocol, c.provider, c.apiKey,
 		c.noTools, !c.skills, c.systemPrompt, c.appendSystemPrompt, c.memory, policy,
-		workingDir, disabledPlugins,
+		workingDir, disabledPlugins, &swarmCfg,
 	)
 	if err != nil {
 		return nil, err
@@ -573,10 +579,14 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if c.appCfg != nil {
 		disabledPlugins = c.appCfg.DisabledPlugins
 	}
-	env, err := run.SetupEnvWithDisabledPlugins(
+	var swarmCfg config.Config
+	if c.appCfg != nil {
+		swarmCfg = *c.appCfg
+	}
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(
 		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
 		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
-		targetDir, disabledPlugins,
+		targetDir, disabledPlugins, &swarmCfg,
 	)
 	if err != nil {
 		return nil, err
@@ -1121,6 +1131,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		s.runCfg.TopP = resolved.topP
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	s.env.SetSubagentRouting(s.baseURL, s.protocol)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
 	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 }

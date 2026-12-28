@@ -256,3 +256,17 @@ no_skills = false
 # type = "prompt"
 # prompt = 'Answer only {"decision":"approve"} or {"decision":"block","reason":"..."} for secret leaks.'
 # timeout = 30
+
+# [swarm] controls shared sub-agent model aliases and task concurrency defaults.
+# `model` on a `task` call accepts a model id, connection name, <connection>:<model>,
+# one of the [swarm.models] alias names below, or a trailing '@<effort>' suffix.
+# Omitting model (or using "inherit") inherits the parent's live model/effort.
+# Changing models may incur additional model-token cost; credentials for each
+# connection resolve independently and are never borrowed from the parent key.
+# [swarm]
+# max_workers = 4          # shared concurrency cap (SPARROW_MAX_SUBAGENTS wins)
+# default_model = ""       # optional default model spec (reserved for swarm workers)
+#
+# [swarm.models]
+# fast = "deepseek/deepseek-chat @low"
+# review = "my-conn:my-model @high"

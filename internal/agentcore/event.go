@@ -140,11 +140,16 @@ type SubAgentProgressEvent struct {
 	ToolCallID string
 	// Description is the task call's description, for display (may be empty).
 	Description string
+	// Model is the model id running this sub-agent (empty when unknown).
+	Model string
 	// Activity is the current activity: tool name / phase, e.g. "Editing",
 	// "Running bash", "Thinking".
 	Activity string
 	// Tokens is the estimated sub-agent output token count (0 = unknown).
 	Tokens int
+	// Done marks this sub-agent row complete (set on the terminal progress
+	// event of each child run).
+	Done bool
 }
 
 // ToolTiming records how long one tool invocation took, keyed by tool name in

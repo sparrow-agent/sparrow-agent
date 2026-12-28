@@ -29,6 +29,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
 )
 
 // nowMillis returns the current Unix time in milliseconds, the timestamp unit
@@ -108,6 +109,10 @@ type RunConfig struct {
 	// resume the run later (mirrors pi/Claude Code). It is also the session key
 	// under which auto-compaction checkpoints are persisted (see MemoryRoot).
 	SessionID string
+
+	// Subagents, when non-nil, receives sub-agent lifecycle updates from task
+	// tool executions for external status queries (`sparrow subagents`).
+	Subagents *subagentstatus.Tracker
 
 	// MemoryRoot, when non-empty (together with SessionID), enables checkpoint
 	// persistence for the "infinite context" feature (#480/#481): after a
@@ -294,6 +299,9 @@ func runLoop(ctx context.Context, agentCtx *agentcore.AgentContext, cfg RunConfi
 			// SubAgentProgressEvent lands on the right run's stream.
 			toolCtx := agentcore.WithProgressEmitter(ctx, emitFrom)
 			toolCtx = withTaskHooks(toolCtx, cfg)
+			if cfg.Subagents != nil {
+				toolCtx = subagentstatus.WithTracker(toolCtx, cfg.Subagents)
+			}
 			toolResults, allTerminate := agenttool.ExecuteToolCalls(toolCtx, cfg.Batch, calls, emitFrom)
 			for _, tr := range toolResults {
 				appendMessages(tr)

@@ -161,16 +161,26 @@ func RunHeadless(ctx context.Context, agentCtx *agentcore.AgentContext, cfg Head
 }
 
 // writeProgressLine renders one SubAgentProgressEvent as a human-readable line
-// on w (stderr by contract). When the task supplied a description it is shown
-// alongside the activity; otherwise the line degrades to the activity alone
-// (Description MAY be empty, Activity never is). Write errors are ignored:
-// progress is a non-critical, best-effort side channel.
+// on w (stderr by contract), including the sub-agent model when present and
+// "Done" as the terminal activity when Activity is empty on a Done event.
+// Write errors are ignored: progress is a non-critical, best-effort side channel.
 func writeProgressLine(w io.Writer, ev agentcore.SubAgentProgressEvent) {
-	if ev.Description != "" {
-		fmt.Fprintf(w, "  ⏺ %s · %s\n", ev.Description, ev.Activity)
-		return
+	activity := ev.Activity
+	if activity == "" && ev.Done {
+		activity = "Done"
 	}
-	fmt.Fprintf(w, "  ⏺ %s\n", ev.Activity)
+	label := ev.Description
+	if ev.Model != "" {
+		label = strings.TrimSpace(label + " [" + ev.Model + "]")
+	}
+	switch {
+	case label != "" && activity != "":
+		fmt.Fprintf(w, "  ⏺ %s · %s\n", label, activity)
+	case label != "":
+		fmt.Fprintf(w, "  ⏺ %s\n", label)
+	default:
+		fmt.Fprintf(w, "  ⏺ %s\n", activity)
+	}
 }
 
 // writeEventJSON serializes one AgentEvent as a single line of JSON, terminated

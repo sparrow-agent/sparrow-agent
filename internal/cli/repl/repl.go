@@ -44,6 +44,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
 )
@@ -63,7 +64,8 @@ type replDeps struct {
 	// reminders holds the per-turn system-reminder providers (US-002). It is nil
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.
-	reminders *runtime.ReminderRegistry
+	reminders       *runtime.ReminderRegistry
+	subagentTracker *subagentstatus.Tracker
 
 	// schedule is the session-local reminder scheduler (issue #565). It is nil
 	// when the schedule_* tools are not wired in (e.g. --no-tools); when set,
@@ -274,6 +276,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// layer disables hooks with a warning rather than aborting an interactive
 	// session. deps.dispatcher stays nil when no hooks are configured (FR-18), so
 	// streamRun skips all hook work.
+	deps.subagentTracker = subagentstatus.New(deps.header.ID, deps.cwd)
+	defer func() {
+		if deps.subagentTracker != nil {
+			deps.subagentTracker.Close()
+		}
+	}()
 	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out, ModelSettings: cli.HookModelSettingsFromLive(deps.live, deps.creds, deps.agentCtx.Tools, deps.cwd)}
 	trusted := deps.trust != nil && deps.trust.IsTrusted(deps.cwd)
 	if set, err := run.ResolveHookSet(deps.cwd, trusted); err != nil {
@@ -745,6 +753,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		},
 		Reminders:   deps.reminders,
 		SessionID:   deps.header.ID,
+		Subagents:   deps.subagentTracker,
 		MemoryRoot:  deps.memoryRoot,
 		OnCompacted: cli.CompactionHook(&compactErrBuf, deps),
 	}
@@ -1126,6 +1135,7 @@ func runClear(out io.Writer, deps *replDeps) {
 	}
 	deps.lastResumeIDs = nil
 	deps.hookDeps.SessionID = newID
+	deps.subagentTracker = subagentstatus.Rebind(deps.subagentTracker, newID, deps.cwd)
 	if deps.dispatcher != nil {
 		if deps.reminders == nil {
 			deps.reminders = runtime.NewReminderRegistry()
@@ -1606,6 +1616,7 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 	}
 	deps.lastResumeIDs = nil
 	deps.hookDeps.SessionID = h.ID
+	deps.subagentTracker = subagentstatus.Rebind(deps.subagentTracker, h.ID, deps.cwd)
 	if deps.dispatcher != nil {
 		if deps.reminders == nil {
 			deps.reminders = runtime.NewReminderRegistry()

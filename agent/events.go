@@ -190,8 +190,10 @@ type SubagentUpdateEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
 	ToolCallID  string `json:"toolCallId"`
 	Description string `json:"description,omitempty"`
+	Model       string `json:"model,omitempty"`
 	Activity    string `json:"activity"`
 	Tokens      int    `json:"tokens,omitempty"`
+	Done        bool   `json:"done,omitempty"`
 }
 
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
@@ -380,8 +382,10 @@ func (m *eventMapper) handle(event agentcore.AgentEvent) {
 			TurnID:      m.turnID,
 			ToolCallID:  value.ToolCallID,
 			Description: value.Description,
+			Model:       value.Model,
 			Activity:    value.Activity,
 			Tokens:      value.Tokens,
+			Done:        value.Done,
 		})
 	case agentcore.TurnEndEvent:
 		if value.Message.StopReason != "" {
