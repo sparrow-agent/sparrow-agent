@@ -48,6 +48,7 @@ type Options struct {
 	OverridePrompt        bool
 	Model                 string
 	ProviderName          string
+	ProviderExplicit      bool
 	Provider              provider.Provider
 	BaseURL               string
 	APIKey                string
@@ -177,6 +178,7 @@ func Run(opts Options) error {
 	live := cli.NewLiveConfig(cli.LiveConfigParams{
 		Model:                 opts.Model,
 		ProviderName:          opts.ProviderName,
+		ProviderExplicit:      opts.ProviderExplicit,
 		Provider:              opts.Provider,
 		BaseURL:               opts.BaseURL,
 		Protocol:              opts.Protocol,

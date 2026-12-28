@@ -27,6 +27,7 @@ type Options struct {
 	SetSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	Model            string
 	ProviderName     string
+	ProviderExplicit bool
 	Provider         provider.Provider
 	BaseURL          string
 	APIKey           string
@@ -131,6 +132,7 @@ func (o Options) liveConfigParams() cli.LiveConfigParams {
 	return cli.LiveConfigParams{
 		Model:                 o.Model,
 		ProviderName:          o.ProviderName,
+		ProviderExplicit:      o.ProviderExplicit,
 		Provider:              o.Provider,
 		BaseURL:               o.BaseURL,
 		Protocol:              o.Protocol,

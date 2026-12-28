@@ -40,6 +40,7 @@ type subagentRuntimeConfig struct {
 	onUsage         func(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error)
 	model           string
 	providerName    string
+	provExplicit    bool
 	maxWorkers      int
 	baseURL         string
 	protocol        string
@@ -258,13 +259,14 @@ func (e *Env) CloseWorkspace(ctx context.Context, autoApply bool) (string, error
 
 // SetSubagentRouting updates the parent's current gateway routing used when a
 // sub-agent override resolves onto the same provider.
-func (e *Env) SetSubagentRouting(baseURL, protocol string) {
+func (e *Env) SetSubagentRouting(baseURL, protocol string, provExplicit bool) {
 	if e == nil || e.subagentCtx == nil {
 		return
 	}
 	e.subagentCtx.mu.Lock()
 	e.subagentCtx.baseURL = baseURL
 	e.subagentCtx.protocol = protocol
+	e.subagentCtx.provExplicit = provExplicit
 	e.subagentCtx.mu.Unlock()
 }
 
@@ -364,14 +366,21 @@ func (e *Env) SetSubagentUsageHook(fn func(ctx context.Context, toolCallID, desc
 	e.subagentCtx.mu.Unlock()
 }
 
+// SubagentRoute is updated together with credentials when switching models.
+type SubagentRoute struct {
+	BaseURL, Protocol string
+	ProviderExplicit  bool
+}
+
 // SetSubagentRuntime updates the model, provider, credentials, ContextWindow,
 // and Compaction settings used by child sub-agents spawned via the `task` tool.
 // Empty model/providerName or nil prov/creds leave the existing values intact.
-func (e *Env) SetSubagentRuntime(model, providerName string, prov provider.Provider, creds *provider.CredentialStore, contextWindow int, settings compaction.CompactionSettings) {
+func (e *Env) SetSubagentRuntime(model, providerName string, prov provider.Provider, creds *provider.CredentialStore, contextWindow int, settings compaction.CompactionSettings, route SubagentRoute) {
 	if e == nil || e.subagentCtx == nil {
 		return
 	}
 	e.subagentCtx.mu.Lock()
+	e.subagentCtx.baseURL, e.subagentCtx.protocol, e.subagentCtx.provExplicit = route.BaseURL, route.Protocol, route.ProviderExplicit
 	if model != "" {
 		e.subagentCtx.model = model
 	}
@@ -523,6 +532,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		workingDir:    toolCwd,
 		model:         model,
 		providerName:  resolvedName,
+		provExplicit:  strings.TrimSpace(providerName) != "",
 		baseURL:       baseURL,
 		protocol:      protocol,
 		provider:      prov,
@@ -540,6 +550,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		llmResolver = swarm.NewLLMResolver(func() swarm.ParentLLM {
 			subCtx.mu.RLock()
 			m, pn, p, bURL, proto, tl, cw, creds := subCtx.model, subCtx.providerName, subCtx.provider, subCtx.baseURL, subCtx.protocol, subCtx.thinkingLevel, subCtx.contextWindow, subCtx.creds
+			explicit := subCtx.provExplicit
 			wrap := subCtx.wrapStream
 			subCtx.mu.RUnlock()
 			var stream provider.StreamFn
@@ -554,7 +565,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 				getKey = creds.GetAPIKey
 			}
 			return swarm.ParentLLM{
-				Model: m, ProviderName: pn, Provider: p, BaseURL: bURL, Protocol: proto,
+				Model: m, ProviderName: pn, ProviderExplicit: explicit, Provider: p, BaseURL: bURL, Protocol: proto,
 				ThinkingLevel: tl, ContextWindow: cw, Stream: stream, GetAPIKey: getKey,
 			}
 		}, fileCfg, os.Getenv)

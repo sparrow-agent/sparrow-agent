@@ -2253,6 +2253,7 @@ func (m Model) bannerOptions() Options {
 		}
 		if m.live.ProviderName != "" {
 			opts.ProviderName = m.live.ProviderName
+			opts.ProviderExplicit = m.live.ProviderExplicit
 		}
 		if m.live.Protocol != "" {
 			opts.Protocol = m.live.Protocol

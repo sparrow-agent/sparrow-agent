@@ -125,7 +125,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		} else {
 			nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, resolveProv, os.Getenv)
 		}
-	case effectiveBaseURL != "":
+	case effectiveBaseURL != "" || effectiveProtocol != "":
 		nextProv, nextProvName, pErr = provider.ResolveProvider(model, effectiveBaseURL, effectiveProtocol, "", os.Getenv)
 	default:
 		nextProv, nextProvName, pErr = provider.ResolveProvider(model, "", "", "", os.Getenv)
@@ -160,7 +160,8 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	resolved := resolveEffectiveModelSettings(nextEntry, s.appCfg, nextProvName, resolvedModel, nextThinking, s.contextWindow, s.contextWindowSet)
 
 	// Idempotent no-op when model, alias, provider, endpoint, API key, and thinking are unchanged.
-	if resolvedModel == s.model && nextAlias == s.modelAlias && nextProvName == s.env.ProviderName && nextThinking == prevThinking &&
+	explicit := strings.TrimSpace(resolveProv) != ""
+	if explicit == s.providerExplicit && resolvedModel == s.model && nextAlias == s.modelAlias && nextProvName == s.env.ProviderName && nextThinking == prevThinking &&
 		effectiveBaseURL == s.baseURL && effectiveProtocol == s.protocol && !cfg.apiKeySet && !cfg.baseURLSet {
 		return nil
 	}
@@ -214,6 +215,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 
 	s.baseURL = effectiveBaseURL
 	s.protocol = effectiveProtocol
+	s.providerExplicit = explicit
 	if cfg.apiKeySet && s.creds != nil {
 		// Store per-provider credential override without overwriting s.apiKey
 		// (which belongs to s.baseProvName) so switching back to another
@@ -237,8 +239,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	s.runCfg.Compaction = resolved.compaction
 	s.runCfg.Temperature = resolved.temperature
 	s.runCfg.TopP = resolved.topP
-	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
-	s.env.SetSubagentRouting(s.baseURL, s.protocol)
+	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction, run.SubagentRoute{BaseURL: s.baseURL, Protocol: s.protocol, ProviderExplicit: s.providerExplicit})
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
 	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 	s.persistMu.Unlock()

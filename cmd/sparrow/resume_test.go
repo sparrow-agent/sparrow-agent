@@ -299,3 +299,16 @@ model = "other"
 		}
 	}
 }
+
+func TestSessionProviderSource(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		base := cliOptions{model: "gpt-4o"}
+		if explicit {
+			base.provider = "openrouter"
+		}
+		got, err := resolveSessionOptions(base, session.SessionHeader{Model: "gpt-4o", Provider: "openrouter"}, func(name string) bool { return explicit && name == "provider" }, io.Discard)
+		if err != nil || got.provider != "openrouter" || got.providerExplicit != explicit {
+			t.Fatalf("provider=%q explicit=%v, want explicit=%v, err=%v", got.provider, got.providerExplicit, explicit, err)
+		}
+	}
+}

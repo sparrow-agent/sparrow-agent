@@ -18,16 +18,17 @@ import (
 // ParentLLM captures the live parent model binding that sub-agent calls inherit
 // when they omit model/connection/provider overrides.
 type ParentLLM struct {
-	Model         string
-	ProviderName  string
-	Provider      provider.Provider
-	BaseURL       string
-	Protocol      string
-	ThinkingLevel agentcore.ThinkingLevel
-	ContextWindow int
-	FetchedModels []string
-	Stream        provider.StreamFn
-	GetAPIKey     func(ctx context.Context, providerName string) string
+	Model            string
+	ProviderName     string
+	ProviderExplicit bool // Selected by configuration, not inferred from the parent model.
+	Provider         provider.Provider
+	BaseURL          string
+	Protocol         string
+	ThinkingLevel    agentcore.ThinkingLevel
+	ContextWindow    int
+	FetchedModels    []string
+	Stream           provider.StreamFn
+	GetAPIKey        func(ctx context.Context, providerName string) string
 }
 
 // ModelRequest describes the optional LLM selection fields on one task/worker
@@ -402,10 +403,17 @@ func (r *LLMResolver) resolveGeneral(fileCfg pubconfig.Config, rawModel, rawProv
 		}
 		explicitProv, baseURL, protocol := entryRouting(*entry, fileCfg.BaseURL, fileCfg.Protocol, r.env)
 		// A settings-only entry follows the live gateway, including CLI/SDK overrides.
-		if rawProvider == "" && entry.Connection == "" && entry.Provider == "" && entry.BaseURL == "" && entry.Protocol == "" && parent.BaseURL != "" {
-			explicitProv, baseURL, protocol = parent.ProviderName, parent.BaseURL, parent.Protocol
-			if strings.TrimRight(baseURL, "/") == strings.TrimRight(fileCfg.BaseURL, "/") {
-				protocol = firstNonEmptyTrimmed(protocol, fileCfg.Protocol)
+		if rawProvider == "" && entry.Provider == "" && entry.BaseURL == "" && entry.Protocol == "" {
+			switch {
+			case parent.BaseURL != "":
+				explicitProv, baseURL, protocol = parent.ProviderName, parent.BaseURL, parent.Protocol
+				if strings.TrimRight(baseURL, "/") == strings.TrimRight(fileCfg.BaseURL, "/") {
+					protocol = firstNonEmptyTrimmed(protocol, fileCfg.Protocol)
+				}
+			case parent.ProviderExplicit:
+				explicitProv, baseURL, protocol = parent.ProviderName, "", parent.Protocol
+			case parent.Protocol != "":
+				explicitProv, baseURL, protocol = "", "", parent.Protocol
 			}
 		}
 		if rawProvider != "" {

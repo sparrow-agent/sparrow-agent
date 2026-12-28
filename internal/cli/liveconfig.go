@@ -23,11 +23,12 @@ import (
 // LiveConfig is the mutable run configuration a control command may change
 // mid-session.
 type LiveConfig struct {
-	Model        string
-	ProviderName string
-	Provider     provider.Provider
-	BaseURL      string
-	Protocol     string
+	Model            string
+	ProviderName     string
+	ProviderExplicit bool
+	Provider         provider.Provider
+	BaseURL          string
+	Protocol         string
 	// DefaultBaseURL and DefaultProtocol capture the startup top-level/CLI
 	// base_url and protocol so switching away from an entry-scoped [[models]]
 	// item restores the startup baseline instead of leaking the old entry's URL.
@@ -113,6 +114,7 @@ func NewCredentialStore(providerName, apiKey, apiKeySource, activeCredential str
 type LiveConfigParams struct {
 	Model                 string
 	ProviderName          string
+	ProviderExplicit      bool
 	Provider              provider.Provider
 	BaseURL               string
 	Protocol              string
@@ -165,6 +167,7 @@ func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 	return &LiveConfig{
 		Model:                 p.Model,
 		ProviderName:          p.ProviderName,
+		ProviderExplicit:      p.ProviderExplicit,
 		Provider:              p.Provider,
 		BaseURL:               p.BaseURL,
 		Protocol:              p.Protocol,
