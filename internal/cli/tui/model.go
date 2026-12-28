@@ -1893,12 +1893,12 @@ func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
 	m.input.Clear()
 	m.menu.close()
 	m.fileMenu.close()
-	m.input.Blur()
 	if m.session != nil && m.session.work.Plan {
 		m.transcript.addSystem("/btw disabled in read-only plan mode")
 		m.relayout()
 		return m, nil
 	}
+	m.input.Blur()
 	if m.session == nil {
 		m.btw.openStatic(question, "", "", "(btw unavailable: no active session)")
 		m.relayout()
@@ -1979,7 +1979,9 @@ func (m Model) handleBtwPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if text != "" {
 				return m, tea.SetClipboard(text)
 			}
+			return m, nil
 		}
+		return m.handleCtrlC()
 	}
 	return m, nil
 }

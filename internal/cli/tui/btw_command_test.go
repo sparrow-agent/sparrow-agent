@@ -282,6 +282,9 @@ func TestTUIBtwDisabledInPlanMode(t *testing.T) {
 	if cmd != nil || m.btw.active {
 		t.Fatal("/btw should not open panel or launch request in plan mode")
 	}
+	if !m.input.Focused() {
+		t.Fatal("input should stay focused after plan-mode /btw rejection")
+	}
 	if joined := strings.Join(blockTexts(m.transcript), "\n"); !strings.Contains(joined, "disabled in read-only plan mode") {
 		t.Fatalf("expected plan mode notice, got:\n%s", joined)
 	}
