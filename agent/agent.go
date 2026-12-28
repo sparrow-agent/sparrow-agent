@@ -239,6 +239,15 @@ func New(opts ...Option) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SDK hermetic default: task/swarm model resolution must only see
+	// WithConfig's Config (or zero config), never the host's config.toml.
+	var swarmCfg config.Config
+	if c.appCfg != nil {
+		swarmCfg = *c.appCfg
+	}
+	if env.Resolver != nil {
+		env.Resolver.SetFileConfig(swarmCfg)
+	}
 
 	// Surface skill diagnostics on stderr as before (SetupEnv no longer prints
 	// them directly so the TUI can render its own startup warning block).
@@ -580,6 +589,13 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	)
 	if err != nil {
 		return nil, err
+	}
+	var swarmCfg config.Config
+	if c.appCfg != nil {
+		swarmCfg = *c.appCfg
+	}
+	if env.Resolver != nil {
+		env.Resolver.SetFileConfig(swarmCfg)
 	}
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 
@@ -1121,6 +1137,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		s.runCfg.TopP = resolved.topP
 	}
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	s.env.SetSubagentRouting(s.baseURL, s.protocol)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
 	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 }

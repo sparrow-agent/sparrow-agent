@@ -238,6 +238,7 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	s.runCfg.Temperature = resolved.temperature
 	s.runCfg.TopP = resolved.topP
 	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
+	s.env.SetSubagentRouting(s.baseURL, s.protocol)
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
 	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 	s.persistMu.Unlock()

@@ -94,6 +94,22 @@ func (r *LLMResolver) BindParent(fn func() ParentLLM) {
 	r.mu.Unlock()
 }
 
+// SetFileConfig replaces the [swarm]/[connections]/[[models]] configuration
+// snapshot used for subsequent Resolve calls. The snapshot is not mutated by
+// the resolver. Passing a zero Config disables disk-sourced entries (used by
+// hermetic SDK sessions so host config.toml never leaks in).
+func (r *LLMResolver) SetFileConfig(cfg pubconfig.Config) {
+	r.mu.Lock()
+	r.fileCfg = cfg
+	r.mu.Unlock()
+}
+
+func (r *LLMResolver) fileConfigSnapshot() pubconfig.Config {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fileCfg
+}
+
 // SetStreamOverrideForTest replaces outbound provider streams in offline unit
 // tests and relaxes external provider/credential preflight checks.
 func (r *LLMResolver) SetStreamOverrideForTest(fn func(ResolvedLLM) provider.StreamFn) {
@@ -122,6 +138,7 @@ func (r *LLMResolver) override() func(ResolvedLLM) provider.StreamFn {
 func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 	parent := r.parent()
 	override := r.override()
+	fileCfg := r.fileConfigSnapshot()
 
 	rawModel := strings.TrimSpace(req.Model)
 	rawProvider := strings.TrimSpace(req.Provider)
@@ -150,7 +167,7 @@ func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 	if rawModel != "" && rawConn == "" && rawProvider == "" {
 		seen := map[string]bool{}
 		for depth := 0; depth < 4; depth++ {
-			target, ok := lookupFold(r.fileCfg.Swarm.Models, rawModel)
+			target, ok := lookupFold(fileCfg.Swarm.Models, rawModel)
 			if !ok {
 				break
 			}
@@ -171,7 +188,7 @@ func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 				parsedThink = nextThink
 			}
 		}
-		if _, ok := lookupFold(r.fileCfg.Swarm.Models, rawModel); ok {
+		if _, ok := lookupFold(fileCfg.Swarm.Models, rawModel); ok {
 			return ResolvedLLM{}, fmt.Errorf("swarm model alias nesting exceeds 4 levels at %q", rawModel)
 		}
 	}
@@ -205,7 +222,7 @@ func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 		if idx := strings.IndexByte(rawModel, ':'); idx > 0 {
 			prefix := strings.TrimSpace(rawModel[:idx])
 			suffix := strings.TrimSpace(rawModel[idx+1:])
-			if _, canonical, ok := lookupConnection(r.fileCfg.Connections, prefix); ok && suffix != "" {
+			if _, canonical, ok := lookupConnection(fileCfg.Connections, prefix); ok && suffix != "" {
 				if rawConn != "" && !strings.EqualFold(rawConn, canonical) {
 					return ResolvedLLM{}, fmt.Errorf("conflicting connection selectors %q and %q", rawConn, canonical)
 				}
@@ -217,23 +234,23 @@ func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 
 	// Connection named by model or provider field.
 	if rawConn == "" {
-		if _, canonical, ok := lookupConnection(r.fileCfg.Connections, rawModel); ok {
+		if _, canonical, ok := lookupConnection(fileCfg.Connections, rawModel); ok {
 			rawConn, rawModel = canonical, ""
 		} else if rawProvider != "" {
-			if _, canonical, ok := lookupConnection(r.fileCfg.Connections, rawProvider); ok {
+			if _, canonical, ok := lookupConnection(fileCfg.Connections, rawProvider); ok {
 				rawConn, rawProvider = canonical, ""
 			}
 		}
 	}
 
 	if rawConn != "" {
-		return r.resolveConnection(rawConn, rawModel, parsedThink, source, override)
+		return r.resolveConnection(fileCfg, rawConn, rawModel, parsedThink, source, override)
 	}
-	return r.resolveGeneral(rawModel, rawProvider, parsedThink, source, override, parent)
+	return r.resolveGeneral(fileCfg, rawModel, rawProvider, parsedThink, source, override, parent)
 }
 
-func (r *LLMResolver) resolveConnection(connName, modelOverride string, think agentcore.ThinkingLevel, aliasSource string, override func(ResolvedLLM) provider.StreamFn) (ResolvedLLM, error) {
-	conn, canonicalName, ok := lookupConnection(r.fileCfg.Connections, connName)
+func (r *LLMResolver) resolveConnection(fileCfg pubconfig.Config, connName, modelOverride string, think agentcore.ThinkingLevel, aliasSource string, override func(ResolvedLLM) provider.StreamFn) (ResolvedLLM, error) {
+	conn, canonicalName, ok := lookupConnection(fileCfg.Connections, connName)
 	if !ok {
 		return ResolvedLLM{}, fmt.Errorf("unknown connection %q", connName)
 	}
@@ -259,13 +276,13 @@ func (r *LLMResolver) resolveConnection(connName, modelOverride string, think ag
 	// Reuse B2's model projection so [[models]] settings (including output
 	// params and context window) merge onto the connection consistently.
 	entry := pubconfig.ModelEntry{ID: modelID}
-	projected, projErr := r.fileCfg.ConnectionModels(modelID)
+	projected, projErr := fileCfg.ConnectionModels(modelID)
 	if projErr != nil {
 		return ResolvedLLM{}, projErr
 	}
 	wantShort := modelID
 	if idx := strings.IndexByte(wantShort, ':'); idx > 0 {
-		if _, _, ok := lookupConnection(r.fileCfg.Connections, wantShort[:idx]); ok {
+		if _, _, ok := lookupConnection(fileCfg.Connections, wantShort[:idx]); ok {
 			wantShort = strings.TrimSpace(wantShort[idx+1:])
 		}
 	}
@@ -323,7 +340,7 @@ func (r *LLMResolver) resolveConnection(connName, modelOverride string, think ag
 
 	// Resolve the connection's own credential reference (never parent keys).
 	credRef := strings.TrimSpace(entry.Credential)
-	for _, rawM := range r.fileCfg.Models {
+	for _, rawM := range fileCfg.Models {
 		if rawM.Connection == connName && rawM.ID == wantShort && strings.TrimSpace(rawM.Credential) != "" {
 			credRef = strings.TrimSpace(rawM.Credential)
 			break
@@ -373,12 +390,12 @@ func (r *LLMResolver) resolveConnection(connName, modelOverride string, think ag
 	return res, nil
 }
 
-func (r *LLMResolver) resolveGeneral(rawModel, rawProvider string, think agentcore.ThinkingLevel, source string, override func(ResolvedLLM) provider.StreamFn, parent ParentLLM) (ResolvedLLM, error) {
+func (r *LLMResolver) resolveGeneral(fileCfg pubconfig.Config, rawModel, rawProvider string, think agentcore.ThinkingLevel, source string, override func(ResolvedLLM) provider.StreamFn, parent ParentLLM) (ResolvedLLM, error) {
 	// Configured unconnected [[models]] entry match first.
 	var entry *pubconfig.ModelEntry
 	if rawModel != "" {
-		for i := range r.fileCfg.Models {
-			m := r.fileCfg.Models[i]
+		for i := range fileCfg.Models {
+			m := fileCfg.Models[i]
 			if m.Connection == "" && m.ID == rawModel {
 				cp := m
 				entry = &cp
@@ -390,7 +407,7 @@ func (r *LLMResolver) resolveGeneral(rawModel, rawProvider string, think agentco
 		if err := entry.ValidateOutput(); err != nil {
 			return ResolvedLLM{}, err
 		}
-		explicitProv, baseURL, protocol := entryRouting(*entry, r.fileCfg.BaseURL, r.fileCfg.Protocol, r.env)
+		explicitProv, baseURL, protocol := entryRouting(*entry, fileCfg.BaseURL, fileCfg.Protocol, r.env)
 		if rawProvider != "" {
 			explicitProv = rawProvider
 		}
@@ -538,7 +555,12 @@ func (r *LLMResolver) entryOrProviderKey(entry pubconfig.ModelEntry, resolvedNam
 }
 
 func (r *LLMResolver) keyResolverFor(resolvedName, baseURL string, parent ParentLLM, override func(ResolvedLLM) provider.StreamFn) (func(context.Context, string) string, error) {
-	sameEndpoint := strings.EqualFold(resolvedName, parent.ProviderName) && (baseURL == "" || baseURL == parent.BaseURL)
+	// Reuse parent credentials ONLY when both target and parent point at the
+	// exact same endpoint (both default/empty, or identical custom base URLs).
+	// Otherwise fall back strictly to this provider's own env key so a parent
+	// gateway key can never travel to the official endpoint or another gateway.
+	sameEndpoint := strings.EqualFold(resolvedName, parent.ProviderName) &&
+		strings.TrimRight(strings.TrimSpace(baseURL), "/") == strings.TrimRight(strings.TrimSpace(parent.BaseURL), "/")
 	envKey := r.envAPIKey(resolvedName)
 	if sameEndpoint && parent.GetAPIKey != nil {
 		return parent.GetAPIKey, nil

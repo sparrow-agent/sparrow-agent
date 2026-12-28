@@ -95,4 +95,12 @@ func TestResolveMaxWorkersPrecedence(t *testing.T) {
 	}
 }
 
+func TestSetSubagentRoutingUpdatesSubCtx(t *testing.T) {
+	e := &Env{subagentCtx: &subagentRuntimeConfig{baseURL: "https://old.example/v1", protocol: "openai"}}
+	e.SetSubagentRouting("https://new.example/v1", "anthropic")
+	if e.subagentCtx.baseURL != "https://new.example/v1" || e.subagentCtx.protocol != "anthropic" {
+		t.Fatalf("SetSubagentRouting did not update subCtx: %+v", e.subagentCtx)
+	}
+}
+
 func floatPtrRun(f float64) *float64 { return &f }
