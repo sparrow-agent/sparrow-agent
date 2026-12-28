@@ -27,6 +27,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/semantic"
 	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 	"github.com/sparrow-agent/sparrow-agent/internal/workspace"
@@ -224,6 +225,16 @@ type Env struct {
 	// (candidate directory in worktree mode, Cwd in direct mode).
 	Workspace    *WorkspaceSession
 	WorkspaceDir string
+	// Semantic is non-nil when [semantic].enabled = true and built-in tools
+	// are enabled. Call CloseSemantic on shutdown to stop lazy gopls.
+	Semantic *semantic.Manager
+}
+
+// CloseSemantic releases the optional semantic LSP client if any.
+func (e *Env) CloseSemantic() {
+	if e != nil && e.Semantic != nil {
+		_ = e.Semantic.Close()
+	}
 }
 
 // EffectiveToolRoot returns the directory file/shell tools operate in.
@@ -454,6 +465,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		toolCwd = cand.Dir
 	}
 	tools := BuiltinTools(toolCwd, noTools)
+	var semMgr *semantic.Manager
 	if wsSession != nil {
 		wsSession.snap = SnapshotRecorderFromTools(tools)
 		candJobs := wsSession.Candidate.Jobs
@@ -471,6 +483,10 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 				ft.Jobs = candJobs
 			}
 		}
+	}
+	if !noTools && fileCfg.Semantic.IsEnabled() {
+		semMgr = semantic.NewManager(toolCwd, SnapshotRecorderFromTools(tools))
+		tools = append(tools, semMgr.Tools()...)
 	}
 	// Open the persistent memory store once (issue #481) and expose it as the
 	// memory_search tool so the agent can recall earlier context. Memory is a
@@ -570,6 +586,9 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		if ready {
 			return
 		}
+		if semMgr != nil {
+			_ = semMgr.Close()
+		}
 		if wsSession != nil {
 			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _ = wsSession.Close(wctx, false)
@@ -653,6 +672,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		Resolver:      llmResolver,
 		Workspace:     wsSession,
 		WorkspaceDir:  toolCwd,
+		Semantic:      semMgr,
 	}, nil
 }
 

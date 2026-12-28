@@ -564,7 +564,18 @@ type Config struct {
 	Hooks      hooks.HookSet      `toml:"hooks,omitempty" json:"hooks,omitempty"`
 	Swarm      SwarmSettings      `toml:"swarm,omitempty" json:"swarm,omitempty"`
 	Workspace  WorkspaceConfig    `toml:"workspace,omitempty" json:"workspace,omitempty"`
+	Semantic   SemanticConfig     `toml:"semantic,omitempty" json:"semantic,omitempty"`
 }
+
+// SemanticConfig is the [semantic] TOML table. Disabled (nil/false) by default;
+// enabling registers repo_map, symbol_inspect, blast_radius and semantic_edit
+// and may lazily start a single gopls process for edit diagnostics.
+type SemanticConfig struct {
+	Enabled *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
+// IsEnabled reports whether semantic tools are enabled.
+func (s SemanticConfig) IsEnabled() bool { return s.Enabled != nil && *s.Enabled }
 
 // WorkspaceConfig is the [workspace] TOML table selecting candidate isolation
 // ("direct" default, or "worktree").
@@ -961,6 +972,10 @@ func cloneConfig(cfg Config) Config {
 	if cfg.Dream.Enabled != nil {
 		v := *cfg.Dream.Enabled
 		out.Dream.Enabled = &v
+	}
+	if cfg.Semantic.Enabled != nil {
+		v := *cfg.Semantic.Enabled
+		out.Semantic.Enabled = &v
 	}
 	if cfg.Swarm.Models != nil {
 		out.Swarm.Models = maps.Clone(cfg.Swarm.Models)

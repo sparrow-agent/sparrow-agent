@@ -90,6 +90,8 @@ type cliOptions struct {
 	// review sessions.
 	workspace              string
 	workspaceApply         bool
+	semanticFlag           bool
+	noSemanticFlag         bool
 	githubReview           bool
 	githubWebhookSecretEnv string
 	githubWebhookAddr      string
@@ -309,6 +311,8 @@ func main() {
 	flag.StringVar(&opts.theme, "theme", "", "TUI color theme: auto | dark | light | dark-colorblind | light-colorblind | dark-ansi | light-ansi")
 	flag.StringVar(&opts.workspace, "workspace", "", "workspace isolation mode: direct | worktree (overrides config.toml [workspace].mode)")
 	flag.BoolVar(&opts.workspaceApply, "workspace-apply", false, "with --workspace=worktree in -p mode, apply candidate changes back after run (conflicts refuse and exit non-zero)")
+	flag.BoolVar(&opts.semanticFlag, "semantic", false, "enable Go semantic tools (repo_map, symbol_inspect, blast_radius, semantic_edit; overrides [semantic].enabled)")
+	flag.BoolVar(&opts.noSemanticFlag, "no-semantic", false, "disable Go semantic tools (overrides [semantic].enabled)")
 	flag.StringVarP(&opts.cwd, "cwd", "C", "", "run as if sparrow was started in this directory (matches the Claude Agent SDK's cwd; like git -C): tool file access, trust, hooks, and project config all resolve against it")
 	flag.BoolVarP(&opts.showVersion, "version", "v", false, "print version information and exit")
 	// Top-level --help: usage lines, positional subcommands (main dispatches
@@ -798,9 +802,20 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: invalid --workspace %q (want direct|worktree)\n", opts.workspace)
 		return 2
 	}
+	if opts.semanticFlag && opts.noSemanticFlag {
+		fmt.Fprintln(errOut, "sparrow: --semantic and --no-semantic are mutually exclusive")
+		return 2
+	}
 	envFileCfg := opts.connectionConfig
 	if opts.workspace != "" {
 		envFileCfg.Workspace.Mode = opts.workspace
+	}
+	if opts.semanticFlag {
+		v := true
+		envFileCfg.Semantic.Enabled = &v
+	} else if opts.noSemanticFlag {
+		v := false
+		envFileCfg.Semantic.Enabled = &v
 	}
 
 	if opts.prompt == "" {
@@ -817,6 +832,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			return setupExitCode(err)
 		}
 		defer func() {
+			env.CloseSemantic()
 			if env.Workspace != nil {
 				wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_, _ = env.CloseWorkspace(wctx, false)
@@ -990,6 +1006,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return setupExitCode(err)
 	}
 	defer func() {
+		env.CloseSemantic()
 		if env.Workspace != nil {
 			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _ = env.CloseWorkspace(wctx, false)

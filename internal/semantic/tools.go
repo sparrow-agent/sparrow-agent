@@ -67,7 +67,9 @@ func (m *Manager) ReadOnlyTools() []agentcore.AgentTool {
 // Tools returns the semantic tools registered when [semantic].enabled = true
 // (three read-only tools plus version-checked semantic_edit).
 func (m *Manager) Tools() []agentcore.AgentTool {
-	return m.ReadOnlyTools()
+	out := m.ReadOnlyTools()
+	out = append(out, &semanticEditTool{mgr: m})
+	return out
 }
 
 type repoMapTool struct{ mgr *Manager }
