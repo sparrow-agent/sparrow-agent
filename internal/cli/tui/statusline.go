@@ -373,18 +373,21 @@ type limitedBuffer struct {
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
 	if b.limit <= 0 {
 		return b.buf.Write(p)
 	}
 	room := b.limit - b.buf.Len()
 	if room <= 0 {
-		return len(p), nil
+		return n, nil
 	}
 	if len(p) > room {
 		p = p[:room]
 	}
 	_, _ = b.buf.Write(p)
-	return len(p), nil
+	// Report full consumption per io.Writer contract so os/exec does not
+	// turn intentional truncation into io.ErrShortWrite command failure.
+	return n, nil
 }
 
 func (b *limitedBuffer) String() string { return b.buf.String() }
@@ -420,10 +423,10 @@ func sanitizeStatusLineANSI(s string) string {
 		r0, size0 := utf8.DecodeRuneInString(s[i:])
 		if r0 == '\u009b' { // C1 CSI
 			j := i + size0
-			for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
 				j++
 			}
-			if j < len(s) {
+			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
 				j++
 			}
 			i = j
@@ -455,19 +458,28 @@ func sanitizeStatusLineANSI(s string) string {
 				break
 			}
 			switch next := s[i+1]; {
-			case next == '[': // CSI ... final byte
+			case next == '[': // CSI: strict parameter/intermediate grammar
 				j := i + 2
-				for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+				// SGR path: parameter bytes only (0x30..0x3F), no intermediates, final 'm'.
+				for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
 					j++
 				}
-				if j < len(s) {
-					if s[j] == 'm' {
-						b.WriteString(s[i : j+1])
-					}
+				if j < len(s) && s[j] == 'm' {
+					b.WriteString(s[i : j+1])
 					i = j + 1
 					continue
 				}
-				return finishSanitized(b)
+				// Non-SGR or malformed CSI: skip parameter (0x30..0x3F) and
+				// intermediate (0x20..0x2F) bytes only, never crossing a control
+				// byte. Any embedded ESC/control is left for the outer loop to strip.
+				for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+					j++
+				}
+				if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+					j++
+				}
+				i = j
+				continue
 			case next == ']': // OSC ... BEL or ST
 				j := i + 2
 				for j < len(s) {
@@ -519,8 +531,6 @@ func sanitizeStatusLineANSI(s string) string {
 	}
 	return b.String()
 }
-
-func finishSanitized(b strings.Builder) string { return b.String() }
 
 func renderExternalStatusLine(text string, width int) string {
 	if width <= 0 || text == "" {

@@ -203,3 +203,47 @@ func TestStatusLineStaleMirrorWriteDroppedAndClearResetsMetrics(t *testing.T) {
 		t.Fatalf("/clear should reset cached status metrics, got %+v", m.statusLine)
 	}
 }
+
+func TestSanitizeStatusLineANSIRejectsEmbeddedControlInCSI(t *testing.T) {
+	cases := []string{
+		"\x1b[31\x1b#8m",   // DECALN smuggled inside CSI before trailing m
+		"\x1b[31\x1b7m",    // DECSC smuggled inside CSI
+		"\x1b[31\x07m",     // BEL inside CSI
+		"\x1b[31\x1b[2Jm",  // second CSI inside first
+		"\x1b]0;evil\x07m", // OSC before stray m
+	}
+	for _, in := range cases {
+		out := sanitizeStatusLineANSI(in)
+		if strings.Contains(out, "\x1b") || strings.Contains(out, "\x07") {
+			t.Fatalf("control/ESC survived for %q -> %q", in, out)
+		}
+	}
+	// Clean SGR with multiple parameters and colons still preserved.
+	if got := sanitizeStatusLineANSI("\x1b[1;38;2;10;20;30mok\x1b[0m"); got != "\x1b[1;38;2;10;20;30mok\x1b[0m" {
+		t.Fatalf("clean SGR mangled: %q", got)
+	}
+}
+
+func TestLimitedBufferTruncatesWithoutShortWriteError(t *testing.T) {
+	b := &limitedBuffer{limit: 64}
+	total := 0
+	for i := 0; i < 10; i++ {
+		n, err := b.Write([]byte(strings.Repeat("a", 20)))
+		if err != nil || n != 20 {
+			t.Fatalf("Write returned (%d, %v), want (20, nil)", n, err)
+		}
+		total += n
+	}
+	if total != 200 || b.buf.Len() != 64 {
+		t.Fatalf("limitedBuffer accounting wrong: consumed=%d stored=%d", total, b.buf.Len())
+	}
+	if runtime.GOOS != "windows" {
+		msg := runStatusLineCmd(`python3 -c 'import sys; sys.stdout.write("z"*70000)'`, statusLinePayload{}, 9, 5*time.Second, t.TempDir(), statusLineMirror{})().(statusLineMsg)
+		if msg.err != nil {
+			t.Fatalf("command producing >64KB output should succeed with truncation, got err=%v", msg.err)
+		}
+		if len(msg.lines) != 1 || len(msg.lines[0]) != maxStatusLineOutput {
+			t.Fatalf("expected 1 truncated line of %d bytes, got lines=%d len0=%d", maxStatusLineOutput, len(msg.lines), len(msg.lines[0]))
+		}
+	}
+}

@@ -923,6 +923,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		focus := m.input.Focus()
 		if len(m.queued) > 0 && !m.quitting && !m.quitArmed && (wasRedirect || msg.err == nil) {
 			next, qCmd := m.dispatchQueued()
+			// If draining queued items only ran non-starting slash commands
+			// (e.g. /status), we are now idle and must emit the run-end status.
+			// When a new run already started, its working status stands.
+			if nm, ok := next.(Model); ok && !nm.running {
+				qCmd = tea.Batch(qCmd, endStatusCmd)
+			}
 			return next, tea.Batch(focus, fetchGitCmd(m.cwd), qCmd)
 		}
 		if len(m.queued) > 0 && !m.quitting {
