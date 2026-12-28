@@ -221,3 +221,112 @@ func TestStatusLineMirrorLifecycleAndOSCStatusCmd(t *testing.T) {
 		t.Fatal("invalid OSC report should be dropped")
 	}
 }
+
+func TestMirrorUsageFromMessageInputTokens(t *testing.T) {
+	cases := []struct {
+		name  string
+		msg   agentcore.AssistantMessage
+		input int
+	}{
+		{
+			name: "anthropic api excludes cache from input_tokens",
+			msg: agentcore.AssistantMessage{
+				API:   "anthropic",
+				Usage: &agentcore.Usage{InputTokens: 12, OutputTokens: 9, CacheReadTokens: 400, CacheWriteTokens: 50},
+			},
+			input: 12,
+		},
+		{
+			name: "anthropic provider fallback when api empty",
+			msg: agentcore.AssistantMessage{
+				Provider: "Anthropic",
+				Usage:    &agentcore.Usage{InputTokens: 12, OutputTokens: 9, CacheReadTokens: 400, CacheWriteTokens: 50},
+			},
+			input: 12,
+		},
+		{
+			name: "cache write heuristic",
+			msg: agentcore.AssistantMessage{
+				Usage: &agentcore.Usage{InputTokens: 12, OutputTokens: 9, CacheReadTokens: 400, CacheWriteTokens: 50},
+			},
+			input: 12,
+		},
+		{
+			name: "openai subtracts cache read",
+			msg: agentcore.AssistantMessage{
+				API:   "openai",
+				Usage: &agentcore.Usage{InputTokens: 412, OutputTokens: 9, CacheReadTokens: 400},
+			},
+			input: 12,
+		},
+		{
+			name: "openai input clamped at zero",
+			msg: agentcore.AssistantMessage{
+				API:   "openai-completions",
+				Usage: &agentcore.Usage{InputTokens: 5, CacheReadTokens: 10},
+			},
+			input: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mirrorUsageFromMessage(tc.msg)
+			if got == nil {
+				t.Fatal("mirrorUsageFromMessage returned nil")
+			}
+			if got.InputTokens != tc.input {
+				t.Fatalf("input_tokens = %d, want %d", got.InputTokens, tc.input)
+			}
+			if got.CacheReadInputTokens != tc.msg.Usage.CacheReadTokens || got.CacheCreationInputTokens != tc.msg.Usage.CacheWriteTokens {
+				t.Fatalf("cache tokens = (%d, %d), want (%d, %d)",
+					got.CacheReadInputTokens, got.CacheCreationInputTokens,
+					tc.msg.Usage.CacheReadTokens, tc.msg.Usage.CacheWriteTokens)
+			}
+		})
+	}
+}
+
+func TestStatusLineMirrorWritesAnthropicNonCachedInputTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+
+	m, s := newBtwTestModel(t, "answer text")
+	s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.AssistantMessage{
+		RoleField: "assistant",
+		API:       "anthropic",
+		Content:   agentcore.ContentList{agentcore.NewTextContent("reply body")},
+		Usage:     &agentcore.Usage{InputTokens: 12, OutputTokens: 9, CacheReadTokens: 400, CacheWriteTokens: 50},
+	})
+	if err := m.session.persist(); err != nil {
+		t.Fatal(err)
+	}
+
+	m.statusLine = newStatusLineState(Options{StatusLineCommand: "true", StatusLineMirrorTranscript: true})
+	mirror := m.statusLineMirror()
+	mirror.write()
+	data, err := os.ReadFile(mirror.path)
+	if err != nil {
+		t.Fatalf("mirror file not written: %v", err)
+	}
+	found := false
+	for _, ln := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var obj struct {
+			Type    string `json:"type"`
+			Message struct {
+				Usage mirrorUsage `json:"usage"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(ln), &obj); err != nil {
+			t.Fatalf("invalid mirror JSONL line: %v", err)
+		}
+		if obj.Type == "assistant" {
+			found = true
+			if obj.Message.Usage.InputTokens != 12 || obj.Message.Usage.CacheReadInputTokens != 400 || obj.Message.Usage.CacheCreationInputTokens != 50 {
+				t.Fatalf("mirrored usage = %+v, want input=12 cache_read=400 cache_creation=50", obj.Message.Usage)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no assistant line in mirror JSONL")
+	}
+}
