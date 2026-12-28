@@ -25,6 +25,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 )
 
 // RunParams carries the resolved inputs for one headless run. Mode and Env are
@@ -75,6 +76,36 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	}
 	if bashJobs != nil {
 		defer bashJobs.KillAll()
+	}
+	// Handle /swarm commands directly in headless mode: informational actions
+	// print and exit without a model call, while `/swarm <goal>` runs the
+	// coordinator prompt. Tool policy filtering of `swarm` is enforced via
+	// SwarmFromTools(env.Tools). Also close any spawned background workers on exit.
+	if env.Swarm != nil {
+		defer env.CloseSwarm(errOut)
+	}
+	if trimmed := strings.TrimSpace(p.Prompt); trimmed == "/swarm" || strings.HasPrefix(trimmed, "/swarm ") {
+		args := strings.TrimSpace(strings.TrimPrefix(trimmed, "/swarm"))
+		msg, prompt, serr := swarm.ExecuteCommand(run.SwarmFromTools(env.Tools), args)
+		if serr != nil {
+			fmt.Fprintf(errOut, "sparrow: %v\n", serr)
+			return 2
+		}
+		if prompt == "" {
+			if msg != "" {
+				if p.Mode == runtime.StreamJSONMode {
+					data, _ := json.Marshal(map[string]string{"type": "swarm_command", "text": msg})
+					fmt.Fprintln(out, string(data))
+				} else {
+					fmt.Fprintln(out, msg)
+				}
+			}
+			return 0
+		}
+		if msg != "" {
+			fmt.Fprintln(errOut, msg)
+		}
+		p.Prompt = prompt
 	}
 	// Best-effort plugin slash-command support in headless mode: if the prompt is
 	// a "/cmd ..." naming a plugin command, invoke it, print its notifications to
@@ -198,6 +229,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		baseOnEvent = n.Handle
 	}
 	d, onEvent := run.InstallDriverHooks(ctx, &runCfg, set, hookDeps, source, baseOnEvent)
+	// Share parent tool hooks (including PreToolUse/PostToolUse from InstallSeams)
+	// with task sub-agents and swarm workers.
+	env.SetSubagentToolHooks(runCfg.Batch.BeforeToolCall, runCfg.Batch.AfterToolCall)
 	// UserPromptSubmit runs before the prompt is handed to the loop: a block aborts
 	// the headless run non-zero; additionalContext is injected into this run only.
 	if d != nil {

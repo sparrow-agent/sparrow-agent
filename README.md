@@ -29,6 +29,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 - [插件](#插件)
 - [隔离工作区](#隔离工作区)
 - [Go 语义工具](#go-语义工具)
+- [多 Agent 编排与看板](#多-agent-编排与看板)
 - [自动交付验证](#自动交付验证)
 - [Hooks](#hooks)
 - [包管理](#包管理)
@@ -272,7 +273,7 @@ deepseek-main: sk-xxx
 
 **命名连接**　可在配置文件顶层指定 `connection = "east"`，在 `[connections.east]` 中填写 `base_url`、`protocol`、`credential` 和可选的 `model`，完整例子见 [config.toml.example](config.toml.example)。使用 `sparrow --connection east --model shared` 启动，`/model west:shared` 切换。TUI 用 Ctrl+S 保存带连接名的默认模型时会同步更新顶层 `connection`，手工配置的两个连接名冲突时启动会报错。请给每个网关单独配置命名凭据，连接不会继承顶层密钥。会话只记录连接选择和路由，恢复时重新解析凭据。
 
-`[[models]]` 可用 `connection` 为同一模型分别指定窗口、思考等级、`max_output_tokens` 和 `service_tier`。前者限制单次生成，后者只传给 OpenAI Chat 和 Responses，优先服务可能改变计费。Anthropic 开启思考时输出上限须大于 1024，思考占用该额度。SDK 可通过 `WithModelConfig` 设置输出参数。
+`[[models]]` 可用 `connection` 为同一模型分别指定窗口、思考等级、`max_output_tokens` 和 `service_tier`。前者限制单次生成，后者只传给 OpenAI Chat 和 Responses，优先服务可能改变计费。Anthropic 开启思考时输出上限须大于 1024，思考占用该额度。SDK 可通过 `WithModelConfig` 设置输出参数。`[[models]]` 还可选填 `input_price_per_million` / `output_price_per_million`（美元/百万 token 估算单价），供 swarm `max_cost_usd` 预算估算成本使用（校验为非负有限数）。
 
 **默认模型与模型清单**：在 `~/.config/sparrow/config.toml` 写 `model = "zai"`（裸 Provider 名，取其默认模型）或具体 id 如 `model = "glm-5.4"`，启动即生效；命令行 `--model` 仍可临时覆盖。也可以通过 `[[models]]` 表数组声明常用模型清单（支持可选 `label`、`badge`、`rank`、`tags`、`provider`、`base_url`、`protocol`、`credential`、`thinking_level`、`context_window`、`sampling_params_by_thinking_level`、`compaction`、`image_limits` 字段；未配置顶层 `model` 时取第一条作为默认模型）。顶层与 `[[models]]` 均支持配置 `thinking_level`（`off|minimal|low|medium|high|xhigh|max`），解析优先级为 `--thinking-level` > `[[models]].thinking_level` > 顶层 `thinking_level` > 默认（`medium`）。顶层与 `[[models]]` 均支持配置 `context_window`（整数或 `"200K"` / `"1M"`），解析优先级为 `--context-window` > `[[models]].context_window` > 内置预置窗口 > 顶层 `context_window` > 默认 `128000`；另可通过 `[compaction].max_context` / `[checkpoint].reserved` 以及模型级 `[[models]].compaction`（`max_context` / `reserved`）收紧自动压缩触发与预留预算（压缩预算优先级：`[[models]].compaction > 全局 [compaction]/[checkpoint] > 内置默认`，并受当前生效上下文窗口含 `--context-window` 约束与换算）。模型级 `sampling_params_by_thinking_level`（按思考等级透传 `temperature` / `top_p`，在 `/model` 与 `/think` 切换时同步更新，并在推理关闭时由驱动下发）与 `image_limits`（`max_width_px` / `max_height_px` / `max_bytes`，纯 Go 对发往 Provider 的内存副本按上限缩放，不修改落盘 `.jsonl`）在 SDK（`agent.WithConfig` / `agent.WithModelConfig`）与 CLI（TUI / REPL / Headless）三条路径行为一致。`/model <id>` 与启动解析优先命中 `[[models]]`，无参 `/model` 在 TUI 中弹出方向键选择器（`Enter` 切换当前会话，`Ctrl+S` 将高亮项写入顶层 `model` 作为启动默认模型，并在列表中以 `default` 标记），在 `--no-tui` REPL 中打印同一份清单文本。对应 Provider 的 API Key 环境变量需提前设好（如智谱 `ZAI_API_KEY`、DeepSeek `DEEPSEEK_API_KEY`）。缺 Key 的报错会指明应设置的环境变量名。
 
@@ -354,6 +355,8 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` > `[swarm].max_workers` > 默认 4 决定。可选参数 `model`（模型 id、`[swarm.models]` 别名、`connection:model` 或 `模型 @effort` 后缀）、`connection`、`provider`、`thinking_level`；省略或 `model="inherit"` 继承父级实时模型与思考等级。跨 provider/连接切换凭据独立解析，不借用父级网关密钥；切模型会产生额外模型调用成本 |
+| `swarm` | 多 Agent 编排协调工具（副作用工具，已加入 `trust.SideEffectTools`）：`add`/`send`/`status`/`models`/`model`/`wait`/`kill`/`title`/`board`；worker 可独立指定 `model`/`models`/`provider`/`connection`/`thinking_level` 与 `workspace`（`inherit` 默认 \| `worktree` 隔离 git worktree），支持 `n`/`tasks`/`models` 扇出（单次最多 32 个）与 `wait=false` 后台运行。worker 不含 `task`/`swarm` 嵌套工具、继承父级审批与 Hook 与工具策略，硬并发由共享信号量 `[swarm].max_workers`（`SPARROW_MAX_SUBAGENTS` 优先）约束；默认模型可用 `[swarm].default_model`。会产生多路并行模型请求成本 |
+| `swarm_board` | 共享留言板读写（纯内存消息，不直接产生文件/进程副作用）：主会话与 worker 均可 `read`/`post`；受 `--allowed-tools`/`--disallowed-tools swarm_board` 约束，Plan 模式不放行 |
 | `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
 | `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
@@ -558,9 +561,30 @@ fmt.Println(reply)
 
 ---
 
+## 多 Agent 编排与看板
+
+Sparrow 提供 `swarm` 工具、TUI/REPL 的 `/swarm` 命令以及 TUI 全屏实时看板 `/swarm board`，支持把目标拆成多个独立模型 / 独立连接的 worker 并行执行或对比：
+
+- **`/swarm` 子命令**（TUI、REPL 与 headless `-p "/swarm …"` 均支持）：
+  - `/swarm` 或 `/swarm status`：查看当前 worker 列表与默认 worker 模型。
+  - `/swarm models`：列出主模型、当前 `[swarm.models]` 别名、`[connections]` 连接及凭据是否已配置（只显示状态、绝不显示密钥）、可用的内置 Provider。
+  - `/swarm model [spec|inherit]`：查看或设置默认 worker 模型（模型 id、别名、连接名、`connection:model` 或 `@effort` 后缀；`inherit` 恢复跟随主模型）。
+  - `/swarm board [N] [--from <name>] [--kind <kind>]`、`/swarm board post [--to <t>|@t] <msg>`、`/swarm board clear`：查看/过滤、发帖、清空共享看板（文本路径）。TUI 中**裸 `/swarm board`**（不带其它参数）打开全屏实时 modal，其它 `/swarm board …` 子命令走文本输出。
+  - `/swarm kill [name|all]`（默认 `all`）终止 worker；`/swarm reset` 终止全部 worker 并清空名单与看板；`/swarm help` 查看帮助。
+  - `/swarm [flags] <goal>`：进入多 Agent 协调器。flags 包括 `-m/--model`（单个 worker 模型）、`--models m1,m2,...`（多模型面板/竞速）、`-n/--workers N`、`-w/--worktree`（每 worker 独立 worktree）、`--max-concurrency K`、`--thinking <level>`。**`--max-concurrency` 只是写入协调提示词的软约束**；真正的硬并发上限是 `[swarm].max_workers` 信号量（优先级 `SPARROW_MAX_SUBAGENTS` 环境变量 > `[swarm].max_workers` > 默认 4，与 `task` 共享同一信号量池）。
+- **看板 modal（TUI）**：三个页签 **Board**（最新消息置顶、选中高亮、Enter/Space 展开全文）、**Workers**（状态、模型、活动、耗时、分支、worktree、错误与输出）、**Models**（主模型、默认 worker 模型、别名、连接与就绪 Provider）。快捷键：`←`/`→` 或 Tab 切页、`↑`/`↓`/`PgUp`/`PgDn` 导航、`/` 过滤、`p` 发帖（支持 `@worker` 前缀）、`c` 清空看板、`k` 在 Workers 页异步终止选中 worker（不阻塞 UI）、`r` 刷新、`Esc`/`q`/`Ctrl+C` 关闭（有查询时第一次 `Esc` 只清查询）。500ms 定时刷新只更新内存快照，不在定时器里重算模型目录；支持 Bracketed Paste 直接粘贴到发帖框/过滤框；在主屏 inline（`inline_scroll`）模式下打开看板时会和其它全屏 modal 一样临时切到 AltScreen 展示（`View()` 的 `AltScreen` 与鼠标模式同步切换），关闭后恢复主屏 inline 并冲刷延后的 scrollback。
+- **权限与嵌套边界（加固上游缺口）**：
+  - `swarm` 加入 `trust.SideEffectTools`，未受信目录按 A1 门拦截；`swarm` 与主会话 `swarm_board` 都在 `ValidateToolPolicy`/`ApplyToolPolicy` 与 `AllTools` 之前注册，`--allowed-tools`/`--disallowed-tools` 与 SDK `SetTools` 对它们照常生效。Plan 只读模式按类型白名单拒绝 `swarm`/`swarm_board`，TUI 也直接拒绝 Plan 模式下的 `/swarm` launch 目标。
+  - `ChildToolSet` 统一排除 `task`、`swarm`、`swarm_board`：`task` 子代理不能调用 `swarm` 扇出，worker 也不能再派生 `task`/`swarm`（防递归嵌套）。worker 额外拿到的 `BoardTool` 组装后会再过一次 `ApplyToolPolicy`，因此 `--disallowed-tools swarm_board` 不会被绕过（被禁后 `swarm` 工具本身照常可用）。
+  - worker 的 `RunConfig` 继承 `subagentRuntimeConfig` 的父级 `BeforeToolCall`/`AfterToolCall`（A1 审批确认与 PreToolUse/PostToolUse Hook，TUI/REPL 每轮同步到子代理上下文，headless 在 Hook 安装后同步）、Compaction 配置、工具策略与只读根限制；**SDK `SetTools` 动态收窄的工具集对 worker 同样生效**：worker 工具按 `SetTools` 后的工具名集合与 workDir 专用子工具取交集（再用 `ApplyToolPolicy` 过滤，且 `Manager` 的 `agentCtx.Tools` 与 `RunConfig` 注册表用同一过滤函数保证一致），worker 绝不会拿回用户在 `SetTools` 中移除的 `bash`/`write` 等工具；worker 系统提示只在 `swarm_board` 实际保留在工具集中时才提示使用该工具。每个 worker 的工具与 Bash `Dir` 指向其实际工作目录，独立 worktree 内 worker 的 write/edit `ExtraRoots` 收敛为空（只能写候选 worktree）。worker 每轮结束显式执行 `RunConfig.Cleanup`（取消并回收该 worker 的后台 Bash 任务）后再发布终态并关闭 `done`。
+- **worktree 与 D3 基线对齐**：`workspace="worktree"`（或 `/swarm -w`）为每个 worker 在系统临时目录（`sparrow-swarm-*`）创建 `sparrow-swarm/<swarmID>/<name>` 分支的独立 git worktree，基于 D3 `workspace.CaptureBaseline` 冻结的**含未提交已跟踪修改与选定未跟踪文件**的基线叠加快照，而不是裸 `HEAD`。**不静默丢工作**：`kill`、`Reset` 或退出 `Close` 时先取消并回收 worker 及其后台 Bash，再检查 worktree——有未提交改动的保留目录和分支并报告路径；用 `DiffAgainstBaseline`（worker 当前磁盘状态相对冻结基线的差异，包含已提交改动）与 `rev-list` 提交数判断 **worker 自身是否产生了改动**：基线 overlay 带来的未提交状态本身不算 worker 改动，因此即使仓库基线本身是脏的，只要 worker 没改任何文件也没产生新提交（净差异为 0 且提交数为 0），清理时就会正常移除 worktree 目录和临时分支，绝不残留垃圾 worktree；反之只要 worker 有净改动或额外提交（或 git/diff 检查本身失败，fail-closed），一律保留 worktree 目录与分支并在 Kill 输出或退出 stderr 的 `CloseNotes` 里报告路径供找回。`CloseNotes` / 退出 stderr 会汇总保留位置供找回。
+- **真实用量、预算与用量上报链**：worker 用量从子循环的 `MessageEndEvent`/`CompactionEvent` 中按 `SubAgentUsage` 累加真实 input/output/cache token（不再用字符数估算），进度事件与状态里的 `Tokens` 为真实 token 数，`OnUsage` 携带 worker 的 `Provider`/`Model` 并经非取消 ctx 汇入会话 `SetSubagentUsageHook` 上报链。成本按估算美元累计：若 provider 在 `Usage.EstimatedCostUSD` 报告了成本则直接采用；由于当前内置 provider 只回传 token 不回传价格，缺省时会按**估算费率**计算——优先使用模型对应 `[[models]]` 条目的可选 `input_price_per_million` / `output_price_per_million`（美元/百万 token），未配置时使用默认估算费率（输入及 cache token `$3`/百万、输出 token `$15`/百万，input+output+cache 按输入费率、output 按输出费率折算）。“不静默丢工作”同样覆盖 git 检查失败：`git status` 或 `rev-list --count` 查询失败/解析失败一律按“有改动需保留”处理，绝不执行 `branch -D` 或强删目录。`[swarm].max_tokens`（按 input+output 合计）与 `[swarm].max_cost_usd`（估算美元）限制当前 swarm 会话的累计预算（`0` 表示不限）：达到上限后正在运行的 worker 被取消并标记 `budget_limited`，后续 `add`/`send` 直接报预算耗尽错误。成本估算仅用于预算控制而非账单，可在模型运行中途超限时在单次请求粒度后停止（存在一定单次超额）。
+- **会话隔离与取消安全**：Manager 绑定会话生命周期而非仅进程——TUI `/clear`/`/new`、`/resume`、`/branch` 与 REPL `/clear`/`/resume`/`/fork`/`/clone` 切换会话时，先调用 `Reset()` 取消并等待全部旧 worker、清理 worktree（按上述保留规则）、清空名单与看板并重置新 `swarmID`，再重绑新会话的子代理 tracker（避免旧会话 worker 事件串入新会话状态文件），同时关闭已打开的 `/swarm board` modal 并使旧 tick 失效。`SwarmTool` 与 `/swarm` slash 闭包持有同一 Manager 指针原地 `Reset`，不会捕获过期会话指针。detached（`wait=false`）worker 绝不复制父轮次的 ProgressEmitter（父轮结束后 EventStream 已关闭，避免 `send on closed channel` panic），只携带 tracker 与独立生命周期 context。进程退出经 `env.CloseSwarm`（及 SDK `Session.Close`）幂等取消并等待所有 worker 后再做 worktree 清理并打印保留位置到 stderr。
+- **非沙箱边界与成本提醒**：worktree 隔离工具根和 git 分支，但不是 OS 级容器沙箱——Bash 显式使用绝对路径仍可能触及外部文件。每个 worker 每次调用都是独立的模型请求，`models`/`n`/`tasks` 扇出或后台多 worker 并行会产生成倍的模型 token 与费用消耗；建议配合 `[swarm].max_tokens`/`max_cost_usd` 与 `max_workers` 控制规模。SDK `agent` 会话同样注册 `swarm`/`swarm_board`（受工具策略约束），并在 `Session.Close()` 时回收。
+
 ## 项目信任
 
-交互模式会检查 `bash`、`write`、`edit`、`task`、`kill_bash` 和定时提醒的创建、删除操作。全屏 TUI 在未信任的目录中会向已配对的浏览器请求确认。没有确认渠道时会阻止操作，可用 `/trust once` 授权本次会话或 `/trust on` 保存信任。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
+交互模式会检查 `bash`、`write`、`edit`、`semantic_edit`、`task`、`swarm`、`kill_bash` 和定时提醒的创建、删除操作（`swarm_board` 仅为内存留言板消息，不列入副作用工具）。全屏 TUI 在未信任的目录中会向已配对的浏览器请求确认。没有确认渠道时会阻止操作，可用 `/trust once` 授权本次会话或 `/trust on` 保存信任。信任状态按目录三态（Trusted / Untrusted / Undecided）持久化为 JSON。
 
 - 首次在某目录启动 REPL 时会提示是否信任。
 - `--approve` / `-a` 为本次运行一次性授予会话级信任，跳过首次提示并免逐次确认。

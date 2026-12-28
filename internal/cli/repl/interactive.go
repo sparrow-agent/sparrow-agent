@@ -43,6 +43,7 @@ func sessionStore() (*session.Store, error) {
 type Options struct {
 	Workspace             *run.WorkspaceSession
 	Review                config.ReviewConfig
+	SetSubagentHooks      func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	ResumeConfig          cli.ResumeFunc
 	OverridePrompt        bool
 	Model                 string
@@ -229,6 +230,7 @@ func Run(opts Options) error {
 	trust.RegisterCommand(slash, mgr, cwd)
 	run.RegisterHooksCommand(slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
 	run.RegisterWorkspaceCommand(slash, opts.Workspace)
+	run.RegisterSwarmCommand(slash, opts.Tools)
 
 	// Replay the resumed conversation so the user sees history before re-prompting.
 	if len(history) > 0 {
@@ -244,38 +246,40 @@ func Run(opts Options) error {
 	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream, dreamcmd.NewParentModel(context.Background(), live, creds))
 
 	return runREPL(os.Stdin, os.Stdout, replDeps{
-		store:          store,
-		header:         header,
-		agentCtx:       agentCtx,
-		baseSysPrompt:  opts.SysPrompt,
-		resumeConfig:   opts.ResumeConfig,
-		overridePrompt: opts.OverridePrompt,
-		live:           live,
-		reg:            reg,
-		reminders:      run.TodoReminders(opts.Tools),
-		schedule:       agenttool.ScheduleFromTools(opts.Tools),
-		slash:          slash,
-		creds:          creds,
-		trust:          mgr,
-		cwd:            cwd,
-		in:             reader,
-		source:         source,
-		confirmMu:      &sync.Mutex{},
-		persistMu:      &sync.Mutex{},
-		curLeaf:        curLeaf,
-		persisted:      len(history),
-		msgEntryIDs:    msgEntryIDs,
-		memoryRoot:     run.MemoryRootFromTools(opts.Tools),
-		memstore:       run.MemoryStoreFromTools(opts.Tools),
-		dreamCfg:       opts.Dream,
-		workspace:      opts.Workspace,
-		reviewCfg:      opts.Review,
-		reviewGate:     newREPLReviewGate(opts.Review, mgr, cwd, opts.Workspace, run.ToolRegistry(opts.Tools)),
-		snap:           run.SnapshotRecorderFromTools(opts.Tools),
-		jobs:           run.BashJobStoreFromTools(opts.Tools),
-		notifier:       plugin.NewEventNotifier(opts.Plugins, os.Stderr),
-		goal:           agenttool.NewGoalState(),
-		telemetry:      cli.NewTelemetryHolder(),
+		store:            store,
+		header:           header,
+		agentCtx:         agentCtx,
+		baseSysPrompt:    opts.SysPrompt,
+		resumeConfig:     opts.ResumeConfig,
+		overridePrompt:   opts.OverridePrompt,
+		live:             live,
+		reg:              reg,
+		reminders:        run.TodoReminders(opts.Tools),
+		schedule:         agenttool.ScheduleFromTools(opts.Tools),
+		slash:            slash,
+		creds:            creds,
+		trust:            mgr,
+		cwd:              cwd,
+		in:               reader,
+		source:           source,
+		confirmMu:        &sync.Mutex{},
+		persistMu:        &sync.Mutex{},
+		curLeaf:          curLeaf,
+		persisted:        len(history),
+		msgEntryIDs:      msgEntryIDs,
+		memoryRoot:       run.MemoryRootFromTools(opts.Tools),
+		memstore:         run.MemoryStoreFromTools(opts.Tools),
+		dreamCfg:         opts.Dream,
+		workspace:        opts.Workspace,
+		setSubagentHooks: opts.SetSubagentHooks,
+		swarmMgr:         run.SwarmFromTools(opts.Tools),
+		reviewCfg:        opts.Review,
+		reviewGate:       newREPLReviewGate(opts.Review, mgr, cwd, opts.Workspace, run.ToolRegistry(opts.Tools)),
+		snap:             run.SnapshotRecorderFromTools(opts.Tools),
+		jobs:             run.BashJobStoreFromTools(opts.Tools),
+		notifier:         plugin.NewEventNotifier(opts.Plugins, os.Stderr),
+		goal:             agenttool.NewGoalState(),
+		telemetry:        cli.NewTelemetryHolder(),
 	})
 }
 

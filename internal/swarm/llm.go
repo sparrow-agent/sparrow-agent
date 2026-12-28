@@ -204,6 +204,9 @@ func (r *LLMResolver) Resolve(req ModelRequest) (ResolvedLLM, error) {
 		if parsedThink != "" {
 			res.ThinkingLevel = parsedThink
 		}
+		if override != nil {
+			res.Stream = override(res)
+		}
 		return res, nil
 	}
 

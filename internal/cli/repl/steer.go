@@ -111,6 +111,17 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 	if gate := cfg.Batch.BeforeToolCall; gate != nil {
 		cfg.Batch.BeforeToolCall = func(c context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
 			if trust.SideEffectTools[call.Name] && (d.trust == nil || !d.trust.IsTrusted(d.cwd)) {
+				if ctx.Err() != nil {
+					// The parent turn ended (e.g. a detached worker captured this
+					// hook and outlived the turn). The turn's cancelreader may
+					// already be closed and the main editor now owns d.in — never
+					// read stdin or run stop/start; fail closed instead of racing.
+					msg := fmt.Sprintf("tool %q blocked: parent turn ended before interactive confirmation (use --approve, trust the directory, or run worker in foreground)", call.Name)
+					return &agentcore.BeforeToolCallDecision{
+						Block:   true,
+						Content: &agentcore.ContentList{agentcore.NewTextContent(msg)},
+					}
+				}
 				inputMu.Lock()
 				defer inputMu.Unlock()
 				stop()

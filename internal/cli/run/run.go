@@ -102,7 +102,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 	if hasOverride {
 		childTools = make([]agentcore.AgentTool, 0, len(overrideTools))
 		for _, t := range overrideTools {
-			if normalizeToolName(t.Name()) == "task" {
+			if n := normalizeToolName(t.Name()); n == "task" || n == "swarm" || n == "swarm_board" {
 				continue
 			}
 			childTools = append(childTools, t)
@@ -216,9 +216,11 @@ type Env struct {
 
 	subagentCtx *subagentRuntimeConfig
 
-	// Resolver resolves optional per-task LLM overrides (shared with swarm
-	// orchestration in later work). Non-nil whenever tools are enabled.
+	// Resolver resolves optional per-task/swarm LLM overrides. Non-nil whenever
+	// tools are enabled. Swarm is the session's swarm orchestration manager (nil
+	// under --no-tools). Close it via CloseSwarm on teardown.
 	Resolver *swarm.LLMResolver
+	Swarm    *swarm.Manager
 
 	// Workspace is non-nil only when [workspace].mode = "worktree" isolation is
 	// active; WorkspaceDir is always the effective tool/Bash working root
@@ -530,6 +532,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		parentTools:   append([]agentcore.AgentTool(nil), tools...),
 	}
 	var llmResolver *swarm.LLMResolver
+	var swarmMgr *swarm.Manager
 	if !noTools {
 		maxWorkers := resolveMaxWorkers(os.Getenv, fileCfg.Swarm.MaxWorkers)
 		subCtx.maxWorkers = maxWorkers
@@ -565,6 +568,29 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 				return subCtx.buildTaskRunConfig(toolCwd, policy, req, llmResolver)
 			},
 		}))
+		// Multi-agent swarm orchestration. `swarm` and coordinator `swarm_board`
+		// are registered before ValidateToolPolicy/ApplyToolPolicy so --allowed-tools
+		// and --disallowed-tools govern them structurally. Workers share the
+		// max_workers semaphore and inherit subCtx's approval/hook seams.
+		parentBaseTools := append([]agentcore.AgentTool(nil), tools...)
+		swarmMgr = swarm.NewManager(swarm.ManagerConfig{
+			RepoRoot:   cwd,
+			InheritDir: toolCwd,
+			Resolver:   llmResolver,
+			ChildTools: func(workDir string) []agentcore.AgentTool { return ChildToolSet(workDir, policy) },
+			ToolFilter: func(ts []agentcore.AgentTool) []agentcore.AgentTool {
+				return swarmWorkerAllowedTools(subCtx, ts, policy)
+			},
+			BuildRunConfig: func(workDir string, llm swarm.ResolvedLLM, workerTools []agentcore.AgentTool) runtime.RunConfig {
+				return buildSwarmWorkerRunConfig(subCtx, workDir, llm, workerTools, policy, parentBaseTools)
+			},
+			Sem:          sem,
+			DefaultModel: fileCfg.Swarm.DefaultModel,
+			MaxTokens:    fileCfg.Swarm.MaxTokens,
+			MaxCostUSD:   fileCfg.Swarm.MaxCostUSD,
+			OnUsage:      subCtx.reportUsage,
+		})
+		tools = append(tools, swarmMgr.Tool(), swarmMgr.CoordinatorBoardTool())
 	}
 	// Wire the session-local reminder scheduler (issue #565) unless tools are
 	// disabled: three schedule_* tools over one in-memory store, whose due
@@ -588,6 +614,9 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		}
 		if semMgr != nil {
 			_ = semMgr.Close()
+		}
+		if swarmMgr != nil {
+			swarmMgr.Close()
 		}
 		if wsSession != nil {
 			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -673,6 +702,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		Workspace:     wsSession,
 		WorkspaceDir:  toolCwd,
 		Semantic:      semMgr,
+		Swarm:         swarmMgr,
 	}, nil
 }
 

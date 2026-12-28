@@ -850,6 +850,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		}
 		defer func() {
 			env.CloseSemantic()
+			env.CloseSwarm(errOut)
 			if env.Workspace != nil {
 				wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				_, _ = env.CloseWorkspace(wctx, false)
@@ -969,6 +970,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		if err := repl.Run(repl.Options{
 			Workspace:             env.Workspace,
 			Review:                reviewCfg,
+			SetSubagentHooks:      env.SetSubagentToolHooks,
 			ResumeConfig:          restore,
 			OverridePrompt:        overridePrompt,
 			Model:                 opts.model,
@@ -1026,6 +1028,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	defer func() {
 		env.CloseSemantic()
+		env.CloseSwarm(nil)
 		if env.Workspace != nil {
 			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, _ = env.CloseWorkspace(wctx, false)

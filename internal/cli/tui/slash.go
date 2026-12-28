@@ -23,6 +23,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
@@ -62,6 +63,7 @@ func newSlashRegistryWithWarnings(opts Options, live *cli.LiveConfig, creds *pro
 	if err != nil {
 		warns = append(warns, fmt.Sprintf("slash-commands: %v", err))
 	}
+	run.RegisterSwarmCommand(reg, opts.Tools)
 	return reg, warns
 }
 

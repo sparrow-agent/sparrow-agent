@@ -473,17 +473,22 @@ type ModelEntry struct {
 	MaxOutputTokens int    `toml:"max_output_tokens,omitempty" json:"maxOutputTokens,omitempty"`
 	ServiceTier     string `toml:"service_tier,omitempty" json:"serviceTier,omitempty"`
 
-	ID            string      `toml:"id" json:"id"`
-	Label         string      `toml:"label,omitempty" json:"label,omitempty"`
-	Badge         string      `toml:"badge,omitempty" json:"badge,omitempty"`
-	Tags          []string    `toml:"tags,omitempty" json:"tags,omitempty"`
-	Rank          int         `toml:"rank,omitempty" json:"rank,omitempty"`
-	Provider      string      `toml:"provider,omitempty" json:"provider,omitempty"`
-	BaseURL       string      `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
-	Protocol      string      `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	Credential    string      `toml:"credential,omitempty" json:"credential,omitempty"`
-	ThinkingLevel string      `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
-	ContextWindow IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	ID string `toml:"id" json:"id"`
+	// InputPricePerMillion / OutputPricePerMillion are optional estimated USD
+	// prices per 1M tokens used for budget estimation (e.g. swarm max_cost_usd)
+	// when the provider does not report EstimatedCostUSD. 0 means use default.
+	InputPricePerMillion  float64     `toml:"input_price_per_million,omitempty" json:"inputPricePerMillion,omitempty"`
+	OutputPricePerMillion float64     `toml:"output_price_per_million,omitempty" json:"outputPricePerMillion,omitempty"`
+	Label                 string      `toml:"label,omitempty" json:"label,omitempty"`
+	Badge                 string      `toml:"badge,omitempty" json:"badge,omitempty"`
+	Tags                  []string    `toml:"tags,omitempty" json:"tags,omitempty"`
+	Rank                  int         `toml:"rank,omitempty" json:"rank,omitempty"`
+	Provider              string      `toml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL               string      `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	Protocol              string      `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Credential            string      `toml:"credential,omitempty" json:"credential,omitempty"`
+	ThinkingLevel         string      `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	ContextWindow         IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
 
 	SamplingParamsByThinkingLevel map[string]SamplingParams `toml:"sampling_params_by_thinking_level,omitempty" json:"samplingParamsByThinkingLevel,omitempty"`
 	Compaction                    *CompactionBudget         `toml:"compaction,omitempty" json:"compaction,omitempty"`
@@ -610,6 +615,10 @@ type SwarmSettings struct {
 	MaxWorkers   int               `toml:"max_workers,omitempty" json:"maxWorkers,omitempty"`
 	DefaultModel string            `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models       map[string]string `toml:"models,omitempty" json:"models,omitempty"`
+	// MaxTokens bounds aggregate worker input+output tokens per swarm manager
+	// session (0 = unlimited). MaxCostUSD bounds aggregate estimated USD cost.
+	MaxTokens  int64   `toml:"max_tokens,omitempty" json:"maxTokens,omitempty"`
+	MaxCostUSD float64 `toml:"max_cost_usd,omitempty" json:"maxCostUsd,omitempty"`
 }
 
 // Status line defaults and bounds.
@@ -809,6 +818,12 @@ func Validate(cfg Config) []Diagnostic {
 	if cfg.Swarm.MaxWorkers < 0 {
 		addErr("swarm.max_workers", "swarm.max_workers cannot be negative")
 	}
+	if cfg.Swarm.MaxTokens < 0 {
+		addErr("swarm.max_tokens", "swarm.max_tokens cannot be negative")
+	}
+	if cfg.Swarm.MaxCostUSD < 0 || math.IsNaN(cfg.Swarm.MaxCostUSD) || math.IsInf(cfg.Swarm.MaxCostUSD, 0) {
+		addErr("swarm.max_cost_usd", "swarm.max_cost_usd must be a finite non-negative number")
+	}
 	if wm := strings.ToLower(strings.TrimSpace(cfg.Workspace.Mode)); wm != "" && wm != "direct" && wm != "worktree" {
 		addErr("workspace.mode", fmt.Sprintf("invalid workspace.mode %q (want direct|worktree)", cfg.Workspace.Mode))
 	}
@@ -872,6 +887,12 @@ func Validate(cfg Config) []Diagnostic {
 		}
 		if err := m.ValidateOutput(); err != nil {
 			addErr(prefix, err.Error())
+		}
+		if m.InputPricePerMillion < 0 || math.IsNaN(m.InputPricePerMillion) || math.IsInf(m.InputPricePerMillion, 0) {
+			addErr(prefix+".input_price_per_million", "input_price_per_million must be a finite non-negative number")
+		}
+		if m.OutputPricePerMillion < 0 || math.IsNaN(m.OutputPricePerMillion) || math.IsInf(m.OutputPricePerMillion, 0) {
+			addErr(prefix+".output_price_per_million", "output_price_per_million must be a finite non-negative number")
 		}
 		if b := strings.TrimSpace(m.Badge); b != "" && !validModelBadges[strings.ToLower(b)] {
 			addWarn(prefix+".badge", fmt.Sprintf("unknown badge %q (want preset|local|draft|custom)", b))

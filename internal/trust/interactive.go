@@ -32,13 +32,15 @@ import (
 
 // SideEffectTools are the built-in tools with filesystem or process side
 // effects that trust gates. Read-only tools (read/grep/find), in-memory tools
-// (todo), and network-read tools (webfetch) are never gated.
+// (todo, swarm_board which only posts/reads in-memory board notes), and
+// network-read tools (webfetch) are never gated.
 var SideEffectTools = map[string]bool{
 	"bash":            true,
 	"write":           true,
 	"edit":            true,
 	"semantic_edit":   true,
 	"task":            true,
+	"swarm":           true,
 	"kill_bash":       true,
 	"schedule_create": true,
 	"schedule_delete": true,
