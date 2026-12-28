@@ -66,9 +66,9 @@ func ApplySemanticEdit(ctx context.Context, root string, snap *agenttool.FileSna
 	if err != nil {
 		return SemanticEditResult{}, fmt.Errorf("semantic_edit: parse %s: %w", req.File, err)
 	}
-	node, _, doc := findDeclByPath(f, req.SymbolPath)
-	if node == nil {
-		return SemanticEditResult{}, fmt.Errorf("semantic_edit: symbol %q not found in %s", req.SymbolPath, req.File)
+	node, _, doc, err := findDeclByPath(f, req.SymbolPath)
+	if err != nil {
+		return SemanticEditResult{}, fmt.Errorf("semantic_edit: %w", err)
 	}
 	// findDeclByPath returns the enclosing GenDecl for type/var/const symbols;
 	// replacing a whole group or multi-name spec would silently delete sibling

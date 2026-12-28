@@ -187,9 +187,9 @@ func InspectSymbol(root, file, symbolPath string) (*TaskContextResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	node, kind, doc := findDeclByPath(f, symbolPath)
-	if node == nil {
-		return nil, fmt.Errorf("symbol %q not found in %s", symbolPath, file)
+	node, kind, doc, err := findDeclByPath(f, symbolPath)
+	if err != nil {
+		return nil, fmt.Errorf("symbol_inspect %s: %w", symbolPath, err)
 	}
 	var implBuf bytes.Buffer
 	if err := printer.Fprint(&implBuf, fset, node); err != nil {
@@ -305,20 +305,48 @@ func extractBehavioralConstraints(cg *ast.CommentGroup) []string {
 	return notes
 }
 
-func findDeclByPath(f *ast.File, symbolPath string) (ast.Node, string, *ast.CommentGroup) {
+// findDeclByPath resolves symbolPath to exactly one top-level declaration.
+// Typed "func:Name" never matches methods; method selectors use canonical
+// "func:(*Svc).Run" / "func:(Svc).Run". Bare names that match more than one
+// declaration fail closed with the candidate canonical paths listed.
+func findDeclByPath(f *ast.File, symbolPath string) (ast.Node, string, *ast.CommentGroup, error) {
+	symbolPath = strings.TrimSpace(symbolPath)
+	type candidate struct {
+		node ast.Node
+		kind string
+		doc  *ast.CommentGroup
+		path string
+	}
+	var matches []candidate
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			p, kind := funcSymbolPath(d)
-			if p == symbolPath || "func:"+d.Name.Name == symbolPath || d.Name.Name == symbolPath {
-				return d, kind, d.Doc
+			match := false
+			if strings.HasPrefix(symbolPath, "func:") {
+				rest := strings.TrimPrefix(symbolPath, "func:")
+				if strings.Contains(rest, "(") {
+					match = p == symbolPath
+				} else {
+					// "func:Run" is strictly the top-level function, never a method.
+					match = d.Recv == nil && "func:"+d.Name.Name == symbolPath
+				}
+			} else if !strings.Contains(symbolPath, ":") {
+				// Bare name / bare receiver-qualified path: ambiguity checked below.
+				match = p == symbolPath || strings.TrimPrefix(p, "func:") == symbolPath || d.Name.Name == symbolPath
+			}
+			if match {
+				matches = append(matches, candidate{d, kind, d.Doc, p})
 			}
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				switch s := spec.(type) {
 				case *ast.TypeSpec:
-					if "type:"+s.Name.Name == symbolPath || s.Name.Name == symbolPath {
-						return d, "type", d.Doc
+					p := "type:" + s.Name.Name
+					match := (strings.HasPrefix(symbolPath, "type:") && p == symbolPath) ||
+						(!strings.Contains(symbolPath, ":") && s.Name.Name == symbolPath)
+					if match {
+						matches = append(matches, candidate{d, "type", d.Doc, p})
 					}
 				case *ast.ValueSpec:
 					kind := "var"
@@ -326,15 +354,36 @@ func findDeclByPath(f *ast.File, symbolPath string) (ast.Node, string, *ast.Comm
 						kind = "const"
 					}
 					for _, name := range s.Names {
-						if kind+":"+name.Name == symbolPath || name.Name == symbolPath {
-							return d, kind, d.Doc
+						p := kind + ":" + name.Name
+						match := (strings.HasPrefix(symbolPath, kind+":") && p == symbolPath) ||
+							(!strings.Contains(symbolPath, ":") && name.Name == symbolPath)
+						if match {
+							matches = append(matches, candidate{d, kind, d.Doc, p})
 						}
 					}
 				}
 			}
 		}
 	}
-	return nil, "", nil
+	if len(matches) == 0 {
+		return nil, "", nil, fmt.Errorf("symbol %q not found", symbolPath)
+	}
+	if len(matches) > 1 {
+		paths := make([]string, 0, len(matches))
+		seen := map[string]bool{}
+		for _, m := range matches {
+			if !seen[m.path] {
+				seen[m.path] = true
+				paths = append(paths, m.path)
+			}
+		}
+		if len(paths) > 1 {
+			return nil, "", nil, fmt.Errorf("ambiguous symbol %q (matches %s); specify an exact symbol_path such as func:(*Svc).Run", symbolPath, strings.Join(paths, ", "))
+		}
+		// Same enclosing decl matched twice via multiple names in one spec -> still ambiguous spec.
+		return nil, "", nil, fmt.Errorf("ambiguous symbol %q matches multiple names in one declaration", symbolPath)
+	}
+	return matches[0].node, matches[0].kind, matches[0].doc, nil
 }
 
 func shortSymbolName(symbolPath string) string {

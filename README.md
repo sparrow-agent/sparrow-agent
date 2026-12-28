@@ -661,12 +661,12 @@ Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注�
 四个工具（含下方 `semantic_edit`）都在 `--allowed-tools`/`--disallowed-tools` 过滤和 SDK `SetTools` 动态工具管理之前注册，因此工具白名单/黑名单照常生效。**Plan 只读计划模式**只放行前三个带显式只读标记的工具，`semantic_edit` 与 `bash`/`write`/`edit`/`task`/`swarm` 一样被类型白名单拒绝。
 
 - **路径根边界**：所有四个语义工具（含 `semantic_edit`）的 `file`/`dir` 都通过文件工具共享的物理路径边界（`resolveWithin`，含符号链接解析）校验，越出工作区根目录的路径和符号链接一律拒绝。在 `--workspace=worktree` 模式下根目录为候选目录，语义编辑同样发生在候选内。
-- **`semantic_edit`**（副作用工具，已加入 `trust.SideEffectTools`）：按 `symbol_path`（如 `func:Add`、`func:(*Svc).Run`、`type:Config`）替换一个顶层声明。**为防止静默删除同组兄弟声明，`type (...)`/`const (...)`/`var (...)` 多 spec 分组块或多名字声明（`var a, b = ...`）会明确拒绝替换（提示改用 `edit`）；replacement 必须恰好是一个声明**。写入前依次校验：文件路径与 `.go` 后缀、读取当前字节并核对可选的 `expected_digest`（SHA-256，可带 `sha256:` 前缀）、原文与替换后源码都通过 `go/parser` 语法解析；随后走 A3 统一的版本化原子写入（外部修改或并发版本不一致时拒绝并提示重新读取），保留原文件权限、写入回滚快照并触发变更监听，返回 diff/路径结果。相关测试与 `blast_radius` 的目录扫描只读取常规文件，**不跟随任何符号链接 `.go`/`_test.go` 文件**。`gopls` 启动初始化与并发 `CheckFile` 的版本递增/发送顺序均已串行化。
+- **`semantic_edit`**（副作用工具，已加入 `trust.SideEffectTools`）：按 `symbol_path`（如 `func:Add`、`func:(*Svc).Run`、`type:Config`）替换一个顶层声明。`func:Name` 只匹配顶层函数、永不误配同名方法 `(*Svc).Run`；不带前缀的裸名字若同时命中函数/方法或多个声明会 fail-closed 并报出候选精确路径供重试。**为防止静默删除同组兄弟声明，`type (...)`/`const (...)`/`var (...)` 多 spec 分组块或多名字声明（`var a, b = ...`）会明确拒绝替换（提示改用 `edit`）；replacement 必须恰好是一个声明**。写入前依次校验：文件路径与 `.go` 后缀、读取当前字节并核对可选的 `expected_digest`（SHA-256，可带 `sha256:` 前缀）、原文与替换后源码都通过 `go/parser` 语法解析；随后走 A3 统一的版本化原子写入（外部修改或并发版本不一致时拒绝并提示重新读取），保留原文件权限、写入回滚快照并触发变更监听，返回 diff/路径结果。相关测试与 `blast_radius` 的目录扫描只读取常规文件，**不跟随任何符号链接 `.go`/`_test.go` 文件**。`gopls` 启动初始化与并发 `CheckFile` 的版本递增/发送顺序均已串行化。
 - **LSP 帧格式与诊断可信度**：`internal/jsonrpc` 保留默认按行分帧供 MCP/插件/子任务使用，新增可选 `Content-Length` Header 分帧、双向请求与通知分发以及请求取消通知。`semantic_edit` 在写完并经 `gopls` 检查时返回诊断状态标签：
   - `complete`：收到匹配当前文档版本（或省略版本时经过静默窗口确认）的 `publishDiagnostics`，才列出错误；版本过期的诊断直接丢弃，绝不冒充本轮 clean 结果。
   - `pending`：语言服务器在超时内未确认该版本（或取消）——**绝不表示 0 错误**。
   - `unknown`：本机无 `gopls` 或无法启动语言服务器——前三个 parser/types 工具照常工作，`semantic_edit` 仍正常完成 parser 与 A3 版本检查并明确输出 `[diagnostics: unknown (gopls unavailable...)]`。
-- **资源与授权**：`gopls` 按需懒启动，每个工作区只使用一个长生命周期实例，在 CLI 会话退出或 SDK `Session.Close()` 时发送 `shutdown`/`exit` 并回收进程。启用语义工具本身没有额外模型请求（只有工具调用本身的模型上下文成本）；`semantic_edit` 仍需通过常规工具审批（未受信目录按 A1 门拦截）。`sparrow doctor` 会在 `[semantic].enabled=true` 且未找到 `gopls` 时给出非阻塞提示。
+- **资源与授权**：`gopls` 按需懒启动（子进程环境经 `provider.ScrubEnv` 去除 `*_API_KEY`/`*_TOKEN`/`SPARROW_*` 等敏感与内部变量，保留 `PATH`/`HOME` 等运行所需变量），每个工作区只使用一个长生命周期实例，在 CLI 会话退出或 SDK `Session.Close()` 时以有界超时发送 `shutdown`/`exit` 并强制回收进程。启用语义工具本身没有额外模型请求（只有工具调用本身的模型上下文成本）；`semantic_edit` 仍需通过常规工具审批（未受信目录按 A1 门拦截）。`sparrow doctor` 会在 `[semantic].enabled=true` 且未找到 `gopls` 时给出非阻塞提示。
 
 > `blast_radius` 是 L1 静态近似：**只能用于决定优先运行哪些测试，绝不能单独作为跳过其它测试的依据**。动态接口调用、反射、`go:build` 标签与跨包调用都可能不在其覆盖内。
 

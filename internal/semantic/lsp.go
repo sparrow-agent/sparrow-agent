@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/jsonrpc"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 const (
@@ -217,6 +218,7 @@ func (c *LSPClient) EnsureStarted(ctx context.Context) error {
 			Command:        cmd,
 			Args:           args,
 			Dir:            root,
+			Env:            lspEnv(),
 			Framing:        jsonrpc.FramingHeader,
 			OnNotification: c.HandleNotification,
 			OnRequest: func(_ context.Context, method string, params json.RawMessage) (any, error) {
@@ -396,7 +398,9 @@ func (c *LSPClient) Stats() LSPStats {
 	}
 }
 
-// Close sends shutdown + exit and terminates the LSP subprocess.
+// Close sends shutdown + exit best-effort within a bounded timeout, then always
+// closes the transport with a short grace so a wedged pipe write cannot hang
+// session shutdown indefinitely.
 func (c *LSPClient) Close() error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
@@ -408,11 +412,25 @@ func (c *LSPClient) Close() error {
 	if rpc == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = rpc.Call(ctx, "shutdown", nil)
-	_ = rpc.Notify("exit", nil)
-	return rpc.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		_, _ = rpc.Call(ctx, "shutdown", nil)
+		_ = rpc.Notify("exit", nil)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1800 * time.Millisecond):
+	}
+	return rpc.CloseWithGrace(500 * time.Millisecond)
+}
+
+func lspEnv() []string {
+	// Scrub credential-shaped variables (API keys/tokens) while keeping PATH,
+	// HOME, GOPATH and GOCACHE needed by gopls.
+	return provider.ScrubEnv(os.Environ(), nil)
 }
 
 func (c *LSPClient) setErr(msg string) {
