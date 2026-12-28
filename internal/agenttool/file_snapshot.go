@@ -121,6 +121,30 @@ func (r *FileSnapshotRecorder) Record(absPath string) {
 	r.order = append(r.order, absPath)
 }
 
+// PreChangeContent returns the content captured before the first pending
+// mutation of path in the current uncommitted snapshot batch (used by delivery
+// verification for non-git before/after diffs). existed=false with ok=true means
+// the file did not exist before the mutation. Returns ok=false when there is no
+// retained pre-image (never recorded, committed, or too large).
+func (r *FileSnapshotRecorder) PreChangeContent(path string) (content []byte, existed, ok bool) {
+	if r == nil {
+		return nil, false, false
+	}
+	if real, err := evalSymlinksPreserveMissing(path); err == nil {
+		path = real
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, found := r.pending[path]
+	if !found || s.TooLarge {
+		return nil, false, false
+	}
+	if !s.Existed {
+		return nil, false, true
+	}
+	return append([]byte(nil), s.Content...), true, true
+}
+
 // Commit closes the current turn: if any files were recorded it appends a
 // RestorePoint tagged with leafID (the conversation leaf before the turn) and
 // label (a short description, e.g. the user prompt), then clears the pending

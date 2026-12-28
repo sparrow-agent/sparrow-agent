@@ -92,6 +92,8 @@ type cliOptions struct {
 	workspaceApply         bool
 	semanticFlag           bool
 	noSemanticFlag         bool
+	review                 bool
+	reviewLevel            string
 	githubReview           bool
 	githubWebhookSecretEnv string
 	githubWebhookAddr      string
@@ -313,6 +315,8 @@ func main() {
 	flag.BoolVar(&opts.workspaceApply, "workspace-apply", false, "with --workspace=worktree in -p mode, apply candidate changes back after run (conflicts refuse and exit non-zero)")
 	flag.BoolVar(&opts.semanticFlag, "semantic", false, "enable Go semantic tools (repo_map, symbol_inspect, blast_radius, semantic_edit; overrides [semantic].enabled)")
 	flag.BoolVar(&opts.noSemanticFlag, "no-semantic", false, "disable Go semantic tools (overrides [semantic].enabled)")
+	flag.BoolVar(&opts.review, "review", false, "verify changed Go packages automatically when a run settles in trusted workspaces (go build/go test; overrides [review].enabled; pass --review=false to disable config true)")
+	flag.StringVar(&opts.reviewLevel, "review-level", "", "delivery verification level: minimal | standard | thorough (overrides [review].level)")
 	flag.StringVarP(&opts.cwd, "cwd", "C", "", "run as if sparrow was started in this directory (matches the Claude Agent SDK's cwd; like git -C): tool file access, trust, hooks, and project config all resolve against it")
 	flag.BoolVarP(&opts.showVersion, "version", "v", false, "print version information and exit")
 	// Top-level --help: usage lines, positional subcommands (main dispatches
@@ -407,6 +411,12 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	opts.connectionConfig = cfg
 	if !changed("workspace") {
 		opts.workspace = cfg.Workspace.Mode
+	}
+	if !changed("review") {
+		opts.review = cfg.Review.IsEnabled()
+	}
+	if !changed("review-level") {
+		opts.reviewLevel = cfg.Review.Level
 	}
 	opts.models = config.NormalizeModels(cfg.Models)
 	opts.defaultModel = cfg.DefaultModelID()
@@ -806,6 +816,13 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "sparrow: --semantic and --no-semantic are mutually exclusive")
 		return 2
 	}
+	reviewLevel := config.ReviewConfig{Level: opts.reviewLevel}.EffectiveLevel()
+	if reviewLevel != "minimal" && reviewLevel != "standard" && reviewLevel != "thorough" {
+		fmt.Fprintf(errOut, "sparrow: invalid review level %q (want minimal|standard|thorough)\n", opts.reviewLevel)
+		return 2
+	}
+	reviewEnabled := opts.review
+	reviewCfg := config.ReviewConfig{Enabled: &reviewEnabled, Level: reviewLevel}
 	envFileCfg := opts.connectionConfig
 	if opts.workspace != "" {
 		envFileCfg.Workspace.Mode = opts.workspace
@@ -882,6 +899,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			selfupdate.StartBackgroundCheck(version)
 			res, err := tui.Run(tui.Options{
 				Workspace:                  env.Workspace,
+				Review:                     reviewCfg,
 				ResumeConfig:               restore,
 				OverridePrompt:             overridePrompt,
 				SetSubagentHooks:           env.SetSubagentToolHooks,
@@ -950,6 +968,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		run.WriteSkillWarnings(errOut, env.SkillWarnings)
 		if err := repl.Run(repl.Options{
 			Workspace:             env.Workspace,
+			Review:                reviewCfg,
 			ResumeConfig:          restore,
 			OverridePrompt:        overridePrompt,
 			Model:                 opts.model,
@@ -1030,6 +1049,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
 		WorkspaceApply:      opts.workspaceApply,
+		Review:              reviewCfg,
+		Approve:             opts.approve,
 		BaseURL:             opts.baseURL,
 		Protocol:            opts.protocol,
 		OverridePrompt:      overridePrompt,

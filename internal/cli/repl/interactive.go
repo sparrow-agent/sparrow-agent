@@ -42,6 +42,7 @@ func sessionStore() (*session.Store, error) {
 // resume state into Run.
 type Options struct {
 	Workspace             *run.WorkspaceSession
+	Review                config.ReviewConfig
 	ResumeConfig          cli.ResumeFunc
 	OverridePrompt        bool
 	Model                 string
@@ -268,6 +269,8 @@ func Run(opts Options) error {
 		memstore:       run.MemoryStoreFromTools(opts.Tools),
 		dreamCfg:       opts.Dream,
 		workspace:      opts.Workspace,
+		reviewCfg:      opts.Review,
+		reviewGate:     newREPLReviewGate(opts.Review, mgr, cwd, opts.Workspace, run.ToolRegistry(opts.Tools)),
 		snap:           run.SnapshotRecorderFromTools(opts.Tools),
 		jobs:           run.BashJobStoreFromTools(opts.Tools),
 		notifier:       plugin.NewEventNotifier(opts.Plugins, os.Stderr),

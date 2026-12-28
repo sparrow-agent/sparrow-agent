@@ -29,6 +29,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 - [插件](#插件)
 - [隔离工作区](#隔离工作区)
 - [Go 语义工具](#go-语义工具)
+- [自动交付验证](#自动交付验证)
 - [Hooks](#hooks)
 - [包管理](#包管理)
 - [自更新](#自更新)
@@ -191,6 +192,8 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--workspace` | — | 配置值或 `direct` | 候选工作区模式：`direct`（直接在项目目录执行）或 `worktree`（从不可变基线派生独立 git worktree，覆盖 `[workspace].mode`） |
 | `--workspace-apply` | — | `false` | 配合 `-p` 与 `--workspace=worktree`：运行结束后自动把候选改动应用回原目录（冲突则不覆盖、保留恢复包并返回非零退出码） |
 | `--semantic` / `--no-semantic` | — | 配置值（默认 `false`） | 单次运行开启 / 关闭 Go 语义工具（覆盖 `[semantic].enabled`；两者同传报错） |
+| `--review` | — | 配置值（默认 `false`） | 开启运行结束时的自动交付验证（Go build/test；覆盖 `[review].enabled`，显式传 `--review=false` 可关闭配置中的 `true`） |
+| `--review-level` | — | 配置值或 `standard` | 交付验证级别：`minimal` \| `standard` \| `thorough`（覆盖 `[review].level`） |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
@@ -695,6 +698,33 @@ Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注�
 - **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文并**在计算最终 diff/自动应用/保存恢复包之前**终止和回收候选后台 Bash 任务子进程（避免后台构建/格式化在快照后又写入文件），完成保存后再执行清理回调并用 `git worktree remove` 移除候选目录；若保存或自动应用失败则保留候选目录在磁盘上。持久化日志元数据保留在 `workspace-journal` 供审计。
 
 > **隔离边界说明**：worktree 提供的是**工具根目录与工作目录隔离**和可恢复的文件补丁应用，不是操作系统级容器沙箱。文件工具通过路径边界与可写根限制在候选内；但模型若在 `bash` 命令里显式写绝对路径（如 `/原仓库/...`）或访问网络，shell 本身仍具有当前用户权限。请始终在受信/经审批的权限模式下使用。`--workspace=worktree` 不能与 `--no-tools` 同用（没有内置工具就没有候选执行载体）。
+
+## 自动交付验证
+
+自动交付验证（delivery gate）默认**关闭**。开启后，Sparrow 会在模型本轮自然结束（准备交还控制权）时，对**本轮改动涉及的 Go 包**自动执行编译与测试检查，未通过时把失败原因回送给模型修复，避免“模型声称已完成但代码编译不过/测试红”的假完成。它面向 **Go 模块项目**（有效工具根目录下存在 `go.mod`）。可通过 `config.toml` 的 `[review]` 或 CLI `--review` / `--review-level` 开启：
+
+```toml
+[review]
+enabled = true
+level = "standard" # minimal | standard | thorough（默认 standard）
+```
+
+它与 `--github-review`（GitHub PR `ready_for_review` webhook 的只读代码审查）互不相干，不提供独立的 `/review` 内置命令。
+
+- **分级**：
+  - `minimal`：对改动包经 `go list` 展开非测试包后逐包执行 `go build -o <临时目录文件>`（每次构建后立即删除临时产物并清理临时目录，不往仓库写任何二进制）+ AST 风险分析。
+  - `standard`（默认）：`go build` + `go test -json -count=1`（禁用测试缓存）+ AST 风险分析。解析结构化事件区分通过、失败、包编译失败、超时/取消、零测试匹配与全部跳过，绝不把 exit 0 或缓存命中直接当通过。
+  - `thorough`：在 `standard` 基础上追加 `go test -race -json -count=1`（每个检查命令独立限时 3 分钟）。GOOS/GOARCH 不在 race 支持列表（如 Windows、32 位架构）、`CGO_ENABLED=0` 或 PATH 上无 C 编译器（`cc`/`gcc`/`clang`）时不运行 race，并在摘要中明确标注 `race unavailable`（绝不假称跑过 race）。`go build` 目标（含 `go list` 展开与显式目录过滤）不会把仅含 `_test.go` 而无非测试 `.go` 文件的目录送入单包编译（这类目录仍由 `go test` 覆盖）；跨包重命名会同时把新旧路径所属包纳入验证范围。验证子进程环境统一经 `provider.ScrubEnv` 剥离 `*_API_KEY`/`TOKEN`/`SECRET`/`PASSWORD` 等凭证形态变量与 `SPARROW_*` 内部变量（保留 `PATH`/`HOME`/`GOCACHE` 等），防止测试代码把宿主密钥打印进失败摘要或会话日志。
+- **改动检测与基线**：每次顶层 run 开始（`BeginRun`）用 D3 的 `workspace.CaptureBaseline` 冻结含用户未提交现场的基线，结束时用 `DiffAgainstBaseline`（候选当前状态 − 基线）识别本轮新增改动，因此**不会把用户在本次运行前就有的未提交修改算成模型改动**，也能捕捉 `bash` 命令改动的 `.go`/`go.mod`/`go.sum` 文件（`go.mod`/`go.sum` 变更扩大到 `./...`，否则按变更 `.go` 所在包验证，已删除包目录自动跳过）。非 git 目录无法做 git diff，降级为跟踪 `write`/`edit`/`semantic_edit` 经 `FileSnapshotRecorder` 记录的路径（非 git 目录中纯 Bash 绕过文件工具写入的改动不在检测范围内；非 git 目录的 AST 前后对比风险分析使用 A3 快照记录器保存的修改前内容，同样覆盖删测试/`t.Skip` 等检查）。
+- **证据版本绑定与过期失效**：`CandidateSnapshotID` 由基线 ID 与全部变更文件当前内容摘要确定性计算（不使用随机时间戳）。`Evidence` 只有在 `Provenance == runtime_observed`、`Status == passed` 且 `CandidateSnapshotID` 等于当前快照（`IsEffectivePass`）时才算有效通过。文件快照记录器上的变更监听（`AddChangeListener`，与 `/rewind` 等既有 `OnChange` 并存不覆盖）会在任何写/编辑/语义编辑后调用 `EvidenceStore.InvalidateAll()` 把旧证据标记为 `stale`；若验证运行期间文件又被并发改动，本轮证据同样作废且该次验证判为未通过。验证日志只记录摘要与 digest（`ArtifactDir` 为空，不往磁盘散落日志文件）。
+- **信任与授权（安全前提）**：`go build`/`go test` 会执行仓库代码，因此**只在受信目录执行**——TUI/REPL 动态查询 `trust.Manager.IsTrusted`（涵盖 `--approve` 会话信任与 `/trust`），headless 检查 `--approve` 或持久化信任库。未受信目录即使检测到 Go 变更也**绝不执行** `go build`/`go test`，而是跳过并报告“未验证（目录未受信）”，这不视为验证通过，也不改变 headless 原退出码。
+- **回送上限与失败分类**：构建失败、测试失败、包编译失败，以及硬性测试削弱（**删除已有 `Test*` 函数或新增 `t.Skip` 调用**）会回送模型修复，**每次 run 最多回送 2 次**（`MaxRetries = 2`）；若回送后代码完全未变也不会重复空转回送，而是直接报告未解决。测试断言数或 `err != nil` 检查数减少只记为低严重度软提示（`test_metrics_changed`），重构测试不会被误报打回。超时/基础设施错误（非代码测试失败）**不回送模型**（避免为环境问题白烧模型轮次），直接报告 `could not complete` 并不视为通过。
+- **与 steer / 定时提醒 / goal / Stop Hook / Plan 共存**：gate 挂在 `OnStop` 链上且排在 `GetFollowUpMessages` 之后，因此 `/steer` 和 `schedule_*` 到点提醒总是先被消费、不会被 gate 吞掉，消费完后的 settle 仍会执行验证；gate 阻塞时会让 steering 的 settling 状态复位。`/goal` 活跃期走 goal 的 `GetFollowUpMessages` 续跑，goal 完成或预算耗尽即正常结束，不与 gate 争抢循环。Stop Hook 在 gate 通过（或回送耗尽）后才执行；Plan 只读模式无 diff 自然跳过。gate 自身不回送 `task` 子代理（只在主会话 run 接线）。
+- **展示、headless 退出码与 worktree 应用**：
+  - TUI 在 `runEndMsg`（UI 线程）把回送通知与最终摘要写入 transcript 系统块；REPL 在 `streamRun` 结束打印到会话输出；headless 把通知与摘要写到 **stderr**（`stream-json` stdout 事件流保持干净 JSON）。只读或未改 Go 文件的轮次不输出验证摘要。
+  - headless 只有在**实际运行了验证且最终未通过**时才在 run 本身成功的情况下返回非零退出码（`1`）；只读无变更、未信任跳过不影响原退出码。
+  - 同时开启 `--workspace=worktree` 与 `--review` 时，验证在候选 worktree 内执行；若同时指定 `--workspace-apply`，**验证未通过会拒绝自动应用**候选改动（保留未应用候选并返回非零），验证通过才按原规则自动应用。
+- **成本**：启用 gate 本身不调用模型，但**每次验证会在本机执行真实的 `go build` / `go test`（thorough 还有 `-race`）消耗 CPU/时间**；若验证未通过触发回送，每次失败最多额外产生 **2 轮模型请求**（含失败摘要上下文）。子进程放在独立进程组，超时/取消时通过 `internal/procgroup` 杀死整棵进程树，避免遗留测试子进程。
 
 ## Hooks
 

@@ -565,6 +565,27 @@ type Config struct {
 	Swarm      SwarmSettings      `toml:"swarm,omitempty" json:"swarm,omitempty"`
 	Workspace  WorkspaceConfig    `toml:"workspace,omitempty" json:"workspace,omitempty"`
 	Semantic   SemanticConfig     `toml:"semantic,omitempty" json:"semantic,omitempty"`
+	Review     ReviewConfig       `toml:"review,omitempty" json:"review,omitempty"`
+}
+
+// ReviewConfig is the [review] TOML table for automatic delivery verification
+// of changed Go packages at run end. Disabled by default; level defaults to
+// "standard" when omitted.
+type ReviewConfig struct {
+	Enabled *bool  `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Level   string `toml:"level,omitempty" json:"level,omitempty"`
+}
+
+// IsEnabled reports whether automatic delivery verification is enabled.
+func (r ReviewConfig) IsEnabled() bool { return r.Enabled != nil && *r.Enabled }
+
+// EffectiveLevel returns minimal|standard|thorough (default standard).
+func (r ReviewConfig) EffectiveLevel() string {
+	l := strings.ToLower(strings.TrimSpace(r.Level))
+	if l == "" {
+		return "standard"
+	}
+	return l
 }
 
 // SemanticConfig is the [semantic] TOML table. Disabled (nil/false) by default;
@@ -791,6 +812,9 @@ func Validate(cfg Config) []Diagnostic {
 	if wm := strings.ToLower(strings.TrimSpace(cfg.Workspace.Mode)); wm != "" && wm != "direct" && wm != "worktree" {
 		addErr("workspace.mode", fmt.Sprintf("invalid workspace.mode %q (want direct|worktree)", cfg.Workspace.Mode))
 	}
+	if rl := cfg.Review.EffectiveLevel(); rl != "minimal" && rl != "standard" && rl != "thorough" {
+		addErr("review.level", fmt.Sprintf("invalid review.level %q (want minimal|standard|thorough)", cfg.Review.Level))
+	}
 	for _, ev := range slices.Sorted(maps.Keys(cfg.Hooks)) {
 		for _, m := range cfg.Hooks[ev] {
 			for _, h := range m.Hooks {
@@ -976,6 +1000,10 @@ func cloneConfig(cfg Config) Config {
 	if cfg.Semantic.Enabled != nil {
 		v := *cfg.Semantic.Enabled
 		out.Semantic.Enabled = &v
+	}
+	if cfg.Review.Enabled != nil {
+		v := *cfg.Review.Enabled
+		out.Review.Enabled = &v
 	}
 	if cfg.Swarm.Models != nil {
 		out.Swarm.Models = maps.Clone(cfg.Swarm.Models)
