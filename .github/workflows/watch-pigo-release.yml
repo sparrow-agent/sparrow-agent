@@ -1,0 +1,42 @@
+# 定时监听上游 smallnest/pigo 的 Release，有新版本时自动在本仓库创建移植分析 issue。
+name: watch-pigo-release
+
+on:
+  schedule:
+    # 每 30 分钟轮询一次（UTC）。
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：只为指定 tag 补建 issue（留空则按常规增量扫描）"
+        required: false
+        type: string
+      dry_run:
+        description: "只预演不实际创建 issue"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watch-pigo-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Watch pigo release and open issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: smallnest/pigo
+          TARGET_REPO: ${{ github.repository }}
+          MANUAL_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: bash scripts/watch-pigo-release.sh
