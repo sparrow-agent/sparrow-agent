@@ -81,10 +81,11 @@ type cliOptions struct {
 	// registry (mirrors pi's provider selection): provider.ResolveProvider then builds the
 	// matching wire driver using the provider's default base URL, protocol, and
 	// API-key env var, ignoring the model-id heuristics.
-	provider     string
-	outputFmt    string
-	noTools      bool
-	listSessions bool
+	provider         string
+	providerExplicit bool
+	outputFmt        string
+	noTools          bool
+	listSessions     bool
 	// GitHub review webhook mode (--github-review, issue #567): run an isolated
 	// webhook listener that turns PR ready-for-review events into read-only
 	// review sessions.
@@ -861,13 +862,12 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 		compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 		env.SetSubagentContext(contextWindow, compSettings)
-		env.SetSubagentRouting(opts.baseURL, opts.protocol)
+		env.SetSubagentRouting(opts.baseURL, opts.protocol, opts.providerExplicit)
 		onModelSwitch := func(live *cli.LiveConfig, creds *provider.CredentialStore) {
 			if live == nil {
 				return
 			}
-			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings())
-			env.SetSubagentRouting(live.BaseURL, live.Protocol)
+			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings(), run.SubagentRoute{BaseURL: live.BaseURL, Protocol: live.Protocol, ProviderExplicit: live.ProviderExplicit})
 			env.SetSubagentThinkingLevel(live.ThinkingLevel)
 			temp, topP := live.SamplingParams()
 			imgLimits := live.ImageLimits()
@@ -906,6 +906,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				SetSubagentHooks:           env.SetSubagentToolHooks,
 				Model:                      opts.model,
 				ProviderName:               env.ProviderName,
+				ProviderExplicit:           opts.providerExplicit,
 				Provider:                   env.Provider,
 				BaseURL:                    opts.baseURL,
 				APIKey:                     opts.apiKey,
@@ -975,6 +976,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			OverridePrompt:        overridePrompt,
 			Model:                 opts.model,
 			ProviderName:          env.ProviderName,
+			ProviderExplicit:      opts.providerExplicit,
 			Provider:              env.Provider,
 			BaseURL:               opts.baseURL,
 			APIKey:                opts.apiKey,
@@ -1039,7 +1041,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
-	env.SetSubagentRouting(opts.baseURL, opts.protocol)
+	env.SetSubagentRouting(opts.baseURL, opts.protocol, opts.providerExplicit)
 	if env.BashJobs != nil {
 		defer env.BashJobs.KillAll()
 	}
@@ -1152,7 +1154,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
-	env.SetSubagentRouting(opts.baseURL, opts.protocol)
+	env.SetSubagentRouting(opts.baseURL, opts.protocol, opts.providerExplicit)
 	env.SetSubagentThinkingLevel(thinking)
 	syncSubagentModelParams(&env, opts.activeModelEntry, thinking)
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)

@@ -80,7 +80,7 @@ func TestLLMResolverAliasAndConnectionModelSettings(t *testing.T) {
 		},
 	}
 	r := NewLLMResolver(func() ParentLLM {
-		return ParentLLM{Model: "main-m", ProviderName: "openai", ThinkingLevel: agentcore.ThinkingMedium, GetAPIKey: func(context.Context, string) string { return "PARENT-SECRET" }}
+		return ParentLLM{Model: "main-m", ProviderName: "openai", ProviderExplicit: true, ThinkingLevel: agentcore.ThinkingMedium, GetAPIKey: func(context.Context, string) string { return "PARENT-SECRET" }}
 	}, cfg, func(string) string { return "" })
 	r.SetStreamOverrideForTest(func(res ResolvedLLM) provider.StreamFn {
 		return func(context.Context, string, provider.LlmContext, provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {

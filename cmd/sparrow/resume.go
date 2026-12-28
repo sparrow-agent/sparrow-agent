@@ -27,6 +27,7 @@ func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed fun
 		}
 	}
 	applySelectedModelConfig(&o, changed, os.Getenv)
+	o.providerExplicit = strings.TrimSpace(o.provider) != ""
 	named := o.activeModelEntry != nil && o.activeModelEntry.Connection != ""
 	if named {
 		e := o.activeModelEntry
@@ -72,12 +73,15 @@ func resolveSessionOptions(base cliOptions, h session.SessionHeader, changed fun
 			o.protocol = h.Protocol
 		}
 		if h.Provider != "" && !changed("protocol") {
+			// A saved provider can be the result of model inference.
+			o.providerExplicit = o.providerExplicit && strings.EqualFold(o.provider, h.Provider)
 			o.provider = h.Provider
 			// Generic wire drivers are selected by protocol, not a named
 			// registry entry (in particular openai/resp_api).
 			if (h.Provider == "openai" || h.Provider == "anthropic") && o.protocol != "" ||
 				(h.Provider == "ollama" && strings.HasPrefix(o.model, "ollama/")) {
 				o.provider = ""
+				o.providerExplicit = false
 			}
 		}
 	}
@@ -151,6 +155,7 @@ func resumeLive(base cliOptions, changed func(string) bool, w io.Writer) cli.Res
 		}
 		live.Model = provider.ResolvedModelID(p, name, o.model)
 		live.Provider, live.ProviderName = p, name
+		live.ProviderExplicit = o.providerExplicit
 		live.BaseURL, live.Protocol = o.baseURL, o.protocol
 		live.ActiveModelEntry, live.EntryScoped = o.activeModelEntry, o.entryScoped
 		live.ConfiguredModels = o.models

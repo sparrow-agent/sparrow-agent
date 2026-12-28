@@ -57,3 +57,34 @@ func TestSDKSubagentResolverDoesNotReadHostConfig(t *testing.T) {
 		t.Fatalf("WithConfig swarm alias not used: %+v %v", res2, rerr)
 	}
 }
+
+func TestSDKSubagentExplicitProviderSwitch(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "openai-env")
+	const model = "claude-sonnet-4-5"
+	s, err := New(WithWorkingDir(t.TempDir()), WithModel(model), WithProvider("anthropic"), WithAPIKey("parent"),
+		WithConfig(pubconfig.Config{Models: []pubconfig.ModelEntry{{ID: "gpt-4o"}}}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check := func(want string) {
+		t.Helper()
+		got, err := s.env.Resolver.Resolve(swarm.ModelRequest{Model: "gpt-4o"})
+		if err != nil || got.ProviderName != want {
+			t.Fatalf("child provider = %q, want %q, err = %v", got.ProviderName, want, err)
+		}
+	}
+	check("anthropic")
+	// The parent model and resolved provider stay the same. Only the source changes.
+	if err := s.SetModel(model); err != nil {
+		t.Fatal(err)
+	}
+	check("openai")
+	s.Reset()
+	check("anthropic")
+	if err := s.SetModel(model, WithModelProvider("openrouter"), WithModelAPIKey("router")); err != nil {
+		t.Fatal(err)
+	}
+	check("openrouter")
+}

@@ -529,6 +529,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 			live.FetchedAt = time.Time{}
 		}
 		live.ProviderName = res.ProviderName
+		live.ProviderExplicit = strings.TrimSpace(entry.Provider) != ""
 		live.Provider = res.Provider
 		live.BaseURL = res.BaseURL
 		live.Protocol = res.Protocol
@@ -600,6 +601,7 @@ func SwitchModel(live *cli.LiveConfig, creds *provider.CredentialStore, id strin
 		live.FetchedAt = time.Time{}
 	}
 	live.ProviderName = providerName
+	live.ProviderExplicit = false
 	live.Provider = prov
 	live.BaseURL = baseURL
 	live.Protocol = protocol

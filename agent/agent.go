@@ -55,6 +55,8 @@ type Session struct {
 
 	baseProv           provider.Provider
 	baseProvName       string
+	baseProvExplicit   bool
+	providerExplicit   bool
 	baseEndpointURL    string
 	baseEndpointProto  string
 	baseModel          string
@@ -313,6 +315,8 @@ func New(opts ...Option) (*Session, error) {
 		baseProv:           env.Provider,
 		baseProvName:       env.ProviderName,
 		baseEndpointURL:    c.baseURL,
+		baseProvExplicit:   strings.TrimSpace(c.provider) != "",
+		providerExplicit:   strings.TrimSpace(c.provider) != "",
 		baseEndpointProto:  c.protocol,
 		baseModel:          model,
 		baseModelAlias:     modelAlias,
@@ -492,6 +496,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		if !c.providerSet {
 			if entryProv != "" {
 				providerArg = entryProv
+				providerFromSession = false
 			} else if entryProtocol != "" {
 				providerArg = ""
 			} else if entryBaseURL != "" && !providerFromSession {
@@ -575,6 +580,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if err != nil {
 		return nil, err
 	}
+	providerExplicit := !providerFromSession && strings.TrimSpace(providerArg) != ""
+	env.SetSubagentRouting(baseURLArg, protocolArg, providerExplicit)
 	cleanupOnError := true
 	defer func() {
 		if cleanupOnError {
@@ -697,6 +704,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseProv:           env.Provider,
 		baseProvName:       env.ProviderName,
 		baseEndpointURL:    baseURLArg,
+		baseProvExplicit:   providerExplicit,
+		providerExplicit:   providerExplicit,
 		baseEndpointProto:  protocolArg,
 		baseModel:          model,
 		baseModelAlias:     modelAlias,
@@ -922,6 +931,7 @@ func (s *Session) LeafID() string {
 type branchConfigPlan struct {
 	nextProv         provider.Provider
 	nextProvName     string
+	providerExplicit bool
 	nextBaseURL      string
 	nextProtocol     string
 	nextModel        string
@@ -1021,7 +1031,15 @@ func (s *Session) planBranchConfig(targetModel, targetModelAlias, targetProvider
 		configChanged = true
 	}
 
+	// Transcript providers describe resolved bindings, not user overrides.
+	explicit := branchEntry != nil && branchEntry.Provider != "" && strings.EqualFold(branchEntry.Provider, nextProvName)
+	if nextModel == s.baseModel && nextModelAlias == s.baseModelAlias && nextProvName == s.baseProvName {
+		explicit = s.baseProvExplicit
+	} else if nextModel == s.model && nextModelAlias == s.modelAlias && nextProvName == s.env.ProviderName {
+		explicit = s.providerExplicit
+	}
 	return branchConfigPlan{
+		providerExplicit: explicit,
 		nextProv:         nextProv,
 		nextProvName:     nextProvName,
 		nextBaseURL:      nextBaseURL,
@@ -1030,7 +1048,7 @@ func (s *Session) planBranchConfig(targetModel, targetModelAlias, targetProvider
 		nextModelAlias:   nextModelAlias,
 		nextWindow:       nextWindow,
 		resolvedThinking: resolvedThinking,
-		configChanged:    configChanged,
+		configChanged:    configChanged || explicit != s.providerExplicit,
 	}, nil
 }
 
@@ -1040,6 +1058,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 	}
 	s.baseURL = plan.nextBaseURL
 	s.protocol = plan.nextProtocol
+	s.providerExplicit = plan.providerExplicit
 	if plan.nextProv != nil && (plan.nextProvName != s.env.ProviderName || plan.nextProv != s.env.Provider) {
 		if s.apiKey != "" && s.creds != nil && plan.nextProvName == s.baseProvName {
 			s.creds.SetOverride(plan.nextProvName, s.apiKey)
@@ -1076,8 +1095,7 @@ func (s *Session) applyBranchConfig(plan branchConfigPlan) {
 		s.runCfg.Temperature = resolved.temperature
 		s.runCfg.TopP = resolved.topP
 	}
-	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction)
-	s.env.SetSubagentRouting(s.baseURL, s.protocol)
+	s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction, run.SubagentRoute{BaseURL: s.baseURL, Protocol: s.protocol, ProviderExplicit: s.providerExplicit})
 	s.env.SetSubagentThinkingLevel(s.runCfg.ThinkingLevel)
 	syncSubagentModelParams(&s.env, s.runCfg.Temperature, s.runCfg.TopP, s.activeImageLimits, s.activeModelEntry)
 }
@@ -1759,6 +1777,7 @@ func (s *Session) Reset() {
 	} else if s.baseProv != nil || s.baseModel != "" || s.baseProvName != "" {
 		s.applyBranchConfig(branchConfigPlan{
 			nextProv:         s.baseProv,
+			providerExplicit: s.baseProvExplicit,
 			nextProvName:     s.baseProvName,
 			nextBaseURL:      s.baseEndpointURL,
 			nextProtocol:     s.baseEndpointProto,
@@ -1766,7 +1785,7 @@ func (s *Session) Reset() {
 			nextModelAlias:   s.baseModelAlias,
 			nextWindow:       s.baseWindow,
 			resolvedThinking: s.baseThinking,
-			configChanged: s.model != s.baseModel ||
+			configChanged: s.providerExplicit != s.baseProvExplicit || s.model != s.baseModel ||
 				s.modelAlias != s.baseModelAlias ||
 				s.env.ProviderName != s.baseProvName ||
 				s.env.Provider != s.baseProv ||

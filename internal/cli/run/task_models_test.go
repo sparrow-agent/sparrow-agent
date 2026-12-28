@@ -129,10 +129,42 @@ func TestSetupEnvExplicitConfigSkipsHostSwarmWorkers(t *testing.T) {
 
 func TestSetSubagentRoutingUpdatesSubCtx(t *testing.T) {
 	e := &Env{subagentCtx: &subagentRuntimeConfig{baseURL: "https://old.example/v1", protocol: "openai"}}
-	e.SetSubagentRouting("https://new.example/v1", "anthropic")
-	if e.subagentCtx.baseURL != "https://new.example/v1" || e.subagentCtx.protocol != "anthropic" {
+	e.SetSubagentRouting("https://new.example/v1", "anthropic", true)
+	if !e.subagentCtx.provExplicit || e.subagentCtx.baseURL != "https://new.example/v1" || e.subagentCtx.protocol != "anthropic" {
 		t.Fatalf("SetSubagentRouting did not update subCtx: %+v", e.subagentCtx)
 	}
 }
 
 func floatPtrRun(f float64) *float64 { return &f }
+
+func TestSettingsOnlyChildRouting(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "openai-env")
+	for _, tc := range []struct {
+		name, provider, protocol, entryProvider, entryURL, requestProvider, wantProvider, wantKey string
+	}{
+		{name: "explicit", provider: "openrouter", wantProvider: "openrouter", wantKey: "parent"},
+		{name: "protocol only", protocol: "anthropic", wantProvider: "anthropic", wantKey: "parent"},
+		{name: "inferred", wantProvider: "openai", wantKey: "openai-env"},
+		{name: "entry wins", provider: "openrouter", entryProvider: "openai", wantProvider: "openai", wantKey: "openai-env"},
+		{name: "request wins", provider: "openrouter", requestProvider: "openai", wantProvider: "openai", wantKey: "openai-env"},
+		{name: "other endpoint", provider: "openai", entryProvider: "openai", entryURL: "https://other.example/v1", wantProvider: "openai", wantKey: "openai-env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cliConfig.FileConfig{Models: []pubconfig.ModelEntry{{ID: "gpt-4o", Provider: tc.entryProvider, BaseURL: tc.entryURL, MaxOutputTokens: 1024}}}
+			env, err := SetupEnvWithDisabledPluginsAndConfig("claude-sonnet-4-5", "", tc.protocol, tc.provider, "parent", false, true, "", nil, false, ToolPolicy{}, t.TempDir(), nil, &cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer env.CloseSwarm(nil)
+			defer env.CloseSemantic()
+			got, err := env.Resolver.Resolve(swarm.ModelRequest{Model: "gpt-4o", Provider: tc.requestProvider})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ProviderName != tc.wantProvider || got.Protocol != tc.protocol || got.BaseURL != tc.entryURL || got.MaxOutputTokens != 1024 || got.GetAPIKey(t.Context(), got.ProviderName) != tc.wantKey {
+				t.Fatalf("unexpected child route or key for %s (%s, %s)", got.ProviderName, got.Protocol, got.BaseURL)
+			}
+		})
+	}
+}

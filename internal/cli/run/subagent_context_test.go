@@ -71,7 +71,7 @@ func TestSetSubagentRuntimeUpdatesModelProviderCredentialsAndWindow(t *testing.T
 	newSettings := compaction.DefaultCompactionSettings
 	newSettings.MaxContext = 400_000
 
-	env.SetSubagentRuntime("gemini-4-neon", "google", newProv, newCreds, 1_000_000, newSettings)
+	env.SetSubagentRuntime("gemini-4-neon", "google", newProv, newCreds, 1_000_000, newSettings, SubagentRoute{})
 
 	rc := env.subagentCtx.buildRunConfig(env.Cwd, ToolPolicy{})
 	if rc.Model != "gemini-4-neon" || rc.Provider != "google" {
