@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
@@ -554,6 +555,69 @@ type Config struct {
 	Compaction CompactionSettings `toml:"compaction,omitempty" json:"compaction,omitempty"`
 	Dream      DreamSettings      `toml:"dream,omitempty" json:"dream,omitempty"`
 	Recap      RecapSettings      `toml:"recap,omitempty" json:"recap,omitempty"`
+	StatusLine StatusLineConfig   `toml:"status_line,omitempty" json:"statusLine,omitempty"`
+}
+
+// Status line defaults and bounds.
+const (
+	DefaultStatusLineRefreshMs = 2000
+	DefaultStatusLineTimeoutMs = 5000
+)
+
+// StatusLineConfig is the [status_line] TOML table. When type is empty or
+// "command" and command is non-empty, the TUI runs command through the shell
+// with a Claude Code-style JSON payload on stdin and renders stdout as the
+// bottom status line. MirrorTranscript opts into writing a Claude Code-format
+// session transcript mirror for tools such as claude-powerline; it is off by default.
+type StatusLineConfig struct {
+	Type             string `toml:"type,omitempty" json:"type,omitempty"`
+	Command          string `toml:"command,omitempty" json:"command,omitempty"`
+	RefreshMs        int    `toml:"refresh_ms,omitempty" json:"refreshMs,omitempty"`
+	TimeoutMs        int    `toml:"timeout_ms,omitempty" json:"timeoutMs,omitempty"`
+	MirrorTranscript bool   `toml:"mirror_transcript,omitempty" json:"mirrorTranscript,omitempty"`
+}
+
+// Enabled reports whether an external status line command should run.
+func (c StatusLineConfig) Enabled() bool {
+	t := strings.ToLower(strings.TrimSpace(c.Type))
+	return (t == "" || t == "command") && strings.TrimSpace(c.Command) != ""
+}
+
+// EffectiveCommand returns the trimmed command to run, or "" when disabled.
+func (c StatusLineConfig) EffectiveCommand() string {
+	if !c.Enabled() {
+		return ""
+	}
+	return strings.TrimSpace(c.Command)
+}
+
+// RefreshInterval returns the status command refresh interval (default 2s,
+// clamped to at least 250ms).
+func (c StatusLineConfig) RefreshInterval() time.Duration {
+	if c.RefreshMs <= 0 {
+		return DefaultStatusLineRefreshMs * time.Millisecond
+	}
+	d := time.Duration(c.RefreshMs) * time.Millisecond
+	if d < 250*time.Millisecond {
+		return 250 * time.Millisecond
+	}
+	return d
+}
+
+// Timeout returns the per-invocation command timeout (default 5s, clamped to
+// 100ms..60s).
+func (c StatusLineConfig) Timeout() time.Duration {
+	if c.TimeoutMs <= 0 {
+		return DefaultStatusLineTimeoutMs * time.Millisecond
+	}
+	d := time.Duration(c.TimeoutMs) * time.Millisecond
+	if d < 100*time.Millisecond {
+		return 100 * time.Millisecond
+	}
+	if d > 60*time.Second {
+		return 60 * time.Second
+	}
+	return d
 }
 
 // IsPredictPrompt reports whether next-prompt prediction is enabled (default off).

@@ -24,6 +24,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/clipboard"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	pubsession "github.com/sparrow-agent/sparrow-agent/session"
@@ -130,6 +131,10 @@ type Model struct {
 	// terminal width, telemetry-derived context usage, and the async git probe
 	// result; View renders it just above the input line.
 	statusBar statusBar
+	// statusEnabled gates OSC 7501 emission to a real terminal. statusLine runs
+	// the optional [status_line] external command when configured.
+	statusEnabled bool
+	statusLine    statusLineState
 
 	// cwd is the launch directory, captured once at construction and reused for
 	// the git probe and the status bar's path display.
@@ -318,6 +323,8 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		input:         newInputWithTheme(theme),
 		cwd:           cwd,
 		statusBar:     newStatusBar(theme, opts, cwd),
+		statusEnabled: programstatus.IsTerminal(os.Stdout),
+		statusLine:    newStatusLineState(opts),
 		toolCards:     make(map[string]*toolCard),
 		slash:         slash,
 		live:          live,
@@ -389,6 +396,12 @@ func (m Model) Init() tea.Cmd {
 	if cmd := m.maybeStartBackgroundDreamCmd(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
+	if cmd := m.statusCmd(programstatus.Root(programstatus.StateIdle, "Ready")); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if tick := m.statusLineTick(); tick != nil {
+		cmds = append(cmds, tick)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -402,7 +415,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.relayout()
-		return m, nil
+		lineCmd := m.requestStatusLine()
+		return m, lineCmd
 
 	case quitArmExpireMsg:
 		if msg.seq == m.quitArmSeq {
@@ -511,6 +525,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case predictionDoneMsg:
 		return m.handlePredictionDone(msg)
+
+	case statusLineMsg:
+		return m.handleStatusLineMsg(msg)
+
+	case statusLineTickMsg:
+		tick := m.statusLineTick()
+		lineCmd := m.requestStatusLine()
+		return m, tea.Batch(tick, lineCmd)
 
 	case btwDoneMsg:
 		if msg.seq == m.btwSeq {
@@ -899,7 +921,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			recapCmd = m.scheduleAutoRecap()
 			predictionCmd = m.schedulePromptPrediction()
 		}
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd)
+		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd, m.statusCmd(m.runEndReport(msg.err)))
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -1186,7 +1208,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if !m.running && !m.hasModalPicker() && len(m.queued) == 0 && m.input.Value() == "" {
 			m.shutdownForExit()
 			m.quitting = true
-			return m, tea.Quit
+			return m, m.quitWithStatusClear()
 		}
 		return m, nil
 	case "enter":
@@ -1490,7 +1512,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	if line == "/exit" || line == "/quit" {
 		m.shutdownForExit()
 		m.quitting = true
-		return m, tea.Quit
+		return m, m.quitWithStatusClear()
 	}
 	// /branch forks from the active leaf after flushing pending messages.
 	if line == "/branch" || strings.HasPrefix(line, "/branch ") {
@@ -1534,7 +1556,9 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		oldID := m.session.header.ID
 		newID, persistErr := m.session.clear()
+		m.cleanupStaleStatusLineMirror(oldID)
 		m.resetTranscriptForSession()
 		m.statusBar.ResetContext()
 		if persistErr != nil {
@@ -2136,12 +2160,14 @@ func (m Model) applyResumeSession(targetID string) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return m, nil
 	}
+	oldID := m.session.header.ID
 	h, msgs, err := m.session.resume(targetID)
 	if err != nil {
 		m.transcript.addSystem("resume failed: " + err.Error())
 		m.relayout()
 		return m, nil
 	}
+	m.cleanupStaleStatusLineMirror(oldID)
 	m.resetTranscriptForSession()
 	m.syncLiveAfterSlash(0)
 	seedTranscript(&m.transcript, msgs)
@@ -2280,7 +2306,7 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 	m.running = true
 	m.spinner.begin(time.Now(), m.thinkingLabel())
 	m.relayout()
-	return m, tea.Batch(cmd, m.tickSpinner())
+	return m, tea.Batch(cmd, m.tickSpinner(), m.workingStatus("Running"))
 }
 
 // thinkingLabel returns the current thinking-effort label for the spinner stats
@@ -2461,7 +2487,7 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	if m.isQuitArmed() {
 		m.shutdownForExit()
 		m.quitting = true
-		return m, tea.Quit
+		return m, m.quitWithStatusClear()
 	}
 	if m.running {
 		m.redirectQueued = false
@@ -2529,6 +2555,7 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 
 // shutdownForExit cancels shell work and stops remote control on all quit paths.
 func (m Model) shutdownForExit() {
+	m.cleanupCurrentStatusLineMirror()
 	if m.dreamCancel != nil {
 		m.dreamCancel()
 	}
@@ -2702,6 +2729,9 @@ func (m Model) renderContent() string {
 	statusBar := m.statusBar
 	statusBar.SetHint(m.effectiveStatusHint())
 	status := statusBar.Render(width)
+	if m.statusLine.enabled() && len(m.statusLine.lines) > 0 {
+		status = m.renderExternalStatusLines(width)
+	}
 
 	// The input editor renders its own prompt column and cursor across as many
 	// rows as the buffer currently spans (up to maxInputRows).
@@ -2844,7 +2874,7 @@ func (m *Model) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
-	rows := m.height - 1 - m.queuedRows()
+	rows := m.height - m.statusLineHeight() - m.queuedRows()
 	if m.btw.active {
 		rows -= m.btw.panelHeight(m.theme, m.width, m.btwMaxHeight())
 	} else {

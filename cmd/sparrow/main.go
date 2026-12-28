@@ -169,6 +169,8 @@ type cliOptions struct {
 	// prediction and whether it samples historical style sources.
 	predictPrompt        bool
 	predictPromptHistory bool
+	// statusLine is the resolved [status_line] TOML table.
+	statusLine pubconfig.StatusLineConfig
 	// cwd, when non-empty, is the working directory sparrow switches to before doing
 	// anything else (matches the Claude Agent SDK's cwd option / git -C). Every
 	// cwd-derived resolution — built-in tool file roots, project trust, hooks
@@ -434,6 +436,7 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	opts.autoRecap = cfg.Recap.IsEnabled()
 	opts.predictPrompt = cfg.IsPredictPrompt()
 	opts.predictPromptHistory = cfg.IsPredictPromptHistory()
+	opts.statusLine = cfg.StatusLine
 	if cfg.NoTools && !changed("no-tools") {
 		opts.noTools = true
 	}
@@ -825,52 +828,56 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
 			res, err := tui.Run(tui.Options{
-				ResumeConfig:          restore,
-				OverridePrompt:        overridePrompt,
-				SetSubagentHooks:      env.SetSubagentToolHooks,
-				Model:                 opts.model,
-				ProviderName:          env.ProviderName,
-				Provider:              env.Provider,
-				BaseURL:               opts.baseURL,
-				APIKey:                opts.apiKey,
-				APIKeySource:          opts.apiKeySource,
-				ActiveCredential:      opts.activeCredential,
-				Protocol:              opts.protocol,
-				DefaultBaseURL:        opts.defaultBaseURL,
-				DefaultProtocol:       opts.defaultProtocol,
-				EntryScoped:           opts.entryScoped,
-				Models:                opts.models,
-				DefaultModel:          opts.defaultModel,
-				ContextWindow:         contextWindow,
-				ContextWindowOverride: opts.contextWindowOverride,
-				DefaultContextWindow:  opts.defaultContextWindow,
-				MaxContext:            opts.memory.MaxContext,
-				CheckpointReserved:    opts.memory.CheckpointReserved,
-				ActiveModelEntry:      opts.activeModelEntry,
-				OnModelSwitch:         onModelSwitch,
-				Version:               version,
-				ThinkingLevel:         thinking,
-				ThinkingLevelOverride: thinkingOverride,
-				DefaultThinkingLevel:  defaultThinking,
-				Tools:                 env.Tools,
-				SysPrompt:             env.SysPrompt,
-				ResumeID:              resumeID,
-				Start:                 opts.start,
-				Approve:               opts.approve,
-				Skills:                env.Skills,
-				SkillWarnings:         env.SkillWarnings,
-				StartupWarnings:       opts.startupWarnings,
-				Plugins:               env.Plugins,
-				ConfigPrompts:         opts.configPrompts,
-				CliPrompts:            opts.promptTemplates,
-				NoPromptTemplates:     opts.noPromptTemplates,
-				Theme:                 opts.theme,
-				HideThinking:          !opts.showThinking,
-				HideToolCalls:         !opts.showToolCalls,
-				AutoRecap:             opts.autoRecap,
-				Dream:                 opts.dreamCfg,
-				PredictPrompt:         opts.predictPrompt,
-				PredictPromptHistory:  opts.predictPromptHistory,
+				ResumeConfig:               restore,
+				OverridePrompt:             overridePrompt,
+				SetSubagentHooks:           env.SetSubagentToolHooks,
+				Model:                      opts.model,
+				ProviderName:               env.ProviderName,
+				Provider:                   env.Provider,
+				BaseURL:                    opts.baseURL,
+				APIKey:                     opts.apiKey,
+				APIKeySource:               opts.apiKeySource,
+				ActiveCredential:           opts.activeCredential,
+				Protocol:                   opts.protocol,
+				DefaultBaseURL:             opts.defaultBaseURL,
+				DefaultProtocol:            opts.defaultProtocol,
+				EntryScoped:                opts.entryScoped,
+				Models:                     opts.models,
+				DefaultModel:               opts.defaultModel,
+				ContextWindow:              contextWindow,
+				ContextWindowOverride:      opts.contextWindowOverride,
+				DefaultContextWindow:       opts.defaultContextWindow,
+				MaxContext:                 opts.memory.MaxContext,
+				CheckpointReserved:         opts.memory.CheckpointReserved,
+				ActiveModelEntry:           opts.activeModelEntry,
+				OnModelSwitch:              onModelSwitch,
+				Version:                    version,
+				ThinkingLevel:              thinking,
+				ThinkingLevelOverride:      thinkingOverride,
+				DefaultThinkingLevel:       defaultThinking,
+				Tools:                      env.Tools,
+				SysPrompt:                  env.SysPrompt,
+				ResumeID:                   resumeID,
+				Start:                      opts.start,
+				Approve:                    opts.approve,
+				Skills:                     env.Skills,
+				SkillWarnings:              env.SkillWarnings,
+				StartupWarnings:            opts.startupWarnings,
+				Plugins:                    env.Plugins,
+				ConfigPrompts:              opts.configPrompts,
+				CliPrompts:                 opts.promptTemplates,
+				NoPromptTemplates:          opts.noPromptTemplates,
+				Theme:                      opts.theme,
+				HideThinking:               !opts.showThinking,
+				HideToolCalls:              !opts.showToolCalls,
+				AutoRecap:                  opts.autoRecap,
+				Dream:                      opts.dreamCfg,
+				PredictPrompt:              opts.predictPrompt,
+				PredictPromptHistory:       opts.predictPromptHistory,
+				StatusLineCommand:          opts.statusLine.EffectiveCommand(),
+				StatusLineRefresh:          opts.statusLine.RefreshInterval(),
+				StatusLineTimeout:          opts.statusLine.Timeout(),
+				StatusLineMirrorTranscript: opts.statusLine.EffectiveCommand() != "" && opts.statusLine.MirrorTranscript,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)
