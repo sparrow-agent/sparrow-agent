@@ -44,6 +44,7 @@ type Config struct {
 	Provider        provider.Provider
 	Model           string
 	APIKey          string
+	OAuth           bool
 	MaxOutputTokens int
 	ServiceTier     string
 }
@@ -91,6 +92,7 @@ func Generate(ctx context.Context, cfg Config, msgs []agentcore.Message) (string
 		},
 	}, provider.StreamConfig{
 		APIKey: cfg.APIKey,
+		OAuth:  cfg.OAuth,
 		// A recap is a short utility response. Keeping thinking off makes the
 		// output cap enforceable on providers that raise max_tokens above a
 		// thinking budget.

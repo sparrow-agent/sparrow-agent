@@ -498,7 +498,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.btwCancel()
 				m.btwCancel = nil
 			}
-			if m.session != nil && msg.side != nil {
+			if m.session != nil && msg.side != nil && msg.err == nil {
 				m.session.lastBtw = msg.side
 				m.session.lastBtwBase = msg.base
 			}
@@ -1878,6 +1878,7 @@ func (m Model) selectAndSetDefaultModel(id string) (Model, tea.Cmd) {
 }
 
 func (m *Model) cancelBtwRun() {
+	m.btwSeq++
 	if m.btwCancel != nil {
 		m.btwCancel()
 		m.btwCancel = nil

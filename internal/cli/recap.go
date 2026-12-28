@@ -13,14 +13,16 @@ func BuildRecapConfig(ctx context.Context, live *LiveConfig, creds *provider.Cre
 	if live == nil {
 		return recap.Config{}
 	}
-	apiKey := ""
+	var getKey func(context.Context, string) string
 	if creds != nil {
-		apiKey = creds.GetAPIKey(ctx, live.ProviderName)
+		getKey = creds.GetAPIKey
 	}
+	apiKey, oauth := provider.StreamKey(ctx, live.ProviderName, "", getKey)
 	cfg := recap.Config{
 		Provider: live.Provider,
 		Model:    live.Model,
 		APIKey:   apiKey,
+		OAuth:    oauth,
 	}
 	if live.ActiveModelEntry != nil {
 		cfg.MaxOutputTokens = live.ActiveModelEntry.MaxOutputTokens
