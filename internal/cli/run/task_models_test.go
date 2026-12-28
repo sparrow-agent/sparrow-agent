@@ -26,6 +26,12 @@ func TestBuildTaskRunConfigInheritAndThinkingOverride(t *testing.T) {
 		return swarm.ParentLLM{Model: sub.model, ProviderName: sub.providerName, ThinkingLevel: sub.thinkingLevel, ContextWindow: sub.contextWindow}
 	}, pubconfig.Config{}, func(string) string { return "" })
 
+	for _, model := range []string{"inherit @high", "auto@high"} {
+		cfg, err := sub.buildTaskRunConfig(t.TempDir(), ToolPolicy{}, runtime.SubAgentModelRequest{Model: model}, resolver)
+		if err != nil || cfg.Temperature == nil || *cfg.Temperature != 0.2 || cfg.ThinkingLevel != agentcore.ThinkingHigh {
+			t.Fatalf("%s: %+v %v", model, cfg, err)
+		}
+	}
 	base, err := sub.buildTaskRunConfig(t.TempDir(), ToolPolicy{}, runtime.SubAgentModelRequest{}, resolver)
 	if err != nil {
 		t.Fatal(err)

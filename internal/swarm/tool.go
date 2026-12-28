@@ -13,7 +13,7 @@ import (
 const swarmToolDescription = "Coordinate a multi-agent swarm where each worker can run on a different LLM/provider/connection and optionally in its own isolated git worktree (branched from a baseline including uncommitted changes). " +
 	"Actions: add (spawn worker(s), optionally with models/tasks/n fan-out, max 32 per call), send (follow-up to a waiting worker), " +
 	"status (roster), models (list available LLMs/aliases/connections), model (switch a waiting worker, group, or all to another LLM), " +
-	"wait (await background workers), kill (stop worker(s)), title (name the swarm), board (read shared board)."
+	"wait (without name: await active workers and collect each unreported latest detached result once), kill (stop worker(s)), title (name the swarm), board (read shared board)."
 
 var swarmToolSchema = json.RawMessage(`{
   "type": "object",

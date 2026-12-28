@@ -149,28 +149,29 @@ type ManagerConfig struct {
 }
 
 type worker struct {
-	name          string
-	brief         string
-	llm           ResolvedLLM
-	workspace     WorkspaceMode
-	workDir       string
-	branch        string
-	baseSHA       string
-	baseline      *workspace.Baseline
-	state         WorkerState
-	activity      string
-	usage         runtime.SubAgentUsage
-	tokens        int
-	budgetLimited bool
-	wtCleaned     bool
-	startedAt     time.Time
-	finishedAt    time.Time
-	lastOutput    string
-	errMsg        string
-	pendingNotice string
-	agentCtx      *agentcore.AgentContext
-	cancel        context.CancelFunc
-	done          chan struct{}
+	name           string
+	brief          string
+	llm            ResolvedLLM
+	workspace      WorkspaceMode
+	workDir        string
+	branch         string
+	baseSHA        string
+	baseline       *workspace.Baseline
+	state          WorkerState
+	activity       string
+	usage          runtime.SubAgentUsage
+	tokens         int
+	budgetLimited  bool
+	wtCleaned      bool
+	startedAt      time.Time
+	finishedAt     time.Time
+	lastOutput     string
+	errMsg         string
+	pendingNotice  string
+	agentCtx       *agentcore.AgentContext
+	cancel         context.CancelFunc
+	done           chan struct{}
+	pendingCollect bool // latest detached turn has not been collected by Wait
 }
 
 // Manager owns the swarm roster, shared message board, git worktrees, and
@@ -558,7 +559,7 @@ func (m *Manager) Add(ctx context.Context, toolCallID string, req AddRequest) ([
 			activity:  "Starting",
 			startedAt: now,
 			cancel:    cancel,
-			done:      doneCh,
+			done:      doneCh, pendingCollect: !wait,
 		}
 		w.agentCtx = &agentcore.AgentContext{
 			SystemPrompt: workerSystemPrompt(w.name, w.workDir, w.workspace, w.branch, true),
@@ -652,6 +653,7 @@ func (m *Manager) Send(ctx context.Context, toolCallID, name, message string, wa
 	w.startedAt = time.Now()
 	w.finishedAt = time.Time{}
 	w.done = doneCh
+	w.pendingCollect = !wait
 	m.postBoardLocked("coordinator", name, "note", message)
 	parentCtx := m.lifeCtx
 	var emitParentCtx context.Context
@@ -732,7 +734,7 @@ func (m *Manager) Wait(ctx context.Context, name string) ([]WorkerResult, error)
 	if name == "all" {
 		for _, n := range m.order {
 			w := m.workers[n]
-			if w != nil && w.state == WorkerWorking {
+			if w != nil && (w.state == WorkerWorking || (w.pendingCollect && w.state != WorkerKilled)) {
 				targets = append(targets, w)
 			}
 		}
@@ -760,6 +762,14 @@ func (m *Manager) Wait(ctx context.Context, name string) ([]WorkerResult, error)
 		}
 		results[i] = m.snapshotResult(w)
 	}
+	// A cancelled partial wait must not consume results or clear a newer send.
+	m.mu.Lock()
+	for i, w := range targets {
+		if w.done == chans[i] {
+			w.pendingCollect = false
+		}
+	}
+	m.mu.Unlock()
 	return results, nil
 }
 

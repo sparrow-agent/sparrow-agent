@@ -380,3 +380,24 @@ func TestSwarmKillDirtyWorktreePreservesEditsAndAllowsNameReuse(t *testing.T) {
 		t.Fatalf("expected distinct branch on reuse, both got %q", res2[0].Branch)
 	}
 }
+
+func TestWaitCollectsCompletedDetachedOnce(t *testing.T) {
+	m := newTestManager(t, func(ResolvedLLM) provider.StreamFn { return fakeTextStream("finished") }, nil)
+	defer m.Close()
+	bg := false
+	_, err := m.Add(t.Context(), "id", AddRequest{Name: "bg", Brief: "job", Model: "fast-llm", Wait: &bg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	done := m.workers["bg"].done
+	m.mu.Unlock()
+	<-done
+	got, err := m.Wait(t.Context(), "all")
+	if err != nil || len(got) != 1 || got[0].Output != "finished" || got[0].State != WorkerWaiting {
+		t.Fatal(got, err)
+	}
+	if got, err = m.Wait(t.Context(), ""); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+}

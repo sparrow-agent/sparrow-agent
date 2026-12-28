@@ -665,6 +665,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// command prints an error and returns to the prompt.
 		prompt := line
 		if strings.HasPrefix(line, "/") {
+			if deps.work.Plan && strings.Fields(line)[0] == "/swarm" {
+				if cmd, err := swarm.ParseCommand(strings.TrimSpace(strings.TrimPrefix(line, "/swarm"))); err == nil && cmd.Kind == swarm.CmdLaunch {
+					fmt.Fprintln(out, "/swarm launch disabled in read-only plan mode")
+					continue
+				}
+			}
 			outcome, err := deps.slash.ResolveOutcome(line)
 			if err != nil {
 				fmt.Fprintf(out, "%v\n", err)
