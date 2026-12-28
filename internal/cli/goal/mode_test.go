@@ -194,3 +194,88 @@ func TestGoalRuntimeRequiresFreshEvidence(t *testing.T) {
 		t.Fatal(ac.Tools)
 	}
 }
+
+func TestPlanStaleDraftRequiresConfirmationAfterFailedRevision(t *testing.T) {
+	for _, stop := range []string{agentcore.StopReasonAborted, agentcore.StopReasonError, agentcore.StopReasonLength, "no-turn"} {
+		t.Run(stop, func(t *testing.T) {
+			var m Mode
+			m.Command("/plan on")
+			var cfg runtime.RunConfig
+			ac := &agentcore.AgentContext{}
+			m.Configure(&cfg, ac)
+			cfg.OnTurnEnd(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
+				Content:    agentcore.ContentList{agentcore.NewTextContent("draft A step 1")},
+				StopReason: agentcore.StopReasonEndTurn,
+			}})
+			if notice := m.Finish(); !strings.Contains(notice, "draft retained") || m.draftStale {
+				t.Fatalf("first draft Finish = %q stale=%v", notice, m.draftStale)
+			}
+
+			m.Configure(&cfg, ac)
+			if stop != "no-turn" {
+				cfg.OnTurnEnd(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
+					Content:    agentcore.ContentList{agentcore.NewTextContent("partial draft B")},
+					StopReason: stop,
+				}})
+			}
+			if notice := m.Finish(); !strings.Contains(notice, "previous draft retained") || !m.draftStale {
+				t.Fatalf("stale Finish = %q stale=%v", notice, m.draftStale)
+			}
+
+			// An unrelated command between warning and confirmation resets confirmation.
+			notice, prompt := m.Command("/plan proceed")
+			if prompt != "" || !m.Plan || !strings.Contains(notice, "previous version") {
+				t.Fatalf("first proceed should warn and stay in plan mode: notice=%q prompt=%q plan=%v", notice, prompt, m.Plan)
+			}
+			m.Command("/plan status")
+			notice, prompt = m.Command("/plan proceed")
+			if prompt != "" || !m.Plan {
+				t.Fatalf("proceed after status should re-ask confirmation: %q %q", notice, prompt)
+			}
+			notice, prompt = m.Command("/plan proceed")
+			if prompt == "" || m.Plan || m.draftStale {
+				t.Fatalf("second proceed should approve previous draft: %q %q plan=%v", notice, prompt, m.Plan)
+			}
+			m.Configure(&cfg, ac)
+			msgs := cfg.TransformContext(t.Context(), nil)
+			if !strings.Contains(agentcore.ContentToText(msgs[len(msgs)-1].(agentcore.UserMessage).Content), "draft A step 1") {
+				t.Fatalf("approved instruction did not use draft A: %v", msgs)
+			}
+			m.Finish()
+
+			// /plan goal also requires confirmation when draft is stale.
+			m.Plan = true
+			m.Command("/plan off")
+			m.draftStale = true
+			m.Plan = true
+			_, prompt = m.Command("/plan goal")
+			if prompt != "" || m.State.Snapshot().Status == agenttool.GoalActive {
+				t.Fatal("stale /plan goal must not start goal before confirmation")
+			}
+			_, prompt = m.Command("/plan goal")
+			if prompt == "" || !strings.Contains(m.State.Snapshot().Objective, "draft A step 1") {
+				t.Fatalf("confirmed /plan goal should start goal with draft A: %q", prompt)
+			}
+			m.State.Clear()
+			m.Plan = true
+
+			// Normal /plan off still shows retained draft, and a later successful revision clears stale.
+			m.Command("/plan off")
+			if status, _ := m.Command("/plan status"); !strings.Contains(status, "draft A step 1") {
+				t.Fatalf("plan status after off should include draft: %q", status)
+			}
+			m.Command("/plan on")
+			m.Configure(&cfg, ac)
+			cfg.OnTurnEnd(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
+				Content:    agentcore.ContentList{agentcore.NewTextContent("fresh draft B")},
+				StopReason: agentcore.StopReasonEndTurn,
+			}})
+			if notice := m.Finish(); !strings.Contains(notice, "draft retained") || m.draftStale {
+				t.Fatalf("successful revision should clear stale state: %q", notice)
+			}
+			if _, prompt := m.Command("/plan proceed"); prompt == "" || m.approved != "fresh draft B" {
+				t.Fatalf("fresh draft should approve without double confirmation: prompt=%q approved=%q", prompt, m.approved)
+			}
+		})
+	}
+}
