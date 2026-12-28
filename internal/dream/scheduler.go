@@ -10,8 +10,9 @@ import (
 // out to `sparrow --dream -C <projectDir>` and parse the stdout Report), so this
 // package stays free of os/exec concerns and there is no import cycle back
 // through the CLI. A non-nil error means the run failed; background failures are
-// silent to the user (the subprocess itself records last_status="failed"), so
-// MaybeRunBackground swallows the error rather than surfacing it.
+// silent to the user (the subprocess itself records last_status="failed" once it
+// reaches Runner, or RecordSpawnFailure records it when the child fails earlier),
+// so MaybeRunBackground swallows the error rather than surfacing it.
 type BackgroundSpawn func(ctx context.Context, projectDir string) (Report, error)
 
 // BackgroundDeps carries everything MaybeRunBackground needs to decide on and run
@@ -87,7 +88,7 @@ func (s Scheduler) MaybeRunBackground(ctx context.Context, deps BackgroundDeps) 
 		if err != nil {
 			// The child may fail before reaching Runner (e.g. provider setup).
 			// Do not overwrite a newer result or race an active writer.
-			recordSpawnFailure(deps.MemoryRoot, deps.ProjectDir, before, now().UTC())
+			RecordSpawnFailure(deps.MemoryRoot, deps.ProjectDir, before, now().UTC())
 			return
 		}
 		if deps.OnReport != nil && reportHasChanges(rep) {
@@ -106,7 +107,13 @@ func reportHasChanges(r Report) bool {
 		r.Reconciled.Indexed > 0 || r.Reconciled.Pruned > 0
 }
 
-func recordSpawnFailure(root, dir string, before State, now time.Time) {
+// RecordSpawnFailure persists a failed background spawn (e.g. a child that
+// exited before Runner could record last_status="failed") so the 1-hour failure
+// cooldown applies. It tries the dream lock non-blockingly and skips writing
+// when the project state changed since before was captured, so a concurrent
+// manual or finished run is never overwritten. Pass the State read just before
+// spawning the child as before.
+func RecordSpawnFailure(root, dir string, before State, now time.Time) {
 	lock, err := AcquireLock(root)
 	if err != nil {
 		return

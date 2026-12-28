@@ -92,7 +92,7 @@ func TestProjectScheduleAfterSpawnFailure(t *testing.T) {
 	cfg := NewConfig(nil, 7, 20)
 	writeDueState(t, root, now.Add(-8*24*time.Hour))
 	before, _ := LoadState(root)
-	recordSpawnFailure(root, "a", before, now)
+	RecordSpawnFailure(root, "a", before, now)
 	after, _ := LoadState(root)
 	if after.dueFor("a", cfg, now) || !after.dueFor("a", cfg, now.Add(2*time.Hour)) || !after.dueFor("b", cfg, now) {
 		t.Fatal("retry must only delay a")
@@ -101,7 +101,7 @@ func TestProjectScheduleAfterSpawnFailure(t *testing.T) {
 	if err := SaveState(root, after); err != nil {
 		t.Fatal(err)
 	}
-	recordSpawnFailure(root, "b", before, now)
+	RecordSpawnFailure(root, "b", before, now)
 	st, _ := LoadState(root)
 	scheduler := Scheduler{}
 	if st.LastStatus != "ok" || scheduler.Due(root, "b", cfg, now) || !scheduler.Due(root, "a", cfg, now.Add(2*time.Hour)) {

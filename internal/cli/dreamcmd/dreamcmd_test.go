@@ -88,3 +88,24 @@ func TestRenderStatusModelStateAndReport(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderStatusShowsFailureAndCooldown(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	lastRun := now.Add(-30 * 24 * time.Hour)
+	st := dream.State{LastRunAt: lastRun, LastStatus: "failed", LastFailure: now.Add(-10 * time.Minute)}
+	if err := dream.SaveState(root, st); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	cfg := dream.NewConfig(&enabled, 7, 20)
+	var buf bytes.Buffer
+	RenderStatus(&buf, root, cfg, now)
+	out := buf.String()
+	if !strings.Contains(out, "last failure:") {
+		t.Fatalf("expected last failure line:\n%s", out)
+	}
+	if !strings.Contains(out, "failure cooldown") {
+		t.Fatalf("expected failure cooldown in next due:\n%s", out)
+	}
+}

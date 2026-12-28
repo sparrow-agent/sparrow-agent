@@ -54,7 +54,11 @@ func (m Model) maybeStartBackgroundDreamCmd() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), dreamcmd.RunTimeout)
 		defer cancel()
+		before, _ := dream.LoadState(root)
 		res, err := spawnDreamTUI(ctx, cwd, false)
+		if err != nil {
+			dream.RecordSpawnFailure(root, cwd, before, dreamNow().UTC())
+		}
 		return dreamDoneMsg{
 			background: true,
 			report:     res.Report,

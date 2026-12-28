@@ -178,6 +178,11 @@ func RenderStatus(out io.Writer, memoryRoot string, cfg dream.Config, now time.T
 			st.LastRunAt.Format("2006-01-02 15:04:05 MST"),
 			status)
 	}
+	if !st.LastFailure.IsZero() {
+		fmt.Fprintf(out, "  %s %s\n",
+			ui.Colorize(color, ui.Dim, "last failure:"),
+			ui.Colorize(color, ui.Yellow, st.LastFailure.Format("2006-01-02 15:04:05 MST")))
+	}
 
 	fmt.Fprintf(out, "  %s %s\n",
 		ui.Colorize(color, ui.Dim, "next due:"),
@@ -199,6 +204,12 @@ func formatNextDue(cfg dream.Config, st dream.State, now time.Time) string {
 	}
 	if st.Due(cfg, now) {
 		return "due now"
+	}
+	if !st.LastFailure.IsZero() {
+		if rem := time.Hour - now.Sub(st.LastFailure); rem > 0 {
+			mins := int((rem + time.Minute - 1) / time.Minute)
+			return fmt.Sprintf("in %dm (failure cooldown)", mins)
+		}
 	}
 	if st.LastRunAt.IsZero() {
 		return "manual first run required"
