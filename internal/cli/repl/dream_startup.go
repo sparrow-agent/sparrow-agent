@@ -48,7 +48,7 @@ func maybeStartBackgroundDream(out io.Writer, memoryRoot, projectDir string, cfg
 			// LLM-backed pass is killed rather than leaking a goroutine forever.
 			ctx, cancel := context.WithTimeout(ctx, dreamRunTimeout)
 			defer cancel()
-			res, err := spawnDream(ctx, dir, false)
+			res, err := spawnDream(ctx, dir, false, nil)
 			return res.report, err
 		},
 		OnReport: func(r dream.Report) {

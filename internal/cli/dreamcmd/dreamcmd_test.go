@@ -2,13 +2,17 @@ package dreamcmd
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 func TestIsStatusCommandAndHasDryRun(t *testing.T) {
@@ -129,5 +133,63 @@ func TestFormatNextDueCooldownOnlyWhenDelaying(t *testing.T) {
 	overdue := dream.State{LastRunAt: now.Add(-30 * 24 * time.Hour), LastStatus: "failed", LastFailure: lastFailure}
 	if got := formatNextDue(cfg, overdue, now); got != "in 50m (failure cooldown)" {
 		t.Fatalf("overdue run delayed by cooldown should show remaining cooldown, got %q", got)
+	}
+}
+
+func TestParentModelEnvRoundTripAndDedup(t *testing.T) {
+	pm := &ParentModel{
+		Model: "live-model", BaseURL: "https://live.example/v1", Protocol: "openai",
+		Provider: "openai", APIKey: "sk-live-secret", APIKeySource: "cli --api-key",
+		ActiveCredential: "", ThinkingLevel: "high",
+		DefaultBaseURL: "https://default.example/v1", DefaultProtocol: "openai",
+	}
+	base := []string{"PATH=/usr/bin", "SPARROW_DREAM_PARENT_MODEL=stale", "HOME=/tmp"}
+	env := appendParentEnv(base, pm)
+	count := 0
+	kv := map[string]string{}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		if strings.HasPrefix(k, "SPARROW_DREAM_PARENT_") {
+			count++
+			if strings.Contains(v, "sk-live-secret") && k != envParentAPIKey {
+				t.Fatalf("API key leaked into non-key var %s", k)
+			}
+		}
+		kv[k] = v
+	}
+	if count != 10 {
+		t.Fatalf("expected 10 parent env vars without stale duplicates, got %d: %v", count, env)
+	}
+	got := ParentModelFromEnv(func(k string) string { return kv[k] })
+	if got == nil || *got != *pm {
+		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", got, *pm)
+	}
+	for _, args := range [][]string{{"--dream"}, {"--dream", "--dream-dry-run", "-C", "/proj"}} {
+		for _, a := range args {
+			if strings.Contains(a, pm.APIKey) {
+				t.Fatal("API key must not appear in argv")
+			}
+		}
+	}
+	if ParentModelFromEnv(func(string) string { return "" }) != nil {
+		t.Fatal("empty env should yield nil ParentModel")
+	}
+}
+
+func TestNewParentModelCredentialSources(t *testing.T) {
+	live := &cli.LiveConfig{Model: "m1", ProviderName: "openai", BaseURL: "https://a.example/v1", Protocol: "openai", ThinkingLevel: agentcore.ThinkingHigh, ActiveCredential: "entry-key"}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetActiveOverride("openai", "sk-entry-active", "config credential \"entry-key\"")
+	pm := NewParentModel(context.Background(), live, creds)
+	if pm == nil || pm.APIKey != "sk-entry-active" || pm.ActiveCredential != "entry-key" || pm.APIKeySource == "cli --api-key" {
+		t.Fatalf("active entry credential source wrong: %+v", pm)
+	}
+
+	live.ActiveCredential = ""
+	creds = provider.NewCredentialStore(nil)
+	creds.SetOverrideWithSource("openai", "sk-cli", "cli --api-key")
+	pm = NewParentModel(context.Background(), live, creds)
+	if pm.APIKey != "sk-cli" || pm.APIKeySource != "cli --api-key" {
+		t.Fatalf("cli --api-key source should be preserved: %+v", pm)
 	}
 }

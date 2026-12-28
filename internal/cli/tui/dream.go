@@ -51,11 +51,12 @@ func (m Model) maybeStartBackgroundDreamCmd() tea.Cmd {
 		return nil
 	}
 	cwd := m.cwd
+	parent := dreamcmd.NewParentModel(context.Background(), m.live, m.creds)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), dreamcmd.RunTimeout)
 		defer cancel()
 		before, _ := dream.LoadState(root)
-		res, err := spawnDreamTUI(ctx, cwd, false)
+		res, err := spawnDreamTUI(ctx, cwd, false, parent)
 		if err != nil {
 			dream.RecordSpawnFailure(root, cwd, before, dreamNow().UTC())
 		}
@@ -116,9 +117,10 @@ func (m Model) runDreamCommand(line string) (tea.Model, tea.Cmd) {
 	m.relayout()
 
 	cwd := m.cwd
+	parent := dreamcmd.NewParentModel(context.Background(), m.live, m.creds)
 	cmd := func() tea.Msg {
 		defer cancel()
-		res, err := spawnDreamTUI(ctx, cwd, dryRun)
+		res, err := spawnDreamTUI(ctx, cwd, dryRun, parent)
 		return dreamDoneMsg{
 			background: false,
 			report:     res.Report,

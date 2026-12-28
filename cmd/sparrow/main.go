@@ -38,6 +38,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/pkgcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
@@ -1153,6 +1154,10 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
 		return 1
 	}
+	if err := applyDreamParentFromEnv(&opts, &thinking, os.Getenv); err != nil {
+		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
+		return 1
+	}
 	cons, err := resolveDreamConsolidator(ctx, opts, thinking)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: dream: %v\n", err)
@@ -1175,6 +1180,39 @@ func runDream(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// applyDreamParentFromEnv overlays the interactive parent's live model tuple
+// (passed via SPARROW_DREAM_PARENT_* env vars by dreamcmd.SpawnSubprocess) onto
+// the child's file/flag-resolved opts and thinking level so [dream].model empty
+// inherits the live session model. Non-empty [dream].model still resolves on
+// top of this baseline through SwitchModel's credential isolation rules.
+func applyDreamParentFromEnv(opts *cliOptions, thinking *agentcore.ThinkingLevel, getenv func(string) string) error {
+	pm := dreamcmd.ParentModelFromEnv(getenv)
+	if pm == nil {
+		return nil
+	}
+	opts.model = pm.Model
+	opts.baseURL = pm.BaseURL
+	opts.protocol = pm.Protocol
+	opts.provider = pm.Provider
+	opts.apiKey = pm.APIKey
+	opts.apiKeySource = pm.APIKeySource
+	opts.activeCredential = pm.ActiveCredential
+	if pm.DefaultBaseURL != "" {
+		opts.defaultBaseURL = pm.DefaultBaseURL
+	}
+	if pm.DefaultProtocol != "" {
+		opts.defaultProtocol = pm.DefaultProtocol
+	}
+	if pm.ThinkingLevel != "" {
+		lvl, err := pubconfig.ParseThinkingLevel(pm.ThinkingLevel)
+		if err != nil || lvl == "" {
+			return fmt.Errorf("invalid parent thinking level %q", pm.ThinkingLevel)
+		}
+		*thinking = agentcore.ThinkingLevel(lvl)
+	}
+	return nil
 }
 
 // dreamModelSettings is the resolved request tuple for the dream consolidator.

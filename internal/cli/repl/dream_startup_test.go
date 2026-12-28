@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 )
 
@@ -58,7 +59,7 @@ func TestMaybeStartBackgroundDream_NoticeOnChanges(t *testing.T) {
 
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(_ context.Context, dir string, dryRun bool) (dreamSubprocessResult, error) {
+	spawnDream = func(_ context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		if dryRun {
 			t.Errorf("background trigger must not run in dry-run mode")
 		}
@@ -88,7 +89,7 @@ func TestMaybeStartBackgroundDream_DisabledNoSpawn(t *testing.T) {
 
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(context.Context, string, bool) (dreamSubprocessResult, error) {
+	spawnDream = func(context.Context, string, bool, *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		t.Fatal("disabled dream must not spawn a subprocess")
 		return dreamSubprocessResult{}, nil
 	}
@@ -103,7 +104,7 @@ func TestMaybeStartBackgroundDream_DisabledNoSpawn(t *testing.T) {
 func TestMaybeStartBackgroundDream_EmptyRootNoSpawn(t *testing.T) {
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(context.Context, string, bool) (dreamSubprocessResult, error) {
+	spawnDream = func(context.Context, string, bool, *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		t.Fatal("empty memory root must not spawn")
 		return dreamSubprocessResult{}, nil
 	}
@@ -121,7 +122,7 @@ func TestMaybeStartBackgroundDream_NeverRunNoSpawn(t *testing.T) {
 	}
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(context.Context, string, bool) (dreamSubprocessResult, error) {
+	spawnDream = func(context.Context, string, bool, *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		t.Fatal("never-run state must not spawn (first run is manual)")
 		return dreamSubprocessResult{}, nil
 	}

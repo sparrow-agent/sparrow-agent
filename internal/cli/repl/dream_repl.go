@@ -28,8 +28,8 @@ type dreamSubprocessResult struct {
 // stdout Report. Tests substitute a canned result to avoid a real LLM-backed run.
 var spawnDream = spawnDreamSubprocess
 
-func spawnDreamSubprocess(ctx context.Context, projectDir string, dryRun bool) (dreamSubprocessResult, error) {
-	res, err := dreamcmd.SpawnSubprocess(ctx, projectDir, dryRun)
+func spawnDreamSubprocess(ctx context.Context, projectDir string, dryRun bool, parent *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
+	res, err := dreamcmd.SpawnSubprocess(ctx, projectDir, dryRun, parent)
 	return dreamSubprocessResult{report: res.Report, stderr: res.Stderr}, err
 }
 
@@ -53,7 +53,8 @@ func runDream(out io.Writer, deps replDeps, line string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), dreamRunTimeout)
 	defer cancel()
-	res, err := spawnDream(ctx, deps.cwd, dryRun)
+	parent := dreamcmd.NewParentModel(ctx, deps.live, deps.creds)
+	res, err := spawnDream(ctx, deps.cwd, dryRun, parent)
 	if err != nil {
 		fmt.Fprintf(out, "%s %v\n", ui.Colorize(ui.Enabled(), ui.Red, "dream failed:"), err)
 		return
