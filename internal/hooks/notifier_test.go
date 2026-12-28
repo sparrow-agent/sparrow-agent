@@ -52,6 +52,11 @@ func TestSessionEndReason(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			n, out := captureNotifier(t, "SessionEnd")
+			if tc.stop == agentcore.StopReasonAborted {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				n = NewHookNotifier(n.d, n.sessionID, n.projectDir, ctx)
+			}
 			n.Handle(agentcore.AgentEndEvent{Messages: []agentcore.AgentMessage{
 				agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: tc.stop},
 			}})

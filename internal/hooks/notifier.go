@@ -18,6 +18,7 @@ package hooks
 
 import (
 	"context"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -91,7 +92,15 @@ func (n *HookNotifier) Notify(message string) {
 
 // dispatch fires the hooks for an observer event and discards the decision.
 func (n *HookNotifier) dispatch(event string, input HookInput) {
-	n.d.Dispatch(n.ctx, event, "", input)
+	ctx := n.ctx
+	// A terminal event may arrive after Ctrl+C. Give cleanup hooks a single
+	// short grace period, without detaching observers already in flight.
+	if event == "SessionEnd" && ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	n.d.Dispatch(ctx, event, "", input)
 }
 
 // sessionEndReason derives the SessionEnd reason from the run's terminal

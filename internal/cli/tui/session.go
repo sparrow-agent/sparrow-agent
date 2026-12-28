@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -99,7 +100,8 @@ type runSession struct {
 	dispatcher *hooks.Dispatcher
 	hookDeps   run.HookDeps
 	// Keep the plugin observer separate. Each run binds its own context and session ID.
-	baseOnEvent func(agentcore.AgentEvent)
+	baseOnEvent        func(agentcore.AgentEvent)
+	observerGeneration atomic.Uint64
 
 	// baseSysPrompt retains the launch system prompt so /clear starts fresh and
 	// /resume falls back to it when a stored header has no SystemPrompt.
@@ -316,6 +318,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 // source ("startup", "clear", or "resume"), so
 // SessionEnd/PreCompact hooks observe the new session ID.
 func (s *runSession) rebindSessionHooks(source string) {
+	s.observerGeneration.Add(1)
 	// Cancel/wait all swarm workers and clean isolated worktrees from the old
 	// chat session before rebinding the sub-agent tracker to the new session ID.
 	if s.swarmMgr != nil && source != "startup" {
@@ -341,7 +344,12 @@ func (s *runSession) runObserver(ctx context.Context) func(agentcore.AgentEvent)
 		return s.baseOnEvent
 	}
 	n := hooks.NewHookNotifier(s.dispatcher, s.hookDeps.SessionID, s.hookDeps.ProjectDir, ctx)
-	return chainTUIEvent(s.baseOnEvent, n.Handle)
+	generation := s.observerGeneration.Load()
+	return chainTUIEvent(s.baseOnEvent, func(ev agentcore.AgentEvent) {
+		if s.observerGeneration.Load() == generation {
+			n.Handle(ev)
+		}
+	})
 }
 
 // clear persists any unsaved messages from the current session, starts a fresh

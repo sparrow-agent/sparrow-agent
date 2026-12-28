@@ -2,9 +2,10 @@ package tui
 
 import (
 	"context"
+	"testing"
+
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
-	"testing"
 )
 
 type sessionObserverProbe struct{ session string }
@@ -17,7 +18,7 @@ func (p *sessionObserverProbe) Evaluate(ctx context.Context, _ hooks.HookConfig,
 }
 func TestObserverRebindUsesFreshContext(t *testing.T) {
 	s := &runSession{cwd: t.TempDir()}
-	s.dispatcher = hooks.NewDispatcher(hooks.HookSet{"PreCompact": {{Hooks: []hooks.HookConfig{{Type: "prompt", Prompt: "check"}}}}}, s.cwd, nil)
+	s.dispatcher = hooks.NewDispatcher(hooks.HookSet{"SessionEnd": {{Hooks: []hooks.HookConfig{{Type: "prompt", Prompt: "cleanup"}}}}, "PreCompact": {{Hooks: []hooks.HookConfig{{Type: "prompt", Prompt: "check"}}}}}, s.cwd, nil)
 	probe := &sessionObserverProbe{}
 	s.dispatcher.SetEvaluator(probe)
 	s.hookDeps.SessionID = "old"
@@ -27,6 +28,7 @@ func TestObserverRebindUsesFreshContext(t *testing.T) {
 	s.header.ID = "fresh"
 	s.rebindSessionHooks("resume")
 	defer s.subagentTracker.Close()
+	old(agentcore.AgentEndEvent{})
 	old(agentcore.CompactionEvent{})
 	if probe.session != "" {
 		t.Fatal(probe.session)
