@@ -426,7 +426,18 @@ func pathToURI(p string) string {
 	if err == nil {
 		p = abs
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(p)}
+	return pathToFileURISlash(filepath.ToSlash(p))
+}
+
+// pathToFileURISlash converts a slash-separated path into an RFC 8089 / LSP
+// file URI path: Windows drive paths "C:/x" become "file:///C:/x" (never
+// host="C:"). Kept OS-agnostic so behavior is unit-testable on any host.
+func pathToFileURISlash(slash string) string {
+	slash = strings.ReplaceAll(slash, `\`, "/")
+	if len(slash) >= 2 && slash[1] == ':' {
+		slash = "/" + slash
+	}
+	u := url.URL{Scheme: "file", Path: slash}
 	return u.String()
 }
 
@@ -435,5 +446,14 @@ func uriToPath(raw string) string {
 	if err != nil || u.Scheme != "file" {
 		return raw
 	}
-	return filepath.FromSlash(u.Path)
+	p := u.Path
+	// Strip leading slash of file:///C:/... on drive-letter paths; map host-only
+	// file://C:/... forms as well.
+	if u.Host != "" && strings.HasSuffix(u.Host, ":") {
+		return filepath.FromSlash(u.Host + p)
+	}
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p)
 }
