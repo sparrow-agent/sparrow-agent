@@ -147,8 +147,8 @@ func TestGenerate(t *testing.T) {
 	if p.req.Context.Tools != nil {
 		t.Errorf("recap request must not expose tools: %+v", p.req.Context.Tools)
 	}
-	if p.req.Config.Extra["max_tokens"] != 128 || p.req.Config.Extra["service_tier"] != "fast" {
-		t.Errorf("extra = %#v", p.req.Config.Extra)
+	if p.req.Config.Extra["max_tokens"] != 128 || p.req.Config.Extra["service_tier"] != nil || p.req.Config.ServiceTier != "fast" {
+		t.Errorf("config service_tier = %q, extra = %#v", p.req.Config.ServiceTier, p.req.Config.Extra)
 	}
 	prompt := textOf(p.req.Context.Messages[0].(agentcore.UserMessage).Content)
 	for _, want := range []string{"[User]: fix the failing tests", "[Assistant]: Updated the parser", "under 400 characters"} {

@@ -54,6 +54,7 @@ type Model struct {
 	// btw is the bottom /btw overlay panel, isolated from the main transcript.
 	btw       btwPanel
 	btwSeq    uint64
+	btwCancel context.CancelFunc
 	btwCopyFn func(string) tea.Cmd
 
 	// width and height track the terminal size reported by tea.WindowSizeMsg.
@@ -492,9 +493,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRecapDone(msg)
 
 	case btwDoneMsg:
-		if m.session != nil && msg.side != nil {
-			m.session.lastBtw = msg.side
-			m.session.lastBtwBase = msg.base
+		if msg.seq == m.btwSeq {
+			if m.btwCancel != nil {
+				m.btwCancel()
+				m.btwCancel = nil
+			}
+			if m.session != nil && msg.side != nil {
+				m.session.lastBtw = msg.side
+				m.session.lastBtwBase = msg.base
+			}
 		}
 		m.btw.applyDone(msg)
 		m.relayout()
@@ -1870,10 +1877,18 @@ func (m Model) selectAndSetDefaultModel(id string) (Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *Model) cancelBtwRun() {
+	if m.btwCancel != nil {
+		m.btwCancel()
+		m.btwCancel = nil
+	}
+}
+
 // runBtwCommand opens an isolated bottom panel without changing the main
 // conversation or persisted session.
 func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
 	question := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/btw"))
+	m.cancelBtwRun()
 	m.input.Clear()
 	m.menu.close()
 	m.fileMenu.close()
@@ -1912,9 +1927,11 @@ func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.btwSeq++
+	ctx, cancel := context.WithTimeout(context.Background(), btwRequestTimeout)
+	m.btwCancel = cancel
 	m.btw.openLoading(question, m.btwSeq)
 	m.relayout()
-	return m, m.session.btwCmd(question, m.running, m.btwSeq)
+	return m, m.session.btwCmd(ctx, question, m.running, m.btwSeq)
 }
 
 // submitWhileRunning dispatches composer input when a run is in flight. /btw
@@ -1931,6 +1948,7 @@ func (m Model) submitWhileRunning() (tea.Model, tea.Cmd) {
 func (m Model) handleBtwPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
+		m.cancelBtwRun()
 		m.btw.close()
 		focus := m.input.Focus()
 		m.relayout()
@@ -2048,6 +2066,9 @@ func (m Model) bannerOptions() Options {
 }
 
 func (m *Model) resetTranscriptForSession() {
+	m.invalidateRecap()
+	m.recap.lastAutoRev = -1
+	m.cancelBtwRun()
 	m.toolCards = make(map[string]*toolCard)
 	m.lastToolCard = nil
 	m.fileIndexLoaded = false

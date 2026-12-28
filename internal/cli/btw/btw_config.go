@@ -138,6 +138,15 @@ func ResolveBtwSettings(out io.Writer, host cli.Host) BtwRunSettings {
 	return s
 }
 
+// Creds returns the credential store for the resolved side-run model.
+func (s BtwRunSettings) Creds() *provider.CredentialStore { return s.creds }
+
+// Entry returns the resolved model's configuration entry, if any.
+func (s BtwRunSettings) Entry() *config.ModelConfig { return s.entry }
+
+// Window returns the resolved context window for the side-run model.
+func (s BtwRunSettings) Window() int { return s.window }
+
 // validThinkingLevel reports whether s is one of the known reasoning-effort
 // levels and returns the typed value. It mirrors the enum in agentcore so an
 // invalid btw.json value can be rejected without importing the config layer.

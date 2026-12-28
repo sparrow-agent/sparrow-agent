@@ -76,9 +76,6 @@ func Generate(ctx context.Context, cfg Config, msgs []agentcore.Message) (string
 		maxTokens = cfg.MaxOutputTokens
 	}
 	extra := map[string]any{"max_tokens": maxTokens}
-	if cfg.ServiceTier != "" {
-		extra["service_tier"] = cfg.ServiceTier
-	}
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -98,6 +95,7 @@ func Generate(ctx context.Context, cfg Config, msgs []agentcore.Message) (string
 		// output cap enforceable on providers that raise max_tokens above a
 		// thinking budget.
 		ThinkingLevel: agentcore.ThinkingOff,
+		ServiceTier:   cfg.ServiceTier,
 		Extra:         extra,
 	})
 	if err != nil {

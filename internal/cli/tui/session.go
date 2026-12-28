@@ -24,6 +24,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -619,7 +620,9 @@ type btwDoneMsg struct {
 	base                      int
 }
 
-func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.Cmd {
+const btwRequestTimeout = 2 * time.Minute
+
+func (s *runSession) btwCmd(ctx context.Context, question string, mainRunning bool, seq uint64) tea.Cmd {
 	var warnBuf bytes.Buffer
 	settings := btw.ResolveBtwSettings(&warnBuf, s)
 	warning := strings.TrimSpace(warnBuf.String())
@@ -631,18 +634,50 @@ func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.C
 	copy(msgs, srcMsgs)
 	base := len(msgs)
 	side := &agentcore.AgentContext{SystemPrompt: s.agentCtx.SystemPrompt, Messages: msgs, Tools: s.agentCtx.Tools}
-	ctxWindow := 0
-	if s.live != nil {
-		ctxWindow = s.live.ContextWindow
-	}
-	return func() tea.Msg {
-		content, err := ui.BuildUserContent(question)
-		if err != nil {
+	content, refs, err := ui.BuildUserContentWithRefs(question, s.cwd)
+	if err != nil {
+		return func() tea.Msg {
 			return btwDoneMsg{seq: seq, question: question, warning: warning, err: err}
 		}
-		side.Messages = append(side.Messages, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
+	}
+	if s.reg != nil && len(refs) > 0 {
+		refPaths := make([]string, len(refs))
+		for i, ref := range refs {
+			refPaths[i] = ref.Path
+		}
+		agenttool.AllowReadRoots(s.reg.List(), refPaths...)
+	}
+	side.Messages = append(side.Messages, agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: content})
+
+	ctxWindow := settings.Window()
+	if ctxWindow == 0 && s.live != nil {
+		ctxWindow = s.live.ContextWindow
+	}
+	entry := settings.Entry()
+	var entryComp *pubconfig.CompactionBudget
+	var imgLimits *pubconfig.ImageInputLimits
+	if entry != nil {
+		entryComp = entry.Compaction
+		imgLimits = cli.CloneImageLimits(entry.ImageLimits)
+	}
+	temp, topP := cli.ResolveEntrySamplingParams(entry, settings.ThinkingLevel)
+	comp := compaction.DefaultCompactionSettings
+	if s.live != nil {
+		comp = cli.ResolveCompactionSettings(ctxWindow, s.live.MaxContext, s.live.CheckpointReserved, entryComp)
+	}
+	streamFn := cli.WithOutputSettings(cli.WrapStreamWithImageLimits(provider.StreamFnFromProvider(settings.Provider), imgLimits), entry)
+	creds := s.creds
+	if settings.Creds() != nil {
+		creds = settings.Creds()
+	}
+	var getAPIKey func(context.Context, string) string
+	if creds != nil {
+		getAPIKey = creds.GetAPIKey
+	}
+
+	return func() tea.Msg {
 		cfg := runtime.RunConfig{
-			LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Stream: provider.StreamFnFromProvider(settings.Provider), GetAPIKey: s.creds.GetAPIKey, ContextWindow: ctxWindow, Compaction: compaction.DefaultCompactionSettings},
+			LoopConfig: runtime.LoopConfig{Model: settings.Model, Provider: settings.ProviderName, ThinkingLevel: settings.ThinkingLevel, Temperature: temp, TopP: topP, Stream: streamFn, GetAPIKey: getAPIKey, ContextWindow: ctxWindow, Compaction: comp},
 			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
 			Reminders:  s.reminders,
 		}
@@ -650,8 +685,6 @@ func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.C
 		if s.dispatcher != nil {
 			run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		stream := runtime.StartRun(ctx, side, cfg)
 		var out strings.Builder
 		var turnErr string
