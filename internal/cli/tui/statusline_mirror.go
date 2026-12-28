@@ -259,9 +259,10 @@ func mirrorUsageFromMessage(msg agentcore.AssistantMessage) *mirrorUsage {
 	}
 	u := msg.Usage
 	input := u.InputTokens
-	if msg.API == "anthropic" {
-		input -= u.CacheReadTokens + u.CacheWriteTokens
-	} else {
+	isAnthropicAPI := strings.EqualFold(msg.API, "anthropic") ||
+		(msg.API == "" && strings.EqualFold(msg.Provider, "anthropic")) ||
+		u.CacheWriteTokens > 0
+	if !isAnthropicAPI {
 		input -= u.CacheReadTokens
 	}
 	if input < 0 {
