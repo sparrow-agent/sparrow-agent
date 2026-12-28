@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
 )
 
 // External status line limits: bounded memory per run and bounded rows so the
@@ -38,6 +40,14 @@ type statusLineState struct {
 	inflight    bool
 	inflightSeq int
 	started     time.Time
+
+	// Cached per-session metrics computed ONLY on tea-goroutine-safe points
+	// (withSession, runEndMsg, compact/rebuild done) — never read from
+	// agentCtx.Messages inside periodic statusLinePayload, which would race
+	// with the pump goroutine during an active run.
+	costUSD      float64
+	linesAdded   int
+	linesRemoved int
 }
 
 func newStatusLineState(opts Options) statusLineState {
@@ -179,24 +189,8 @@ func (m Model) statusLinePayload() statusLinePayload {
 
 	var totalDuration, apiDuration int64
 	var costFloat float64
-	linesAdded, linesRemoved := 0, 0
-	if m.session != nil {
-		p.SessionID = m.session.header.ID
-		for _, msg := range m.session.agentCtx.Messages {
-			switch v := msg.(type) {
-			case agentcore.ToolResultMessage:
-				if diff, ok := ui.DiffFromDetails(v.Details); ok {
-					a, r := countStatusDiffLines(diff)
-					linesAdded += a
-					linesRemoved += r
-				}
-			case agentcore.AssistantMessage:
-				if v.Usage != nil {
-					costFloat += v.Usage.EstimatedCostUSD
-				}
-			}
-		}
-	}
+	linesAdded, linesRemoved := m.statusLine.linesAdded, m.statusLine.linesRemoved
+	costFloat = m.statusLine.costUSD
 	if !m.statusLine.started.IsZero() {
 		if d := time.Since(m.statusLine.started).Milliseconds(); d > 0 {
 			totalDuration = d
@@ -215,6 +209,9 @@ func (m Model) statusLinePayload() statusLinePayload {
 		TotalLinesRemoved:  linesRemoved,
 	}
 
+	if m.session != nil {
+		p.SessionID = m.session.header.ID
+	}
 	// transcript_path is exposed ONLY when the user explicitly enabled the
 	// Claude Code mirror; we never invent a path or write a mirror otherwise.
 	if mirror := m.statusLineMirror(); mirror.path != "" {
@@ -236,6 +233,31 @@ func countStatusDiffLines(diff string) (added, removed int) {
 		}
 	}
 	return added, removed
+}
+
+// foldMetrics recomputes cached cost and diff-line totals from a message list.
+// Callers must only invoke this on the tea goroutine when no run pump is writing
+// (session attach/reset, runEndMsg after drain, compact/rebuild completion).
+func (s *statusLineState) foldMetrics(msgs []agentcore.Message) {
+	var cost float64
+	linesAdded, linesRemoved := 0, 0
+	for _, msg := range msgs {
+		switch v := msg.(type) {
+		case agentcore.ToolResultMessage:
+			if diff, ok := ui.DiffFromDetails(v.Details); ok {
+				a, r := countStatusDiffLines(diff)
+				linesAdded += a
+				linesRemoved += r
+			}
+		case agentcore.AssistantMessage:
+			if v.Usage != nil {
+				cost += v.Usage.EstimatedCostUSD
+			}
+		}
+	}
+	s.costUSD = cost
+	s.linesAdded = linesAdded
+	s.linesRemoved = linesRemoved
 }
 
 // statusLineCmd builds one invocation tea.Cmd without mutating inflight state.
@@ -320,7 +342,8 @@ func runStatusLineCmd(command string, payload statusLinePayload, seq int, timeou
 		var out limitedBuffer
 		out.limit = maxStatusLineOutput
 		cmd.Stdout = &out
-		cmd.WaitDelay = 200 * time.Millisecond
+		procgroup.Configure(cmd)
+		cmd.WaitDelay = 500 * time.Millisecond
 
 		runErr := cmd.Run()
 		if ctx.Err() == context.DeadlineExceeded {
@@ -388,6 +411,40 @@ func cleanStatusLineOutput(out string) []string {
 func sanitizeStatusLineANSI(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
+		// Handle UTF-8-encoded C1 introducers as whole sequences (strip body too),
+		// and drop all other C0/C1 control runes.
+		r0, size0 := utf8.DecodeRuneInString(s[i:])
+		if r0 == '\u009b' { // C1 CSI
+			j := i + size0
+			for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			i = j
+			continue
+		}
+		if r0 == '\u009d' || r0 == '\u0090' || r0 == '\u0098' || r0 == '\u009e' || r0 == '\u009f' { // C1 OSC/DCS/SOS/PM/APC
+			j := i + size0
+			for j < len(s) {
+				if s[j] == 0x07 {
+					j++
+					break
+				}
+				if s[j] == '\u009c' {
+					j++
+					break
+				}
+				if s[j] == 0x1b && j+1 < len(s) && s[j+1] == '\\' {
+					j += 2
+					break
+				}
+				j++
+			}
+			i = j
+			continue
+		}
 		c := s[i]
 		if c == 0x1b {
 			if i+1 >= len(s) {
@@ -445,6 +502,12 @@ func sanitizeStatusLineANSI(s string) string {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
 			i++
+			continue
+		}
+		// unicode.IsControl rejects both C0 and C1 (U+0080–U+009F) controls,
+		// closing UTF-8-encoded C1 CSI/OSC bypasses.
+		if unicode.IsControl(r) {
+			i += size
 			continue
 		}
 		b.WriteRune(r)

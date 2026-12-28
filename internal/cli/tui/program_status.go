@@ -25,6 +25,8 @@ func (m Model) workingStatus(msg string) tea.Cmd {
 
 func (m Model) runEndReport(err error) programstatus.Report {
 	switch {
+	case m.runInterrupted:
+		return programstatus.Root(programstatus.StateIdle, "Interrupted")
 	case err != nil:
 		return programstatus.Root(programstatus.StateError, err.Error())
 	default:

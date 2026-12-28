@@ -135,6 +135,9 @@ type Model struct {
 	// the optional [status_line] external command when configured.
 	statusEnabled bool
 	statusLine    statusLineState
+	// runInterrupted marks that the active run was interrupted by the user so
+	// OSC 7501 run-end reporting emits idle rather than error.
+	runInterrupted bool
 
 	// cwd is the launch directory, captured once at construction and reused for
 	// the git probe and the status bar's path display.
@@ -349,6 +352,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 // constructor path (tests, pure construction) leaves startRunFn nil.
 func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.session = s
+	m.statusLine.foldMetrics(history)
 	m.startRunFn = s.startRun
 	m.startRecapFn = s.recapCmd
 	m.startPredictFn = s.predictPromptCmd
@@ -795,6 +799,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.pumpNext()
 
 	case compactDoneMsg:
+		if m.session != nil {
+			m.statusLine.foldMetrics(m.session.agentCtx.Messages)
+		}
 		m.spinner.unpin()
 		m.spinner.stop()
 		m.running = false
@@ -827,6 +834,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleDreamDone(msg)
 
 	case rebuildDoneMsg:
+		if m.session != nil {
+			m.statusLine.foldMetrics(m.session.agentCtx.Messages)
+		}
 		// A manual /rebuild finished: clear the pinned "Preparing conversation
 		// context…" spinner (no run is pumping, so stop it and drop out of the
 		// running state) and report the outcome. rebuild() already applied the
@@ -855,6 +865,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		runElapsed := time.Since(m.spinner.start)
 		wasRunning := m.spinner.running && !m.spinner.start.IsZero()
 		succeeded := msg.err == nil && wasRunning && !m.runTerminalFailed
+		endStatusCmd := m.statusCmd(m.runEndReport(msg.err))
+		m.runInterrupted = false
 		m.running = false
 		m.runCh = nil
 		m.fileIndexLoaded = false
@@ -902,6 +914,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// context when persist reads it here on the tea goroutine. A save failure
 		// is surfaced but non-fatal.
 		if m.session != nil {
+			// Run pump has finished: safe on the tea goroutine to fold session metrics.
+			m.statusLine.foldMetrics(m.session.agentCtx.Messages)
 			if err := m.session.persist(); err != nil {
 				m.transcript.addSystem("Session save failed: " + err.Error())
 			}
@@ -921,7 +935,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			recapCmd = m.scheduleAutoRecap()
 			predictionCmd = m.schedulePromptPrediction()
 		}
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd, m.statusCmd(m.runEndReport(msg.err)))
+		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd, endStatusCmd)
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -2302,6 +2316,7 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 	m.invalidatePrediction()
 	m.prediction.prefill = ""
 	ch, cmd := m.startRunFn(prompt)
+	m.runInterrupted = false
 	m.runCh = ch
 	m.running = true
 	m.spinner.begin(time.Now(), m.thinkingLabel())
@@ -2455,6 +2470,7 @@ func (m Model) handleEsc() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.redirectQueued = false
+		m.runInterrupted = true
 		if m.interruptFn != nil {
 			m.interruptFn()
 		}
@@ -2507,6 +2523,7 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 			m.transcript.addSystem("(canceling shell command…)")
 			return m, m.armQuit()
 		}
+		m.runInterrupted = true
 		if m.interruptFn != nil {
 			m.interruptFn()
 		}
