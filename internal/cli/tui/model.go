@@ -768,11 +768,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.pumpNext()
 
 	case subagentProgressMsg:
-		// A running sub-agent reported structured progress: refresh its panel row's
-		// activity/tokens. update adds the row if it is missing so a late/out-of-order
-		// progress (arriving before the task's start) is still shown (SPEC 5.4).
-		m.subagents.update(msg.id, msg.desc, msg.activity, msg.tokens, time.Now())
-		m.relayout() // a first-seen id adds a row; keep the transcript sized to it
+		if msg.done {
+			m.subagents.remove(msg.id)
+			m.subagents.removePrefix(msg.id + ":")
+		} else {
+			m.subagents.updateWithModel(msg.id, msg.desc, msg.model, msg.activity, msg.tokens, time.Now())
+		}
+		m.relayout()
 		return m, m.pumpNext()
 
 	case toolEndMsg:
@@ -797,8 +799,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id
 		// was never added), reclaiming its reserved height.
+		removedSub := false
 		if _, wasSub := m.subagents.byID[msg.id]; wasSub {
 			m.subagents.remove(msg.id)
+			removedSub = true
+		}
+		if m.subagents.removePrefix(msg.id + ":") {
+			removedSub = true
+		}
+		if removedSub {
 			m.relayout()
 		}
 		return m, m.pumpNext()

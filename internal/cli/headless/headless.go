@@ -23,6 +23,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
 )
 
 // RunParams carries the resolved inputs for one headless run. Mode and Env are
@@ -135,6 +136,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		return cli.WithOutputSettings(cli.WrapStreamWithImageLimits(base, imgLimits), p.ActiveModelEntry)
 	})
 	runCfg.SessionID = hs.header.ID
+	tracker := subagentstatus.New(hs.header.ID, env.Cwd)
+	defer tracker.Close()
+	runCfg.Subagents = tracker
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
 	runCfg.MemoryRoot = run.MemoryRootFromTools(env.Tools)

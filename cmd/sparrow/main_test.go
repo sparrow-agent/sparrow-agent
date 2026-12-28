@@ -49,6 +49,8 @@ func TestWriteUsageListsSubcommands(t *testing.T) {
 		"export a session as md, json, or html",
 		"session list",
 		"list stored interactive sessions",
+		"subagents [--json] [--all]",
+		"show sub-agent snapshots",
 		"Flags:",
 		"-p, --print string",
 	} {

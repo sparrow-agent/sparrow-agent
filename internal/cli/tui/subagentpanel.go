@@ -35,6 +35,7 @@ const maxExpandedLines = 12
 type subagentRow struct {
 	id       string
 	desc     string
+	model    string
 	activity string
 	tokens   int
 	start    time.Time
@@ -77,6 +78,10 @@ func (p *subagentPanel) add(id, desc string, now time.Time) {
 // before or without a start) adds the row so no update is lost; now seeds its
 // start clock in that case.
 func (p *subagentPanel) update(id, desc, activity string, tokens int, now time.Time) {
+	p.updateWithModel(id, desc, "", activity, tokens, now)
+}
+
+func (p *subagentPanel) updateWithModel(id, desc, model, activity string, tokens int, now time.Time) {
 	if p.byID == nil {
 		p.byID = make(map[string]*subagentRow)
 	}
@@ -92,7 +97,26 @@ func (p *subagentPanel) update(id, desc, activity string, tokens int, now time.T
 	if desc != "" {
 		row.desc = desc
 	}
+	if model != "" {
+		row.model = model
+	}
 	row.tokens = tokens
+}
+
+// removePrefix drops all rows whose id starts with prefix (e.g. worker rows
+// keyed "<toolCallID>:<worker>"). Returns whether any row was removed.
+func (p *subagentPanel) removePrefix(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	removed := false
+	for i := len(p.order) - 1; i >= 0; i-- {
+		if strings.HasPrefix(p.order[i], prefix) {
+			p.remove(p.order[i])
+			removed = true
+		}
+	}
+	return removed
 }
 
 // appendOutput accumulates a forwarded text delta into the row for id, so the
@@ -288,7 +312,13 @@ func (r subagentRow) render(theme Theme, now time.Time, selected bool) string {
 	var head strings.Builder
 	head.WriteString("⏺")
 	if r.desc != "" {
-		fmt.Fprintf(&head, " %s ·", r.desc)
+		fmt.Fprintf(&head, " %s", r.desc)
+		if r.model != "" {
+			fmt.Fprintf(&head, " [%s]", r.model)
+		}
+		head.WriteString(" ·")
+	} else if r.model != "" {
+		fmt.Fprintf(&head, " [%s] ·", r.model)
 	}
 	fmt.Fprintf(&head, " %s", r.activity)
 

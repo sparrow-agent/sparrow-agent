@@ -19,12 +19,14 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/builtinskills"
+	cliConfig "github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
@@ -35,6 +37,8 @@ type subagentRuntimeConfig struct {
 	onUsage         func(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error)
 	model           string
 	providerName    string
+	baseURL         string
+	protocol        string
 	provider        provider.Provider
 	creds           *provider.CredentialStore
 	contextWindow   int
@@ -207,6 +211,22 @@ type Env struct {
 	BashJobs *agenttool.BashJobStore
 
 	subagentCtx *subagentRuntimeConfig
+
+	// Resolver resolves optional per-task LLM overrides (shared with swarm
+	// orchestration in later work). Non-nil whenever tools are enabled.
+	Resolver *swarm.LLMResolver
+}
+
+// SetSubagentRouting updates the parent's current gateway routing used when a
+// sub-agent override resolves onto the same provider.
+func (e *Env) SetSubagentRouting(baseURL, protocol string) {
+	if e == nil || e.subagentCtx == nil {
+		return
+	}
+	e.subagentCtx.mu.Lock()
+	e.subagentCtx.baseURL = baseURL
+	e.subagentCtx.protocol = protocol
+	e.subagentCtx.mu.Unlock()
 }
 
 // SetSubagentContext updates the ContextWindow and Compaction settings used by
@@ -397,20 +417,49 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 		workingDir:    cwd,
 		model:         model,
 		providerName:  resolvedName,
+		baseURL:       baseURL,
+		protocol:      protocol,
 		provider:      prov,
 		creds:         childCreds,
 		contextWindow: initWindow,
 		compaction:    compaction.DefaultCompactionSettings,
 		parentTools:   append([]agentcore.AgentTool(nil), tools...),
 	}
+	var llmResolver *swarm.LLMResolver
 	if !noTools {
-		sem := runtime.NewSubagentSemaphore()
+		fileCfg, _ := cliConfig.LoadFileConfig(cliConfig.FileConfigPath())
+		maxWorkers := resolveMaxWorkers(os.Getenv, fileCfg.Swarm.MaxWorkers)
+		sem := make(chan struct{}, maxWorkers)
+		llmResolver = swarm.NewLLMResolver(func() swarm.ParentLLM {
+			subCtx.mu.RLock()
+			m, pn, p, bURL, proto, tl, cw, creds := subCtx.model, subCtx.providerName, subCtx.provider, subCtx.baseURL, subCtx.protocol, subCtx.thinkingLevel, subCtx.contextWindow, subCtx.creds
+			wrap := subCtx.wrapStream
+			subCtx.mu.RUnlock()
+			var stream provider.StreamFn
+			if p != nil {
+				stream = provider.StreamFnFromProvider(p)
+				if wrap != nil {
+					stream = wrap(stream)
+				}
+			}
+			var getKey func(context.Context, string) string
+			if creds != nil {
+				getKey = creds.GetAPIKey
+			}
+			return swarm.ParentLLM{
+				Model: m, ProviderName: pn, Provider: p, BaseURL: bURL, Protocol: proto,
+				ThinkingLevel: tl, ContextWindow: cw, Stream: stream, GetAPIKey: getKey,
+			}
+		}, fileCfg, os.Getenv)
 		factory := func() runtime.RunConfig {
 			return subCtx.buildRunConfig(cwd, policy)
 		}
 		tools = append(tools, runtime.NewTaskToolWithOptions(factory, sem, runtime.TaskToolOptions{
 			WorkingDirFunc: subCtx.getWorkingDir,
 			OnUsage:        subCtx.reportUsage,
+			ResolveRunConfig: func(req runtime.SubAgentModelRequest) (runtime.RunConfig, error) {
+				return subCtx.buildTaskRunConfig(cwd, policy, req, llmResolver)
+			},
 		}))
 	}
 	// Wire the session-local reminder scheduler (issue #565) unless tools are
@@ -504,6 +553,7 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 		Schedule:      sched,
 		BashJobs:      bashJobs,
 		subagentCtx:   subCtx,
+		Resolver:      llmResolver,
 	}, nil
 }
 

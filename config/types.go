@@ -562,6 +562,15 @@ type Config struct {
 	Recap      RecapSettings      `toml:"recap,omitempty" json:"recap,omitempty"`
 	StatusLine StatusLineConfig   `toml:"status_line,omitempty" json:"statusLine,omitempty"`
 	Hooks      hooks.HookSet      `toml:"hooks,omitempty" json:"hooks,omitempty"`
+	Swarm      SwarmSettings      `toml:"swarm,omitempty" json:"swarm,omitempty"`
+}
+
+// SwarmSettings is the [swarm] TOML table. Models maps worker/task alias names
+// to model specs (model id, connection:model and optional @effort suffix).
+type SwarmSettings struct {
+	MaxWorkers   int               `toml:"max_workers,omitempty" json:"maxWorkers,omitempty"`
+	DefaultModel string            `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	Models       map[string]string `toml:"models,omitempty" json:"models,omitempty"`
 }
 
 // Status line defaults and bounds.
@@ -758,6 +767,9 @@ func Validate(cfg Config) []Diagnostic {
 			addErr("compaction.max_context", err.Error())
 		}
 	}
+	if cfg.Swarm.MaxWorkers < 0 {
+		addErr("swarm.max_workers", "swarm.max_workers cannot be negative")
+	}
 	for _, ev := range slices.Sorted(maps.Keys(cfg.Hooks)) {
 		for _, m := range cfg.Hooks[ev] {
 			for _, h := range m.Hooks {
@@ -939,6 +951,9 @@ func cloneConfig(cfg Config) Config {
 	if cfg.Dream.Enabled != nil {
 		v := *cfg.Dream.Enabled
 		out.Dream.Enabled = &v
+	}
+	if cfg.Swarm.Models != nil {
+		out.Swarm.Models = maps.Clone(cfg.Swarm.Models)
 	}
 	if cfg.Hooks != nil {
 		out.Hooks = make(hooks.HookSet, len(cfg.Hooks))

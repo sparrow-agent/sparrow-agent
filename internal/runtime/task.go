@@ -27,6 +27,7 @@ const DefaultMaxSubagents = 4
 const taskDescription = "Dispatch a general-purpose sub-agent to autonomously complete a delegated task. " +
 	"The sub-agent runs its own agent loop with a fresh context and the standard tool set, then returns its final report. " +
 	"Provide a complete, self-contained prompt since the sub-agent shares none of this conversation's context. " +
+	"Optional model, provider, connection, and thinking_level fields run the sub-agent on a different LLM than the parent; omit them to inherit the parent's current model. " +
 	"Multiple task calls in one message run in parallel."
 
 // taskSystemPrompt seeds every generic sub-agent's context. It is intentionally
@@ -50,6 +51,22 @@ var taskSchema = json.RawMessage(`{
     "prompt": {
       "type": "string",
       "description": "The full task for the sub-agent to perform. It must be self-contained since the sub-agent runs with a fresh context and shares none of this conversation."
+    },
+    "model": {
+      "type": "string",
+      "description": "Optional model override: a model id, a [swarm.models] alias, a connection name, <connection>:<model>, or an optional '<spec> @<effort>' suffix. Omit (or use 'inherit') to inherit the parent's current model."
+    },
+    "provider": {
+      "type": "string",
+      "description": "Optional built-in provider name override."
+    },
+    "connection": {
+      "type": "string",
+      "description": "Optional named connection from config.toml ([connections.<name>])."
+    },
+    "thinking_level": {
+      "type": "string",
+      "description": "Optional reasoning-effort override: off|minimal|low|medium|high|xhigh|max."
     }
   },
   "required": ["prompt"],
@@ -66,6 +83,18 @@ type TaskToolOptions struct {
 	WorkingDirFunc func() string
 	// OnUsage, when non-nil, is called once when each child run settles.
 	OnUsage func(ctx context.Context, toolCallID, description string, usage SubAgentUsage, runErr error)
+	// ResolveRunConfig, when non-nil, builds the child RunConfig from optional
+	// per-call model overrides (takes precedence over factory).
+	ResolveRunConfig func(req SubAgentModelRequest) (RunConfig, error)
+}
+
+// SubAgentModelRequest carries optional per-call LLM selection overrides. Empty
+// fields inherit the parent's live configuration.
+type SubAgentModelRequest struct {
+	Model         string
+	Provider      string
+	Connection    string
+	ThinkingLevel string
 }
 
 // NewTaskTool builds the generic `task` sub-agent tool. factory produces a fresh
@@ -82,15 +111,16 @@ func NewTaskTool(factory func() RunConfig, sem chan struct{}) *SubAgentTool {
 // WorkingDirFunc anchoring and OnUsage settlement reporting.
 func NewTaskToolWithOptions(factory func() RunConfig, sem chan struct{}, opts TaskToolOptions) *SubAgentTool {
 	return NewSubAgentTool(SubAgentSpec{
-		Name:           "task",
-		Description:    taskDescription,
-		SystemPrompt:   taskSystemPrompt,
-		Schema:         taskSchema,
-		NewRunConfig:   factory,
-		Sem:            sem,
-		WorkingDir:     opts.WorkingDir,
-		WorkingDirFunc: opts.WorkingDirFunc,
-		OnUsage:        opts.OnUsage,
+		Name:             "task",
+		Description:      taskDescription,
+		SystemPrompt:     taskSystemPrompt,
+		Schema:           taskSchema,
+		NewRunConfig:     factory,
+		ResolveRunConfig: opts.ResolveRunConfig,
+		Sem:              sem,
+		WorkingDir:       opts.WorkingDir,
+		WorkingDirFunc:   opts.WorkingDirFunc,
+		OnUsage:          opts.OnUsage,
 	})
 }
 

@@ -36,6 +36,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/jsonrpc"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
+	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
 )
 
 // SubAgentIsolation selects how a sub-agent runs relative to its parent.
@@ -173,6 +174,10 @@ type SubAgentSpec struct {
 	// mode. It is called per spawn; the returned config's Batch registry should
 	// contain Tools. Ignored in process mode (the subprocess resolves its own).
 	NewRunConfig func() RunConfig
+	// ResolveRunConfig, when non-nil, builds the child RunConfig using optional
+	// per-call model overrides; takes precedence over NewRunConfig in goroutine
+	// mode.
+	ResolveRunConfig func(req SubAgentModelRequest) (RunConfig, error)
 	// Isolation selects goroutine (default) vs process execution. Zero value is
 	// goroutine, preserving the original behavior.
 	Isolation SubAgentIsolation
@@ -207,8 +212,12 @@ type SubAgentSpec struct {
 // description used for status display (accepted by the generic task tool;
 // ignored by prompt-only specs).
 type subAgentArgs struct {
-	Prompt      string `json:"prompt"`
-	Description string `json:"description,omitempty"`
+	Prompt        string `json:"prompt"`
+	Description   string `json:"description,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Connection    string `json:"connection,omitempty"`
+	ThinkingLevel string `json:"thinking_level,omitempty"`
 }
 
 // subAgentSchema is the JSON Schema validating a sub-agent invocation.
@@ -266,13 +275,8 @@ func (t *SubAgentTool) ExecutionMode() agentcore.ToolExecutionMode {
 // the child, so cancelling the parent run cancels in-flight sub-agents (in
 // goroutine mode via ctx; in process mode via ctx cancelling the JSON-RPC call
 // and Close killing the child).
-func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
-	// Goroutine mode requires NewRunConfig (it supplies the in-process provider
-	// stream). Process mode does not - the subprocess resolves its own provider
-	// from Process.Model - so the check is guarded to goroutine mode. This
-	// preserves the original precedence (nil NewRunConfig reported before an
-	// empty prompt) for the unchanged goroutine path.
-	if t.spec.Isolation != SubAgentIsolationProcess && t.spec.NewRunConfig == nil {
+func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMessage, onUpdate agentcore.ToolUpdateFunc) (res agentcore.AgentToolResult, err error) {
+	if t.spec.Isolation != SubAgentIsolationProcess && t.spec.NewRunConfig == nil && t.spec.ResolveRunConfig == nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: no run configuration", t.spec.Name)
 	}
 	var a subAgentArgs
@@ -285,13 +289,26 @@ func (t *SubAgentTool) Execute(ctx context.Context, id string, args json.RawMess
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: empty prompt", t.spec.Name)
 	}
 
+	tracker := subagentstatus.TrackerFromContext(ctx)
+	if tracker != nil {
+		tracker.Start(id, t.spec.Name, subAgentTaskSummary(a.Description, a.Prompt))
+		defer func() { tracker.Finish(id, err != nil || res.IsError) }()
+	}
+
 	if t.spec.Isolation == SubAgentIsolationProcess {
-		// Process mode returns only the child's final text (the JSON-RPC protocol
-		// does not stream partial updates), so onUpdate is intentionally not
-		// forwarded here; a caller supplying a sink gets no deltas in this mode.
+		if tracker != nil {
+			tracker.SetModel(id, t.spec.Process.Model)
+		}
 		return t.executeProcess(ctx, id, a.Prompt, a.Description)
 	}
-	return t.executeGoroutine(ctx, id, a.Prompt, a.Description, onUpdate)
+	return t.executeGoroutine(ctx, id, a, onUpdate)
+}
+
+func subAgentTaskSummary(description, prompt string) string {
+	if s := strings.TrimSpace(description); s != "" {
+		return s
+	}
+	return prompt
 }
 
 // resolveWorkingDir returns the effective working directory for one spawn.
@@ -371,11 +388,8 @@ func accumulateSubAgentEvent(usage *SubAgentUsage, ev agentcore.AgentEvent) {
 // SubAgentProgressEvent and surfaced up the parent stream; when no emitter is
 // present (e.g. the tool is called directly in a unit test) progress reporting is
 // silently skipped.
-func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, description string, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
-	// Concurrency guard: when a shared semaphore is configured, acquire a slot
-	// before spawning the child and release it via defer so a panic or error
-	// still frees the slot. A full channel blocks (queues) the acquire; a
-	// cancelled parent ctx abandons the wait instead of blocking forever.
+func (t *SubAgentTool) executeGoroutine(ctx context.Context, id string, a subAgentArgs, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
+	prompt, description := a.Prompt, a.Description
 	if t.spec.Sem != nil {
 		select {
 		case t.spec.Sem <- struct{}{}:
@@ -388,7 +402,25 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 	if err != nil {
 		return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: build system prompt: %w", t.spec.Name, err)
 	}
-	runCfg := t.spec.NewRunConfig()
+	var runCfg RunConfig
+	if t.spec.ResolveRunConfig != nil {
+		var rerr error
+		runCfg, rerr = t.spec.ResolveRunConfig(SubAgentModelRequest{
+			Model:         a.Model,
+			Provider:      a.Provider,
+			Connection:    a.Connection,
+			ThinkingLevel: a.ThinkingLevel,
+		})
+		if rerr != nil {
+			return agentcore.AgentToolResult{}, fmt.Errorf("sub-agent %q: %w", t.spec.Name, rerr)
+		}
+	} else {
+		runCfg = t.spec.NewRunConfig()
+	}
+	tracker := subagentstatus.TrackerFromContext(ctx)
+	if tracker != nil {
+		tracker.SetModel(id, runCfg.Model)
+	}
 	if t.spec.Name == "task" {
 		if configure, ok := ctx.Value(taskHooksKey{}).(func(*RunConfig)); ok {
 			configure(&runCfg)
@@ -427,6 +459,14 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 	}
 	usage := SubAgentUsage{Provider: runCfg.Provider, Model: runCfg.Model}
 	parentEmit := agentcore.ProgressEmitterFromContext(ctx)
+	if parentEmit != nil {
+		_ = parentEmit(ctx, agentcore.SubAgentProgressEvent{
+			ToolCallID:  id,
+			Description: description,
+			Model:       runCfg.Model,
+			Activity:    "Starting",
+		})
+	}
 	var chars int
 	if parentEmit != nil {
 		// chars accumulates the child's streamed text length so a coarse output
@@ -446,9 +486,6 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 	// translate tool-execution / turn boundaries into SubAgentProgressEvent.
 	h.OnEvent = func(ev agentcore.AgentEvent) {
 		accumulateSubAgentEvent(&usage, ev)
-		if parentEmit == nil {
-			return
-		}
 		act := activityOf(ev)
 		if act == "" {
 			return
@@ -457,14 +494,34 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		if tokens <= 0 {
 			tokens = estimateTokens(chars)
 		}
-		_ = parentEmit(ctx, agentcore.SubAgentProgressEvent{
-			ToolCallID:  id,
-			Description: description,
-			Activity:    act,
-			Tokens:      tokens,
-		})
+		if tracker != nil {
+			tracker.Update(id, act, tokens)
+		}
+		if parentEmit != nil {
+			_ = parentEmit(ctx, agentcore.SubAgentProgressEvent{
+				ToolCallID:  id,
+				Description: description,
+				Model:       runCfg.Model,
+				Activity:    act,
+				Tokens:      tokens,
+			})
+		}
 	}
 	final, err := DrainStream(ctx, stream, h)
+	doneActivity := "Done"
+	defer func() {
+		if parentEmit != nil {
+			tokens := usage.OutputTokens
+			_ = parentEmit(context.WithoutCancel(ctx), agentcore.SubAgentProgressEvent{
+				ToolCallID:  id,
+				Description: description,
+				Model:       runCfg.Model,
+				Activity:    doneActivity,
+				Tokens:      tokens,
+				Done:        true,
+			})
+		}
+	}()
 	var runErr error
 	text := ""
 	if err != nil {
@@ -492,6 +549,11 @@ func (t *SubAgentTool) executeGoroutine(ctx context.Context, id, prompt, descrip
 		t.spec.OnUsage(ctx, id, description, usage, runErr)
 	}
 	if runErr != nil {
+		if ctx.Err() != nil {
+			doneActivity = "Cancelled"
+		} else {
+			doneActivity = "Failed"
+		}
 		return agentcore.AgentToolResult{}, runErr
 	}
 	if text == "" {

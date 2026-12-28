@@ -45,6 +45,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/repl"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/sessioncmd"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/subagentscmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/tui"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -234,6 +235,9 @@ func main() {
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
+	if len(os.Args) > 1 && os.Args[1] == "subagents" {
+		os.Exit(subagentscmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "session" {
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: sparrow session export <session-id> [flags] | sparrow session list")
@@ -796,11 +800,13 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 		compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 		env.SetSubagentContext(contextWindow, compSettings)
+		env.SetSubagentRouting(opts.baseURL, opts.protocol)
 		onModelSwitch := func(live *cli.LiveConfig, creds *provider.CredentialStore) {
 			if live == nil {
 				return
 			}
 			env.SetSubagentRuntime(live.Model, live.ProviderName, live.Provider, creds, live.ContextWindow, live.CompactionSettings())
+			env.SetSubagentRouting(live.BaseURL, live.Protocol)
 			env.SetSubagentThinkingLevel(live.ThinkingLevel)
 			temp, topP := live.SamplingParams()
 			imgLimits := live.ImageLimits()
@@ -955,6 +961,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
+	env.SetSubagentRouting(opts.baseURL, opts.protocol)
 	if env.BashJobs != nil {
 		defer env.BashJobs.KillAll()
 	}
@@ -1059,6 +1066,7 @@ func runGitHubReview(ctx context.Context, opts cliOptions, errOut io.Writer) int
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
 	env.SetSubagentContext(contextWindow, compSettings)
+	env.SetSubagentRouting(opts.baseURL, opts.protocol)
 	env.SetSubagentThinkingLevel(thinking)
 	syncSubagentModelParams(&env, opts.activeModelEntry, thinking)
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
@@ -1315,6 +1323,7 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 		{"update <pkg>...", "update installed packages to their latest versions"},
 		{"session export <session-id>", "export a session as md, json, or html"},
 		{"session list [--project|--all]", "list stored interactive sessions"},
+		{"subagents [--json] [--all]", "show sub-agent snapshots (also --pane <p>, --session <id>)"},
 	}
 	for _, c := range commands {
 		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)

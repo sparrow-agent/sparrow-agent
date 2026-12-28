@@ -41,6 +41,9 @@ func Run(opts Options) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
+	if s.subagentTracker != nil {
+		defer s.subagentTracker.Close()
+	}
 	if jobs := run.BashJobStoreFromTools(opts.Tools); jobs != nil {
 		defer jobs.KillAll()
 	}

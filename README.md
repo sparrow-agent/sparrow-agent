@@ -345,7 +345,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `webfetch` | 抓取 URL 并转为精简 Markdown 正文，HTTP 自动升级 HTTPS；支持可选 `prompt` 提取指令，跨域重定向会被拦截并返回目标 URL 供二次抓取 |
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
-| `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` 控制（默认 4） |
+| `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` > `[swarm].max_workers` > 默认 4 决定。可选参数 `model`（模型 id、`[swarm.models]` 别名、`connection:model` 或 `模型 @effort` 后缀）、`connection`、`provider`、`thinking_level`；省略或 `model="inherit"` 继承父级实时模型与思考等级。跨 provider/连接切换凭据独立解析，不借用父级网关密钥；切模型会产生额外模型调用成本 |
 | `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
 | `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
@@ -425,6 +425,18 @@ Opt-in 模式：GitHub webhook 收到 PR `ready_for_review` 事件后，自动�
 - 监听地址默认 `127.0.0.1:3081`，端点是**纯 HTTP**，必须放在 TLS 反向代理或隧道（如 ngrok、cloudflared、Caddy）之后才能暴露公网；
 - webhook secret 通过**环境变量名间接引用**（`--github-webhook-secret-env`），高熵值（`openssl rand -hex 32`），与 GitHub webhook 配置中的 secret 一致；
 - 事件验签（HMAC-SHA256）、按 delivery id 去重防重放；只处理 `pull_request` 的 `ready_for_review` action，其余事件 202 忽略。
+
+### 子 Agent 状态查询子命令
+
+```bash
+# 文本查看子任务状态快照；默认按当前 pane 过滤（若设置了 SPARROW_PANE）
+sparrow subagents
+
+# JSON 输出（顶层 {"read": <毫秒时间戳>, "snapshots": [...]}）
+sparrow subagents --json [--pane <pane>] [--session <id>] [--all]
+```
+
+TUI、REPL 与 headless 运行会把 `task`（含子任务所用模型、当前活动、token 与完成状态）写入 `$SPARROW_HOME/subagents`（默认 `~/.sparrow/subagents`）下的按进程+会话隔离的快照文件（目录 `0700`、文件 `0600`）。快照在进程退出时清理；切换会话时先清除旧会话快照和行记录；读取时会剔除已死亡进程遗留的快照。headless 模式还把子任务进度输出到 stderr（含模型名与 Done/Failed/Cancelled 状态），不会污染 `--output-format stream-json` 的 stdout 事件流；TUI 在运行面板中展示模型并支持完成态即时移除行。
 
 ### 会话导出子命令
 
@@ -896,7 +908,7 @@ git push origin v0.2.0
 | `SPARROW_THINKING_LEVEL` | 默认推理强度（`--thinking-level` 优先级更高，内置默认 `medium`） |
 | `SPARROW_MODEL` / `SPARROW_PROVIDER` | 环境变量层的默认模型 / Provider |
 | `SPARROW_TOOL_EXECUTION_MODE` | 环境变量层的工具执行模式 |
-| `SPARROW_MAX_SUBAGENTS` | `task` 子 Agent 并发上限（默认 4） |
+| `SPARROW_MAX_SUBAGENTS` | `task` / 子任务并发上限（优先于 `[swarm].max_workers`，默认 4） |
 | `SPARROW_STREAM_IDLE_TIMEOUT` | 流式响应空闲超时（Go duration，默认 `5m`） |
 | `SPARROW_DEBUG` | 开启内置技能 bootstrap 调试日志 |
 | `XDG_CONFIG_HOME` | 覆盖配置目录（默认 `~/.config`，配置文件为 `$XDG_CONFIG_HOME/sparrow/config.toml`） |
