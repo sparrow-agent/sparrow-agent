@@ -6,6 +6,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -19,6 +20,7 @@ import (
 // the TUI without reshaping the entry seam. This skeleton node does not yet
 // consume most fields — they are here to lock the contract.
 type Options struct {
+	Workspace        *run.WorkspaceSession
 	ResumeConfig     cli.ResumeFunc
 	OverridePrompt   bool
 	SetSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)

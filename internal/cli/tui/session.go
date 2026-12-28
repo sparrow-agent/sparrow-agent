@@ -276,6 +276,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
 	trust.RegisterCommand(s.slash, mgr, cwd)
 	run.RegisterHooksCommand(s.slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
+	run.RegisterWorkspaceCommand(s.slash, opts.Workspace)
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated
 	// hook set, build the dispatcher, dispatch SessionStart once, and compose the
@@ -283,7 +284,11 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	// --approve (Options.Approve) or the shared trust store; project-layer hooks
 	// only apply when trusted (FR-14). A malformed hook layer disables hooks with a
 	// warning rather than failing the TUI launch.
-	s.hookDeps = run.HookDeps{Store: store, SessionID: header.ID, ProjectDir: cwd, WarnLog: os.Stderr, ModelSettings: cli.HookModelSettingsFromLive(s.live, s.creds, opts.Tools, cwd)}
+	hookProjectDir := cwd
+	if opts.Workspace != nil {
+		hookProjectDir = opts.Workspace.ToolRoot()
+	}
+	s.hookDeps = run.HookDeps{Store: store, SessionID: header.ID, ProjectDir: hookProjectDir, WarnLog: os.Stderr, ModelSettings: cli.HookModelSettingsFromLive(s.live, s.creds, opts.Tools, hookProjectDir)}
 	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
 		s.baseOnEvent = n.Handle

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -31,6 +32,9 @@ import (
 // run.SetupEnv — so their distinct exit codes stay at the call site; Run owns
 // the rest of the run lifecycle.
 type RunParams struct {
+	// WorkspaceApply applies isolated worktree candidate changes after the run
+	// (only succeeds without conflicts; otherwise saves a bundle and exits 1).
+	WorkspaceApply      bool
 	BaseURL, Protocol   string
 	OverridePrompt      bool
 	Mode                runtime.HeadlessMode
@@ -55,6 +59,14 @@ type RunParams struct {
 // messages ahead of the new prompt.
 func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	env := p.Env
+	wsHandled := false
+	defer func() {
+		if !wsHandled && env.Workspace != nil {
+			wctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = env.CloseWorkspace(wctx, false)
+		}
+	}()
 	bashJobs := env.BashJobs
 	if bashJobs == nil {
 		bashJobs = run.BashJobStoreFromTools(env.Tools)
@@ -157,15 +169,16 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "sparrow: %v\n", herr)
 		return 2
 	}
+	hookProjectDir := env.EffectiveToolRoot()
 	hookDeps := run.HookDeps{
-		Store: hs.store, SessionID: hs.header.ID, ProjectDir: env.Cwd, WarnLog: errOut,
+		Store: hs.store, SessionID: hs.header.ID, ProjectDir: hookProjectDir, WarnLog: errOut,
 		ModelSettings: func() run.HookModelSettings {
 			s := run.HookModelSettings{
 				Model:        p.Model,
 				ProviderName: env.ProviderName,
 				Provider:     env.Provider,
 				GetAPIKey:    creds.GetAPIKey,
-				ProjectDir:   env.Cwd,
+				ProjectDir:   hookProjectDir,
 				Tools:        env.Tools,
 			}
 			if p.ActiveModelEntry != nil {
@@ -206,6 +219,18 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	}
 	cfg.OnEvent = onEvent
 	runErr := runtime.RunHeadless(ctx, agentCtx, cfg)
+	if env.Workspace != nil {
+		wsHandled = true
+		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		summary, werr := env.CloseWorkspace(wctx, p.WorkspaceApply)
+		cancel()
+		if summary != "" {
+			fmt.Fprintln(errOut, summary)
+		}
+		if werr != nil && runErr == nil {
+			runErr = werr
+		}
+	}
 	// Persist the run's messages regardless of run outcome so a partial run is
 	// still resumable; a persistence failure is reported but does not mask a run
 	// error.

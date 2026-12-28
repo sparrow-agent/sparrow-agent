@@ -563,6 +563,13 @@ type Config struct {
 	StatusLine StatusLineConfig   `toml:"status_line,omitempty" json:"statusLine,omitempty"`
 	Hooks      hooks.HookSet      `toml:"hooks,omitempty" json:"hooks,omitempty"`
 	Swarm      SwarmSettings      `toml:"swarm,omitempty" json:"swarm,omitempty"`
+	Workspace  WorkspaceConfig    `toml:"workspace,omitempty" json:"workspace,omitempty"`
+}
+
+// WorkspaceConfig is the [workspace] TOML table selecting candidate isolation
+// ("direct" default, or "worktree").
+type WorkspaceConfig struct {
+	Mode string `toml:"mode,omitempty" json:"mode,omitempty"`
 }
 
 // SwarmSettings is the [swarm] TOML table. Models maps worker/task alias names
@@ -769,6 +776,9 @@ func Validate(cfg Config) []Diagnostic {
 	}
 	if cfg.Swarm.MaxWorkers < 0 {
 		addErr("swarm.max_workers", "swarm.max_workers cannot be negative")
+	}
+	if wm := strings.ToLower(strings.TrimSpace(cfg.Workspace.Mode)); wm != "" && wm != "direct" && wm != "worktree" {
+		addErr("workspace.mode", fmt.Sprintf("invalid workspace.mode %q (want direct|worktree)", cfg.Workspace.Mode))
 	}
 	for _, ev := range slices.Sorted(maps.Keys(cfg.Hooks)) {
 		for _, m := range cfg.Hooks[ev] {
