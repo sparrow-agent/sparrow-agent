@@ -110,11 +110,6 @@ func (m statusLineMirror) write() {
 	if !m.enabled || m.path == "" || m.store == nil || m.sessionID == "" {
 		return
 	}
-	mirrorFileState.Lock()
-	defer mirrorFileState.Unlock()
-	if mirrorFileState.gen[m.sessionID] != m.gen {
-		return // session switch/exit cleanup superseded this snapshot
-	}
 	// Skip the rewrite when the persisted session file has not changed since the
 	// mirror was last written.
 	sessionPath := filepath.Join(m.store.Dir(), session.FileName(m.sessionID))
@@ -124,6 +119,8 @@ func (m statusLineMirror) write() {
 		}
 	}
 
+	// Load from disk and serialize outside the global lock so a slow read or a
+	// large session never blocks tea-goroutine cleanup/remove.
 	header, msgs, err := m.store.Load(m.sessionID)
 	if err != nil {
 		return
@@ -191,6 +188,8 @@ func (m statusLineMirror) write() {
 		}
 	}
 
+	// Write the unique temp file outside the global lock as well; only the
+	// generation check + atomic rename touch shared state under the lock.
 	dir := filepath.Dir(m.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
@@ -216,6 +215,12 @@ func (m statusLineMirror) write() {
 	}
 	if err := tmp.Close(); err != nil {
 		return
+	}
+
+	mirrorFileState.Lock()
+	defer mirrorFileState.Unlock()
+	if mirrorFileState.gen[m.sessionID] != m.gen {
+		return // superseded by session switch/exit cleanup while preparing temp file
 	}
 	if err := os.Rename(tmpName, m.path); err != nil {
 		return

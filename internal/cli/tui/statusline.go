@@ -460,8 +460,9 @@ func sanitizeStatusLineANSI(s string) string {
 			switch next := s[i+1]; {
 			case next == '[': // CSI: strict parameter/intermediate grammar
 				j := i + 2
-				// SGR path: parameter bytes only (0x30..0x3F), no intermediates, final 'm'.
-				for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+				// SGR path: only digits, ';' and ':' parameters (exclude '<=>?' private
+				// markers such as CSI >4;2m XTMODKEYS which mutates keyboard mode).
+				for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
 					j++
 				}
 				if j < len(s) && s[j] == 'm' {

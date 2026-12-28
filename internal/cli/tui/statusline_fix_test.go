@@ -218,6 +218,12 @@ func TestSanitizeStatusLineANSIRejectsEmbeddedControlInCSI(t *testing.T) {
 			t.Fatalf("control/ESC survived for %q -> %q", in, out)
 		}
 	}
+	// Private-marker CSI with trailing m (XTMODKEYS etc.) must NOT pass as SGR.
+	for _, priv := range []string{"\x1b[>4;2m", "\x1b[?1000m", "\x1b[=1m"} {
+		if out := sanitizeStatusLineANSI(priv); strings.Contains(out, "\x1b") || strings.Contains(out, "[") {
+			t.Fatalf("private-marker CSI leaked for %q -> %q", priv, out)
+		}
+	}
 	// Clean SGR with multiple parameters and colons still preserved.
 	if got := sanitizeStatusLineANSI("\x1b[1;38;2;10;20;30mok\x1b[0m"); got != "\x1b[1;38;2;10;20;30mok\x1b[0m" {
 		t.Fatalf("clean SGR mangled: %q", got)
