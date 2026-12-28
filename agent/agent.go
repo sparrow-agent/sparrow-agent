@@ -231,22 +231,19 @@ func New(opts ...Option) (*Session, error) {
 	if c.appCfg != nil {
 		disabledPlugins = c.appCfg.DisabledPlugins
 	}
-	env, err := run.SetupEnvWithDisabledPlugins(
-		c.model, c.baseURL, c.protocol, c.provider, c.apiKey,
-		c.noTools, !c.skills, c.systemPrompt, c.appendSystemPrompt, c.memory, policy,
-		workingDir, disabledPlugins,
-	)
-	if err != nil {
-		return nil, err
-	}
-	// SDK hermetic default: task/swarm model resolution must only see
+	// SDK hermetic default: task/swarm model and worker settings come only from
 	// WithConfig's Config (or zero config), never the host's config.toml.
 	var swarmCfg config.Config
 	if c.appCfg != nil {
 		swarmCfg = *c.appCfg
 	}
-	if env.Resolver != nil {
-		env.Resolver.SetFileConfig(swarmCfg)
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(
+		c.model, c.baseURL, c.protocol, c.provider, c.apiKey,
+		c.noTools, !c.skills, c.systemPrompt, c.appendSystemPrompt, c.memory, policy,
+		workingDir, disabledPlugins, &swarmCfg,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Surface skill diagnostics on stderr as before (SetupEnv no longer prints
@@ -582,20 +579,17 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if c.appCfg != nil {
 		disabledPlugins = c.appCfg.DisabledPlugins
 	}
-	env, err := run.SetupEnvWithDisabledPlugins(
-		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
-		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
-		targetDir, disabledPlugins,
-	)
-	if err != nil {
-		return nil, err
-	}
 	var swarmCfg config.Config
 	if c.appCfg != nil {
 		swarmCfg = *c.appCfg
 	}
-	if env.Resolver != nil {
-		env.Resolver.SetFileConfig(swarmCfg)
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(
+		modelArg, baseURLArg, protocolArg, providerArg, apiKeyArg,
+		c.noTools, !c.skills, sysPromptArg, c.appendSystemPrompt, c.memory, policy,
+		targetDir, disabledPlugins, &swarmCfg,
+	)
+	if err != nil {
+		return nil, err
 	}
 	run.WriteSkillWarnings(os.Stderr, env.SkillWarnings)
 

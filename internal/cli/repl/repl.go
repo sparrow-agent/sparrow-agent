@@ -277,7 +277,11 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// session. deps.dispatcher stays nil when no hooks are configured (FR-18), so
 	// streamRun skips all hook work.
 	deps.subagentTracker = subagentstatus.New(deps.header.ID, deps.cwd)
-	defer deps.subagentTracker.Close()
+	defer func() {
+		if deps.subagentTracker != nil {
+			deps.subagentTracker.Close()
+		}
+	}()
 	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out, ModelSettings: cli.HookModelSettingsFromLive(deps.live, deps.creds, deps.agentCtx.Tools, deps.cwd)}
 	trusted := deps.trust != nil && deps.trust.IsTrusted(deps.cwd)
 	if set, err := run.ResolveHookSet(deps.cwd, trusted); err != nil {

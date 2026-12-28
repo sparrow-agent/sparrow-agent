@@ -41,9 +41,13 @@ func Run(opts Options) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	if s.subagentTracker != nil {
-		defer s.subagentTracker.Close()
-	}
+	defer func() {
+		// Read the current tracker field at exit: session switches replace the
+		// tracker via Rebind after this defer is registered.
+		if s.subagentTracker != nil {
+			s.subagentTracker.Close()
+		}
+	}()
 	if jobs := run.BashJobStoreFromTools(opts.Tools); jobs != nil {
 		defer jobs.KillAll()
 	}

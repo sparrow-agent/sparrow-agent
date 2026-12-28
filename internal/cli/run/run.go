@@ -37,6 +37,7 @@ type subagentRuntimeConfig struct {
 	onUsage         func(ctx context.Context, toolCallID, description string, usage runtime.SubAgentUsage, runErr error)
 	model           string
 	providerName    string
+	maxWorkers      int
 	baseURL         string
 	protocol        string
 	provider        provider.Provider
@@ -370,6 +371,14 @@ func SetupEnv(model, baseURL, protocol, providerName, apiKey string, noTools, no
 // SetupEnvWithDisabledPlugins is like SetupEnv but skips any plugin whose
 // filename or full path appears in disabledPlugins.
 func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, workingDir string, disabledPlugins []string) (Env, error) {
+	return SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName, apiKey, noTools, noSkills, systemPrompt, appendSystemPrompt, memEnabled, policy, workingDir, disabledPlugins, nil)
+}
+
+// SetupEnvWithDisabledPluginsAndConfig is SetupEnvWithDisabledPlugins with an
+// explicit config.toml snapshot for sub-agent model/max_workers settings. A nil
+// fileCfgOverride loads the user's on-disk config (CLI behavior); SDK callers
+// pass a non-nil config (possibly zero) so host config.toml is never consulted.
+func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName, apiKey string, noTools, noSkills bool, systemPrompt string, appendSystemPrompt []string, memEnabled bool, policy ToolPolicy, workingDir string, disabledPlugins []string, fileCfgOverride *cliConfig.FileConfig) (Env, error) {
 	cwd := workingDir
 	if cwd == "" {
 		cwd, _ = os.Getwd()
@@ -427,8 +436,14 @@ func SetupEnvWithDisabledPlugins(model, baseURL, protocol, providerName, apiKey 
 	}
 	var llmResolver *swarm.LLMResolver
 	if !noTools {
-		fileCfg, _ := cliConfig.LoadFileConfig(cliConfig.FileConfigPath())
+		var fileCfg cliConfig.FileConfig
+		if fileCfgOverride != nil {
+			fileCfg = *fileCfgOverride
+		} else {
+			fileCfg, _ = cliConfig.LoadFileConfig(cliConfig.FileConfigPath())
+		}
 		maxWorkers := resolveMaxWorkers(os.Getenv, fileCfg.Swarm.MaxWorkers)
+		subCtx.maxWorkers = maxWorkers
 		sem := make(chan struct{}, maxWorkers)
 		llmResolver = swarm.NewLLMResolver(func() swarm.ParentLLM {
 			subCtx.mu.RLock()

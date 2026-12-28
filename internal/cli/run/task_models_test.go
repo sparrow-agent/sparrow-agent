@@ -2,11 +2,14 @@ package run
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	cliConfig "github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
@@ -92,6 +95,29 @@ func TestResolveMaxWorkersPrecedence(t *testing.T) {
 	}
 	if got := resolveMaxWorkers(func(string) string { return "" }, 0); got != runtime.DefaultMaxSubagents {
 		t.Fatalf("default max workers = %d", got)
+	}
+}
+
+func TestSetupEnvExplicitConfigSkipsHostSwarmWorkers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("SPARROW_MAX_SUBAGENTS", "")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[swarm]\nmax_workers = 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	override := cliConfig.FileConfig{Swarm: pubconfig.SwarmSettings{MaxWorkers: 3}}
+	env, err := SetupEnvWithDisabledPluginsAndConfig("gpt-4o", "", "", "openai", "k", false, true, "", nil, false, ToolPolicy{}, t.TempDir(), nil, &override)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if env.BashJobs != nil {
+			env.BashJobs.KillAll()
+		}
+	}()
+	if env.subagentCtx == nil || env.subagentCtx.maxWorkers != 3 {
+		t.Fatalf("expected explicit config max_workers=3, got %+v", env.subagentCtx)
 	}
 }
 

@@ -94,16 +94,6 @@ func (r *LLMResolver) BindParent(fn func() ParentLLM) {
 	r.mu.Unlock()
 }
 
-// SetFileConfig replaces the [swarm]/[connections]/[[models]] configuration
-// snapshot used for subsequent Resolve calls. The snapshot is not mutated by
-// the resolver. Passing a zero Config disables disk-sourced entries (used by
-// hermetic SDK sessions so host config.toml never leaks in).
-func (r *LLMResolver) SetFileConfig(cfg pubconfig.Config) {
-	r.mu.Lock()
-	r.fileCfg = cfg
-	r.mu.Unlock()
-}
-
 func (r *LLMResolver) fileConfigSnapshot() pubconfig.Config {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
