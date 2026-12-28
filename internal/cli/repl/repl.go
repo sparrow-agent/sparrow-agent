@@ -832,7 +832,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	// (plugin notifier + telemetry). Nil when no hooks are configured.
 	var hookEvent func(agentcore.AgentEvent)
 	if deps.dispatcher != nil {
-		hookEvent = hooks.NewHookNotifier(deps.dispatcher, deps.hookDeps.SessionID, deps.hookDeps.ProjectDir).Handle
+		hookEvent = hooks.NewHookNotifier(deps.dispatcher, deps.hookDeps.SessionID, deps.hookDeps.ProjectDir, ctx).Handle
 	}
 	_, err = runtime.DrainStream(ctx, stream, runtime.StreamHandler{
 		OnEvent: func(ev agentcore.AgentEvent) {

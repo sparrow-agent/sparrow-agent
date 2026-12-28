@@ -41,7 +41,7 @@ func (s *runSession) Reminders() *runtime.ReminderRegistry       { return s.remi
 func (s *runSession) Slash() *runtime.SlashRegistry              { return s.slash }
 func (s *runSession) Creds() *provider.CredentialStore           { return s.creds }
 func (s *runSession) Notifier() *plugin.EventNotifier            { return nil }
-func (s *runSession) NotifierHandle() func(agentcore.AgentEvent) { return s.onEvent }
+func (s *runSession) NotifierHandle() func(agentcore.AgentEvent) { return s.baseOnEvent }
 func (s *runSession) Trust() *trust.Manager                      { return s.trust }
 func (s *runSession) Goal() *agenttool.GoalState                 { return nil }
 func (s *runSession) Telemetry() *cli.TelemetryHolder            { return s.telemetry }

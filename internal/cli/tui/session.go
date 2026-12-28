@@ -98,12 +98,8 @@ type runSession struct {
 	// onto every HookInput and hook process environment.
 	dispatcher *hooks.Dispatcher
 	hookDeps   run.HookDeps
-	// onEvent is the observer chain delivered to every run: the plugin notifier
-	// (US-017) with the SessionEnd/PreCompact hook notifier chained after it.
-	// baseOnEvent keeps the plugin notifier alone so session switches (/clear,
-	// /resume) can rebuild the hook notifier with the new session id.
+	// Keep the plugin observer separate. Each run binds its own context and session ID.
 	baseOnEvent func(agentcore.AgentEvent)
-	onEvent     func(agentcore.AgentEvent)
 
 	// baseSysPrompt retains the launch system prompt so /clear starts fresh and
 	// /resume falls back to it when a stored header has no SystemPrompt.
@@ -308,19 +304,16 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	}
 	if set, err := run.ResolveHookSet(cwd, trusted); err != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: hooks disabled: %v\n", err)
-		s.onEvent = s.baseOnEvent
 	} else if d := run.BuildDispatcher(set, s.hookDeps); d != nil {
 		s.dispatcher = d
 		s.rebindSessionHooks(sessionStartSource(opts))
-	} else {
-		s.onEvent = s.baseOnEvent
 	}
 	return s, history, nil
 }
 
 // rebindSessionHooks updates hookDeps.SessionID to the active session, drops
 // stale one-shot reminders from the prior session, fires SessionStart with
-// source ("startup", "clear", or "resume"), and rebuilds onEvent so
+// source ("startup", "clear", or "resume"), so
 // SessionEnd/PreCompact hooks observe the new session ID.
 func (s *runSession) rebindSessionHooks(source string) {
 	// Cancel/wait all swarm workers and clean isolated worktrees from the old
@@ -340,11 +333,15 @@ func (s *runSession) rebindSessionHooks(source string) {
 		ssCfg := runtime.RunConfig{Reminders: s.reminders}
 		run.DispatchSessionStart(context.Background(), s.dispatcher, &ssCfg, s.hookDeps, source)
 		s.reminders = ssCfg.Reminders
-		n := hooks.NewHookNotifier(s.dispatcher, s.hookDeps.SessionID, s.hookDeps.ProjectDir)
-		s.onEvent = chainTUIEvent(s.baseOnEvent, n.Handle)
-		return
 	}
-	s.onEvent = s.baseOnEvent
+}
+
+func (s *runSession) runObserver(ctx context.Context) func(agentcore.AgentEvent) {
+	if s.dispatcher == nil {
+		return s.baseOnEvent
+	}
+	n := hooks.NewHookNotifier(s.dispatcher, s.hookDeps.SessionID, s.hookDeps.ProjectDir, ctx)
+	return chainTUIEvent(s.baseOnEvent, n.Handle)
 }
 
 // clear persists any unsaved messages from the current session, starts a fresh
@@ -811,7 +808,7 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 	s.work.Configure(&cfg, s.agentCtx)
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
-	return startRun(ctx, s.agentCtx, cfg, s.onEvent)
+	return startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
 }
 
 // interrupt cancels the in-flight run, if any. It is bound to Model.interruptFn
