@@ -16,6 +16,9 @@ type Mode struct {
 	State           *agenttool.GoalState
 	Plan            bool
 	draft, approved string
+	draftStale      bool
+	confirmStale    bool
+	planRunDrafted  bool
 	restore         func()
 	runningGoal     bool
 }
@@ -33,6 +36,8 @@ func (m *Mode) Command(line string) (string, string) {
 	}
 	cmd, args, _ := strings.Cut(line, " ")
 	args = strings.TrimSpace(args)
+	confirmedStale := m.confirmStale
+	m.confirmStale = false
 	if cmd == "/plan" {
 		switch args {
 		case "on", "off", "":
@@ -41,6 +46,13 @@ func (m *Mode) Command(line string) (string, string) {
 		case "proceed", "goal":
 			if m.draft == "" {
 				return "no draft available; use /plan <task> first", ""
+			}
+			if m.draftStale {
+				if !confirmedStale {
+					m.confirmStale = true
+					return "last plan revision did not finish (interrupted, error or truncated); draft is still the previous version - review with /plan status, or run /plan " + args + " again to confirm executing this version", ""
+				}
+				m.draftStale = false
 			}
 			m.Plan = false
 			if args == "proceed" {
@@ -52,6 +64,7 @@ func (m *Mode) Command(line string) (string, string) {
 		default:
 			m.Plan = true
 			m.draft = ""
+			m.draftStale = false
 			return "plan mode on (read-only)", "Draft a plan for: " + args
 		}
 		status := "plan mode off"
@@ -59,6 +72,9 @@ func (m *Mode) Command(line string) (string, string) {
 			status = "plan mode on (read-only)"
 		}
 		if args == "status" && m.draft != "" {
+			if m.draftStale {
+				status += "\n(previous draft from an earlier successful revision; last revision did not finish)"
+			}
 			status += "\n" + m.draft
 		}
 		return status, ""
@@ -143,6 +159,8 @@ func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
 			}
 		}
 		if m.Plan {
+			m.planRunDrafted = false
+			m.confirmStale = false
 			instruction = "Read-only planning. Use only the available read-only inspection tools. Return a self-contained proposed plan for user approval. Do not implement it."
 			cfg.GetFollowUpMessages = nil
 			cfg.Reminders = cfg.Reminders.WithoutToolReminders()
@@ -151,6 +169,8 @@ func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
 				if len(a.ToolCalls()) == 0 && a.StopReason != agentcore.StopReasonAborted && a.StopReason != agentcore.StopReasonError && a.StopReason != agentcore.StopReasonLength {
 					if draft := strings.TrimSpace(agentcore.ContentToText(a.Content)); draft != "" {
 						m.draft = draft
+						m.draftStale = false
+						m.planRunDrafted = true
 					}
 				}
 			}
@@ -251,7 +271,12 @@ func (m *Mode) Finish() string {
 		m.restore = nil
 	}
 	m.approved = ""
+	m.confirmStale = false
 	if m.Plan && m.draft != "" {
+		if !m.planRunDrafted {
+			m.draftStale = true
+			return "plan revision unfinished; previous draft retained - review with /plan status; /plan proceed or /plan goal will ask to confirm the previous version"
+		}
 		return "draft retained; /plan status, /plan proceed or /plan goal"
 	}
 	if m.State == nil {

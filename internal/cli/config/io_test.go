@@ -254,3 +254,81 @@ func TestShowThinkingDefault(t *testing.T) {
 		t.Error("explicit show_thinking=false should be false")
 	}
 }
+
+func TestUpdateTheme_QuotedKeysAndComments(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"basic quoted", "# top\n\"theme\" = \"dark\"\n\n[some]\ntheme = \"nested\"\n"},
+		{"literal quoted", "'theme' = 'dark' # keep\n[some]\ntheme = \"nested\"\n"},
+		{"bare key trailing comment", "theme = \"dark\" # keep\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := UpdateTheme(path, "light"); err != nil {
+				t.Fatalf("UpdateTheme: %v", err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(data)
+			cfg, err := LoadFileConfig(path)
+			if err != nil {
+				t.Fatalf("LoadFileConfig after update: %v\n%s", err, got)
+			}
+			if cfg.Theme != "light" {
+				t.Fatalf("Theme = %q, want light\n%s", cfg.Theme, got)
+			}
+			if strings.Contains(got, `"dark"`) || strings.Contains(got, `'dark'`) {
+				t.Errorf("old root theme remained:\n%s", got)
+			}
+			if strings.Contains(tc.input, "[some]") && !strings.Contains(got, "theme = \"nested\"") {
+				t.Errorf("nested theme modified:\n%s", got)
+			}
+			if strings.Contains(tc.input, "# keep") && !strings.Contains(got, "# keep") {
+				t.Errorf("trailing comment lost:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestUpdateBool_TableHeaderWithTrailingComment(t *testing.T) {
+	for _, header := range []string{"[recap] # auto", "  [recap]\t# auto", "[\"recap\"] # auto"} {
+		t.Run(header, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			original := header + "\n\"enabled\" = true # keep me\n\n[memory]\nenabled = true\n"
+			if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := UpdateBool(path, "recap.enabled", false); err != nil {
+				t.Fatalf("UpdateBool: %v", err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(data)
+			cfg, err := LoadFileConfig(path)
+			if err != nil {
+				t.Fatalf("LoadFileConfig after update: %v\n%s", err, got)
+			}
+			if cfg.Recap.IsEnabled() {
+				t.Errorf("recap.enabled should be false:\n%s", got)
+			}
+			if !cfg.Memory.Resolve().Enabled {
+				t.Errorf("memory.enabled should stay true:\n%s", got)
+			}
+			if strings.Count(got, "[memory]") != 1 || strings.Count(got, "# auto") != 1 || !strings.Contains(got, "# keep me") {
+				t.Errorf("comments or tables not preserved:\n%s", got)
+			}
+			if strings.Count(got, "# auto") != 1 || strings.Contains(got, "\n[recap]\n") {
+				t.Errorf("duplicate recap table appended:\n%s", got)
+			}
+		})
+	}
+}

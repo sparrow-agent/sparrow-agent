@@ -330,3 +330,57 @@ func TestStatusLineMirrorWritesAnthropicNonCachedInputTokens(t *testing.T) {
 		t.Fatal("no assistant line in mirror JSONL")
 	}
 }
+
+func TestStatusLineSessionSwitchDropsStaleInflightResult(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	m, _ := newBtwTestModel(t, "answer")
+	m.statusLine = newStatusLineState(Options{StatusLineCommand: "true", StatusLineRefresh: time.Second})
+	m.statusLine.lines = []string{"cached A"}
+	cmd := m.requestStatusLine()
+	if cmd == nil || !m.statusLine.inflight {
+		t.Fatal("expected inflight request in session A")
+	}
+	oldSeq := m.statusLine.inflightSeq
+	if err := m.session.persist(); err != nil {
+		t.Fatal(err)
+	}
+
+	// /clear starts a new session; old completion arriving afterwards must be dropped.
+	tm, _ := m.execSlash("/clear", true)
+	m = tm.(Model)
+	if m.statusLine.seq == oldSeq || m.statusLine.inflight || m.statusLine.inflightSeq != 0 || len(m.statusLine.lines) != 0 {
+		t.Fatalf("status line state not reset after /clear: %+v", m.statusLine)
+	}
+	nextSeq := m.statusLine.seq
+	tm, _ = m.handleStatusLineMsg(statusLineMsg{seq: oldSeq, lines: []string{"old status"}})
+	m = tm.(Model)
+	if len(m.statusLine.lines) != 0 || m.statusLine.seq != nextSeq {
+		t.Fatalf("late session A result applied after /clear: %+v", m.statusLine)
+	}
+	if newCmd := m.requestStatusLine(); newCmd == nil {
+		t.Fatal("new session should be able to request status line immediately after /clear")
+	}
+	curSeq := m.statusLine.seq
+	tm, _ = m.handleStatusLineMsg(statusLineMsg{seq: oldSeq, lines: []string{"old status"}})
+	m = tm.(Model)
+	if m.statusLine.inflight != true || len(m.statusLine.lines) != 0 || m.statusLine.inflightSeq != curSeq {
+		t.Fatalf("stale result cleared current inflight or wrote lines: %+v", m.statusLine)
+	}
+
+	// /resume switches to another stored session and must also invalidate in-flight state.
+	seedTUISession(t, m.session.store, "sess-target-218", "other", "test-model", m.cwd, time.Now(), makeUserAssistant("q", "a"))
+	resumeSeq := m.statusLine.inflightSeq
+	if !m.statusLine.inflight || resumeSeq != curSeq {
+		t.Fatal("expected an inflight request before /resume")
+	}
+	tm, _ = m.applyResumeSession("sess-target-218")
+	m = tm.(Model)
+	if m.statusLine.inflight || m.statusLine.inflightSeq != 0 || len(m.statusLine.lines) != 0 {
+		t.Fatalf("status line state not reset after /resume: %+v", m.statusLine)
+	}
+	tm, _ = m.handleStatusLineMsg(statusLineMsg{seq: resumeSeq, lines: []string{"old status"}})
+	m = tm.(Model)
+	if len(m.statusLine.lines) != 0 || strings.Join(m.statusLine.lines, "") == "old status" {
+		t.Fatalf("late session A result applied after /resume: %+v", m.statusLine)
+	}
+}

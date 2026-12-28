@@ -74,6 +74,16 @@ func newStatusLineState(opts Options) statusLineState {
 
 func (s statusLineState) enabled() bool { return s.command != "" }
 
+// resetSession drops cached output and invalidates in-flight requests from the
+// previous session so late completions cannot land in the new session.
+func (s *statusLineState) resetSession() {
+	s.seq++
+	s.lines = nil
+	s.inflight = false
+	s.inflightSeq = 0
+	s.started = time.Now()
+}
+
 type statusLineModelInfo struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name,omitempty"`

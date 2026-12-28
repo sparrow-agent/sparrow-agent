@@ -98,33 +98,30 @@ func UpdateTheme(path, theme string) error {
 		return fmt.Errorf("parse config %s: %w", path, err)
 	}
 	updated := setTopLevelTOMLKey(string(existing), "theme", assignment)
+	if err := validateFileConfig([]byte(updated)); err != nil {
+		return fmt.Errorf("updated config %s is invalid: %w", path, err)
+	}
 	return WriteFile(path, []byte(updated))
 }
 
 // setTopLevelTOMLKey replaces key's assignment in the root table, or inserts
 // it before the first table header so it stays at the top level. Lines are
 // matched only before any `[table]` header, so a same-named key inside a table
-// is left alone.
+// is left alone. Quoted keys (e.g. "theme") and trailing comments are handled.
 func setTopLevelTOMLKey(content, key, assignment string) string {
 	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
 	if content == "" {
 		lines = nil
 	}
-	keyPrefix := key
 	insertAt := len(lines)
 	replaced := false
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
 		if tomlTableHeader.MatchString(line) {
 			insertAt = i
 			break
 		}
-		if strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		eq := strings.IndexByte(trimmed, '=')
-		if eq > 0 && strings.TrimSpace(trimmed[:eq]) == keyPrefix {
-			lines[i] = assignment
+		if tomlAssignmentMatches(line, key) {
+			lines[i] = assignment + tomlTrailingComment(line)
 			replaced = true
 			break
 		}
@@ -135,6 +132,134 @@ func setTopLevelTOMLKey(content, key, assignment string) string {
 		lines[insertAt] = assignment
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func findTOMLEquals(s string) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '=':
+			return i
+		case '#':
+			return -1
+		}
+	}
+	return -1
+}
+
+func tomlKeyName(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 {
+		if raw[0] == '"' && raw[len(raw)-1] == '"' {
+			if unq, err := strconv.Unquote(raw); err == nil {
+				return unq
+			}
+		} else if raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+			return raw[1 : len(raw)-1]
+		}
+	}
+	return raw
+}
+
+func tomlAssignmentMatches(line, key string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return false
+	}
+	eq := findTOMLEquals(trimmed)
+	return eq > 0 && tomlKeyName(trimmed[:eq]) == key
+}
+
+func tomlTrailingComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '#':
+			j := i
+			for j > 0 && (line[j-1] == ' ' || line[j-1] == '\t') {
+				j--
+			}
+			if j == i {
+				return " " + line[i:]
+			}
+			return line[j:]
+		}
+	}
+	return ""
+}
+
+func tomlTableHeaderMatches(line string, section []string) bool {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "[[") {
+		return false
+	}
+	var quote byte
+	end := -1
+	for i := 1; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case ']':
+			end = i
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		return false
+	}
+	if rest := strings.TrimSpace(trimmed[end+1:]); rest != "" && !strings.HasPrefix(rest, "#") {
+		return false
+	}
+	inner := strings.TrimSpace(trimmed[1:end])
+	parts := strings.Split(inner, ".")
+	if len(parts) != len(section) {
+		return false
+	}
+	for i, part := range parts {
+		if tomlKeyName(part) != section[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // UpdateBool sets a boolean setting in config.toml. keyPath is a dot-separated
@@ -244,7 +369,7 @@ func setTOMLKey(content string, section []string, key, assignment string) string
 	}
 	headerIdx := -1
 	for i, line := range lines {
-		if strings.TrimSpace(line) == header {
+		if tomlTableHeaderMatches(line, section) {
 			headerIdx = i
 			break
 		}
@@ -269,9 +394,8 @@ func setTOMLKey(content string, section []string, key, assignment string) string
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		eq := strings.IndexByte(trimmed, '=')
-		if eq > 0 && strings.TrimSpace(trimmed[:eq]) == key {
-			lines[i] = assignment
+		if tomlAssignmentMatches(lines[i], key) {
+			lines[i] = assignment + tomlTrailingComment(lines[i])
 			return strings.Join(lines, "\n") + "\n"
 		}
 		lastKeyLine = i

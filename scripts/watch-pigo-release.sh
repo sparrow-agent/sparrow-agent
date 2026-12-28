@@ -3,15 +3,16 @@
 #
 # 幂等与基线策略（不依赖外部存储，直接用 issue 正文里的隐藏标记去重）：
 #   - 每个已建 issue 的正文带 <!-- pigo-release:<tag> -->，并打 pigo-release 标签。
-#   - 定时运行：首次运行只针对当前最新 release 建 issue（作为基线，不补刷历史版本）；
-#     之后每次把自上次以来漏掉的 release（最多检查最近 50 个）按发布时间从旧到新逐个建 issue。
+#   - 定时运行：尚无已登记标记的首次运行只针对当前最新 release 建 issue（作为基线，不补刷历史版本）；
+#     之后每次只处理 published_at 晚于已登记版本中最新 published_at 的 release（最多检查最近 50 个），
+#     按发布时间从旧到新逐个建 issue，不再补建基线之前的历史版本。
 #   - 手动指定 MANUAL_TAG 时：为指定 tag 补建 issue（已存在则跳过，可用于补漏或测试）。
 #
 # 环境变量:
 #   UPSTREAM_REPO   上游仓库（默认 smallnest/pigo）
 #   TARGET_REPO     目标仓库（默认当前 GITHUB_REPOSITORY 或 gh 当前仓库）
 #   MANUAL_TAG      可选，手动指定只处理某个 tag
-#   DRY_RUN         可选，为 true 时只打印将要创建的 issue，不实际创建
+#   DRY_RUN         可选，为 true 时只打印将要创建的 issue，不创建标签或 issue
 set -euo pipefail
 
 upstream_repo="${UPSTREAM_REPO:-smallnest/pigo}"
@@ -27,10 +28,12 @@ if [ -n "${target_repo}" ]; then
   target_args=(--repo "${target_repo}")
 fi
 
-# 确保标签存在（已存在时忽略报错）。
-gh label create "${label}" "${target_args[@]}" \
-  --color "1d76db" \
-  --description "pigo 上游发布新版本后的移植跟踪" >/dev/null 2>&1 || true
+# 确保标签存在（已存在时忽略报错）；预演模式不做任何写操作。
+if [ "${dry_run}" != "true" ]; then
+  gh label create "${label}" "${target_args[@]}" \
+    --color "1d76db" \
+    --description "pigo 上游发布新版本后的移植跟踪" >/dev/null 2>&1 || true
+fi
 
 # 拉取上游最近的正式 release（排除 draft 与 prerelease），按发布时间升序排列。
 releases_json=$(
@@ -120,7 +123,9 @@ if [ "${count}" -eq 0 ]; then
   exit 0
 fi
 
-if [ -z "${existing_bodies//[[:space:]]/}" ]; then
+known_tags=$(sed -n 's/.*<!-- pigo-release:\([^[:space:]]*\) -->.*/\1/p' <<<"${existing_bodies}" | tr '\n' ' ')
+
+if [ -z "${known_tags//[[:space:]]/}" ]; then
   # 首次运行：只处理最新一个版本，避免一次性刷出大量历史 issue。
   latest=$(jq -c '.[-1]' <<<"${releases_json}")
   tag=$(jq -r '.tag_name' <<<"${latest}")
@@ -131,6 +136,8 @@ if [ -z "${existing_bodies//[[:space:]]/}" ]; then
   exit 0
 fi
 
+# 时间边界：只处理发布时间晚于已登记版本中最新 published_at 的 release。
+# 若已登记 tag 都不在最近 50 个列表里（边界不可得），退回到仅按已见 tag 去重。
 created=0
 while IFS= read -r release; do
   [ -z "${release}" ] && continue
@@ -140,6 +147,10 @@ while IFS= read -r release; do
   fi
   create_issue_for_release "${release}"
   created=$((created + 1))
-done < <(jq -c '.[]' <<<"${releases_json}")
+done < <(jq -c --arg known "${known_tags}" '
+  ($known | split(" ") | map(select(. != ""))) as $tags
+  | ([.[] | . as $r | select($tags | index($r.tag_name)) | .published_at] | max) as $max_known
+  | .[] | select($max_known == null or .published_at > $max_known)
+' <<<"${releases_json}")
 
 printf '本次共新建 %d 个 issue\n' "${created}"

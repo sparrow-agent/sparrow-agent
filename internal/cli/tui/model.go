@@ -2196,6 +2196,7 @@ func (m Model) bannerOptions() Options {
 }
 
 func (m *Model) resetTranscriptForSession() {
+	m.statusLine.resetSession()
 	m.invalidateRecap()
 	m.invalidatePrediction()
 	m.prediction.prefill = ""

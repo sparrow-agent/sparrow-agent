@@ -30,6 +30,7 @@ run_case() {
   printf '%s\n' "${releases_json}" > "${case_dir}/releases.json"
   : > "${case_dir}/tag.json"
   : > "${case_dir}/created"
+  : > "${case_dir}/labels"
   printf '%s' "${existing}" > "${case_dir}/existing"
 
   cat > "${bin_dir}/gh" <<'GH_EOF'
@@ -38,6 +39,7 @@ set -euo pipefail
 cmd="${1:-}"; sub="${2:-}"
 case "${cmd}:${sub}" in
   label:create)
+    printf '%s\n' "$*" >> "${LABEL_FILE}"
     exit 0 ;;
   api:*)
     for a in "$@"; do
@@ -88,6 +90,7 @@ GH_EOF
     TAG_FIXTURE_FILE="${case_dir}/tag.json" \
     EXISTING_FILE="${case_dir}/existing" \
     CREATED_FILE="${case_dir}/created" \
+    LABEL_FILE="${case_dir}/labels" \
     "$@" bash "${script}" > "${case_dir}/stdout" 2> "${case_dir}/stderr" || {
       cat "${case_dir}/stderr" >&2
       fail "${name}: 脚本退出非零"
@@ -114,17 +117,52 @@ else
   fail "首次运行结果不符: $(cat "${work}/first_run/created")"
 fi
 
-# 2. 增量运行补齐遗漏版本（按旧到新，跳过已有与 prerelease）
-run_case incremental "${releases_three}" '<!-- pigo-release:v0.3.0 -->'
-lines=$(wc -l < "${work}/incremental/created" | tr -d ' ')
-first_line=$(sed -n '1p' "${work}/incremental/created")
-if [ "${lines}" = "2" ] \
-  && grep -q 'v0.1.0' <<<"${first_line}" \
-  && tail -n 1 "${work}/incremental/created" | grep -q 'v0.2.0' \
-  && ! grep -q 'rc1' "${work}/incremental/created"; then
-  pass "增量补齐遗漏版本并去重"
+# 记录最近一次 run_case 创建的 marker 到 existing 文件（模拟下一轮运行前的持久状态）。
+record_created() {
+  local case_dir="${work}/$1"
+  local line body markers
+  markers=""
+  while IFS=$'\t' read -r _ body; do
+    [ -z "${body}" ] && continue
+    markers+="$(printf '%s' "${body}" | base64 -d | grep -o '<!-- pigo-release:[^ ]* -->')"$'\n'
+  done < "${case_dir}/created"
+  printf '%s' "${markers}" >> "${case_dir}/existing"
+}
+
+# 2. 连续定时扫描：第二次无新增为 0 单（不补建基线前旧版本），新增 v0.4.0、v0.5.0 时各建一单
+run_case sequential "${releases_three}" ""
+lines=$(wc -l < "${work}/sequential/created" | tr -d ' ')
+if [ "${lines}" = "1" ] && grep -q 'v0.3.0' "${work}/sequential/created"; then
+  pass "连续运行第 1 次：基线建 v0.3.0"
 else
-  fail "增量运行结果不符: $(cat "${work}/incremental/created")"
+  fail "连续运行第 1 次结果不符: $(cat "${work}/sequential/created")"
+fi
+record_created sequential
+
+run_case sequential "${releases_three}" "$(cat "${work}/sequential/existing")"
+if [ ! -s "${work}/sequential/created" ]; then
+  pass "连续运行第 2 次：无新增建 0 单，不补建 v0.1.0/v0.2.0"
+else
+  fail "连续运行第 2 次仍补建旧版本: $(cat "${work}/sequential/created")"
+fi
+
+releases_four=$(jq -c '. + [{"tag_name":"v0.4.0","name":"0.4","html_url":"https://x/v0.4.0","published_at":"2026-01-05T00:00:00Z","draft":false,"prerelease":false,"body":"notes 4"}]' <<<"${releases_three}")
+run_case sequential "${releases_four}" "$(cat "${work}/sequential/existing")"
+if grep -q 'v0.4.0' "${work}/sequential/created" \
+  && [ "$(wc -l < "${work}/sequential/created" | tr -d ' ')" = "1" ]; then
+  pass "连续运行第 3 次：仅新增 v0.4.0 建一单"
+else
+  fail "连续运行第 3 次结果不符: $(cat "${work}/sequential/created")"
+fi
+record_created sequential
+releases_five=$(jq -c '. + [{"tag_name":"v0.5.0","name":"0.5","html_url":"https://x/v0.5.0","published_at":"2026-01-06T00:00:00Z","draft":false,"prerelease":false,"body":"notes 5"}]' <<<"${releases_four}")
+run_case sequential "${releases_five}" "$(cat "${work}/sequential/existing")"
+if grep -q 'v0.5.0' "${work}/sequential/created" \
+  && ! grep -q 'v0.4.0' "${work}/sequential/created" \
+  && [ "$(wc -l < "${work}/sequential/created" | tr -d ' ')" = "1" ]; then
+  pass "连续运行新增 v0.4.0、v0.5.0 各建一单且不重复"
+else
+  fail "连续运行新增版本结果不符: $(cat "${work}/sequential/created")"
 fi
 
 # 3. 无新 release 时不创建
@@ -138,8 +176,8 @@ else
   fail "重复创建了 issue"
 fi
 
-# 4. 手动指定 tag 补建
-run_case manual "${releases_three}" "" MANUAL_TAG=v0.2.0
+# 4. 手动指定 tag 补建（可补建时间边界之前的历史版本）
+run_case manual "${releases_three}" '<!-- pigo-release:v0.3.0 -->' MANUAL_TAG=v0.2.0
 if grep -q 'v0.2.0' "${work}/manual/created" && [ "$(wc -l < "${work}/manual/created" | tr -d ' ')" = "1" ]; then
   pass "手动指定 tag 只补建该版本"
 else
@@ -165,13 +203,18 @@ else
   fail "手动指定已存在 tag 仍创建了 issue"
 fi
 
-# 6. DRY_RUN 不调用 issue create
+# 6. DRY_RUN 不调用 issue create，也不调用 label create
 run_case dryrun "${releases_three}" "" DRY_RUN=true
 lines=$(wc -l < "${work}/dryrun/created" | tr -d ' ')
 if [ "${lines}" = "0" ] && grep -q '\[dry-run\]' "${work}/dryrun/stdout"; then
   pass "DRY_RUN 只打印不创建"
 else
   fail "DRY_RUN 行为不符"
+fi
+if [ ! -s "${work}/dryrun/labels" ]; then
+  pass "DRY_RUN 不写入标签"
+else
+  fail "DRY_RUN 仍尝试创建标签: $(cat "${work}/dryrun/labels")"
 fi
 
 printf '\n%d passed, %d failed\n' "${passed}" "${failed}"
