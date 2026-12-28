@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -12,8 +14,9 @@ import (
 // Resumable is false for a fresh session that exited before any turn persisted a
 // file to the store, where `sparrow --resume <id>` would fail.
 type RunResult struct {
-	SessionID string
-	Resumable bool
+	SessionID        string
+	Resumable        bool
+	WorkspaceSummary string
 }
 
 // ResumeHint returns the command block shown after leaving the TUI, or "" when
@@ -39,6 +42,11 @@ func Run(opts Options) (RunResult, error) {
 	// clean pre-launch error rather than a broken interactive session.
 	s, history, err := newRunSession(opts)
 	if err != nil {
+		if opts.Workspace != nil {
+			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = opts.Workspace.Close(wctx, false)
+			cancel()
+		}
 		return RunResult{}, err
 	}
 	defer func() {
@@ -53,8 +61,16 @@ func Run(opts Options) (RunResult, error) {
 	}
 	p := tea.NewProgram(newModelWithSession(opts, s, history))
 	_, err = p.Run()
+	wsSummary := ""
+	if opts.Workspace != nil {
+		wctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		wsSummary, _ = opts.Workspace.Close(wctx, false)
+		cancel()
+	}
 	if err != nil {
 		return RunResult{}, err
 	}
-	return s.runResult(), nil
+	res := s.runResult()
+	res.WorkspaceSummary = wsSummary
+	return res, nil
 }

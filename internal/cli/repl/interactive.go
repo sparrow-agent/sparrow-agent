@@ -41,6 +41,7 @@ func sessionStore() (*session.Store, error) {
 // Options carries the resolved run configuration plus optional
 // resume state into Run.
 type Options struct {
+	Workspace             *run.WorkspaceSession
 	ResumeConfig          cli.ResumeFunc
 	OverridePrompt        bool
 	Model                 string
@@ -226,6 +227,7 @@ func Run(opts Options) error {
 	}
 	trust.RegisterCommand(slash, mgr, cwd)
 	run.RegisterHooksCommand(slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
+	run.RegisterWorkspaceCommand(slash, opts.Workspace)
 
 	// Replay the resumed conversation so the user sees history before re-prompting.
 	if len(history) > 0 {
@@ -265,6 +267,7 @@ func Run(opts Options) error {
 		memoryRoot:     run.MemoryRootFromTools(opts.Tools),
 		memstore:       run.MemoryStoreFromTools(opts.Tools),
 		dreamCfg:       opts.Dream,
+		workspace:      opts.Workspace,
 		snap:           run.SnapshotRecorderFromTools(opts.Tools),
 		jobs:           run.BashJobStoreFromTools(opts.Tools),
 		notifier:       plugin.NewEventNotifier(opts.Plugins, os.Stderr),

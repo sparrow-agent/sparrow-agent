@@ -51,6 +51,7 @@ func TestWriteUsageListsSubcommands(t *testing.T) {
 		"list stored interactive sessions",
 		"subagents [--json] [--all]",
 		"show sub-agent snapshots",
+		"workspace apply <bundle.json>",
 		"Flags:",
 		"-p, --print string",
 	} {

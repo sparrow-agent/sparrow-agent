@@ -27,6 +27,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 - [技能 Skills](#技能-skills)
 - [提示词模板](#提示词模板)
 - [插件](#插件)
+- [隔离工作区](#隔离工作区)
 - [Hooks](#hooks)
 - [包管理](#包管理)
 - [自更新](#自更新)
@@ -186,6 +187,8 @@ sparrow -m ollama/qwen2.5-coder -u http://localhost:11434/v1 -p "解释 main.go 
 | `--thinking-level` | | `""` | 推理强度：`off` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` \| `max`（覆盖 `SPARROW_THINKING_LEVEL` 与配置文件，默认 `medium`） |
 | `--context-window` | | `""` | 覆盖模型上下文窗口大小（如 `200000`、`200K`、`1M`；优先级高于 `config.toml` 与内置预置） |
 | `--cwd` | `-C` | `""` | 在指定目录下运行（类似 `git -C`）：工具文件根、项目信任、Hooks 与项目配置均相对该目录解析 |
+| `--workspace` | — | 配置值或 `direct` | 候选工作区模式：`direct`（直接在项目目录执行）或 `worktree`（从不可变基线派生独立 git worktree，覆盖 `[workspace].mode`） |
+| `--workspace-apply` | — | `false` | 配合 `-p` 与 `--workspace=worktree`：运行结束后自动把候选改动应用回原目录（冲突则不覆盖、保留恢复包并返回非零退出码） |
 | `--output-format` | `-o` | `text` | 输出格式：`text` \| `stream-json` |
 | `--no-tools` | `-n` | `false` | 禁用内置文件/shell 工具（同时跳过插件发现） |
 | `--allowed-tools` | | `nil` | 工具白名单：只把这些工具交给模型；可重复、可逗号分隔、大小写不敏感；为空表示不限制 |
@@ -642,6 +645,32 @@ Review the PR at $1. Focus on:
 - **容错发现与禁用**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现；也可在 `config.toml` 顶层配置 `disabled_plugins = ["plugin-name"]`（按文件名或完整路径匹配）按需禁用特定插件。
 
 ---
+
+## 隔离工作区
+
+默认 `workspace.mode = "direct"`，文件工具和 Bash 直接在项目目录运行。开启 `worktree` 模式（CLI `--workspace=worktree` 或 `config.toml` 的 `[workspace] mode = "worktree"`，CLI 优先，需位于至少有一个提交的 git 仓库内）后，Sparrow 会在会话装配前执行以下流程：
+
+1. **冻结不可变基线**：记录当前 `HEAD` 提交，并叠加已被 git 跟踪的已暂存/未暂存修改（包括已跟踪的 `.env` 等文件，保持用户未提交现场一致）以及未跟踪的非忽略文件。未跟踪的 `.env*`、`*.pem`、`*.key` 和大文件（默认 >16MiB）或构建目录会被有意排除并列入 `Baseline.Skipped`（可用 `/workspace status` 查看），避免把本机私密配置或缓存带进候选区。
+2. **创建独立候选 worktree**：在系统临时目录（`0700`）下基于 `HEAD` 创建 detached `git worktree` 并写入基线覆盖层（若从仓库子目录启动，候选 worktree 根与原仓库补丁应用根统一对齐到 git 仓库顶层，保证补丁路径一致）。**主会话的文件工具、`bash` 工作目录和 `task` 子代理的文件/shell 工具都以该候选目录为根**；候选 write/edit 的额外可写根（`ExtraRoots`）被清空，只写候选目录。候选拥有独立的文件快照记录器和工作区级后台任务上下文。会话的 `Cwd`、信任判断和项目配置仍归属原项目根。
+3. **原目录保持不变**：模型在候选目录中的修改不会改动原仓库文件；原仓库里用户已有的其它未提交改动也不会被回滚。候选补丁计算始终是 **候选目录 − 基线**，而不是候选目录 − `HEAD`（因此不会把用户原有的未提交修改误当成候选改动回写或重复报告）。
+
+### 交互端 `/workspace` 命令
+
+`--workspace=worktree` 会话中（TUI 与 REPL）提供内置 `/workspace`：
+
+- `/workspace status`：查看原仓库、候选目录、基线 ID、变更文件数、是否已应用及被排除的未跟踪基线文件。
+- `/workspace diff`：查看候选相对基线的补丁预览（显示过长时截断并标注；完整补丁在退出时另存恢复文件）。
+- `/workspace apply`：**显式应用**候选未应用补丁回原目录（支持多次应用：每次成功后内部“已应用基线”会更新为刚写入的状态，后续只计算相对最近应用状态的增量）。应用前执行冲突预检（目标路径摘要必须与基线一致、路径与父目录 symlink 不越出原仓库）；若用户在运行期间修改了同一文件，报冲突并**一个文件都不写、绝不覆盖用户修改**。应用过程先在 `$SPARROW_HOME/workspace-journal`（`0700`/`0600`）落盘 pre-image 备份和原子写的 write-ahead 日志，再逐文件原子替换并校验结果摘要；中途失败会自动按 pre-image 备份回滚已写文件并报告回滚情况。
+- `/workspace discard`：在尚未应用前把候选目录重置回冻结基线（同时重置候选文件快照缓存）。已应用后不会用 discard 去改动原目录。
+- `/workspace recover`：若进程在 apply 中途崩溃（日志存在 `completed=false` 且未回滚的记录），从磁盘 pre-image 备份逆序恢复未完成应用并标记记录，可安全重复执行。注意：跨进程崩溃时用户应先在恢复后的新会话里运行 `/workspace recover`，不要直接继续盲目 apply。
+
+### headless 行为与退出清理
+
+- `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的完整变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附人类可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。事后可用内置命令 **`sparrow workspace apply <bundle.json> [--root <原仓库路径>]`**（省略 `--root` 时自动解析当前目录所属 git 仓库的顶层目录，不会误写到子目录） 冲突预检后回放该 JSON 恢复包（也可在隔离会话中用 `workspace.LoadPatchBundle` + `ApplyPatchBundle` 回放）。
+- 加上显式 `--workspace-apply` 时，运行结束后自动执行带冲突预检和日志回滚的应用：成功则退出码保持原运行结果；**冲突或应用失败时不覆盖用户文件**，同样保存恢复包到 `workspace-patches`、返回非零退出码，并**在磁盘上保留候选 worktree 目录**供手动恢复（stderr 打印保留路径）。若最终差异计算或恢复包写入本身失败，同样返回非零退出码并保留候选目录，绝不带着未保存改动删除候选。若基线本身不完整（非 git 仓库或无提交），`--workspace=worktree` 直接拒绝启动而不是静默退回 `direct`。
+- **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文并**在计算最终 diff/自动应用/保存恢复包之前**终止和回收候选后台 Bash 任务子进程（避免后台构建/格式化在快照后又写入文件），完成保存后再执行清理回调并用 `git worktree remove` 移除候选目录；若保存或自动应用失败则保留候选目录在磁盘上。持久化日志元数据保留在 `workspace-journal` 供审计。
+
+> **隔离边界说明**：worktree 提供的是**工具根目录与工作目录隔离**和可恢复的文件补丁应用，不是操作系统级容器沙箱。文件工具通过路径边界与可写根限制在候选内；但模型若在 `bash` 命令里显式写绝对路径（如 `/原仓库/...`）或访问网络，shell 本身仍具有当前用户权限。请始终在受信/经审批的权限模式下使用。`--workspace=worktree` 不能与 `--no-tools` 同用（没有内置工具就没有候选执行载体）。
 
 ## Hooks
 

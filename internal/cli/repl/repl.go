@@ -65,6 +65,7 @@ type replDeps struct {
 	// when no todo tool is present; when set, streamRun wires it so ephemeral
 	// <system-reminder> context is injected into each turn's request.
 	reminders       *runtime.ReminderRegistry
+	workspace       *run.WorkspaceSession
 	subagentTracker *subagentstatus.Tracker
 
 	// schedule is the session-local reminder scheduler (issue #565). It is nil
@@ -282,7 +283,21 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			deps.subagentTracker.Close()
 		}
 	}()
-	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: deps.cwd, WarnLog: out, ModelSettings: cli.HookModelSettingsFromLive(deps.live, deps.creds, deps.agentCtx.Tools, deps.cwd)}
+	hookProjectDir := deps.cwd
+	if deps.workspace != nil {
+		hookProjectDir = deps.workspace.ToolRoot()
+	}
+	deps.hookDeps = run.HookDeps{Store: deps.store, SessionID: deps.header.ID, ProjectDir: hookProjectDir, WarnLog: out, ModelSettings: cli.HookModelSettingsFromLive(deps.live, deps.creds, deps.agentCtx.Tools, hookProjectDir)}
+	if deps.workspace != nil {
+		defer func() {
+			wctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			summary, _ := deps.workspace.Close(wctx, false)
+			if summary != "" {
+				fmt.Fprintln(out, summary)
+			}
+		}()
+	}
 	trusted := deps.trust != nil && deps.trust.IsTrusted(deps.cwd)
 	if set, err := run.ResolveHookSet(deps.cwd, trusted); err != nil {
 		fmt.Fprintf(out, "sparrow: hooks disabled: %v\n", err)

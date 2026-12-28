@@ -270,3 +270,14 @@ no_skills = false
 # [swarm.models]
 # fast = "deepseek/deepseek-chat @low"
 # review = "my-conn:my-model @high"
+
+# [workspace] selects candidate workspace isolation:
+#   "direct"   (default) tools and bash run directly in the project directory
+#   "worktree" freeze a baseline (HEAD + tracked/index dirty + selected untracked)
+#              and run file tools/bash in an isolated git worktree candidate.
+# Interactive sessions inspect/apply/discard with /workspace [status|diff|apply|discard|recover];
+# headless -p saves an unapplied patch bundle on exit, or applies with --workspace-apply
+# (conflicts never overwrite and exit non-zero). Not an OS-level container sandbox.
+# CLI --workspace=direct|worktree overrides this setting for one launch.
+# [workspace]
+# mode = "direct"

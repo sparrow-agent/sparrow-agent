@@ -99,6 +99,10 @@ func (j *BashJob) kill() bool {
 	return running
 }
 
+// Done returns a channel closed once the background command process has been
+// reaped and its terminal status recorded.
+func (j *BashJob) Done() <-chan struct{} { return j.done }
+
 // readNew returns the unread output accumulated since the last read and resets
 // the buffer, so successive bash_output calls stream without unbounded growth.
 // If unread output overflowed bashJobMaxUnreadBytes, a truncation header is
@@ -128,18 +132,86 @@ func (j *BashJob) snapshot() (status BashJobStatus, exitCode int, errMsg string)
 // the bash, bash_output and kill_bash tools so a job launched by one is visible to
 // the others. It is safe for concurrent use.
 type BashJobStore struct {
-	mu     sync.Mutex
-	jobs   map[string]*BashJob
-	seq    int
-	closed bool
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	jobs    map[string]*BashJob
+	seq     int
+	closed  bool
+	wg      sync.WaitGroup
+	baseCtx context.Context
 }
 
 func (s *BashJobStore) trackDone() { s.wg.Done() }
 
-// NewBashJobStore returns an empty store.
+// NewBashJobStore returns an empty store rooted at context.Background().
 func NewBashJobStore() *BashJobStore {
-	return &BashJobStore{jobs: map[string]*BashJob{}}
+	return NewBashJobStoreWithContext(context.Background())
+}
+
+// NewBashJobStoreWithContext returns a store whose background jobs derive from
+// base (so cancelling a workspace context cancels its background jobs too).
+func NewBashJobStoreWithContext(base context.Context) *BashJobStore {
+	if base == nil {
+		base = context.Background()
+	}
+	return &BashJobStore{jobs: map[string]*BashJob{}, baseCtx: base}
+}
+
+// SetBaseContext updates the parent context for subsequently started jobs.
+// Used when resetting an isolated candidate workspace in place.
+func (s *BashJobStore) SetBaseContext(base context.Context) {
+	if base == nil {
+		base = context.Background()
+	}
+	s.mu.Lock()
+	s.baseCtx = base
+	s.mu.Unlock()
+}
+
+func (s *BashJobStore) baseContext() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.baseCtx != nil {
+		return s.baseCtx
+	}
+	return context.Background()
+}
+
+// KillAndWait cancels every running job and blocks until each job's process has
+// been reaped (or ctx expires). It does not close the store to future jobs, so
+// it can be used to reset a candidate workspace in place.
+func (s *BashJobStore) KillAndWait(ctx context.Context) int {
+	if s == nil {
+		return 0
+	}
+	jobs := s.List()
+	killed := 0
+	for _, j := range jobs {
+		if j.kill() {
+			killed++
+		}
+	}
+	for _, j := range jobs {
+		select {
+		case <-j.done:
+		case <-ctx.Done():
+			return killed
+		}
+	}
+	return killed
+}
+
+// CloseAndWait closes the store against new jobs and waits like KillAndWait.
+func (s *BashJobStore) CloseAndWait(ctx context.Context) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	return s.KillAndWait(ctx)
 }
 
 // create registers a new running job for command with its cancel func, assigning

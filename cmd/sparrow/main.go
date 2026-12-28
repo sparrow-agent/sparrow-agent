@@ -48,6 +48,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/subagentscmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/tui"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/workspacecmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -87,6 +88,8 @@ type cliOptions struct {
 	// GitHub review webhook mode (--github-review, issue #567): run an isolated
 	// webhook listener that turns PR ready-for-review events into read-only
 	// review sessions.
+	workspace              string
+	workspaceApply         bool
 	githubReview           bool
 	githubWebhookSecretEnv string
 	githubWebhookAddr      string
@@ -235,6 +238,9 @@ func main() {
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
+	if len(os.Args) > 1 && os.Args[1] == "workspace" {
+		os.Exit(workspacecmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "subagents" {
 		os.Exit(subagentscmd.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -301,6 +307,8 @@ func main() {
 	flag.BoolVar(&opts.dreamDryRun, "dream-dry-run", false, "internal: with --dream, analyze and report without writing files or updating dream state (SPEC §5.5)")
 	flag.BoolVar(&opts.noTUI, "no-tui", false, "use the line-based REPL instead of the full-screen TUI")
 	flag.StringVar(&opts.theme, "theme", "", "TUI color theme: auto | dark | light | dark-colorblind | light-colorblind | dark-ansi | light-ansi")
+	flag.StringVar(&opts.workspace, "workspace", "", "workspace isolation mode: direct | worktree (overrides config.toml [workspace].mode)")
+	flag.BoolVar(&opts.workspaceApply, "workspace-apply", false, "with --workspace=worktree in -p mode, apply candidate changes back after run (conflicts refuse and exit non-zero)")
 	flag.StringVarP(&opts.cwd, "cwd", "C", "", "run as if sparrow was started in this directory (matches the Claude Agent SDK's cwd; like git -C): tool file access, trust, hooks, and project config all resolve against it")
 	flag.BoolVarP(&opts.showVersion, "version", "v", false, "print version information and exit")
 	// Top-level --help: usage lines, positional subcommands (main dispatches
@@ -393,6 +401,9 @@ func dispatchWithSignals(opts cliOptions) int {
 func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(string) bool) {
 	opts.configuredBaseURL = cfg.BaseURL
 	opts.connectionConfig = cfg
+	if !changed("workspace") {
+		opts.workspace = cfg.Workspace.Mode
+	}
 	opts.models = config.NormalizeModels(cfg.Models)
 	opts.defaultModel = cfg.DefaultModelID()
 	if cfg.Model != "" && !changed("model") {
@@ -783,6 +794,15 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	// interactive UI to continue an existing session. No prompt with a
 	// non-terminal stdout (pipe/CI) and no resume is an error, since there is
 	// nothing to run and nothing to interact with.
+	if opts.workspace != "" && opts.workspace != "direct" && opts.workspace != "worktree" {
+		fmt.Fprintf(errOut, "sparrow: invalid --workspace %q (want direct|worktree)\n", opts.workspace)
+		return 2
+	}
+	envFileCfg := opts.connectionConfig
+	if opts.workspace != "" {
+		envFileCfg.Workspace.Mode = opts.workspace
+	}
+
 	if opts.prompt == "" {
 		isTTY := ui.StdoutIsTerminal()
 		if resumeID == "" && !isTTY {
@@ -790,12 +810,19 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "sparrow: no prompt (use -p \"...\" or positional args)")
 			return 2
 		}
-		env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
+		env, err := run.SetupEnvWithDisabledPluginsAndConfig(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins, &envFileCfg)
 		if err != nil {
 			writeStartupWarnings(errOut, opts.startupWarnings)
 			fmt.Fprintf(errOut, "sparrow: %v\n", err)
 			return setupExitCode(err)
 		}
+		defer func() {
+			if env.Workspace != nil {
+				wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_, _ = env.CloseWorkspace(wctx, false)
+				cancel()
+			}
+		}()
 		opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 		contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 		compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
@@ -838,6 +865,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			// startup (US-004). No-ops for dev builds or a fresh cache.
 			selfupdate.StartBackgroundCheck(version)
 			res, err := tui.Run(tui.Options{
+				Workspace:                  env.Workspace,
 				ResumeConfig:               restore,
 				OverridePrompt:             overridePrompt,
 				SetSubagentHooks:           env.SetSubagentToolHooks,
@@ -897,11 +925,15 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			if hint := res.ResumeHint(); hint != "" {
 				fmt.Fprint(out, hint)
 			}
+			if res.WorkspaceSummary != "" {
+				fmt.Fprintln(errOut, res.WorkspaceSummary)
+			}
 			return 0
 		}
 		writeStartupWarnings(errOut, opts.startupWarnings)
 		run.WriteSkillWarnings(errOut, env.SkillWarnings)
 		if err := repl.Run(repl.Options{
+			Workspace:             env.Workspace,
 			ResumeConfig:          restore,
 			OverridePrompt:        overridePrompt,
 			Model:                 opts.model,
@@ -952,11 +984,18 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 		return 2
 	}
 
-	env, err := run.SetupEnvWithDisabledPlugins(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins)
+	env, err := run.SetupEnvWithDisabledPluginsAndConfig(opts.model, opts.baseURL, opts.protocol, opts.provider, opts.apiKey, opts.noTools, opts.noSkills, opts.systemPrompt, opts.appendSystemPrompt, opts.memory.Memory.Enabled, run.NewToolPolicy(opts.allowedTools, opts.disallowedTools), "", opts.disabledPlugins, &envFileCfg)
 	if err != nil {
 		fmt.Fprintf(errOut, "sparrow: %v\n", err)
 		return setupExitCode(err)
 	}
+	defer func() {
+		if env.Workspace != nil {
+			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = env.CloseWorkspace(wctx, false)
+			cancel()
+		}
+	}()
 	opts.model = provider.ResolvedModelID(env.Provider, env.ProviderName, opts.model)
 	contextWindow := cli.ResolveContextWindow(opts.contextWindowOverride, opts.entryContextWindow, env.ProviderName, opts.model, opts.defaultContextWindow)
 	compSettings := cli.ResolveCompactionSettings(contextWindow, opts.memory.MaxContext, opts.memory.CheckpointReserved, entryCompaction(opts.activeModelEntry))
@@ -973,6 +1012,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 	}
 	run.WriteSkillWarnings(errOut, env.SkillWarnings)
 	return headless.Run(ctx, headless.RunParams{
+		WorkspaceApply:      opts.workspaceApply,
 		BaseURL:             opts.baseURL,
 		Protocol:            opts.protocol,
 		OverridePrompt:      overridePrompt,
@@ -1324,6 +1364,7 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 		{"session export <session-id>", "export a session as md, json, or html"},
 		{"session list [--project|--all]", "list stored interactive sessions"},
 		{"subagents [--json] [--all]", "show sub-agent snapshots (also --pane <p>, --session <id>)"},
+		{"workspace apply <bundle.json>", "replay a saved worktree patch bundle (optional --root <repoDir>)"},
 	}
 	for _, c := range commands {
 		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)

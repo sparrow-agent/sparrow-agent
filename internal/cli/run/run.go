@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
@@ -28,6 +29,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
+	"github.com/sparrow-agent/sparrow-agent/internal/workspace"
 )
 
 type subagentRuntimeConfig struct {
@@ -216,6 +218,29 @@ type Env struct {
 	// Resolver resolves optional per-task LLM overrides (shared with swarm
 	// orchestration in later work). Non-nil whenever tools are enabled.
 	Resolver *swarm.LLMResolver
+
+	// Workspace is non-nil only when [workspace].mode = "worktree" isolation is
+	// active; WorkspaceDir is always the effective tool/Bash working root
+	// (candidate directory in worktree mode, Cwd in direct mode).
+	Workspace    *WorkspaceSession
+	WorkspaceDir string
+}
+
+// EffectiveToolRoot returns the directory file/shell tools operate in.
+func (e Env) EffectiveToolRoot() string {
+	if e.WorkspaceDir != "" {
+		return e.WorkspaceDir
+	}
+	return e.Cwd
+}
+
+// CloseWorkspace cleans up an isolated candidate (saving unapplied bundles or
+// auto-applying when requested). A no-op in direct mode.
+func (e *Env) CloseWorkspace(ctx context.Context, autoApply bool) (string, error) {
+	if e == nil || e.Workspace == nil {
+		return "", nil
+	}
+	return e.Workspace.Close(ctx, autoApply)
 }
 
 // SetSubagentRouting updates the parent's current gateway routing used when a
@@ -273,6 +298,9 @@ func (e *Env) SetSubagentTools(tools []agentcore.AgentTool) {
 func (e *Env) SetSubagentWorkingDir(dir string) {
 	if e == nil || e.subagentCtx == nil {
 		return
+	}
+	if e.Workspace != nil && dir != "" {
+		dir = e.Workspace.mapToolDir(dir)
 	}
 	e.subagentCtx.mu.Lock()
 	e.subagentCtx.workingDir = dir
@@ -392,7 +420,58 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	if err != nil {
 		return Env{}, err
 	}
-	tools := BuiltinTools(cwd, noTools)
+	var fileCfg cliConfig.FileConfig
+	if fileCfgOverride != nil {
+		fileCfg = *fileCfgOverride
+	} else {
+		fileCfg, _ = cliConfig.LoadFileConfig(cliConfig.FileConfigPath())
+	}
+	wsMode := strings.ToLower(strings.TrimSpace(fileCfg.Workspace.Mode))
+	if wsMode == "" {
+		wsMode = "direct"
+	}
+	if wsMode != "direct" && wsMode != "worktree" {
+		return Env{}, fmt.Errorf("invalid workspace.mode %q (want direct|worktree)", fileCfg.Workspace.Mode)
+	}
+	if wsMode == "worktree" && noTools {
+		return Env{}, errors.New("workspace=worktree requires built-in tools and cannot be combined with --no-tools")
+	}
+	toolCwd := cwd
+	var wsSession *WorkspaceSession
+	if !noTools && wsMode == "worktree" {
+		baseline, berr := workspace.CaptureBaseline(context.Background(), cwd, workspace.BaselineOptions{})
+		if berr != nil {
+			return Env{}, fmt.Errorf("workspace=worktree requires a git repository with at least one commit: %w", berr)
+		}
+		mgr := workspace.NewManager(baseline, "")
+		cand, cerr := mgr.CreateCandidate(context.Background(), "session")
+		if cerr != nil {
+			return Env{}, cerr
+		}
+		// Anchor OrigRoot at the git repository toplevel (Baseline.RepoRoot) so
+		// candidate worktree paths and patch paths align even when --cwd is a subdir.
+		wsSession = newWorkspaceSession(baseline.RepoRoot, mgr, baseline, cand)
+		toolCwd = cand.Dir
+	}
+	tools := BuiltinTools(toolCwd, noTools)
+	if wsSession != nil {
+		wsSession.snap = SnapshotRecorderFromTools(tools)
+		candJobs := wsSession.Candidate.Jobs
+		for _, t := range tools {
+			switch ft := t.(type) {
+			case *agenttool.WriteTool:
+				ft.ExtraRoots = nil
+			case *agenttool.EditTool:
+				ft.ExtraRoots = nil
+			case *agenttool.BashTool:
+				ft.Jobs = candJobs
+			case *agenttool.BashOutputTool:
+				ft.Jobs = candJobs
+			case *agenttool.BashKillTool:
+				ft.Jobs = candJobs
+			}
+		}
+	}
 	// Open the persistent memory store once (issue #481) and expose it as the
 	// memory_search tool so the agent can recall earlier context. Memory is a
 	// tool, so it is skipped under --no-tools; memory.enabled=false disables it
@@ -423,7 +502,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	childCreds := provider.NewCredentialStore(nil)
 	childCreds.SetOverride(resolvedName, apiKey)
 	subCtx := &subagentRuntimeConfig{
-		workingDir:    cwd,
+		workingDir:    toolCwd,
 		model:         model,
 		providerName:  resolvedName,
 		baseURL:       baseURL,
@@ -436,12 +515,6 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	}
 	var llmResolver *swarm.LLMResolver
 	if !noTools {
-		var fileCfg cliConfig.FileConfig
-		if fileCfgOverride != nil {
-			fileCfg = *fileCfgOverride
-		} else {
-			fileCfg, _ = cliConfig.LoadFileConfig(cliConfig.FileConfigPath())
-		}
 		maxWorkers := resolveMaxWorkers(os.Getenv, fileCfg.Swarm.MaxWorkers)
 		subCtx.maxWorkers = maxWorkers
 		sem := make(chan struct{}, maxWorkers)
@@ -467,13 +540,13 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 			}
 		}, fileCfg, os.Getenv)
 		factory := func() runtime.RunConfig {
-			return subCtx.buildRunConfig(cwd, policy)
+			return subCtx.buildRunConfig(toolCwd, policy)
 		}
 		tools = append(tools, runtime.NewTaskToolWithOptions(factory, sem, runtime.TaskToolOptions{
 			WorkingDirFunc: subCtx.getWorkingDir,
 			OnUsage:        subCtx.reportUsage,
 			ResolveRunConfig: func(req runtime.SubAgentModelRequest) (runtime.RunConfig, error) {
-				return subCtx.buildTaskRunConfig(cwd, policy, req, llmResolver)
+				return subCtx.buildTaskRunConfig(toolCwd, policy, req, llmResolver)
 			},
 		}))
 	}
@@ -496,6 +569,11 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	defer func() {
 		if ready {
 			return
+		}
+		if wsSession != nil {
+			wctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = wsSession.Close(wctx, false)
+			cancel()
 		}
 		if mgr != nil {
 			_ = mgr.Close()
@@ -542,10 +620,14 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	skills, skillWarnings := LoadSkillsWithWarnings(noSkills)
 	// The model can only load a skill's body when the read tool is present, so
 	// advertise skills in the prompt only then (mirrors pi's selectedTools check).
+	if wsSession != nil {
+		appends = append(append([]string(nil), appends...),
+			"Workspace isolation: file tools and bash run inside the isolated candidate worktree "+toolCwd+" (an overlay of the original repository baseline including uncommitted changes). Keep relative paths within this working directory; the original repository is modified only by an explicit workspace apply step.")
+	}
 	sysPrompt, err := runtime.BuildSystemPrompt(runtime.PromptConfig{
 		BaseInstruction:    systemPrompt,
-		WorkingDir:         cwd,
-		Root:               cwd,
+		WorkingDir:         toolCwd,
+		Root:               toolCwd,
 		AppendInstructions: appends,
 		Skills:             skills,
 		ReadToolAvailable:  hasReadTool(tools),
@@ -569,6 +651,8 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		BashJobs:      bashJobs,
 		subagentCtx:   subCtx,
 		Resolver:      llmResolver,
+		Workspace:     wsSession,
+		WorkspaceDir:  toolCwd,
 	}, nil
 }
 
