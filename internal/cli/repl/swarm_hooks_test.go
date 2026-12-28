@@ -41,16 +41,20 @@ func TestStreamRunPropagatesHookAfterWatchInputWrap(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	done := make(chan struct{})
+	decCh := make(chan *agentcore.BeforeToolCallDecision, 1)
 	go func() {
-		defer close(done)
-		_ = capturedBefore(ctx, agentcore.AgentToolCall{Name: "bash"})
+		// Parent turn has ended when streamRun returns: detached worker calling
+		// captured hook must fail closed without reading deps.in or deadlocking.
+		decCh <- capturedBefore(ctx, agentcore.AgentToolCall{Name: "bash"})
+	}()
+	select {
+	case dec := <-decCh:
+		if dec == nil || !dec.Block {
+			t.Fatalf("expected post-turn untrusted tool confirmation to be blocked fail-closed, got %+v", dec)
+		}
 		if capturedAfter != nil {
 			_ = capturedAfter(ctx, agentcore.AgentToolCall{Name: "bash"}, agentcore.AgentToolResult{}, false)
 		}
-	}()
-	select {
-	case <-done:
 	case <-ctx.Done():
 		t.Fatal("captured worker hook deadlocked (inputMu/reader wrap broken)")
 	}

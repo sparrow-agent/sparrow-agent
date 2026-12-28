@@ -156,6 +156,7 @@ type worker struct {
 	workDir       string
 	branch        string
 	baseSHA       string
+	baseline      *workspace.Baseline
 	state         WorkerState
 	activity      string
 	usage         runtime.SubAgentUsage
@@ -458,10 +459,12 @@ func (m *Manager) Add(ctx context.Context, toolCallID string, req AddRequest) ([
 
 	type createdWT struct{ dir, branch, baseSHA string }
 	wts := make([]createdWT, len(specs))
+	var batchBaseline *workspace.Baseline
 	if wsMode == WorkspaceWorktree {
 		baseCtx, cancelBase := context.WithTimeout(ctx, 60*time.Second)
 		baseline, berr := workspace.CaptureBaseline(baseCtx, m.repoRoot, workspace.BaselineOptions{})
 		cancelBase()
+		batchBaseline = baseline
 		if berr != nil {
 			return nil, fmt.Errorf("swarm worktree baseline capture: %w", berr)
 		}
@@ -539,6 +542,7 @@ func (m *Manager) Add(ctx context.Context, toolCallID string, req AddRequest) ([
 			workDir:   workDir,
 			branch:    wts[i].branch,
 			baseSHA:   wts[i].baseSHA,
+			baseline:  batchBaseline,
 			state:     WorkerWorking,
 			activity:  "Starting",
 			startedAt: now,
@@ -810,30 +814,59 @@ func (m *Manager) cleanupWorkerWorktree(w *worker) string {
 		return ""
 	}
 	w.wtCleaned = true
-	dir, branch, baseSHA, name := w.workDir, w.branch, w.baseSHA, w.name
+	dir, branch, name := w.workDir, w.branch, w.name
 	m.mu.Unlock()
 
-	ctx, cancel := boundedGitCtx()
-	defer cancel()
-	dirty, commits, _ := InspectWorktree(ctx, dir, baseSHA)
-	switch {
-	case dirty:
-		msg := fmt.Sprintf("%s: kept dirty worktree %s on branch %s", name, dir, branch)
-		m.mu.Lock()
-		m.retainedNotes[msg] = true
-		m.mu.Unlock()
-		return msg
-	case commits > 0:
-		_ = RemoveWorktree(ctx, m.repoRoot, dir, branch, false)
-		msg := fmt.Sprintf("%s: retained branch %s with %d commit(s)", name, branch, commits)
-		m.mu.Lock()
-		m.retainedNotes[msg] = true
-		m.mu.Unlock()
-		return msg
-	default:
+	hasChanges, detail := m.inspectWorkerWorktree(w)
+	if !hasChanges {
+		// Worker made no changes and no commits beyond its frozen baseline:
+		// the worktree dir holds only a copy of baseline overlay state that
+		// still exists untouched in the original repository — safe to remove.
+		ctx, cancel := boundedGitCtx()
 		_ = RemoveWorktree(ctx, m.repoRoot, dir, branch, true)
+		cancel()
 		return ""
 	}
+	msg := fmt.Sprintf("%s: kept dirty worktree %s on branch %s (%s)", name, dir, branch, detail)
+	m.mu.Lock()
+	m.retainedNotes[msg] = true
+	m.mu.Unlock()
+	return msg
+}
+
+// inspectWorkerWorktree reports whether the worker itself changed files or made
+// commits relative to its frozen baseline (baseline overlay dirt is NOT worker
+// work). Fails closed (treats as changed) on any git/diff error so cleanup never
+// deletes unverified work. Never holds m.mu during git commands.
+func (m *Manager) inspectWorkerWorktree(w *worker) (hasChanges bool, detail string) {
+	ctx, cancel := boundedGitCtx()
+	defer cancel()
+	commits := 0
+	if w.baseSHA != "" {
+		out, err := gitOutput(ctx, w.workDir, "rev-list", "--count", w.baseSHA+"..HEAD")
+		if err != nil {
+			return true, "commit count check failed (preserved)"
+		}
+		n, cerr := strconv.Atoi(strings.TrimSpace(out))
+		if cerr != nil {
+			return true, "commit count parse failed (preserved)"
+		}
+		commits = n
+	}
+	changedFiles := 0
+	if w.baseline != nil {
+		ps, err := workspace.DiffAgainstBaseline(ctx, w.baseline, w.workDir, "inspect")
+		if err != nil {
+			return true, "baseline diff check failed (preserved)"
+		}
+		changedFiles = len(ps.Changes)
+	} else if out, err := gitOutput(ctx, w.workDir, "status", "--porcelain"); err != nil || strings.TrimSpace(out) != "" {
+		return true, "uncommitted changes (or status check failed)"
+	}
+	if commits == 0 && changedFiles == 0 {
+		return false, "clean relative to baseline"
+	}
+	return true, fmt.Sprintf("%d commit(s), %d changed file(s) relative to baseline", commits, changedFiles)
 }
 
 func (m *Manager) cleanRemainingWorktrees() {
@@ -1257,6 +1290,12 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 	cleanupRun = runCfg.Cleanup
 	stream := runtime.StartRun(ctx, agentCtx, runCfg)
 
+	// Anthropic protocol reports input_tokens excluding cache read/write; OpenAI
+	// reports prompt_tokens INCLUDING cached tokens (so adding CacheReadTokens
+	// would double count on OpenAI).
+	anthropicCostProtocol := strings.Contains(strings.ToLower(llm.Protocol), "anthropic") ||
+		(llm.Protocol == "" && strings.EqualFold(llm.ProviderName, "anthropic"))
+
 	h := runtime.StreamHandler{
 		OnEvent: func(ev agentcore.AgentEvent) {
 			u, hasUsage, turns := workerUsageEvent(ev)
@@ -1264,7 +1303,7 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 
 			m.mu.Lock()
 			if hasUsage {
-				costDelta := additionalUsageCostUSD(u, llm.Entry)
+				costDelta := additionalUsageCostUSD(u, llm.Entry, anthropicCostProtocol)
 				w.usage.Add(u)
 				w.usage.EstimatedCostUSD += costDelta
 				if w.usage.Provider == "" {
@@ -1371,10 +1410,10 @@ func emitProgressSafe(emitCtx context.Context, progressID, desc, model, activity
 // additionalUsageCostUSD returns the cost delta to add ON TOP of
 // SubAgentUsage.Add(u): 0 when the provider already reported EstimatedCostUSD
 // (Add includes it), else an estimate from the model entry's configured
-// per-million prices (or the documented default rates). Input plus cache
-// tokens are counted at the input rate so cache-heavy turns cannot bypass a
-// cost budget.
-func additionalUsageCostUSD(u agentcore.Usage, entry *pubconfig.ModelEntry) float64 {
+// per-million prices (or the documented default rates). Cache tokens are added
+// only for Anthropic-style usage accounting (where InputTokens excludes them);
+// OpenAI-style InputTokens already includes cached tokens.
+func additionalUsageCostUSD(u agentcore.Usage, entry *pubconfig.ModelEntry, anthropicStyle bool) float64 {
 	if u.EstimatedCostUSD > 0 {
 		return 0
 	}
@@ -1387,7 +1426,10 @@ func additionalUsageCostUSD(u agentcore.Usage, entry *pubconfig.ModelEntry) floa
 			outRate = entry.OutputPricePerMillion
 		}
 	}
-	inTok := float64(u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens)
+	inTok := float64(u.InputTokens)
+	if anthropicStyle {
+		inTok += float64(u.CacheReadTokens + u.CacheWriteTokens)
+	}
 	return (inTok*inRate + float64(u.OutputTokens)*outRate) / 1_000_000
 }
 
@@ -1477,7 +1519,6 @@ func (m *Manager) snapshotResult(w *worker) WorkerResult {
 		Tokens:    w.usage.InputTokens + w.usage.OutputTokens,
 		CostUSD:   w.usage.EstimatedCostUSD,
 	}
-	baseSHA := w.baseSHA
 	if !w.startedAt.IsZero() {
 		end := w.finishedAt
 		if end.IsZero() {
@@ -1488,9 +1529,7 @@ func (m *Manager) snapshotResult(w *worker) WorkerResult {
 	m.mu.Unlock()
 
 	if res.Workspace == WorkspaceWorktree && res.WorkDir != "" && res.State != WorkerKilled && res.State != WorkerWorking {
-		ctx, cancel := boundedGitCtx()
-		_, _, summary := InspectWorktree(ctx, res.WorkDir, baseSHA)
-		cancel()
+		_, summary := m.inspectWorkerWorktree(w)
 		res.WorktreeSummary = summary
 	}
 	return res

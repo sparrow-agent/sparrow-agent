@@ -333,14 +333,22 @@ func cleanupRepoWorktree(t *testing.T, repo, dir, branch string) {
 
 func TestSwarmCostEstimateUsesEntryPricesAndInspectWorktreeFailsClosed(t *testing.T) {
 	u := agentcore.Usage{InputTokens: 1_000_000, OutputTokens: 1_000_000}
-	if got := additionalUsageCostUSD(u, &pubconfig.ModelEntry{InputPricePerMillion: 2, OutputPricePerMillion: 10}); got != 12 {
+	if got := additionalUsageCostUSD(u, &pubconfig.ModelEntry{InputPricePerMillion: 2, OutputPricePerMillion: 10}, false); got != 12 {
 		t.Fatalf("custom entry price estimate = %v, want 12", got)
 	}
 	// Provider-reported EstimatedCostUSD is handled by SubAgentUsage.Add itself
 	// (additional delta must be 0 to avoid double counting).
 	u.EstimatedCostUSD = 0.42
-	if got := additionalUsageCostUSD(u, nil); got != 0 {
+	if got := additionalUsageCostUSD(u, nil, false); got != 0 {
 		t.Fatalf("additional cost delta when provider reported cost = %v, want 0", got)
+	}
+	// Cache token accounting differs by protocol: OpenAI prompt_tokens already
+	// include cached tokens (no double add); Anthropic input_tokens exclude them.
+	uc := agentcore.Usage{InputTokens: 100, CacheReadTokens: 900}
+	openAICost := additionalUsageCostUSD(uc, &pubconfig.ModelEntry{InputPricePerMillion: 1}, false)
+	anthCost := additionalUsageCostUSD(uc, &pubconfig.ModelEntry{InputPricePerMillion: 1}, true)
+	if openAICost != 0.0001 || anthCost != 0.001 {
+		t.Fatalf("cache cost protocol mismatch: openai=%v (want 0.0001) anthropic=%v (want 0.001)", openAICost, anthCost)
 	}
 
 	// rev-list failure (nonexistent base commit SHA) must report dirty=true so
@@ -380,4 +388,50 @@ func TestSwarmCostEstimateUsesEntryPricesAndInspectWorktreeFailsClosed(t *testin
 		t.Fatalf("branch %s was deleted despite rev-list failure", wbranch)
 	}
 	cleanupRepoWorktree(t, repo, wdir, wbranch)
+}
+
+func TestSwarmWorktreeUnmodifiedWorkerRemovedDespiteDirtyBaseline(t *testing.T) {
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("user dirty baseline\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewLLMResolver(func() ParentLLM {
+		return ParentLLM{Model: "parent", ProviderName: "anthropic"}
+	}, pubconfig.Config{}, func(string) string { return "" })
+	resolver.SetStreamOverrideForTest(func(ResolvedLLM) provider.StreamFn {
+		return fakeTextStream("done without edits")
+	})
+	mgr := NewManager(ManagerConfig{RepoRoot: repo, Resolver: resolver})
+	defer mgr.Close()
+
+	res, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "noop", Brief: "read only", Workspace: "worktree"})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	wdir, branch := res[0].WorkDir, res[0].Branch
+	// Worker made no file edits or commits despite baseline overlay being dirty.
+	notes, err := mgr.Kill("noop")
+	if err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	if len(notes) != 1 || strings.Contains(notes[0], "kept") {
+		t.Fatalf("unmodified worker must NOT be reported as kept dirty worktree, got %v", notes)
+	}
+	if _, err := os.Stat(wdir); !os.IsNotExist(err) {
+		t.Fatalf("unmodified worker worktree dir should be removed, stat err=%v", err)
+	}
+	gitCheck := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	gitCheck.Dir = repo
+	if err := gitCheck.Run(); err == nil {
+		t.Fatalf("unmodified worker branch %s should be deleted", branch)
+	}
+	mgr.Close()
+	if len(mgr.CloseNotes()) != 0 {
+		t.Fatalf("no retained notes expected, got %v", mgr.CloseNotes())
+	}
+	// Original user dirty file untouched.
+	b, _ := os.ReadFile(filepath.Join(repo, "README.md"))
+	if string(b) != "user dirty baseline\n" {
+		t.Fatalf("original repo file altered: %q", b)
+	}
 }
