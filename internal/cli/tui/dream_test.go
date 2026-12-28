@@ -49,7 +49,7 @@ func TestTUIDreamStatusAndManualReport(t *testing.T) {
 
 	spawned := 0
 	var lastDryRun bool
-	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 		spawned++
 		lastDryRun = dryRun
 		return dreamcmd.SubprocessResult{Report: dream.Report{Merged: 1, Distilled: 2, DryRun: dryRun}}, nil
@@ -95,7 +95,7 @@ func TestTUIDreamEscCancelsSubprocessWithoutFailureText(t *testing.T) {
 	defer func() { spawnDreamTUI = prevSpawn }()
 
 	started := make(chan struct{}, 1)
-	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 		started <- struct{}{}
 		<-ctx.Done()
 		return dreamcmd.SubprocessResult{}, errors.New("signal: killed")
@@ -169,7 +169,7 @@ func cmdBatch(cmd tea.Cmd) []tea.Cmd {
 func TestTUIDreamLockContentionBackgroundGateAndInit(t *testing.T) {
 	prevSpawn := spawnDreamTUI
 	defer func() { spawnDreamTUI = prevSpawn }()
-	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 		return dreamcmd.SubprocessResult{Report: dream.Report{Deduped: 1}}, nil
 	}
 
@@ -249,7 +249,7 @@ func TestTUIDreamBackgroundFailureRecordsCooldown(t *testing.T) {
 
 	t.Run("spawn failure records state and cools down", func(t *testing.T) {
 		calls := 0
-		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 			calls++
 			return dreamcmd.SubprocessResult{}, errors.New("resolve [dream].model: bad model")
 		}
@@ -299,7 +299,7 @@ func TestTUIDreamBackgroundFailureRecordsCooldown(t *testing.T) {
 		if err := dream.SaveState(cleanRoot, dream.State{LastRunAt: lastSuccess, LastStatus: "ok", ScheduleStart: lastSuccess}); err != nil {
 			t.Fatal(err)
 		}
-		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 			return dreamcmd.SubprocessResult{Report: dream.Report{Locked: true}}, nil
 		}
 		m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
@@ -327,7 +327,7 @@ func TestTUIDreamBackgroundFailureRecordsCooldown(t *testing.T) {
 		}
 		defer lk.Release()
 
-		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, _ *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
 			return dreamcmd.SubprocessResult{}, errors.New("early spawn failure while lock held")
 		}
 		m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
@@ -343,4 +343,42 @@ func TestTUIDreamBackgroundFailureRecordsCooldown(t *testing.T) {
 			t.Fatalf("failure write should be skipped when dream lock is held: %+v", st)
 		}
 	})
+}
+
+func TestTUIDreamPassesLiveSessionModelToSubprocess(t *testing.T) {
+	prevSpawn := spawnDreamTUI
+	defer func() { spawnDreamTUI = prevSpawn }()
+
+	var gotParents []*dreamcmd.ParentModel
+	spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool, parent *dreamcmd.ParentModel) (dreamcmd.SubprocessResult, error) {
+		gotParents = append(gotParents, parent)
+		return dreamcmd.SubprocessResult{Report: dream.Report{}}, nil
+	}
+
+	m := NewModel(Options{
+		Dream:        dream.NewConfig(nil, 7, 20),
+		Model:        "startup-model",
+		ProviderName: "openai",
+		BaseURL:      "https://startup.example.com/v1",
+		APIKey:       "sk-startup",
+		APIKeySource: "config api_key",
+	})
+	m.live.Model = "switched-live-model"
+	m.live.BaseURL = "https://switched.example.com/v1"
+	m.creds.SetOverrideWithSource("openai", "sk-switched", "parent session")
+	m.cwd = t.TempDir()
+
+	tm, cmd := m.runDreamCommand("/dream --dry-run")
+	m = tm.(Model)
+	_ = runDreamBatch(t, cmd)
+
+	tm, _ = m.runDreamCommand("/dream status")
+	m = tm.(Model)
+	if len(gotParents) != 1 || gotParents[0] == nil {
+		t.Fatalf("expected 1 manual parent snapshot, got %v", gotParents)
+	}
+	p := gotParents[0]
+	if p.Model != "switched-live-model" || p.BaseURL != "https://switched.example.com/v1" || p.APIKey != "sk-switched" {
+		t.Fatalf("manual /dream did not receive live model tuple: %+v", p)
+	}
 }

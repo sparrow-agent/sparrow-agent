@@ -17,8 +17,10 @@ import (
 
 	"github.com/gofrs/flock"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // RunTimeout bounds a manual or background /dream subprocess.
@@ -30,9 +32,148 @@ type SubprocessResult struct {
 	Stderr string
 }
 
+const (
+	envParentModel        = "SPARROW_DREAM_PARENT_MODEL"
+	envParentBaseURL      = "SPARROW_DREAM_PARENT_BASE_URL"
+	envParentProtocol     = "SPARROW_DREAM_PARENT_PROTOCOL"
+	envParentProvider     = "SPARROW_DREAM_PARENT_PROVIDER"
+	envParentAPIKey       = "SPARROW_DREAM_PARENT_API_KEY"
+	envParentKeySource    = "SPARROW_DREAM_PARENT_KEY_SOURCE"
+	envParentCredential   = "SPARROW_DREAM_PARENT_CREDENTIAL"
+	envParentThinking     = "SPARROW_DREAM_PARENT_THINKING_LEVEL"
+	envParentDefaultURL   = "SPARROW_DREAM_PARENT_DEFAULT_BASE_URL"
+	envParentDefaultProto = "SPARROW_DREAM_PARENT_DEFAULT_PROTOCOL"
+	envParentEntryScoped  = "SPARROW_DREAM_PARENT_ENTRY_SCOPED"
+)
+
+// ParentModel is the interactive session's live model tuple passed to the
+// `sparrow --dream` subprocess through environment variables (never argv, so
+// API keys do not appear in process listings such as `ps`).
+type ParentModel struct {
+	Model            string
+	BaseURL          string
+	Protocol         string
+	Provider         string
+	APIKey           string
+	APIKeySource     string
+	ActiveCredential string
+	ThinkingLevel    string
+	DefaultBaseURL   string
+	DefaultProtocol  string
+	EntryScoped      bool
+}
+
+// NewParentModel snapshots the live session's current model tuple and resolves
+// its effective API key via creds so a spawned dream run targets the exact
+// model/gateway/credential the user is talking to (including /model switches).
+// Returns nil when live is nil or has no model.
+func NewParentModel(ctx context.Context, live *cli.LiveConfig, creds *provider.CredentialStore) *ParentModel {
+	if live == nil || strings.TrimSpace(live.Model) == "" {
+		return nil
+	}
+	pm := &ParentModel{
+		Model:            live.Model,
+		BaseURL:          live.BaseURL,
+		Protocol:         live.Protocol,
+		Provider:         live.ProviderName,
+		ThinkingLevel:    string(live.ThinkingLevel),
+		DefaultBaseURL:   live.DefaultBaseURL,
+		DefaultProtocol:  live.DefaultProtocol,
+		ActiveCredential: live.ActiveCredential,
+	}
+	if creds != nil {
+		pm.APIKey = creds.GetAPIKey(ctx, live.ProviderName)
+	}
+	switch {
+	case creds != nil && (creds.HasActiveOverrideSource(live.ProviderName, "cli --api-key") || (pm.ActiveCredential == "" && creds.HasOverrideSource(live.ProviderName, "cli --api-key"))):
+		// Global or entry-scoped CLI --api-key: pass as a global override with
+		// its source label so ForSideRun keeps the key and SwitchModel keeps
+		// the cross-connection CLI-key guard.
+		pm.APIKeySource = "cli --api-key"
+		pm.ActiveCredential = ""
+	case pm.ActiveCredential != "":
+		pm.APIKeySource = fmt.Sprintf("config credential %q", pm.ActiveCredential)
+	default:
+		pm.APIKeySource = "parent session"
+		pm.ActiveCredential = ""
+	}
+	return pm
+}
+
+// Environ returns KEY=value pairs for the parent model environment.
+func (p ParentModel) Environ() []string {
+	return []string{
+		envParentModel + "=" + p.Model,
+		envParentBaseURL + "=" + p.BaseURL,
+		envParentProtocol + "=" + p.Protocol,
+		envParentProvider + "=" + p.Provider,
+		envParentAPIKey + "=" + p.APIKey,
+		envParentKeySource + "=" + p.APIKeySource,
+		envParentCredential + "=" + p.ActiveCredential,
+		envParentThinking + "=" + p.ThinkingLevel,
+		envParentDefaultURL + "=" + p.DefaultBaseURL,
+		envParentDefaultProto + "=" + p.DefaultProtocol,
+		envParentEntryScoped + "=" + boolFlag(p.EntryScoped),
+	}
+}
+
+func boolFlag(v bool) string {
+	if v {
+		return "1"
+	}
+	return ""
+}
+
+// appendParentEnv returns base with any stale SPARROW_DREAM_PARENT_* entries
+// removed and parent's fields appended when parent is non-nil.
+func appendParentEnv(base []string, parent *ParentModel) []string {
+	if parent == nil {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(parent.Environ()))
+	for _, entry := range base {
+		name, _, ok := strings.Cut(entry, "=")
+		if ok && strings.HasPrefix(name, "SPARROW_DREAM_PARENT_") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, kv := range parent.Environ() {
+		out = append(out, kv)
+	}
+	return out
+}
+
+// ParentModelFromEnv reconstructs the parent session model tuple exported by
+// ParentModel into the subprocess environment; nil when none was passed.
+func ParentModelFromEnv(getenv func(string) string) *ParentModel {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	model := strings.TrimSpace(getenv(envParentModel))
+	if model == "" {
+		return nil
+	}
+	return &ParentModel{
+		Model:            model,
+		BaseURL:          getenv(envParentBaseURL),
+		Protocol:         getenv(envParentProtocol),
+		Provider:         getenv(envParentProvider),
+		APIKey:           getenv(envParentAPIKey),
+		APIKeySource:     getenv(envParentKeySource),
+		ActiveCredential: getenv(envParentCredential),
+		ThinkingLevel:    strings.TrimSpace(getenv(envParentThinking)),
+		DefaultBaseURL:   getenv(envParentDefaultURL),
+		DefaultProtocol:  getenv(envParentDefaultProto),
+		EntryScoped:      getenv(envParentEntryScoped) == "1",
+	}
+}
+
 // SpawnSubprocess runs `sparrow --dream [--dream-dry-run] -C <projectDir>` to
-// completion, capturing stdout (single-line Report JSON) and stderr.
-func SpawnSubprocess(ctx context.Context, projectDir string, dryRun bool) (SubprocessResult, error) {
+// completion, capturing stdout (single-line Report JSON) and stderr. When
+// parent is non-nil, the parent's live model tuple (including API key via env)
+// is exported to the child so `inherit (main session)` matches the session.
+func SpawnSubprocess(ctx context.Context, projectDir string, dryRun bool, parent *ParentModel) (SubprocessResult, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return SubprocessResult{}, fmt.Errorf("resolve sparrow executable: %w", err)
@@ -46,6 +187,9 @@ func SpawnSubprocess(ctx context.Context, projectDir string, dryRun bool) (Subpr
 	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, exe, args...)
+	if parent != nil {
+		cmd.Env = appendParentEnv(os.Environ(), parent)
+	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()

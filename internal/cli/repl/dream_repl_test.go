@@ -6,7 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // sampleReport is a non-trivial Report used across the renderer tests: every
@@ -147,7 +151,7 @@ func TestDreamHasDryRun(t *testing.T) {
 func TestRunDreamRendersCannedReport(t *testing.T) {
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(_ context.Context, _ string, dryRun bool) (dreamSubprocessResult, error) {
+	spawnDream = func(_ context.Context, _ string, dryRun bool, _ *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		r := sampleReport()
 		r.DryRun = dryRun
 		return dreamSubprocessResult{report: r}, nil
@@ -167,7 +171,7 @@ func TestRunDreamRendersCannedReport(t *testing.T) {
 func TestRunDreamDryRunLabel(t *testing.T) {
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(_ context.Context, _ string, dryRun bool) (dreamSubprocessResult, error) {
+	spawnDream = func(_ context.Context, _ string, dryRun bool, _ *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		r := sampleReport()
 		r.DryRun = dryRun
 		return dreamSubprocessResult{report: r}, nil
@@ -184,7 +188,7 @@ func TestRunDreamDryRunLabel(t *testing.T) {
 func TestRunDreamFailure(t *testing.T) {
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(_ context.Context, _ string, _ bool) (dreamSubprocessResult, error) {
+	spawnDream = func(_ context.Context, _ string, _ bool, _ *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		return dreamSubprocessResult{}, errFake
 	}
 	var buf bytes.Buffer
@@ -203,12 +207,31 @@ func (*fakeErr) Error() string { return "boom" }
 func TestRunDreamLockedNotice(t *testing.T) {
 	orig := spawnDream
 	t.Cleanup(func() { spawnDream = orig })
-	spawnDream = func(context.Context, string, bool) (dreamSubprocessResult, error) {
+	spawnDream = func(context.Context, string, bool, *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
 		return dreamSubprocessResult{report: dream.Report{Locked: true}}, nil
 	}
 	var buf bytes.Buffer
 	runDream(&buf, replDeps{}, "/dream")
 	if !strings.Contains(buf.String(), "已有 dream 在运行") {
 		t.Errorf("locked run should print the locked notice:\n%s", buf.String())
+	}
+}
+
+func TestREPLDreamPassesLiveSessionModelToSubprocess(t *testing.T) {
+	orig := spawnDream
+	t.Cleanup(func() { spawnDream = orig })
+	var gotParent *dreamcmd.ParentModel
+	spawnDream = func(_ context.Context, _ string, _ bool, parent *dreamcmd.ParentModel) (dreamSubprocessResult, error) {
+		gotParent = parent
+		return dreamSubprocessResult{report: sampleReport()}, nil
+	}
+	live := &cli.LiveConfig{Model: "repl-live-model", ProviderName: "openai", BaseURL: "https://repl.example/v1", Protocol: "openai", ThinkingLevel: agentcore.ThinkingMedium}
+	creds := provider.NewCredentialStore(nil)
+	creds.SetOverrideWithSource("openai", "sk-repl-live", "override")
+
+	var buf bytes.Buffer
+	runDream(&buf, replDeps{live: live, creds: creds, cwd: t.TempDir()}, "/dream --dry-run")
+	if gotParent == nil || gotParent.Model != "repl-live-model" || gotParent.BaseURL != "https://repl.example/v1" || gotParent.APIKey != "sk-repl-live" {
+		t.Fatalf("REPL /dream did not pass live model tuple: %+v", gotParent)
 	}
 }
