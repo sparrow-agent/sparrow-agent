@@ -88,3 +88,46 @@ func TestRenderStatusModelStateAndReport(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderStatusShowsFailureAndCooldown(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	lastRun := now.Add(-30 * 24 * time.Hour)
+	st := dream.State{LastRunAt: lastRun, LastStatus: "failed", LastFailure: now.Add(-10 * time.Minute)}
+	if err := dream.SaveState(root, st); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	cfg := dream.NewConfig(&enabled, 7, 20)
+	var buf bytes.Buffer
+	RenderStatus(&buf, root, cfg, now)
+	out := buf.String()
+	if !strings.Contains(out, "last failure:") {
+		t.Fatalf("expected last failure line:\n%s", out)
+	}
+	if !strings.Contains(out, "failure cooldown") {
+		t.Fatalf("expected failure cooldown in next due:\n%s", out)
+	}
+}
+
+func TestFormatNextDueCooldownOnlyWhenDelaying(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	enabled := true
+	cfg := dream.NewConfig(&enabled, 7, 20)
+	lastFailure := now.Add(-10 * time.Minute)
+
+	futureNormalDue := dream.State{LastRunAt: now.Add(-time.Hour), LastStatus: "failed", LastFailure: lastFailure}
+	if got := formatNextDue(cfg, futureNormalDue, now); strings.Contains(got, "failure cooldown") || !strings.HasPrefix(got, "in 6d 23h") {
+		t.Fatalf("normal due later than cooldown should win, got %q", got)
+	}
+
+	neverRun := dream.State{LastStatus: "failed", LastFailure: lastFailure}
+	if got := formatNextDue(cfg, neverRun, now); got != "manual first run required" {
+		t.Fatalf("never-run failure cooldown should still require manual first run, got %q", got)
+	}
+
+	overdue := dream.State{LastRunAt: now.Add(-30 * 24 * time.Hour), LastStatus: "failed", LastFailure: lastFailure}
+	if got := formatNextDue(cfg, overdue, now); got != "in 50m (failure cooldown)" {
+		t.Fatalf("overdue run delayed by cooldown should show remaining cooldown, got %q", got)
+	}
+}

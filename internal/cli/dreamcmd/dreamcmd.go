@@ -178,6 +178,11 @@ func RenderStatus(out io.Writer, memoryRoot string, cfg dream.Config, now time.T
 			st.LastRunAt.Format("2006-01-02 15:04:05 MST"),
 			status)
 	}
+	if !st.LastFailure.IsZero() {
+		fmt.Fprintf(out, "  %s %s\n",
+			ui.Colorize(color, ui.Dim, "last failure:"),
+			ui.Colorize(color, ui.Yellow, st.LastFailure.Format("2006-01-02 15:04:05 MST")))
+	}
 
 	fmt.Fprintf(out, "  %s %s\n",
 		ui.Colorize(color, ui.Dim, "next due:"),
@@ -200,10 +205,21 @@ func formatNextDue(cfg dream.Config, st dream.State, now time.Time) string {
 	if st.Due(cfg, now) {
 		return "due now"
 	}
-	if st.LastRunAt.IsZero() {
+	var dueAt time.Time
+	if !st.LastRunAt.IsZero() {
+		dueAt = st.LastRunAt.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
+	}
+	if !st.LastFailure.IsZero() && !dueAt.IsZero() {
+		cooldownUntil := st.LastFailure.Add(time.Hour)
+		if cooldownUntil.After(dueAt) && cooldownUntil.After(now) {
+			rem := cooldownUntil.Sub(now)
+			mins := int((rem + time.Minute - 1) / time.Minute)
+			return fmt.Sprintf("in %dm (failure cooldown)", mins)
+		}
+	}
+	if dueAt.IsZero() {
 		return "manual first run required"
 	}
-	dueAt := st.LastRunAt.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
 	rem := dueAt.Sub(now)
 	date := dueAt.UTC().Format("2006-01-02")
 	switch {

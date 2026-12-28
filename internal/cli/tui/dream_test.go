@@ -229,3 +229,118 @@ func TestTUIDreamLockContentionBackgroundGateAndInit(t *testing.T) {
 		t.Fatal("background changes summary not added to transcript")
 	}
 }
+
+func TestTUIDreamBackgroundFailureRecordsCooldown(t *testing.T) {
+	prevSpawn := spawnDreamTUI
+	prevNow := dreamNow
+	defer func() {
+		spawnDreamTUI = prevSpawn
+		dreamNow = prevNow
+	}()
+
+	root := t.TempDir()
+	cwd := t.TempDir()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	dreamNow = func() time.Time { return now }
+	lastSuccess := now.Add(-30 * 24 * time.Hour)
+	if err := dream.SaveState(root, dream.State{LastRunAt: lastSuccess, LastStatus: "ok", ScheduleStart: lastSuccess}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("spawn failure records state and cools down", func(t *testing.T) {
+		calls := 0
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+			calls++
+			return dreamcmd.SubprocessResult{}, errors.New("resolve [dream].model: bad model")
+		}
+		m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
+		m.dreamMemoryRoot = root
+		m.cwd = cwd
+
+		cmd := m.maybeStartBackgroundDreamCmd()
+		if cmd == nil {
+			t.Fatal("overdue root should produce background dream cmd")
+		}
+		msg := cmd()
+		done, ok := msg.(dreamDoneMsg)
+		if !ok || !done.background || done.err == nil {
+			t.Fatalf("expected background error dreamDoneMsg, got %#v", msg)
+		}
+
+		st, err := dream.LoadState(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.LastStatus != "failed" || !st.LastFailure.Equal(now) {
+			t.Fatalf("state after failed spawn = %+v, want failed at %v", st, now)
+		}
+		if !st.LastRunAt.Equal(lastSuccess) {
+			t.Fatalf("LastRunAt changed on failure: %v", st.LastRunAt)
+		}
+
+		if next := m.maybeStartBackgroundDreamCmd(); next != nil {
+			t.Fatal("failure cooldown should prevent re-trigger within 1h")
+		}
+		tm, _ := m.Update(done)
+		m = tm.(Model)
+		if m.running || m.dreamCancel != nil {
+			t.Fatal("background failure must not touch manual run state")
+		}
+		if strings.Contains(stripANSI(m.transcript.renderAll()), "dream failed:") {
+			t.Fatal("background failure must stay non-intrusive in transcript")
+		}
+		if calls != 1 {
+			t.Fatalf("spawn calls = %d, want 1", calls)
+		}
+	})
+
+	t.Run("lock skipped result is not a failure", func(t *testing.T) {
+		cleanRoot := t.TempDir()
+		if err := dream.SaveState(cleanRoot, dream.State{LastRunAt: lastSuccess, LastStatus: "ok", ScheduleStart: lastSuccess}); err != nil {
+			t.Fatal(err)
+		}
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+			return dreamcmd.SubprocessResult{Report: dream.Report{Locked: true}}, nil
+		}
+		m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
+		m.dreamMemoryRoot = cleanRoot
+		m.cwd = cwd
+		cmd := m.maybeStartBackgroundDreamCmd()
+		if cmd == nil {
+			t.Fatal("expected background cmd on clean root")
+		}
+		_ = cmd()
+		st, _ := dream.LoadState(cleanRoot)
+		if !st.LastFailure.IsZero() || st.LastStatus != "ok" {
+			t.Fatalf("locked skip recorded failure: %+v", st)
+		}
+	})
+
+	t.Run("active dream lock skips failure write", func(t *testing.T) {
+		lockRoot := t.TempDir()
+		if err := dream.SaveState(lockRoot, dream.State{LastRunAt: lastSuccess, LastStatus: "ok", ScheduleStart: lastSuccess}); err != nil {
+			t.Fatal(err)
+		}
+		lk, err := dream.AcquireLock(lockRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lk.Release()
+
+		spawnDreamTUI = func(ctx context.Context, dir string, dryRun bool) (dreamcmd.SubprocessResult, error) {
+			return dreamcmd.SubprocessResult{}, errors.New("early spawn failure while lock held")
+		}
+		m := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
+		m.dreamMemoryRoot = lockRoot
+		m.cwd = cwd
+		cmd := m.maybeStartBackgroundDreamCmd()
+		if cmd == nil {
+			t.Fatal("expected background cmd on lockRoot")
+		}
+		_ = cmd()
+		st, _ := dream.LoadState(lockRoot)
+		if st.LastStatus != "ok" || !st.LastFailure.IsZero() || !st.LastRunAt.Equal(lastSuccess) {
+			t.Fatalf("failure write should be skipped when dream lock is held: %+v", st)
+		}
+	})
+}
