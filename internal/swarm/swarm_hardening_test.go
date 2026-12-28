@@ -311,9 +311,11 @@ func TestSwarmFanOutLimitAndCatalogNoSecrets(t *testing.T) {
 	mgr := NewManager(ManagerConfig{RepoRoot: dir, Resolver: resolver})
 	defer mgr.Close()
 
-	_, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "big", Brief: "x", N: 50})
-	if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
-		t.Fatalf("expected fan-out cap error, got %v", err)
+	for _, n := range []int{50, 1_000_000_000, -1} {
+		_, err := mgr.Add(context.Background(), "c1", AddRequest{Name: "big", Brief: "x", N: n})
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum") && !strings.Contains(err.Error(), "must be positive") {
+			t.Fatalf("expected pre-expansion fan-out cap error for n=%d, got %v", n, err)
+		}
 	}
 	cat := mgr.Resolver().FormatCatalog("")
 	for _, secret := range []string{"ambient-secret-value"} {

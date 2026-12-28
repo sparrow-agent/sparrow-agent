@@ -353,6 +353,17 @@ func (m *Manager) Add(ctx context.Context, toolCallID string, req AddRequest) ([
 	if modes > 1 {
 		return nil, fmt.Errorf("swarm add accepts at most one fan-out mode: n, tasks, or models")
 	}
+	// Reject out-of-range fan-out counts BEFORE expanding slices so a huge n
+	// cannot allocate/loop unboundedly prior to the maxSwarmFanOut check.
+	if req.N < 0 {
+		return nil, fmt.Errorf("swarm add n must be positive (got %d)", req.N)
+	}
+	if req.N > maxSwarmFanOut {
+		return nil, fmt.Errorf("swarm add fan-out of %d exceeds maximum %d workers per call", req.N, maxSwarmFanOut)
+	}
+	if len(req.Tasks) > maxSwarmFanOut || len(req.Models) > maxSwarmFanOut {
+		return nil, fmt.Errorf("swarm add fan-out list exceeds maximum %d items per call", maxSwarmFanOut)
+	}
 
 	type spawnSpec struct {
 		name     string
