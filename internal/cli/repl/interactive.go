@@ -225,6 +225,7 @@ func Run(opts Options) error {
 		fmt.Fprintf(os.Stderr, "sparrow: slash-commands: %v\n", err)
 	}
 	trust.RegisterCommand(slash, mgr, cwd)
+	run.RegisterHooksCommand(slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
 
 	// Replay the resumed conversation so the user sees history before re-prompting.
 	if len(history) > 0 {

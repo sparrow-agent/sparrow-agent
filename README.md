@@ -633,7 +633,12 @@ Review the PR at $1. Focus on:
 
 ## Hooks
 
-Hooks 让你在 Agent 生命周期的关键节点运行**自定义 shell 命令**，无需写 Go 或编译插件即可拦截、注入或观察 Agent 行为（对标 Claude Code 的 hooks）。命令以你**当前用户身份**执行，通过 stdin 收到一份 JSON、通过退出码与 stdout JSON 影响 Agent。
+Hooks 让你在 Agent 生命周期的关键节点运行**自定义 shell 命令**或**模型评估**，无需写 Go 或编译插件即可拦截、注入或观察 Agent 行为（对标 Claude Code 的 hooks）。命令 Hook 以你**当前用户身份**执行，通过 stdin 收到一份 JSON、通过退出码与 stdout JSON 影响 Agent；`prompt` 与 `agent` 模型 Hook 读取同一份事件 JSON，并返回相同结构的决策 JSON。
+
+Hook 类型：
+- `command`（默认）：执行 `sh -c` 命令，按退出码和 stdout JSON 判定。
+- `prompt`：不带工具、不带会话历史地发起**一次额外模型请求**（思考关闭，输出上限 512 token），适合轻量分类/审查；会产生额外模型 token 成本。
+- `agent`：运行一个**只读受限子代理**（仅可使用内置 `read`/`grep`/`find`/`ls` 检查工具，不使用 `bash`/`write`/`edit`，也不会递归触发其他 Hook），可自行读取工作区证据后给出决策；会产生多轮模型请求成本。两类模型 Hook 都不安装子代理 Hook，且工具执行仍在原有权限边界内，不会绕过信任或审批门。
 
 ### Hook 点一览（9 个）
 
@@ -715,10 +720,31 @@ hook 通过**退出码**给出决定：
 
 ### 分层配置
 
-hook 配置写在 `config.json` 的 `hooks` 字段，按 `event → [{matcher, hooks}]` 组织。多层配置**按事件追加合并**（全局 < 项目，环境变量层目前不包含 hooks 字段），低层先执行：
+hook 配置可写在 `config.json` 的 `hooks` 字段或 `config.toml` 的 `[hooks]` 表，结构都是 `event → [{matcher, hooks}]`。多层配置**按事件追加合并**（环境变量层目前不包含 hooks 字段），低层先执行：
 
-- **全局**：`$SPARROW_HOME/config.json`（默认 `~/.sparrow/config.json`），对所有项目生效。
-- **项目**：`./.sparrow/config.json`，**仅当项目被信任时加载**（见下方安全须知）。
+1. **全局 `config.json`**：`$SPARROW_HOME/config.json`（默认 `~/.sparrow/config.json`），对所有项目生效。
+2. **全局 `config.toml`**：`[hooks]` 表（`$SPARROW_HOME/config.toml` 存在时优先，否则 `$XDG_CONFIG_HOME/sparrow/config.toml` 或 `~/.config/sparrow/config.toml`），属于用户自己的全局配置文件，始终生效。
+3. **项目 `config.json`**：`./.sparrow/config.json`，**仅当项目被信任时加载**（见下方安全须知）。
+
+会话内可用 `/hooks [事件|文本]` 查看实际生效的 Hook、matcher、类型、超时、命令/prompt 摘要与来源层；参数不区分大小写，匹配事件名、matcher、Hook 类型、命令/prompt 或来源文本。项目层展示同样按当前信任状态计算。
+
+```toml
+# config.toml 中的等价写法（可出现在全局 config.toml）
+[hooks]
+[[hooks.PreToolUse]]
+matcher = "bash"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "./.sparrow/hooks/block-rm-rf.sh"
+timeout = 10
+
+[[hooks.PostToolUse]]
+matcher = "write|edit"
+[[hooks.PostToolUse.hooks]]
+type = "prompt"
+prompt = "检查这次修改是否引入明文密钥；若有只返回 {\"decision\":\"block\",\"reason\":\"...\"}，否则返回 {\"decision\":\"approve\"}。"
+timeout = 30
+```
 
 ```jsonc
 // ~/.sparrow/config.json —— 全局：所有会话都注入 git 分支
@@ -745,7 +771,9 @@ hook 配置写在 `config.json` 的 `hooks` 字段，按 `event → [{matcher, h
 }
 ```
 
-单个 hook 条目字段：`type`（当前为 `"command"`，可省略）、`command`（要执行的 shell 命令）、`timeout`（秒，默认 60，非正数忽略）。
+单个 hook 条目字段：`type`（`"command"`、`"prompt"` 或 `"agent"`，可省略默认 `"command"`）、`command`（`command` 类型必填，要执行的 shell 命令）、`prompt`（`prompt`/`agent` 类型必填的评估指令）、`timeout`（秒，默认 60，非正数忽略）。`prompt` 与 `agent` 的最终回复必须是 JSON 决策对象（允许带代码围栏或包裹说明文字，解析器会提取第一个完整 JSON 对象），字段与上方 Hook 输出协议一致（`decision`、`reason`、`additionalContext`、`updatedInput`）。
+
+模型 Hook 使用当前会话实时解析的模型、Provider、端点与凭据；在交互会话里通过 `/model` 切换模型后，下一次 Hook 评估即使用新模型。Hook 模型调用失败、超时或返回内容无法解析为 JSON 决策时，按统一 **fail-open** 策略告警并跳过该 Hook，不会因此阻断主 Agent。模型 Hook 同样会应用到进程内 `task` 子任务（继承 PreToolUse 链与 SubagentStop），以及 `--subagent-rpc` 进程子任务（在子进程内按其模型配置评估）。
 
 ### 可运行示例
 
@@ -792,7 +820,8 @@ exit 0
 
 - **以当前用户身份执行**：hook 就是普通 shell 命令，拥有你本人的全部权限。只配置你信任的命令，谨慎对待第三方脚本。
 - **payload 不含凭证**：写入 hook stdin 的 JSON 只有可观察的非敏感字段，**绝不包含 API Key 或任何凭证**。
-- **项目级 hook 仅受信任项目启用**：`./.sparrow/config.json` 里的 hook 只有当项目被信任（`--approve` 或信任存储记录）时才加载；不受信任的目录一律忽略项目级 hook，避免克隆仓库即执行任意命令（fail-closed）。
+- **项目级 hook 仅受信任项目启用**：`./.sparrow/config.json` 里的 hook 只有当项目被信任（`--approve` 或信任存储记录）时才加载；不受信任的目录一律忽略项目级 hook，避免克隆仓库即执行任意命令（fail-closed）。全局 `config.toml` 与全局 `config.json` 位于用户自己的配置目录，不在项目目录内，因此不受项目信任门限制。
+- **模型 Hook 的额外成本与工具范围**：`prompt`/`agent` Hook 会向当前模型发起额外请求（费用与延迟由所用模型和频率决定）。`agent` Hook 只暴露内置只读检查工具且不允许嵌套 Hook，但仍会把文件内容、事件输入和命令结果发送给模型提供商；敏感仓库请谨慎开启。
 
 ---
 
@@ -883,7 +912,7 @@ git push origin v0.2.0
 | `~/.sparrow/.credentials.yaml` | 命名凭证存储（建议权限 `0600`） |
 | `~/.sparrow/trust.json` | 目录信任状态持久化 |
 | `~/.sparrow/packages.json` | 包管理 lockfile |
-| `~/.sparrow/config.json` / `.sparrow/config.json` | 全局 / 项目级 Hooks 配置（项目级仅受信任时加载） |
+| `~/.sparrow/config.json` / `config.toml` `[hooks]` / `.sparrow/config.json` | 全局 / 项目级 Hooks 配置（项目级仅受信任时加载） |
 | `~/.config/sparrow/config.toml` 的 `prompts` | 配置追加的模板来源（settings tier） |
 | `--prompt-template <path>` | CLI 追加的模板来源（cli tier，可重复） |
 | `<PROVIDER>_API_KEY` | 各 Provider 的 API Key 回退约定（见[模型与 Provider](#模型与-provider)） |

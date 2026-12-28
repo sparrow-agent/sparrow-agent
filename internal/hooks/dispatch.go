@@ -26,6 +26,7 @@ type Dispatcher struct {
 	set            HookSet
 	runner         *Runner
 	warnLog        io.Writer
+	evaluator      Evaluator
 }
 
 // NewDispatcher builds a dispatcher over the given hook set. It returns nil when
@@ -43,6 +44,15 @@ func NewDispatcher(set HookSet, projectDir string, warnLog io.Writer) *Dispatche
 	}
 }
 
+// SetEvaluator installs the model-backed hook evaluator. Call before any
+// Dispatch; a nil evaluator leaves prompt/agent hooks skipped with a warning.
+func (d *Dispatcher) SetEvaluator(e Evaluator) {
+	if d == nil {
+		return
+	}
+	d.evaluator = e
+}
+
 // Dispatch runs every hook matching (eventType, toolName) in order and returns
 // the merged decision. On a nil dispatcher or no matched hooks it returns the
 // zero HookDecision. A hook that fails to run is warned about and skipped
@@ -58,7 +68,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, eventType, toolName string, i
 		input.TranscriptPath = d.TranscriptPath(input.SessionID)
 	}
 	for _, h := range matched {
-		out, err := d.runner.Run(ctx, h, input)
+		out, err := d.runOne(ctx, eventType, h, input)
 		if err != nil {
 			warnf(d.warnLog, "sparrow: hooks: %s: %v\n", eventType, err)
 			continue // fail-open
@@ -78,6 +88,17 @@ func (d *Dispatcher) Dispatch(ctx context.Context, eventType, toolName string, i
 		}
 	}
 	return dec
+}
+
+func (d *Dispatcher) runOne(ctx context.Context, eventType string, h HookConfig, input HookInput) (HookOutput, error) {
+	if dispatchesModelBacked(h) {
+		if d.evaluator == nil {
+			warnf(d.warnLog, "sparrow: hooks: %s: %s hook skipped: no model evaluator configured\n", eventType, h.EffectiveType())
+			return HookOutput{}, nil
+		}
+		return d.evaluator.Evaluate(ctx, h, input)
+	}
+	return d.runner.Run(ctx, h, input)
 }
 
 // joinNonEmpty joins a and b with sep, dropping empty operands so the result

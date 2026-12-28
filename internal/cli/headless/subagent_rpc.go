@@ -151,7 +151,19 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	if set, herr := run.ResolveHookSet(cwd, run.Trusted(cwd)); herr != nil {
 		fmt.Fprintf(os.Stderr, "sparrow: hooks disabled: %v\n", herr)
 	} else {
-		deps := run.HookDeps{ProjectDir: cwd, WarnLog: os.Stderr}
+		deps := run.HookDeps{
+			ProjectDir: cwd, WarnLog: os.Stderr,
+			ModelSettings: func() run.HookModelSettings {
+				return run.HookModelSettings{
+					Model:        model,
+					ProviderName: providerName,
+					Provider:     prov,
+					GetAPIKey:    creds.GetAPIKey,
+					ProjectDir:   cwd,
+					Tools:        tools,
+				}
+			},
+		}
 		run.InstallChildSeams(&runCfg, run.BuildDispatcher(set, deps), deps)
 	}
 	text, usage, err := runtime.RunSubAgentOnceWithUsage(ctx, sysPrompt, params.Prompt, tools, runCfg)
