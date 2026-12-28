@@ -260,14 +260,14 @@ func AskSide(setCancel func(context.CancelFunc), out io.Writer, host cli.Host, s
 // chainBtwEvent returns the OnEvent observer for a /btw side run: the plugin
 // notifier, with the SessionEnd/PreCompact hook notifier chained after it when
 // hooks are configured, mirroring the REPL's OnEvent composition.
-func chainBtwEvent(host cli.Host) func(agentcore.AgentEvent) {
+func chainBtwEvent(ctx context.Context, host cli.Host) func(agentcore.AgentEvent) {
 	notifier := host.NotifierHandle()
 	d := host.Dispatcher()
 	if d == nil {
 		return notifier
 	}
 	deps := host.HookDeps()
-	hookEvent := hooks.NewHookNotifier(d, deps.SessionID, deps.ProjectDir).Handle
+	hookEvent := hooks.NewHookNotifier(d, deps.SessionID, deps.ProjectDir, ctx).Handle
 	if notifier == nil {
 		return hookEvent
 	}
@@ -294,7 +294,7 @@ func drainSideStream(ctx context.Context, out io.Writer, host cli.Host, stream *
 		reply.Reset()
 	}
 	_, err := runtime.DrainStream(ctx, stream, runtime.StreamHandler{
-		OnEvent: chainBtwEvent(host),
+		OnEvent: chainBtwEvent(ctx, host),
 		OnText: func(delta string) {
 			reply.WriteString(delta)
 		},

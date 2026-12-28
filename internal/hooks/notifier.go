@@ -18,6 +18,7 @@ package hooks
 
 import (
 	"context"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -28,6 +29,7 @@ import (
 // merged decision is intentionally discarded — these events have no in-flight
 // action to veto.
 type HookNotifier struct {
+	ctx        context.Context
 	d          *Dispatcher
 	sessionID  string
 	projectDir string
@@ -36,11 +38,15 @@ type HookNotifier struct {
 // NewHookNotifier returns a notifier over d, or nil when d is nil (no hooks) so
 // the caller can skip the OnEvent wiring entirely. sessionID and projectDir
 // populate every emitted HookInput.
-func NewHookNotifier(d *Dispatcher, sessionID, projectDir string) *HookNotifier {
+func NewHookNotifier(d *Dispatcher, sessionID, projectDir string, runCtx ...context.Context) *HookNotifier {
 	if d == nil {
 		return nil
 	}
-	return &HookNotifier{d: d, sessionID: sessionID, projectDir: projectDir}
+	ctx := context.Background()
+	if len(runCtx) > 0 && runCtx[0] != nil {
+		ctx = runCtx[0]
+	}
+	return &HookNotifier{ctx: ctx, d: d, sessionID: sessionID, projectDir: projectDir}
 }
 
 // Handle maps an observed event to its observer hook and fires it. Events with
@@ -86,7 +92,15 @@ func (n *HookNotifier) Notify(message string) {
 
 // dispatch fires the hooks for an observer event and discards the decision.
 func (n *HookNotifier) dispatch(event string, input HookInput) {
-	n.d.Dispatch(context.Background(), event, "", input)
+	ctx := n.ctx
+	// A terminal event may arrive after Ctrl+C. Give cleanup hooks a single
+	// short grace period, without detaching observers already in flight.
+	if event == "SessionEnd" && ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	n.d.Dispatch(ctx, event, "", input)
 }
 
 // sessionEndReason derives the SessionEnd reason from the run's terminal

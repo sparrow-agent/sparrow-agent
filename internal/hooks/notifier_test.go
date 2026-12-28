@@ -1,10 +1,12 @@
 package hooks
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -50,6 +52,11 @@ func TestSessionEndReason(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			n, out := captureNotifier(t, "SessionEnd")
+			if tc.stop == agentcore.StopReasonAborted {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				n = NewHookNotifier(n.d, n.sessionID, n.projectDir, ctx)
+			}
 			n.Handle(agentcore.AgentEndEvent{Messages: []agentcore.AgentMessage{
 				agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, StopReason: tc.stop},
 			}})
@@ -118,5 +125,36 @@ func TestNotifierIgnoresUnmappedEvents(t *testing.T) {
 	n.Handle(agentcore.ToolExecutionStartEvent{ToolName: "bash"})
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatal("unmapped events must not fire the SessionEnd hook")
+	}
+}
+
+type waitingEvaluator struct{ started chan struct{} }
+
+func (e waitingEvaluator) Evaluate(ctx context.Context, _ HookConfig, _ HookInput) (HookOutput, error) {
+	close(e.started)
+	<-ctx.Done()
+	return HookOutput{}, ctx.Err()
+}
+func TestNotifierCancelsModel(t *testing.T) {
+	d := NewDispatcher(HookSet{"PreCompact": {{Hooks: []HookConfig{{Type: "prompt", Prompt: "check"}}}}}, t.TempDir(), nil)
+	started := make(chan struct{})
+	d.SetEvaluator(waitingEvaluator{started})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); NewHookNotifier(d, "s", "", ctx).Handle(agentcore.CompactionEvent{}) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hook did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hook did not cancel")
+	}
+	if NewHookNotifier(d, "s", "", nil).ctx.Err() != nil {
+		t.Fatal("nil context fallback cancelled")
 	}
 }
