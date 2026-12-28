@@ -150,7 +150,12 @@ func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
 					switch t.(type) {
 					case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool:
 					default:
-						continue
+						// Explicit read-only semantic marker (repo_map, symbol_inspect,
+						// blast_radius); semantic_edit and future tools stay excluded.
+						ro, ok := t.(interface{ ReadOnlySemantic() bool })
+						if !ok || !ro.ReadOnlySemantic() {
+							continue
+						}
 					}
 				}
 				if t.Name() != "goal_complete" && t.Name() != "goal_blocked" {

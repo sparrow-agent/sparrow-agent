@@ -8,7 +8,6 @@
 package jsonrpc
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,11 +29,36 @@ const closeGrace = 5 * time.Second
 // process has exited.
 var ErrClosed = errors.New("jsonrpc: client closed")
 
-// Client is a JSON-RPC 2.0 client bound to a subprocess over its stdio.
+// NotificationHandler receives server->client notifications (method, no id).
+type NotificationHandler func(method string, params json.RawMessage)
+
+// RequestHandler handles bidirectional server->client requests (method + id).
+type RequestHandler func(ctx context.Context, method string, params json.RawMessage) (any, error)
+
+type messageCodec interface {
+	read() ([]byte, error)
+	write(msg any) error
+}
+
+func makeCodec(framing Framing, r io.Reader, w io.Writer) messageCodec {
+	if framing == FramingHeader {
+		return newHeaderCodec(r, w)
+	}
+	return newLineCodec(r, w)
+}
+
+// Client is a JSON-RPC 2.0 client bound to a subprocess over its stdio (or a
+// pipe pair via NewPipeClient in tests). Line framing is the default; LSP uses
+// Content-Length header framing and bidirectional notifications/requests.
 type Client struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	codec   messageCodec
+	framing Framing
+
+	onNotify  NotificationHandler
+	onRequest RequestHandler
 
 	writeMu sync.Mutex // serializes writes to the child's stdin
 	nextID  atomic.Int64
@@ -68,6 +92,13 @@ type Config struct {
 	// Stderr optionally receives the child's stderr (e.g. for logging). When nil
 	// the child's stderr is discarded.
 	Stderr io.Writer
+	// Framing selects newline-delimited (default, MCP/plugins/subagents) or LSP
+	// Content-Length header framing.
+	Framing Framing
+	// OnNotification receives server notifications (e.g. LSP diagnostics).
+	OnNotification NotificationHandler
+	// OnRequest handles server->client requests; nil answers method-not-found.
+	OnRequest RequestHandler
 }
 
 // NewClient starts the subprocess and begins reading its stdout. The caller must
@@ -96,48 +127,97 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	c := &Client{
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		pending: make(map[string]chan res),
-		done:    make(chan struct{}),
+		cmd:       cmd,
+		stdin:     stdin,
+		stdout:    stdout,
+		codec:     makeCodec(cfg.Framing, stdout, stdin),
+		framing:   cfg.Framing,
+		onNotify:  cfg.OnNotification,
+		onRequest: cfg.OnRequest,
+		pending:   make(map[string]chan res),
+		done:      make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
 }
 
-// readLoop reads newline-delimited JSON messages from the child's stdout and
-// dispatches each response to its waiter. It exits when stdout hits EOF/error,
-// failing all outstanding calls.
+// NewPipeClient wraps an existing reader/writer pair (e.g. in-process io.Pipe
+// tests or an already-spawned peer) with the requested framing and handlers.
+// Close closes the pipe ends and waits for the reader goroutine to finish.
+func NewPipeClient(r io.ReadCloser, w io.WriteCloser, framing Framing, onNotify NotificationHandler, onReq RequestHandler) *Client {
+	c := &Client{
+		stdin:     w,
+		stdout:    r,
+		codec:     makeCodec(framing, r, w),
+		framing:   framing,
+		onNotify:  onNotify,
+		onRequest: onReq,
+		pending:   make(map[string]chan res),
+		done:      make(chan struct{}),
+	}
+	go c.readLoop()
+	return c
+}
+
+// readLoop reads framed messages and dispatches responses by id, server
+// notifications to OnNotification and server requests to OnRequest handlers.
+// It exits on EOF/codec error and fails all outstanding calls.
 func (c *Client) readLoop() {
 	defer close(c.done)
-	scanner := bufio.NewScanner(c.stdout)
-	// MCP/plugin payloads (e.g. tool schemas) can be large; raise the line cap.
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
+	for {
+		raw, err := c.codec.read()
+		if err != nil {
+			c.failAll(fmt.Errorf("jsonrpc: reader stopped: %w", err))
+			return
+		}
+		var env struct {
+			ID     *ID             `json:"id,omitempty"`
+			Method string          `json:"method,omitempty"`
+			Params json.RawMessage `json:"params,omitempty"`
+			Result json.RawMessage `json:"result,omitempty"`
+			Error  *Error          `json:"error,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
 			continue
 		}
-		var resp Response
-		if err := json.Unmarshal(line, &resp); err != nil {
-			// A line we can't parse as a response is skipped (it may be a
-			// server->client request/notification, which this minimal client
-			// does not handle).
+		if env.Method != "" {
+			if env.ID == nil {
+				if c.onNotify != nil {
+					c.onNotify(env.Method, env.Params)
+				}
+				continue
+			}
+			go c.handleServerRequest(*env.ID, env.Method, env.Params)
 			continue
 		}
-		if resp.ID == nil {
-			continue // notification from server; nothing to correlate
+		if env.ID == nil {
+			continue
 		}
-		c.deliver(resp.ID.String(), res{resp: &resp})
+		c.deliver(env.ID.String(), res{resp: &Response{
+			JSONRPC: Version, ID: env.ID, Result: env.Result, Error: env.Error,
+		}})
 	}
+}
 
-	err := scanner.Err()
-	if err == nil {
-		err = io.EOF
+func (c *Client) handleServerRequest(id ID, method string, params json.RawMessage) {
+	resp := Response{JSONRPC: Version, ID: &id}
+	if c.onRequest == nil {
+		resp.Error = &Error{Code: -32601, Message: "method not found: " + method}
+	} else {
+		result, err := c.onRequest(context.Background(), method, params)
+		if err != nil {
+			resp.Error = &Error{Code: -32000, Message: err.Error()}
+		} else if result != nil {
+			if raw, merr := json.Marshal(result); merr == nil {
+				resp.Result = raw
+			} else {
+				resp.Error = &Error{Code: -32603, Message: merr.Error()}
+			}
+		} else {
+			resp.Result = json.RawMessage("null")
+		}
 	}
-	c.failAll(fmt.Errorf("jsonrpc: reader stopped: %w", err))
+	_ = c.write(resp)
 }
 
 // deliver hands a response to its waiter (if still registered).
@@ -199,6 +279,9 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 		c.mu.Lock()
 		delete(c.pending, id.String())
 		c.mu.Unlock()
+		if c.framing == FramingHeader {
+			_ = c.Notify("$/cancelRequest", map[string]any{"id": id})
+		}
 		return nil, ctx.Err()
 	case r := <-ch:
 		if r.err != nil {
@@ -226,17 +309,12 @@ func (c *Client) Notify(method string, params any) error {
 	return c.write(req)
 }
 
-// write serializes a message and writes it as one newline-terminated line.
-// Writes are serialized so concurrent callers don't interleave bytes on stdin.
+// write serializes a message through the framing codec. Writes are serialized
+// so concurrent callers don't interleave bytes on stdin.
 func (c *Client) write(msg any) error {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("jsonrpc: marshal request: %w", err)
-	}
-	data = append(data, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if _, err := c.stdin.Write(data); err != nil {
+	if err := c.codec.write(msg); err != nil {
 		return fmt.Errorf("jsonrpc: write: %w", err)
 	}
 	return nil
@@ -275,6 +353,13 @@ func (c *Client) CloseWithGrace(grace time.Duration) error {
 			case <-c.done:
 			case <-timer.C:
 			}
+		}
+		if c.cmd == nil {
+			// Pipe-backed test/peer client: closing stdout ends readLoop.
+			_ = c.stdout.Close()
+			<-c.done
+			<-closed
+			return
 		}
 		// Signal the group before reaping the leader so its PID cannot be reused.
 		// Descendants may keep stdout open even after the leader has exited.
