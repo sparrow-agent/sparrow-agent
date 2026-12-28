@@ -359,7 +359,8 @@ func findRelatedTests(dir, shortName string) []string {
 	var tests []string
 	fset := token.NewFileSet()
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), "_test.go") {
+		// Never follow symlinks (including _test.go symlinks to files outside root).
+		if !de.Type().IsRegular() || !strings.HasSuffix(de.Name(), "_test.go") {
 			continue
 		}
 		full := filepath.Join(dir, de.Name())

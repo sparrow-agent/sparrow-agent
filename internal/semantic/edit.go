@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -68,6 +69,25 @@ func ApplySemanticEdit(ctx context.Context, root string, snap *agenttool.FileSna
 	node, _, doc := findDeclByPath(f, req.SymbolPath)
 	if node == nil {
 		return SemanticEditResult{}, fmt.Errorf("semantic_edit: symbol %q not found in %s", req.SymbolPath, req.File)
+	}
+	// findDeclByPath returns the enclosing GenDecl for type/var/const symbols;
+	// replacing a whole group or multi-name spec would silently delete sibling
+	// declarations. Refuse grouped/multi-name declarations explicitly.
+	if gd, ok := node.(*ast.GenDecl); ok {
+		if len(gd.Specs) != 1 {
+			return SemanticEditResult{}, fmt.Errorf("semantic_edit: %q is inside a grouped %s (...) block with %d specs; refusing to overwrite sibling declarations (use edit for group edits)", req.SymbolPath, gd.Tok, len(gd.Specs))
+		}
+		if vs, ok := gd.Specs[0].(*ast.ValueSpec); ok && len(vs.Names) != 1 {
+			return SemanticEditResult{}, fmt.Errorf("semantic_edit: declaration %s declares multiple names; refusing to overwrite sibling names (use edit)", req.SymbolPath)
+		}
+	}
+	// Replacement must itself be exactly one top-level declaration.
+	replFile, rerr := parser.ParseFile(token.NewFileSet(), "replacement.go", []byte("package replacement\n"+req.Replacement), parser.ParseComments)
+	if rerr != nil {
+		return SemanticEditResult{}, fmt.Errorf("semantic_edit: replacement is not valid declaration source: %w", rerr)
+	}
+	if len(replFile.Decls) != 1 {
+		return SemanticEditResult{}, fmt.Errorf("semantic_edit: replacement must contain exactly one declaration (got %d)", len(replFile.Decls))
 	}
 
 	startOff := fset.Position(node.Pos()).Offset

@@ -190,7 +190,8 @@ func parseDirGoFiles(fset *token.FileSet, dir string) ([]parsedGoFile, error) {
 	}
 	var out []parsedGoFile
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".go") {
+		// Only parse regular files: never follow symlinked .go files outside root.
+		if !de.Type().IsRegular() || !strings.HasSuffix(de.Name(), ".go") {
 			continue
 		}
 		full := filepath.Join(dir, de.Name())

@@ -41,6 +41,8 @@ type LSPClient struct {
 	debounce time.Duration
 	timeout  time.Duration
 
+	startMu     sync.Mutex // serializes EnsureStarted lifecycle with Close
+	checkMu     sync.Mutex // serializes CheckFile version increments and wire order
 	mu          sync.Mutex
 	rpc         *jsonrpc.Client
 	initialized bool
@@ -191,6 +193,8 @@ func (c *LSPClient) Available() bool {
 
 // EnsureStarted lazily launches and initializes the LSP subprocess.
 func (c *LSPClient) EnsureStarted(ctx context.Context) error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
 	c.mu.Lock()
 	if c.initialized {
 		c.mu.Unlock()
@@ -202,6 +206,7 @@ func (c *LSPClient) EnsureStarted(ctx context.Context) error {
 	root := c.root
 	c.mu.Unlock()
 
+	spawnedHere := rpc == nil
 	if rpc == nil {
 		if _, err := exec.LookPath(cmd); err != nil {
 			c.setErr(err.Error())
@@ -240,16 +245,28 @@ func (c *LSPClient) EnsureStarted(ctx context.Context) error {
 	}
 
 	rootURI := pathToURI(root)
+	cleanupFailedStart := func() {
+		if spawnedHere {
+			_ = rpc.Close()
+			c.mu.Lock()
+			if c.rpc == rpc {
+				c.rpc = nil
+			}
+			c.mu.Unlock()
+		}
+	}
 	if _, err := rpc.Call(ctx, "initialize", map[string]any{
 		"processId":    os.Getpid(),
 		"rootUri":      rootURI,
 		"capabilities": map[string]any{},
 	}); err != nil {
 		c.setErr(err.Error())
+		cleanupFailedStart()
 		return fmt.Errorf("semantic/lsp initialize: %w", err)
 	}
 	if err := rpc.Notify("initialized", map[string]any{}); err != nil {
 		c.setErr(err.Error())
+		cleanupFailedStart()
 		return fmt.Errorf("semantic/lsp initialized: %w", err)
 	}
 	c.mu.Lock()
@@ -263,6 +280,9 @@ func (c *LSPClient) EnsureStarted(ctx context.Context) error {
 // server omits version, a quiet debounce window). Timeout or cancellation
 // returns DiagnosticPending, never "0 errors".
 func (c *LSPClient) CheckFile(ctx context.Context, absPath string, content []byte) ([]Diagnostic, DiagnosticState, error) {
+	// Serialize version assignment and wire send order for concurrent callers.
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
 	if err := c.EnsureStarted(ctx); err != nil {
 		return nil, DiagnosticUnknown, err
 	}
@@ -378,6 +398,8 @@ func (c *LSPClient) Stats() LSPStats {
 
 // Close sends shutdown + exit and terminates the LSP subprocess.
 func (c *LSPClient) Close() error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
 	c.mu.Lock()
 	rpc := c.rpc
 	c.rpc = nil
