@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 type goTestEvent struct {
@@ -61,7 +62,10 @@ func (v GoTestVerifier) Run(ctx context.Context, req VerifyRequest) ([]Evidence,
 	cmd := exec.CommandContext(ctx, "go", args...)
 	procgroup.Configure(cmd)
 	cmd.Dir = req.WorkingDir
-	cmd.Env = append(os.Environ(), req.Env...)
+	// Scrub credential-shaped vars and SPARROW_* internals so test binaries
+	// cannot leak ambient secrets into failure summaries/session logs; explicit
+	// req.Env entries are appended last.
+	cmd.Env = append(provider.ScrubEnv(os.Environ(), nil), req.Env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

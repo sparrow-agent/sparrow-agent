@@ -199,3 +199,67 @@ func TestWriteArtifactEmptyDirWritesNothing(t *testing.T) {
 		t.Fatalf("expected digest only and no path, got %q %q", dig, path)
 	}
 }
+
+func TestBuildVerifierMultiPackage(t *testing.T) {
+	// Two explicit main packages + two explicit library packages must all build
+	// cleanly with `-o os.DevNull` and never write executables into WorkingDir.
+	dir := writeTempGoMod(t, map[string]string{
+		"lib1/l1.go":       "package lib1\nfunc V() int { return 1 }\n",
+		"lib2/l2.go":       "package lib2\nfunc V() int { return 2 }\n",
+		"cmd/app1/main.go": "package main\nfunc main() {}\n",
+		"cmd/app2/main.go": "package main\nfunc main() {}\n",
+	})
+	for _, args := range [][]string{
+		{"./cmd/app1", "./cmd/app2", "./lib1", "./lib2"},
+		{"./..."},
+		{"./cmd/app1"},
+	} {
+		evs, err := (BuildVerifier{}).Run(context.Background(), VerifyRequest{
+			WorkingDir:          dir,
+			CandidateSnapshotID: "cand-mp",
+			Criterion:           Criterion{ID: "b", Verifier: "build", Args: args},
+		})
+		if err != nil {
+			t.Fatalf("BuildVerifier %v: %v", args, err)
+		}
+		if len(evs) != 1 || evs[0].Status != StatusPassed {
+			t.Fatalf("BuildVerifier %v failed: %+v", args, evs)
+		}
+	}
+	for _, bin := range []string{"app1", "app2"} {
+		if _, err := os.Stat(filepath.Join(dir, bin)); err == nil {
+			t.Fatalf("BuildVerifier left binary %s in repository root", bin)
+		}
+	}
+}
+
+func TestVerifiersScrubSecretsFromEnv(t *testing.T) {
+	secret := "super-secret-token-value-12345"
+	t.Setenv("ACME_API_KEY", secret)
+	t.Setenv("SPARROW_INTERNAL_TEST_TOKEN", "another-"+secret)
+
+	failDir := writeTempGoMod(t, map[string]string{
+		"a_test.go": `package tmp
+import (
+	"os"
+	"testing"
+)
+func TestLeaky(t *testing.T) {
+	t.Fatalf("got key=%s tok=%s", os.Getenv("ACME_API_KEY"), os.Getenv("SPARROW_INTERNAL_TEST_TOKEN"))
+}
+`,
+	})
+	evs, err := (GoTestVerifier{}).Run(context.Background(), VerifyRequest{
+		WorkingDir: failDir,
+		Criterion:  Criterion{ID: "leak", Verifier: "go_test"},
+	})
+	if err != nil {
+		t.Fatalf("GoTestVerifier: %v", err)
+	}
+	if strings.Contains(evs[0].Summary, secret) || strings.Contains(evs[0].Summary, "another-") {
+		t.Fatalf("secret leaked into test failure summary: %s", evs[0].Summary)
+	}
+	if !strings.Contains(evs[0].Summary, "got key=") {
+		t.Fatalf("expected failure summary to still include test error text, got %s", evs[0].Summary)
+	}
+}

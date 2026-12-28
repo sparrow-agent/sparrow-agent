@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/procgroup"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
 // BuildVerifier runs `go build -o os.DevNull` on target packages (default
@@ -22,6 +23,10 @@ type BuildVerifier struct{}
 func (BuildVerifier) Kind() string { return "build" }
 
 func (v BuildVerifier) Run(ctx context.Context, req VerifyRequest) ([]Evidence, error) {
+	// cmd/go special-cases base.IsNull(BuildO) (os.DevNull, and case-insensitive
+	// "NUL" on Windows) by resetting BuildO to "" — a compile-only build that
+	// writes NO binary and supports any number of packages (see
+	// cmd/go/internal/work/build.go). Verified by TestBuildVerifierMultiPackage.
 	args := []string{"build", "-o", os.DevNull}
 	if len(req.Criterion.Args) > 0 {
 		args = append(args, req.Criterion.Args...)
@@ -36,7 +41,7 @@ func runSimpleCommand(ctx context.Context, kind string, req VerifyRequest, bin s
 	cmd := exec.CommandContext(ctx, bin, args...)
 	procgroup.Configure(cmd)
 	cmd.Dir = req.WorkingDir
-	cmd.Env = append(os.Environ(), req.Env...)
+	cmd.Env = append(provider.ScrubEnv(os.Environ(), nil), req.Env...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

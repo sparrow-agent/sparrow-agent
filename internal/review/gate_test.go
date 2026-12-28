@@ -434,3 +434,26 @@ func TestDeliveryGateThoroughRaceLevel(t *testing.T) {
 		t.Fatalf("expected passed outcome, got %+v", g.LastOutcome())
 	}
 }
+
+func TestDeliveryGateTestOnlyDirectoryDoesNotFailBuild(t *testing.T) {
+	// Pure _test.go package dir (e.g. external black-box test-only folder with
+	// no non-test .go files at all) must not fail go build.
+	dir := initGateTestRepo(t, map[string]string{
+		"go.mod":          "module example.com/gate\n\ngo 1.24\n",
+		"math.go":         "package gate\nfunc Add(a, b int) int { return a + b }\n",
+		"itest/x_test.go": "package itest\nimport \"testing\"\nfunc TestSmoke(t *testing.T) { if 1+1 != 2 { t.Fatal(\"no\") } }\n",
+	})
+	g := NewDeliveryGate(trustedGate(GateConfig{Cwd: dir, Level: "standard", MaxRetries: 2}))
+	g.BeginRun(context.Background())
+	_ = os.WriteFile(filepath.Join(dir, "itest/x_test.go"), []byte("package itest\nimport \"testing\"\nfunc TestSmoke(t *testing.T) { t.Log(\"ok\") }\n"), 0o644)
+
+	if _, block := g.Check(context.Background()); block {
+		t.Fatalf("test-only directory change must not bounce on build: %s", g.LastSummary())
+	}
+	if !g.LastOutcome().Passed {
+		t.Fatalf("expected passed outcome, summary=%s", g.LastSummary())
+	}
+	if strings.Contains(g.LastSummary(), "no non-test") {
+		t.Fatalf("unexpected build error summary: %s", g.LastSummary())
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -311,7 +312,7 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 		softNotes    []string
 	)
 
-	runCrit := func(id, title, verifierName string, v verification.Verifier) ([]verification.Evidence, bool) {
+	runCrit := func(id, title, verifierName string, v verification.Verifier, args []string) ([]verification.Evidence, bool) {
 		vctx, cancel := context.WithTimeout(ctx, timeout)
 		evs, runErr := v.Run(vctx, verification.VerifyRequest{
 			BaseSnapshotID:      baseSnapID,
@@ -325,7 +326,7 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 				ID:       id,
 				Title:    title,
 				Verifier: verifierName,
-				Args:     pkgs,
+				Args:     args,
 				Required: true,
 			},
 		})
@@ -344,7 +345,7 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 				infraIssues = append(infraIssues, fmt.Sprintf("%s (%s): %s", id, statusLabel(timedOut, ev.Status), evSummary(ev)))
 			case ev.Status == verification.StatusFailed:
 				ok = false
-				hardFailures = append(hardFailures, fmt.Sprintf("%s %s: %s", verifierName, strings.Join(pkgs, " "), evSummary(ev)))
+				hardFailures = append(hardFailures, fmt.Sprintf("%s %s: %s", verifierName, strings.Join(args, " "), evSummary(ev)))
 			case ev.Status == verification.StatusInconclusive || ev.Status == verification.StatusSkipped:
 				softNotes = append(softNotes, id+": "+evSummary(ev))
 			}
@@ -356,14 +357,26 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 		return evs, ok
 	}
 
-	buildOK := false
-	_, buildOK = runCrit("build", "go build "+strings.Join(pkgs, " "), "build", verification.BuildVerifier{})
+	// `go build <dir>` fails with "no non-test Go files" on directories holding
+	// only *_test.go. Exclude those from go build only; go test still receives
+	// every affected package (and handles test-only dirs natively).
+	var buildPkgs []string
+	for _, p := range pkgs {
+		if hasNonTestGoFiles(cwd, p) {
+			buildPkgs = append(buildPkgs, p)
+		}
+	}
+	buildRan := len(buildPkgs) > 0
+	buildOK := true
+	if buildRan {
+		_, buildOK = runCrit("build", "go build "+strings.Join(buildPkgs, " "), "build", verification.BuildVerifier{}, buildPkgs)
+	}
 
 	testOK := false
 	testEffectivePass := false
 	if buildOK && ctx.Err() == nil && level != "minimal" {
 		testOK = true
-		_, testOK = runCrit("go_test", "go test -json -count=1 "+strings.Join(pkgs, " "), "go_test", verification.GoTestVerifier{})
+		_, testOK = runCrit("go_test", "go test -json -count=1 "+strings.Join(pkgs, " "), "go_test", verification.GoTestVerifier{}, pkgs)
 		testEffectivePass = testOK && g.evidence.HasEffectivePass(candSnapID, "go_test")
 	}
 
@@ -376,7 +389,7 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 			softNotes = append(softNotes, "race not run: "+why)
 		} else {
 			raceOK = true
-			_, raceOK = runCrit("race", "go test -race -json -count=1 "+strings.Join(pkgs, " "), "race", verification.GoTestVerifier{Race: true})
+			_, raceOK = runCrit("race", "go test -race -json -count=1 "+strings.Join(pkgs, " "), "race", verification.GoTestVerifier{Race: true}, pkgs)
 			raceEffectivePass = raceOK && g.evidence.HasEffectivePass(candSnapID, "race")
 		}
 	}
@@ -438,14 +451,18 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 			return retries, "", s, false, ""
 		}
 
-		var checks string
-		if level == "minimal" {
-			checks = "go build"
-		} else if testEffectivePass {
-			checks = "go build & go test"
-		} else {
-			checks = "go build (go test inconclusive/skipped)"
+		var buildParts []string
+		if buildRan {
+			buildParts = append(buildParts, "go build")
 		}
+		var parts []string
+		parts = append(parts, buildParts...)
+		if level != "minimal" {
+			if testEffectivePass {
+				parts = append(parts, "go test")
+			}
+		}
+		checks := strings.Join(parts, " & ")
 		if level == "thorough" {
 			if raceEffectivePass {
 				checks += " & -race"
@@ -454,8 +471,13 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 			}
 		}
 		s := fmt.Sprintf("✓ Verified: %s PASS (%d pkg)", checks, len(pkgs))
-		if !testEffectivePass && level != "minimal" {
+		switch {
+		case !buildRan && level == "minimal":
+			s = fmt.Sprintf("✓ Verified: test-only directory(s) with no non-test build target (%d pkg; minimal runs go build only)", len(pkgs))
+		case level != "minimal" && !testEffectivePass && buildRan:
 			s = fmt.Sprintf("✓ Build verified (go test had no effective pass — no tests or all skipped; %d pkg)", len(pkgs))
+		case level != "minimal" && !testEffectivePass && !buildRan:
+			s = fmt.Sprintf("✓ Test-only directory(s): go test did not fail (inconclusive/skipped; %d pkg)", len(pkgs))
 		}
 		if len(softNotes) > 0 {
 			s += " · " + strings.Join(shortList(softNotes, 3), "; ")
@@ -640,14 +662,53 @@ func affectedGoPackages(cwd string, relPaths []string) []string {
 	return pkgs
 }
 
+func hasNonTestGoFiles(cwd, pkgPattern string) bool {
+	if strings.Contains(pkgPattern, "...") {
+		return true
+	}
+	dir := cwd
+	if pkgPattern != "." {
+		dir = filepath.Join(cwd, filepath.FromSlash(pkgPattern))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func raceSupported() (bool, string) {
-	if runtime.GOOS == "windows" {
-		return false, "race detector is not supported on Windows"
+	// Keep in sync with Go's -race supported targets (Windows deliberately not
+	// claimed here since a cgo toolchain is rarely preinstalled there).
+	type platform struct{ goos, goarch string }
+	supported := map[platform]bool{
+		{"darwin", "amd64"}: true, {"darwin", "arm64"}: true,
+		{"linux", "amd64"}: true, {"linux", "arm64"}: true,
+		{"linux", "ppc64le"}: true, {"linux", "s390x"}: true,
+		{"freebsd", "amd64"}: true, {"netbsd", "amd64"}: true, {"openbsd", "amd64"}: true,
+	}
+	if !supported[platform{runtime.GOOS, runtime.GOARCH}] {
+		return false, fmt.Sprintf("race detector is not supported on %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	if os.Getenv("CGO_ENABLED") == "0" {
 		return false, "CGO_ENABLED=0 disables the race detector"
 	}
-	return true, ""
+	for _, cc := range []string{"cc", "gcc", "clang"} {
+		if _, err := exec.LookPath(cc); err == nil {
+			return true, ""
+		}
+	}
+	return false, "no C compiler (cc/gcc/clang) on PATH for -race"
 }
 
 func statusLabel(timedOut bool, s verification.Status) string {
