@@ -71,8 +71,7 @@ func (m Model) handlePredictionDone(msg predictionDoneMsg) (tea.Model, tea.Cmd) 
 	}
 	m.input.SetValue(text)
 	m.prediction.prefill = text
-	m.menu.refresh(m.input.Value(), m.slash)
-	m.fileMenu.close()
+	syncCmd := m.syncComposerState()
 	m.relayout()
-	return m, nil
+	return m, syncCmd
 }

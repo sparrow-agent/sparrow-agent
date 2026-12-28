@@ -141,7 +141,7 @@ func styleSessionSamples(src StyleSources) []string {
 				continue
 			}
 			text := agentcore.ContentToText(um.Content)
-			if strings.TrimSpace(text) == "" || strings.Contains(text, "<system-reminder>") {
+			if strings.TrimSpace(text) == "" || isSyntheticUserText(text) {
 				continue
 			}
 			out = append(out, text)
@@ -223,10 +223,19 @@ func lastUserText(msgs agentcore.MessageList) string {
 			continue
 		}
 		text := agentcore.ContentToText(um.Content)
-		if strings.TrimSpace(text) == "" || strings.Contains(text, "<system-reminder>") {
+		if strings.TrimSpace(text) == "" || isSyntheticUserText(text) {
 			continue
 		}
 		return text
 	}
 	return ""
+}
+
+// isSyntheticUserText reports UserMessage content that was injected by tooling
+// rather than typed as a user prompt (reminders or ! shell execution records).
+func isSyntheticUserText(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.Contains(t, "<system-reminder>") ||
+		strings.Contains(t, "<bash-input>") ||
+		strings.HasPrefix(t, "User executed a shell command in the working directory:")
 }

@@ -14,12 +14,14 @@ import (
 
 type fakeMem struct {
 	searches []memory.SearchOptions
+	queries  []string
 	byType   map[string][]memory.SearchResult
 	errType  string
 }
 
 func (f *fakeMem) Search(query string, opts memory.SearchOptions) ([]memory.SearchResult, error) {
 	f.searches = append(f.searches, opts)
+	f.queries = append(f.queries, query)
 	if opts.Type == f.errType {
 		return nil, errors.New("index error")
 	}
@@ -80,7 +82,11 @@ func TestCollectStyleFiltersAndSources(t *testing.T) {
 			{ID: "newer", Cwd: proj, UpdatedAt: now.Add(-time.Hour)},
 		},
 		msgs: map[string]agentcore.MessageList{
-			"older": {userMsg("老提示"), userMsg("<system-reminder>注入</system-reminder>")},
+			"older": {
+				userMsg("老提示"),
+				userMsg("<system-reminder>注入</system-reminder>"),
+				userMsg("User executed a shell command in the working directory:\n<bash-input>\nls -la\n</bash-input>\n<bash-output exit-code=\"0\">\nfile1\n</bash-output>"),
+			},
 			"newer": {
 				agentcore.AssistantMessage{RoleField: agentcore.RoleAssistant, Content: agentcore.ContentList{agentcore.NewTextContent("助手的话")}},
 				userMsg("最新同项目提示"),
@@ -100,12 +106,19 @@ func TestCollectStyleFiltersAndSources(t *testing.T) {
 	if !strings.Contains(block, "简洁 偏好") || !strings.Contains(block, "不要写废话") {
 		t.Fatalf("missing memory samples: %v", got)
 	}
-	if strings.Contains(block, "当前会话提示不应重复") || strings.Contains(block, "助手的话") {
-		t.Fatalf("current session or assistant leaked: %v", got)
+	if strings.Contains(block, "当前会话提示不应重复") || strings.Contains(block, "助手的话") || strings.Contains(block, "bash-input") || strings.Contains(block, "ls -la") {
+		t.Fatalf("current session, assistant, or shell context leaked: %v", got)
 	}
-	// Memory comes first, then session prompts newest-first.
+	// Memory comes first, then session prompts newest-first; shell output must not crowd out real prompts.
 	if len(got) < 2 || got[len(got)-1] != "老提示" {
 		t.Fatalf("expected older session sample last, got %v", got)
+	}
+
+	// Query for memory search must also come from the real user prompt, not a trailing shell record.
+	lastShell := agentcore.ContentList{agentcore.NewTextContent("User executed a shell command in the working directory:\n<bash-input>pwd</bash-input>")}
+	q := lastUserText(agentcore.MessageList{userMsg("真实问题"), agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: lastShell}})
+	if q != "真实问题" {
+		t.Fatalf("lastUserText returned synthetic shell context: %q", q)
 	}
 
 	for _, o := range mem.searches {

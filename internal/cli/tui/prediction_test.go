@@ -87,6 +87,19 @@ func TestPredictionLifecycleAndDraftProtection(t *testing.T) {
 
 type teaMsgBox struct{ v interface{} }
 
+func TestPredictionShellStyleSyncsComposerMode(t *testing.T) {
+	m, _ := newBtwTestModel(t, "x")
+	m.prediction.enabled = true
+	m.prediction.seq = 3
+	m.input.Clear()
+
+	tm, _ := m.handlePredictionDone(predictionDoneMsg{text: "!git status", seq: 3})
+	m = tm.(Model)
+	if m.input.shellMode != shellModeContext {
+		t.Fatalf("expected shellModeContext for ! prediction, got %v", m.input.shellMode)
+	}
+}
+
 func TestPredictionDisabledAndPlanModeSkip(t *testing.T) {
 	m, s := newBtwTestModel(t, "x")
 	if m.schedulePromptPrediction() != nil {
