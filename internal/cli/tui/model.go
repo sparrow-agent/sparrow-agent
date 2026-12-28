@@ -98,6 +98,11 @@ type Model struct {
 	// startRecapFn launches an isolated background recap request. It is bound to
 	// runSession.recapCmd by withSession; nil for a session-less model.
 	startRecapFn func(turns int, auto bool, reqSeq int) tea.Cmd
+	// startPredictFn launches an isolated next-prompt prediction request; nil
+	// when session-less.
+	startPredictFn func(seq int, withStyle bool) tea.Cmd
+	// prediction owns next-prompt prediction state.
+	prediction predictionState
 
 	// recap owns auto-recap focus tracking, timer/request generations, and the
 	// last turn count already recapped.
@@ -324,6 +329,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		defaultModel:  opts.DefaultModel,
 		spinner:       newSpinner(theme),
 		recap:         newRecapState(opts.AutoRecap),
+		prediction:    newPredictionState(opts.PredictPrompt, opts.PredictPromptHistory),
 		pastes:        make(map[int]string),
 		images:        make(map[int]string),
 	}
@@ -338,6 +344,7 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.session = s
 	m.startRunFn = s.startRun
 	m.startRecapFn = s.recapCmd
+	m.startPredictFn = s.predictPromptCmd
 	m.interruptFn = s.interrupt
 	// Rebind the registry to the session's own one (assembled against s.live, the
 	// very config the run loop reads via buildConfig) so /model mutates the live
@@ -501,6 +508,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case recapDoneMsg:
 		return m.handleRecapDone(msg)
+
+	case predictionDoneMsg:
+		return m.handlePredictionDone(msg)
 
 	case btwDoneMsg:
 		if msg.seq == m.btwSeq {
@@ -884,11 +894,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queued = nil
 		}
 		m.relayout()
-		var recapCmd tea.Cmd
+		var recapCmd, predictionCmd tea.Cmd
 		if succeeded {
 			recapCmd = m.scheduleAutoRecap()
+			predictionCmd = m.schedulePromptPrediction()
 		}
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd)
+		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd)
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -964,6 +975,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if !m.running && m.configPicker.active {
 		return m.handleConfigPickerKey(msg)
+	}
+	if !m.running {
+		// Any idle key press invalidates a not-yet-returned prediction request so
+		// late results never land while the user is actively typing or navigating.
+		m.invalidatePrediction()
 	}
 
 	// While idle with the /model selector overlay open, ↑/↓/j/k/Enter/Ctrl+S/Esc
@@ -1435,6 +1451,7 @@ func (m Model) submitSlashSelected() (tea.Model, tea.Cmd) {
 // run; a hybrid (plugin) command shows its notifications then runs its prompt.
 // An unknown command surfaces the resolver error as a system block.
 func (m Model) runSlash(line string) (tea.Model, tea.Cmd) {
+	m.invalidatePrediction()
 	return m.execSlash(line, true)
 }
 
@@ -1626,6 +1643,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.invalidateRecap()
+		m.invalidatePrediction()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Compacting conversation")
 		m.running = true
@@ -1783,6 +1801,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.invalidateRecap()
+		m.invalidatePrediction()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
@@ -2094,6 +2113,8 @@ func (m Model) bannerOptions() Options {
 
 func (m *Model) resetTranscriptForSession() {
 	m.invalidateRecap()
+	m.invalidatePrediction()
+	m.prediction.prefill = ""
 	m.recap.lastAutoRev = -1
 	m.cancelBtwRun()
 	m.toolCards = make(map[string]*toolCard)
@@ -2252,6 +2273,8 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.invalidateRecap()
+	m.invalidatePrediction()
+	m.prediction.prefill = ""
 	ch, cmd := m.startRunFn(prompt)
 	m.runCh = ch
 	m.running = true

@@ -520,35 +520,51 @@ func (m ModelEntry) ResolveSamplingParams(thinkingLevel string) (SamplingParams,
 // existing snake_case keys for 100% CLI compatibility. APIKey is excluded from
 // JSON serialization.
 type Config struct {
-	Connections     map[string]Connection `toml:"connections,omitempty" json:"connections,omitempty"`
-	Connection      string                `toml:"connection,omitempty" json:"connection,omitempty"`
-	Model           string                `toml:"model,omitempty" json:"model,omitempty"`
-	BaseURL         string                `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
-	APIKey          string                `toml:"api_key,omitempty" json:"-"`
-	Credential      string                `toml:"credential,omitempty" json:"credential,omitempty"`
-	Protocol        string                `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	Provider        string                `toml:"provider,omitempty" json:"provider,omitempty"`
-	ThinkingLevel   string                `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
-	OutputFormat    string                `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
-	Theme           string                `toml:"theme,omitempty" json:"theme,omitempty"`
-	ShowThinking    *bool                 `toml:"show_thinking,omitempty" json:"showThinking,omitempty"`
-	ShowToolCalls   *bool                 `toml:"show_tool_calls,omitempty" json:"showToolCalls,omitempty"`
-	ContextWindow   IntOrString           `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
-	NoTools         bool                  `toml:"no_tools,omitempty" json:"noTools,omitempty"`
-	NoSkills        bool                  `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
-	Approve         bool                  `toml:"approve,omitempty" json:"approve,omitempty"`
-	SystemPrompt    string                `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
-	AllowedTools    []string              `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
-	DisallowedTools []string              `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
-	Prompts         []string              `toml:"prompts,omitempty" json:"prompts,omitempty"`
-	DisabledPlugins []string              `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
-	Models          []ModelEntry          `toml:"models,omitempty" json:"models,omitempty"`
+	Connections   map[string]Connection `toml:"connections,omitempty" json:"connections,omitempty"`
+	Connection    string                `toml:"connection,omitempty" json:"connection,omitempty"`
+	Model         string                `toml:"model,omitempty" json:"model,omitempty"`
+	BaseURL       string                `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	APIKey        string                `toml:"api_key,omitempty" json:"-"`
+	Credential    string                `toml:"credential,omitempty" json:"credential,omitempty"`
+	Protocol      string                `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	Provider      string                `toml:"provider,omitempty" json:"provider,omitempty"`
+	ThinkingLevel string                `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	OutputFormat  string                `toml:"output_format,omitempty" json:"outputFormat,omitempty"`
+	Theme         string                `toml:"theme,omitempty" json:"theme,omitempty"`
+	ShowThinking  *bool                 `toml:"show_thinking,omitempty" json:"showThinking,omitempty"`
+	ShowToolCalls *bool                 `toml:"show_tool_calls,omitempty" json:"showToolCalls,omitempty"`
+	PredictPrompt *bool                 `toml:"predict_prompt,omitempty" json:"predictPrompt,omitempty"`
+	// PredictPromptHistory controls whether next-prompt prediction also samples
+	// user/feedback memories and same-project recent user prompts for tone.
+	// Defaults to true when predict_prompt is enabled and this key is omitted.
+	PredictPromptHistory *bool        `toml:"predict_prompt_history,omitempty" json:"predictPromptHistory,omitempty"`
+	ContextWindow        IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	NoTools              bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
+	NoSkills             bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
+	Approve              bool         `toml:"approve,omitempty" json:"approve,omitempty"`
+	SystemPrompt         string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	AllowedTools         []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
+	DisallowedTools      []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
+	Prompts              []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
+	DisabledPlugins      []string     `toml:"disabled_plugins,omitempty" json:"disabledPlugins,omitempty"`
+	Models               []ModelEntry `toml:"models,omitempty" json:"models,omitempty"`
 
 	Memory     MemorySettings     `toml:"memory,omitempty" json:"memory,omitempty"`
 	Checkpoint CheckpointSettings `toml:"checkpoint,omitempty" json:"checkpoint,omitempty"`
 	Compaction CompactionSettings `toml:"compaction,omitempty" json:"compaction,omitempty"`
 	Dream      DreamSettings      `toml:"dream,omitempty" json:"dream,omitempty"`
 	Recap      RecapSettings      `toml:"recap,omitempty" json:"recap,omitempty"`
+}
+
+// IsPredictPrompt reports whether next-prompt prediction is enabled (default off).
+func (c Config) IsPredictPrompt() bool {
+	return c.PredictPrompt != nil && *c.PredictPrompt
+}
+
+// IsPredictPromptHistory reports whether prediction reads historical style
+// sources (default true; only applies when predict_prompt is enabled).
+func (c Config) IsPredictPromptHistory() bool {
+	return c.PredictPromptHistory == nil || *c.PredictPromptHistory
 }
 
 // IsShowThinking reports whether reasoning blocks should be displayed. The

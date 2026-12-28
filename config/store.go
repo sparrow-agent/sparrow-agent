@@ -272,6 +272,7 @@ var knownTopLevelKeys = []string{
 	"model", "base_url", "api_key", "credential", "protocol", "provider",
 	"thinking_level", "output_format", "context_window", "no_tools", "no_skills",
 	"approve", "system_prompt", "allowed_tools", "disallowed_tools", "prompts",
+	"predict_prompt", "predict_prompt_history",
 	"disabled_plugins", "connection", "connections", "models", "memory", "checkpoint", "compaction", "dream",
 }
 

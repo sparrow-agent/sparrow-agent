@@ -165,6 +165,10 @@ type cliOptions struct {
 	showToolCalls bool
 	// autoRecap controls the optional TUI focus-loss recap.
 	autoRecap bool
+	// predictPrompt and predictPromptHistory control optional TUI next-prompt
+	// prediction and whether it samples historical style sources.
+	predictPrompt        bool
+	predictPromptHistory bool
 	// cwd, when non-empty, is the working directory sparrow switches to before doing
 	// anything else (matches the Claude Agent SDK's cwd option / git -C). Every
 	// cwd-derived resolution — built-in tool file roots, project trust, hooks
@@ -253,7 +257,7 @@ func main() {
 		os.Exit(pkgcmd.Run(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	opts := cliOptions{showThinking: true, showToolCalls: true, autoRecap: true}
+	opts := cliOptions{showThinking: true, showToolCalls: true, autoRecap: true, predictPromptHistory: true}
 	flag.StringVarP(&opts.prompt, "print", "p", "", "prompt to run in headless print mode")
 	flag.StringVar(&opts.connection, "connection", "", "select a named [connections.name] gateway")
 	flag.StringVarP(&opts.model, "model", "m", "openrouter/free", "model id to run against (a well-known model name like claude-opus-4-8 or deepseek-chat auto-selects its provider when --provider/--protocol/--base-url are unset)")
@@ -428,6 +432,8 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	opts.showThinking = cfg.IsShowThinking()
 	opts.showToolCalls = cfg.IsShowToolCalls()
 	opts.autoRecap = cfg.Recap.IsEnabled()
+	opts.predictPrompt = cfg.IsPredictPrompt()
+	opts.predictPromptHistory = cfg.IsPredictPromptHistory()
 	if cfg.NoTools && !changed("no-tools") {
 		opts.noTools = true
 	}
@@ -863,6 +869,8 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				HideToolCalls:         !opts.showToolCalls,
 				AutoRecap:             opts.autoRecap,
 				Dream:                 opts.dreamCfg,
+				PredictPrompt:         opts.predictPrompt,
+				PredictPromptHistory:  opts.predictPromptHistory,
 			})
 			if err != nil {
 				fmt.Fprintf(errOut, "sparrow: %v\n", err)

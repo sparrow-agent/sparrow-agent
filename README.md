@@ -272,6 +272,8 @@ TUI 支持 `theme`（或 `--theme`）选择七套内置主题，`show_thinking` 
 
 `/recap` 可在 TUI 与 `--no-tui` REPL 中生成不写入主会话的一行回顾。TUI 默认在终端失焦一段时间后后台生成回顾，可在 `[recap]` 中设置 `enabled = false` 或通过 `/config` 关闭。
 
+**下一条输入预测（可选，默认关闭）**：在 `config.toml` 设置 `predict_prompt = true` 或用 `/config predict_prompt on` 开启后，TUI 每次正常回答结束会在后台发起一次独立的模型请求，预测你最可能输入的下一条指令。它只在输入框为空时预填文本，绝不覆盖已有草稿、不自动发送，也不修改或持久化会话；失败或超时静默跳过，切换会话或开始输入后丢弃迟到的预测结果。每次预测会产生一次额外 LLM 请求成本。开启预测时默认还会从获准的 `user`/`feedback` 类型持久记忆（检索设 `NoRecordRecall`，不增加 dream 召回统计）和同项目近期历史会话中你自己的输入采样风格参考（去重、单条 240 字 / 共 8 条 / 总计 1200 字上限，过滤 `<system-reminder>`），只让模型参考措辞与语气而非照抄内容；设置 `predict_prompt_history = false`（或 `/config predict_prompt_history off`）可关闭历史读取，只根据当前对话预测。
+
 **按模型名推断的前缀对照**（仅推断能唯一确定 Provider 的前缀；`llama-*`、`qwq-*`、`gemma-*`、`mixtral-*` 等被多家网关服务的家族，以及未命中内置 Provider 前缀的 OpenRouter 形态 `vendor/model` id，不推断，回落到 OpenRouter 默认）：
 
 | 模型名前缀 | 推断的 Provider |
