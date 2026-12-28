@@ -59,6 +59,9 @@ func TestSwarmWorkerBoardToolPolicyFilterAndRealUsage(t *testing.T) {
 			if sawBoard {
 				t.Errorf("worker received BoardTool despite policy filter removing it")
 			}
+			if strings.Contains(llm.SystemPrompt, "swarm_board") {
+				t.Errorf("worker system prompt mentions swarm_board even though tool was filtered out: %q", llm.SystemPrompt)
+			}
 			return streamWithUsage("real usage reply", 100, 50, 0.02)(ctx, model, llm, cfg)
 		}
 	})

@@ -48,18 +48,44 @@ func (e *Env) CloseSwarm(w io.Writer) {
 // hooks (BeforeToolCall/AfterToolCall A1 confirmation + Hooks), compaction
 // settings, worker-private Bash job cleanup, resolved LLM stream/credentials and
 // policy-filtered tools rooted at workDir.
-func buildSwarmWorkerRunConfig(sub *subagentRuntimeConfig, workDir string, llm swarm.ResolvedLLM, workerTools []agentcore.AgentTool, policy ToolPolicy, parentTools []agentcore.AgentTool) runtime.RunConfig {
-	// Defense in depth: never let workers spawn task/swarm, and apply policy
-	// again after BoardTool was appended (enforces --disallowed-tools swarm_board).
-	filtered := make([]agentcore.AgentTool, 0, len(workerTools))
-	for _, t := range workerTools {
+// swarmWorkerAllowedTools computes the exact worker tool set shared by
+// agentCtx.Tools (via Manager.ToolFilter) and the worker RunConfig registry.
+// Never includes task/swarm; when SDK Session.SetTools (sub.hasToolOverride)
+// narrowed the session tools, workers intersect with overrideTools NAMES so
+// SetTools cannot be bypassed (while still building workDir-rooted instances);
+// CLI ApplyToolPolicy runs last (including on the appended BoardTool).
+func swarmWorkerAllowedTools(sub *subagentRuntimeConfig, tools []agentcore.AgentTool, policy ToolPolicy) []agentcore.AgentTool {
+	var overrideNames map[string]bool
+	if sub != nil {
+		sub.mu.RLock()
+		if sub.hasToolOverride {
+			overrideNames = make(map[string]bool, len(sub.overrideTools))
+			for _, t := range sub.overrideTools {
+				if n := normalizeToolName(t.Name()); n != "task" && n != "swarm" {
+					overrideNames[n] = true
+				}
+			}
+		}
+		sub.mu.RUnlock()
+	}
+	filtered := make([]agentcore.AgentTool, 0, len(tools))
+	for _, t := range tools {
 		name := normalizeToolName(t.Name())
 		if name == "task" || name == "swarm" {
 			continue
 		}
+		if overrideNames != nil && !overrideNames[name] {
+			continue
+		}
 		filtered = append(filtered, t)
 	}
-	workerTools = ApplyToolPolicy(filtered, policy)
+	return ApplyToolPolicy(filtered, policy)
+}
+
+func buildSwarmWorkerRunConfig(sub *subagentRuntimeConfig, workDir string, llm swarm.ResolvedLLM, workerTools []agentcore.AgentTool, policy ToolPolicy, parentTools []agentcore.AgentTool) runtime.RunConfig {
+	// Defense in depth: same filter as Manager.ToolFilter so agentCtx.Tools and
+	// registry match, and BoardTool honors SetTools + CLI policy.
+	workerTools = swarmWorkerAllowedTools(sub, workerTools, policy)
 
 	sub.mu.RLock()
 	cs := sub.compaction

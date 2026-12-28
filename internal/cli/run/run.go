@@ -578,7 +578,9 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 			InheritDir: toolCwd,
 			Resolver:   llmResolver,
 			ChildTools: func(workDir string) []agentcore.AgentTool { return ChildToolSet(workDir, policy) },
-			ToolFilter: func(ts []agentcore.AgentTool) []agentcore.AgentTool { return ApplyToolPolicy(ts, policy) },
+			ToolFilter: func(ts []agentcore.AgentTool) []agentcore.AgentTool {
+				return swarmWorkerAllowedTools(subCtx, ts, policy)
+			},
 			BuildRunConfig: func(workDir string, llm swarm.ResolvedLLM, workerTools []agentcore.AgentTool) runtime.RunConfig {
 				return buildSwarmWorkerRunConfig(subCtx, workDir, llm, workerTools, policy, parentBaseTools)
 			},

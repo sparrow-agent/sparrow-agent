@@ -561,7 +561,7 @@ func (m *Manager) Add(ctx context.Context, toolCallID string, req AddRequest) ([
 			done:      doneCh,
 		}
 		w.agentCtx = &agentcore.AgentContext{
-			SystemPrompt: workerSystemPrompt(w.name, w.workDir, w.workspace, w.branch),
+			SystemPrompt: workerSystemPrompt(w.name, w.workDir, w.workspace, w.branch, true),
 			Messages: agentcore.MessageList{
 				agentcore.UserMessage{
 					RoleField: agentcore.RoleUser,
@@ -1289,6 +1289,9 @@ func (m *Manager) runWorkerTurn(ctx, emitParentCtx context.Context, toolCallID s
 
 	m.mu.Lock()
 	w.agentCtx.Tools = tools
+	// Mention swarm_board in the system prompt only when it survived policy /
+	// SetTools filtering — never instruct the worker to call a missing tool.
+	w.agentCtx.SystemPrompt = workerSystemPrompt(w.name, w.workDir, w.workspace, w.branch, hasBoardTool(tools))
 	agentCtx := w.agentCtx
 	m.mu.Unlock()
 
@@ -1580,7 +1583,16 @@ func bashJobsInTools(tools []agentcore.AgentTool) *agenttool.BashJobStore {
 	return nil
 }
 
-func workerSystemPrompt(name, workDir string, ws WorkspaceMode, branch string) string {
+func hasBoardTool(tools []agentcore.AgentTool) bool {
+	for _, t := range tools {
+		if t.Name() == "swarm_board" {
+			return true
+		}
+	}
+	return false
+}
+
+func workerSystemPrompt(name, workDir string, ws WorkspaceMode, branch string, hasBoard bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are swarm worker %q collaborating with a coordinator and peer workers.\n", name)
 	fmt.Fprintf(&b, "Working directory: %s\n", workDir)
@@ -1588,7 +1600,9 @@ func workerSystemPrompt(name, workDir string, ws WorkspaceMode, branch string) s
 		fmt.Fprintf(&b, "Isolation: dedicated git worktree on branch %s (based on a baseline that includes uncommitted changes).\n", branch)
 	}
 	b.WriteString("You cannot spawn further sub-agents or swarm workers. ")
-	b.WriteString("Use swarm_board to read peer updates or share key findings. ")
+	if hasBoard {
+		b.WriteString("Use swarm_board to read peer updates or share key findings. ")
+	}
 	b.WriteString("Complete your assigned brief thoroughly and return a concise, self-contained final report.")
 	return b.String()
 }

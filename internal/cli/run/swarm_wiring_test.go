@@ -11,6 +11,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
@@ -98,6 +99,112 @@ func TestSwarmWorkerRunConfigInheritsHooksAndFiltersPolicy(t *testing.T) {
 	}
 	if !foundBoard {
 		t.Fatal("expected swarm_board allowed by default for workers")
+	}
+}
+
+func TestSwarmWorkerHonorsSetToolsOverrideNames(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate SDK Session.SetTools narrowing session tools to read only.
+	sub := &subagentRuntimeConfig{
+		workingDir:      dir,
+		contextWindow:   64000,
+		compaction:      compaction.DefaultCompactionSettings,
+		hasToolOverride: true,
+		overrideTools:   []agentcore.AgentTool{&agenttool.ReadTool{}},
+	}
+	mgr := swarm.NewManager(swarm.ManagerConfig{RepoRoot: dir})
+	defer mgr.Close()
+
+	baseTools := ChildToolSet(dir, ToolPolicy{})
+	// Candidate tools rebuilt from workDir builtins WOULD contain bash/write;
+	// override filter must still restrict worker to the SetTools names (read).
+	candidateTools := append(append([]agentcore.AgentTool(nil), baseTools...),
+		mgr.Tool(), mgr.CoordinatorBoardTool())
+	allowed := swarmWorkerAllowedTools(sub, candidateTools, ToolPolicy{})
+	if len(allowed) != 1 || allowed[0].Name() != "read" {
+		var names []string
+		for _, tl := range allowed {
+			names = append(names, tl.Name())
+		}
+		t.Fatalf("expected SetTools override to restrict worker to [read], got %v", names)
+	}
+
+	// buildSwarmWorkerRunConfig registry must contain exactly the same names.
+	cfg := buildSwarmWorkerRunConfig(sub, dir, swarm.ResolvedLLM{}, candidateTools, ToolPolicy{}, baseTools)
+	regNames := map[string]bool{}
+	for _, tl := range cfg.Batch.Registry.List() {
+		regNames[tl.Name()] = true
+	}
+	if len(regNames) != 1 || !regNames["read"] || regNames["bash"] || regNames["write"] {
+		t.Fatalf("worker registry must match SetTools override names, got %v", regNames)
+	}
+
+	// When SetTools includes swarm_board explicitly, worker BoardTool survives.
+	sub.overrideTools = append(sub.overrideTools, mgr.CoordinatorBoardTool())
+	allowed2 := swarmWorkerAllowedTools(sub, candidateTools, ToolPolicy{})
+	hasBoard := false
+	for _, tl := range allowed2 {
+		if tl.Name() == "swarm_board" {
+			hasBoard = true
+		}
+	}
+	if !hasBoard {
+		t.Fatal("swarm_board present in SetTools override should be allowed for worker")
+	}
+}
+
+func TestSetupEnvSwarmWorkerHonorsSetSubagentToolsEndToEnd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SPARROW_HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/swtest\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pubconfig.Config{}
+	env, err := SetupEnvWithDisabledPluginsAndConfig("fake-model", "", "", "openai", "k", false, true, "", nil, false, ToolPolicy{}, repo, nil, &cfg)
+	if err != nil {
+		t.Fatalf("SetupEnv: %v", err)
+	}
+	defer env.CloseSwarm(nil)
+	if env.Swarm == nil || env.Resolver == nil {
+		t.Fatal("expected swarm and resolver wired")
+	}
+
+	// Narrow subagent tools to read-only (SDK Session.SetTools path).
+	env.SetSubagentTools([]agentcore.AgentTool{&agenttool.ReadTool{}})
+
+	var gotToolNames []string
+	env.Resolver.SetStreamOverrideForTest(func(res swarm.ResolvedLLM) provider.StreamFn {
+		return func(ctx context.Context, model string, llm provider.LlmContext, scfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			gotToolNames = gotToolNames[:0]
+			for _, tl := range llm.Tools {
+				gotToolNames = append(gotToolNames, tl.Name())
+			}
+			msg := agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				Content:    agentcore.ContentList{agentcore.NewTextContent("done")},
+				StopReason: agentcore.StopReasonEndTurn,
+			}
+			s := provider.NewAssistantMessageEventStream(2)
+			go func() {
+				defer s.Close()
+				s.TryEmit(provider.StreamDoneEvent{Message: msg})
+				s.SetResult(msg)
+			}()
+			return s, nil
+		}
+	})
+
+	res, err := env.Swarm.Add(context.Background(), "c1", swarm.AddRequest{Name: "w1", Brief: "inspect", Model: "fake-model"})
+	if err != nil {
+		t.Fatalf("swarm Add: %v", err)
+	}
+	if len(res) != 1 || res[0].State != swarm.WorkerWaiting {
+		t.Fatalf("worker did not finish cleanly: %+v", res)
+	}
+	if len(gotToolNames) != 1 || gotToolNames[0] != "read" {
+		t.Fatalf("worker received tools %v, want only [read] after SetSubagentTools narrowing", gotToolNames)
 	}
 }
 
