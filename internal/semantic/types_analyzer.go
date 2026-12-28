@@ -16,9 +16,8 @@ import (
 )
 
 // AnalyzeBlastRadius performs L1 (go/types) package-local reference analysis
-// for the requested symbols. Dynamic interface dispatch, reflection, function
-// values, and cross-package callers are explicitly reported in Unresolved with
-// Incomplete=true so callers NEVER treat this output as a license to skip tests.
+// for the requested symbols. Unresolved lists observed dynamic calls.
+// Incomplete also covers unscanned cross-package callers and function values.
 func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) {
 	report := &BlastReport{
 		ChangedSymbols: symbols,
@@ -76,8 +75,8 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 
 		// Best-effort L1 go/types check (tolerates missing external imports).
 		info := &types.Info{
-			Uses: make(map[*ast.Ident]types.Object),
-			Defs: make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			Defs:       make(map[*ast.Ident]types.Object),
 		}
 		conf := types.Config{
 			Importer: importer.Default(),
@@ -110,13 +109,13 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 							if wantNames[sel.Sel.Name] {
 								hits = true
 							}
-							if obj := info.Uses[sel.Sel]; obj != nil && obj.Pkg() != nil {
-								if _, isIface := obj.Pkg().Scope().Lookup(obj.Name()).(*types.TypeName); isIface {
+							if selection := info.Selections[sel]; selection != nil && selection.Kind() != types.FieldVal {
+								if _, isIface := selection.Recv().Underlying().(*types.Interface); isIface {
 									report.Unresolved = append(report.Unresolved, Reference{
 										File:   relPath,
 										Line:   fset.Position(sel.Pos()).Line,
 										Symbol: sel.Sel.Name,
-										Reason: "interface or type-level dispatch may have additional targets",
+										Reason: "interface dispatch may have additional targets",
 									})
 								}
 							}
