@@ -1,0 +1,90 @@
+package dreamcmd
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+)
+
+func TestIsStatusCommandAndHasDryRun(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"/dream status", true},
+		{"/dream  status ", true},
+		{"/dream STATUS", true},
+		{"/dream status --extra", false},
+		{"/dream", false},
+		{"/dreamer status", false},
+	}
+	for _, tc := range cases {
+		if got := IsStatusCommand(tc.line); got != tc.want {
+			t.Errorf("IsStatusCommand(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+	if !HasDryRun("/dream --dry-run") || HasDryRun("/dream --dryrun") || HasDryRun("/dream status") {
+		t.Fatal("HasDryRun standalone flag matching broken")
+	}
+}
+
+func TestLockHeldUsesFlockWithoutCreatingFiles(t *testing.T) {
+	root := t.TempDir()
+	lockFile := filepath.Join(root, "global", "dream", "dream.lock")
+	if LockHeld(root) {
+		t.Fatal("LockHeld = true on empty root")
+	}
+	if _, err := os.Stat(lockFile); !os.IsNotExist(err) {
+		t.Fatalf("LockHeld created lock file on empty root: %v", err)
+	}
+
+	lk, err := dream.AcquireLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !LockHeld(root) {
+		t.Fatal("LockHeld = false while flock is held")
+	}
+	var buf bytes.Buffer
+	RenderStatus(&buf, root, dream.Config{}, time.Now())
+	if !strings.Contains(buf.String(), "yes (lock held)") {
+		t.Fatalf("RenderStatus missing lock state:\n%s", buf.String())
+	}
+
+	if err := lk.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if LockHeld(root) {
+		t.Fatal("LockHeld = true after lock released")
+	}
+	buf.Reset()
+	RenderStatus(&buf, root, dream.Config{}, time.Now())
+	if strings.Contains(buf.String(), "yes (lock held)") {
+		t.Fatalf("RenderStatus still shows held lock:\n%s", buf.String())
+	}
+}
+
+func TestRenderStatusModelStateAndReport(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	enabled := false
+	cfg := dream.NewConfig(&enabled, 7, 20).WithModel("  gateway/model-x  ")
+	rep := dream.Report{Merged: 2, Deduped: 1, Notes: []string{"note-a"}}
+	st := dream.State{LastRunAt: now.Add(-time.Hour), LastStatus: "ok", LastReport: &rep}
+	if err := dream.SaveState(root, st); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	RenderStatus(&buf, root, cfg, now)
+	out := buf.String()
+	for _, want := range []string{"disabled", "gateway/model-x", "model:", "note-a", "merged 2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("RenderStatus output missing %q:\n%s", want, out)
+		}
+	}
+}

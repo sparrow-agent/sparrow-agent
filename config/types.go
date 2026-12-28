@@ -417,9 +417,10 @@ func parseTokenBudgetString(field, s string) (MaxContext, error) {
 
 // DreamSettings is the [dream] TOML table for /dream memory consolidation.
 type DreamSettings struct {
-	Enabled        *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
-	IntervalDays   int   `toml:"interval_days,omitempty" json:"intervalDays,omitempty"`
-	RecentSessions int   `toml:"recent_sessions,omitempty" json:"recentSessions,omitempty"`
+	Enabled        *bool  `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	IntervalDays   int    `toml:"interval_days,omitempty" json:"intervalDays,omitempty"`
+	RecentSessions int    `toml:"recent_sessions,omitempty" json:"recentSessions,omitempty"`
+	Model          string `toml:"model,omitempty" json:"model,omitempty"`
 }
 
 // RecapSettings controls optional automatic TUI recaps. Manual /recap remains

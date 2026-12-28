@@ -4,6 +4,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -103,6 +104,9 @@ type Options struct {
 	// AutoRecap generates an isolated recap after the terminal stays unfocused.
 	// Manual /recap remains available when this is false.
 	AutoRecap bool
+	// Dream is the resolved [dream] configuration for manual /dream, /dream
+	// status, startup background consolidation, and the /memory dream section.
+	Dream dream.Config
 }
 
 func (o Options) liveConfigParams() cli.LiveConfigParams {

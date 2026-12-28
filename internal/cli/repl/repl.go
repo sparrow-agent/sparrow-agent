@@ -36,6 +36,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/clipboard"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
@@ -168,6 +169,9 @@ type replDeps struct {
 	// memstore is the live persistent-memory Store (nil when memory is disabled).
 	// It lets /memory inspect entry counts without re-opening the database.
 	memstore *memory.Store
+	// dreamCfg is the resolved [dream] configuration used by /dream status and
+	// the /memory dream status section.
+	dreamCfg dream.Config
 
 	// snap is the shared file-snapshot recorder backing /rewind (nil under
 	// --no-tools). Each turn's write/edit mutations are captured into it; after the
@@ -524,7 +528,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// session id, and messages) that a string→string Action closure
 			// cannot reach, so it is intercepted here.
 			memstatus.RunMemoryWithSettings(out, deps.memstore, deps.memoryRoot, deps.header.ID,
-				deps.agentCtx.Messages, deps.live.ContextWindow, deps.live.CompactionSettings())
+				deps.agentCtx.Messages, deps.live.ContextWindow, deps.live.CompactionSettings(), deps.dreamCfg)
 			continue
 		}
 		if line == "/dream" || strings.HasPrefix(line, "/dream ") {

@@ -297,7 +297,7 @@ var knownSectionKeys = map[string][]string{
 		"max_context",
 	},
 	"dream": {
-		"enabled", "interval_days", "recent_sessions",
+		"enabled", "interval_days", "recent_sessions", "model",
 	},
 }
 

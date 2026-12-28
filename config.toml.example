@@ -126,6 +126,7 @@ no_skills = false
 # enabled = true          # set false to disable auto-trigger
 # interval_days = 7       # minimum days between automatic consolidations
 # recent_sessions = 20    # number of recent sessions inspected per pass
+# model = ""              # model id / [[models]] alias for dream requests; empty inherits session model
 
 # Named gateways share [[models]] settings. Select east:shared or west:shared
 # with /model. Keep each key in $SPARROW_HOME/.credentials.yaml.
