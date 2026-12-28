@@ -186,7 +186,7 @@ func TestTUIBtwOverlayEscDoesNotInterruptRunning(t *testing.T) {
 	}
 
 	m.input.SetValue("/btw")
-	m.refreshSlashMenu()
+	m.menu.refresh(m.input.Value(), m.slash)
 	if !m.menu.active {
 		t.Fatal("expected /btw visible in slash menu while running")
 	}

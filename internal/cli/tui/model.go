@@ -753,6 +753,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.transcript.addSystem("compaction failed: " + msg.err.Error() + " (context left unchanged)")
 		} else {
+			m.recap.conversationRev++
 			m.transcript.addSystem(msg.summary)
 			if m.session != nil && m.live != nil && m.live.ContextWindow > 0 {
 				tokens := compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
@@ -863,7 +864,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queued = nil
 		}
 		m.relayout()
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd), m.scheduleAutoRecap())
+		var recapCmd tea.Cmd
+		if succeeded {
+			recapCmd = m.scheduleAutoRecap()
+		}
+		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd)
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -1047,7 +1052,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if c, ok := m.menu.current(); ok {
 				m.input.SetValue("/" + c.Name)
 			}
-			return m.enqueueFromComposer()
+			return m.submitWhileRunning()
 		}
 	}
 
@@ -1150,11 +1155,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		// Enter submits immediately when idle, or queues the composed input when a
-		// run/rebuild is in flight. Shift+Enter inserts a newline.
+		// run/rebuild is in flight (except /btw, which opens its side panel right
+		// away). Shift+Enter inserts a newline.
 		if !m.running {
 			return m.submit()
 		}
-		return m.enqueueFromComposer()
+		return m.submitWhileRunning()
 	case "shift+tab":
 		if !m.running && !m.rebuilding && !m.shellRunning && m.session != nil {
 			return m.execSlash("/plan", false)
@@ -1599,6 +1605,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.relayout()
 			return m, nil
 		}
+		m.invalidateRecap()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Compacting conversation")
 		m.running = true
@@ -1749,6 +1756,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			m.relayout()
 			return m, nil
 		}
+		m.invalidateRecap()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
@@ -1907,6 +1915,17 @@ func (m Model) runBtwCommand(line string) (tea.Model, tea.Cmd) {
 	m.btw.openLoading(question, m.btwSeq)
 	m.relayout()
 	return m, m.session.btwCmd(question, m.running, m.btwSeq)
+}
+
+// submitWhileRunning dispatches composer input when a run is in flight. /btw
+// opens its isolated side panel immediately without interrupting the main run;
+// other input is queued as a mid-run follow-up.
+func (m Model) submitWhileRunning() (tea.Model, tea.Cmd) {
+	raw := strings.TrimSpace(m.input.Value())
+	if raw == "/btw" || strings.HasPrefix(raw, "/btw ") {
+		return m.runBtwCommand(raw)
+	}
+	return m.enqueueFromComposer()
 }
 
 func (m Model) handleBtwPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {

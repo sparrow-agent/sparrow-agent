@@ -30,12 +30,6 @@ func boolPtrOr(p *bool, def bool) bool {
 
 var boolConfigSettings = []boolSetting{
 	{
-		Key:         "recap.enabled",
-		Label:       "Auto recap",
-		Description: "Generate a background recap when the terminal loses focus (live)",
-		Get:         func(c config.FileConfig) bool { return c.Recap.IsEnabled() },
-	},
-	{
 		Key:         "show_thinking",
 		Label:       "Show thinking",
 		Description: "Display model thinking/reasoning blocks in the transcript (live)",
@@ -46,6 +40,12 @@ var boolConfigSettings = []boolSetting{
 		Label:       "Show tool calls",
 		Description: "Display tool-call cards and previews in the transcript (live)",
 		Get:         func(c config.FileConfig) bool { return c.IsShowToolCalls() },
+	},
+	{
+		Key:         "recap.enabled",
+		Label:       "Auto recap",
+		Description: "Generate a background recap when the terminal loses focus (live)",
+		Get:         func(c config.FileConfig) bool { return c.Recap.IsEnabled() },
 	},
 	{
 		Key:         "no_tools",

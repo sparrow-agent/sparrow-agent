@@ -1415,24 +1415,19 @@ func runRecap(ctx context.Context, out io.Writer, deps replDeps) {
 		fmt.Fprintln(out, "recap: nothing to recap yet")
 		return
 	}
-	deps.status.Working("Recapping conversation")
+	fmt.Fprintln(out, ui.Colorize(ui.Enabled(), ui.Dim, "Recapping conversation…"))
 	text, err := recap.Generate(ctx, cli.BuildRecapConfig(ctx, deps.live, deps.creds), msgs)
 	switch {
 	case errors.Is(err, recap.ErrNothingToRecap):
-		deps.status.Idle("Ready")
 		fmt.Fprintln(out, "recap: nothing to recap yet")
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		deps.status.Error("Recap timed out")
 		fmt.Fprintln(out, "recap timed out")
 	case ctx.Err() != nil:
-		deps.status.Idle("Recap cancelled")
 		fmt.Fprintln(out, "recap cancelled")
 	case err != nil:
-		deps.status.Error(err.Error())
 		fmt.Fprintf(out, "recap failed: %v\n", err)
 	default:
-		deps.status.Done("Recap ready")
-		fmt.Fprintf(out, "%s %s\n", ui.Colorize(ui.Enabled(), ui.Dim, "recap:"), text)
+		fmt.Fprintf(out, "recap: %s\n", text)
 	}
 }
 

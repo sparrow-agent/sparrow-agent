@@ -252,7 +252,7 @@ func main() {
 		os.Exit(pkgcmd.Run(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	opts := cliOptions{showThinking: true, showToolCalls: true}
+	opts := cliOptions{showThinking: true, showToolCalls: true, autoRecap: true}
 	flag.StringVarP(&opts.prompt, "print", "p", "", "prompt to run in headless print mode")
 	flag.StringVar(&opts.connection, "connection", "", "select a named [connections.name] gateway")
 	flag.StringVarP(&opts.model, "model", "m", "openrouter/free", "model id to run against (a well-known model name like claude-opus-4-8 or deepseek-chat auto-selects its provider when --provider/--protocol/--base-url are unset)")

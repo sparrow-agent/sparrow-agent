@@ -230,21 +230,18 @@ func encodeOpenAIRequestFor(req CompletionRequest, allowAutoCacheKey bool) ([]by
 	return json.Marshal(body)
 }
 
-// openAIMaxTokensField picks the Chat Completions token-limit field. Reasoning
-// models reject the legacy max_tokens field and expect max_completion_tokens;
-// other models and most OpenAI-compatible gateways expect max_tokens.
+// openAIMaxTokensField picks the Chat Completions token-limit field. DeepSeek
+// gateways expect the legacy max_tokens field; OpenAI reasoning models and other
+// OpenAI-compatible endpoints keep max_completion_tokens.
 func openAIMaxTokensField(model string) string {
 	id := model
 	if i := strings.LastIndex(id, "/"); i >= 0 {
 		id = id[i+1:]
 	}
-	id = strings.ToLower(id)
-	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
-		if strings.HasPrefix(id, prefix) {
-			return "max_completion_tokens"
-		}
+	if strings.HasPrefix(strings.ToLower(id), "deepseek") {
+		return "max_tokens"
 	}
-	return "max_tokens"
+	return "max_completion_tokens"
 }
 
 // openAIReasoningEffort maps the unified ThinkingLevel onto the OpenAI

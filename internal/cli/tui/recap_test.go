@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -172,6 +173,7 @@ func TestRecapAutoTriggersOnBlurAndDeduplicates(t *testing.T) {
 	m.session.agentCtx.Messages = recapConversation(4)
 	beforeSeq := m.recap.timerSeq
 	m.running = true
+	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, runEndMsg{})
 	if m.recap.timerSeq <= beforeSeq {
 		t.Fatal("successful run end while blurred should arm a fresh automatic recap timer")
@@ -278,6 +280,7 @@ func TestRecapAutoErrorSilent(t *testing.T) {
 func TestRecapRunEndSchedulesWhenBlurred(t *testing.T) {
 	m := newRecapModel(t, 3, true)
 	m.running = true
+	m.spinner.begin(time.Now(), "")
 	next, _ := m.Update(tea.BlurMsg{})
 	m = next.(Model)
 	before := m.recap.timerSeq
@@ -292,6 +295,7 @@ func TestRecapRunEndSchedulesWhenBlurred(t *testing.T) {
 
 	errored := newRecapModel(t, 3, true)
 	errored.running = true
+	errored.spinner.begin(time.Now(), "")
 	next, _ = errored.Update(tea.BlurMsg{})
 	errored = next.(Model)
 	before = errored.recap.timerSeq
@@ -327,6 +331,7 @@ func TestRecapCompactionDoesNotSuppressNextAutoRecap(t *testing.T) {
 	// Compaction rewrites the message list so a derived turn count shrinks.
 	m.session.agentCtx.Messages = recapConversation(3)
 	m.running = true
+	m.spinner.begin(time.Now(), "")
 	m = apply(t, m, runEndMsg{})
 	next, doneCmd = m.Update(recapTimerMsg{seq: m.recap.timerSeq, turns: 3, rev: m.recap.conversationRev})
 	m = next.(Model)

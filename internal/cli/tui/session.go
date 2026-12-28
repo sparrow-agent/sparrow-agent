@@ -646,11 +646,9 @@ func (s *runSession) btwCmd(question string, mainRunning bool, seq uint64) tea.C
 			Batch:      agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: s.reg}},
 			Reminders:  s.reminders,
 		}
+		cfg.Batch.BeforeToolCall = remoteConfirmSeam(s.remote, s.trust, s.cwd)
 		if s.dispatcher != nil {
 			run.InstallSeams(&cfg, s.dispatcher, s.hookDeps)
-		}
-		if s.trust != nil {
-			cfg.Batch.ToolExecutorConfig.BeforeToolCall = run.ChainBeforeToolCall(toolTrustSeam(s.remote, s.trust, s.cwd), cfg.Batch.ToolExecutorConfig.BeforeToolCall)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
