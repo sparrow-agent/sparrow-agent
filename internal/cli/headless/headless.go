@@ -82,7 +82,11 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// coordinator prompt. Tool policy filtering of `swarm` is enforced via
 	// SwarmFromTools(env.Tools). Also close any spawned background workers on exit.
 	if env.Swarm != nil {
-		defer env.CloseSwarm(errOut)
+		defer func() {
+			if !wsHandled {
+				env.CloseSwarm(errOut)
+			}
+		}()
 	}
 	if trimmed := strings.TrimSpace(p.Prompt); trimmed == "/swarm" || strings.HasPrefix(trimmed, "/swarm ") {
 		args := strings.TrimSpace(strings.TrimPrefix(trimmed, "/swarm"))
@@ -283,7 +287,17 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "sparrow: --workspace-apply refused because delivery review failed; candidate changes left unapplied")
 		}
 		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		summary, werr := env.CloseWorkspace(wctx, autoApply)
+		env.CloseSwarm(errOut)
+		var summary string
+		var werr error
+		if env.Swarm != nil {
+			werr = env.Swarm.WaitForShutdown(wctx)
+		}
+		if werr != nil {
+			summary = fmt.Sprintf("sparrow: workers did not stop; candidate preserved at %s: %v", env.Workspace.Candidate.Dir, werr)
+		} else {
+			summary, werr = env.Workspace.CloseWithReview(wctx, autoApply, reviewGate)
+		}
 		cancel()
 		if summary != "" {
 			fmt.Fprintln(errOut, summary)

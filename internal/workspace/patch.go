@@ -159,6 +159,17 @@ func DiffAgainstBaseline(ctx context.Context, baseline *Baseline, candidateDir, 
 	for rel := range baseline.Files {
 		touched[rel] = true
 	}
+	// Status is relative to the candidate HEAD. Include both sides of
+	// committed moves, then read the final working copy for each path.
+	committed, err := gitOutputBytes(ctx, candidateDir, "diff", "--name-only", "--no-renames", "-z", baseline.BaseCommit, "HEAD", "--")
+	if err != nil {
+		return nil, fmt.Errorf("workspace: diff candidate commits: %w", err)
+	}
+	for _, name := range bytes.Split(committed, []byte{0}) {
+		if rel := filepath.ToSlash(string(name)); rel != "" && !isExcludedStatusPath(rel) {
+			touched[rel] = true
+		}
+	}
 	rawStatus, err := gitOutputBytes(ctx, candidateDir, "status", "--porcelain=v1", "-z", "-uall")
 	if err != nil {
 		return nil, fmt.Errorf("workspace: candidate git status: %w", err)

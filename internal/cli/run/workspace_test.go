@@ -224,6 +224,7 @@ func TestWorktreeDiscardAndExitBundleWithoutApply(t *testing.T) {
 	if wr, err := writeToolCall(env.Tools, "tracked.txt", "UNAPPLIED WORK\n"); err != nil || wr.IsError {
 		t.Fatalf("write after discard: %v %s", err, agentcore.ContentToText(wr.Content))
 	}
+	wsGit(t, cdir, "commit", "-m", "save", "--", "tracked.txt")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	summary, err := env.CloseWorkspace(ctx, false)
@@ -465,5 +466,68 @@ func TestIgnoredFilesWarning(t *testing.T) {
 		if !strings.Contains(s, "1 ignored file") || !strings.Contains(s, ".env.local") || strings.Contains(s, "large") || strings.Contains(s, "sensitive") {
 			t.Fatal(s)
 		}
+	}
+}
+
+func TestWorkspaceAppliesCommittedEdit(t *testing.T) {
+	root := wsRepo(t)
+	env := setupTestWorktreeEnv(t, root)
+	defer env.CloseSwarm(nil)
+	dir := env.Workspace.Candidate.Dir
+	wsWrite(t, filepath.Join(dir, "tracked.txt"), "new")
+	wsGit(t, dir, "commit", "-m", "update", "--", "tracked.txt")
+	_, err := env.CloseWorkspace(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wsRead(t, filepath.Join(root, "tracked.txt")) != "new" {
+		t.Error("committed change absent")
+	}
+}
+
+func TestWorkspaceRejectsLateEdit(t *testing.T) {
+	root := wsRepo(t)
+	wsWrite(t, filepath.Join(root, "go.mod"), "module example.org/p\n\ngo 1.22\n")
+	env := setupTestWorktreeEnv(t, root)
+	defer env.CloseSwarm(nil)
+	dir := env.Workspace.Candidate.Dir
+	ctx := context.Background()
+	g := NewReviewGateSession(true, "minimal", dir, nil, func() bool { return true })
+	g.BeginRun(ctx)
+	wsWrite(t, filepath.Join(dir, "x.go"), "package p\n")
+	g.gate.Check(ctx)
+	if !strings.Contains(g.LastSummary(), "PASS") {
+		t.Fatal(g.LastSummary())
+	}
+	wsWrite(t, filepath.Join(dir, "x.go"), "broken")
+	_, err := env.Workspace.CloseWithReview(ctx, true, g)
+	if err == nil {
+		t.Fatal("expected stale review rejection")
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "x.go")); string(b) == "broken" {
+		t.Error("unverified late edit applied")
+	}
+}
+
+func TestWorkspaceRejectsPermissionConflict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	root := wsRepo(t)
+	env := setupTestWorktreeEnv(t, root)
+	defer env.CloseSwarm(nil)
+	p := filepath.Join(root, "tracked.txt")
+	wsWrite(t, filepath.Join(env.Workspace.Candidate.Dir, "tracked.txt"), "new")
+	if err := os.Chmod(p, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := env.CloseWorkspace(context.Background(), true)
+	defer env.Workspace.Manager.Destroy(t.Context(), env.Workspace.Candidate)
+	st, statErr := os.Stat(p)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if err == nil || st.Mode().Perm() != 0600 {
+		t.Errorf("0600 became %o err=%v", st.Mode().Perm(), err)
 	}
 }

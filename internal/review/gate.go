@@ -80,6 +80,7 @@ type DeliveryGate struct {
 	mutationSeq   uint64
 	retries       int
 	lastCheckedID string
+	verifiedPatch string
 	lastFailCause string
 	bouncedActive bool
 	lastOutcome   *GateOutcome
@@ -160,6 +161,7 @@ func (g *DeliveryGate) BeginRun(ctx context.Context) {
 	g.mutationSeq++
 	g.retries = 0
 	g.lastCheckedID = ""
+	g.verifiedPatch = ""
 	g.lastFailCause = ""
 	g.bouncedActive = false
 	g.lastOutcome = nil
@@ -494,6 +496,10 @@ func (g *DeliveryGate) Check(ctx context.Context) (string, bool) {
 	// LastSummary always reflects the latest verification state.
 	outcomePassed := block == false && len(hardFailures) == 0 && len(infraIssues) == 0 && !changedDuringCheck
 	g.mu.Lock()
+	g.verifiedPatch = ""
+	if outcomePassed && ps != nil && g.base != nil {
+		g.verifiedPatch = changesDigest(ps)
+	}
 	switch {
 	case summary != "":
 		g.lastOutcome = &GateOutcome{Ran: true, Passed: outcomePassed, Summary: summary, Retries: retries, Packages: append([]string(nil), pkgs...), Risks: risks}
@@ -613,6 +619,9 @@ func (g *DeliveryGate) collectCandidate(ctx context.Context) (*workspace.PatchSe
 		baseID = base.ID
 	}
 	fmt.Fprintf(h, "%s\n", baseID)
+	if scopedPS != nil {
+		fmt.Fprintln(h, scopedPS.Digest())
+	}
 	for _, p := range allPaths {
 		fmt.Fprintf(h, "%s\x00", p)
 		data, err := os.ReadFile(filepath.Join(cwd, filepath.FromSlash(p)))
@@ -625,6 +634,30 @@ func (g *DeliveryGate) collectCandidate(ctx context.Context) (*workspace.PatchSe
 	}
 	candSnapID := "cand-" + hex.EncodeToString(h.Sum(nil))[:16]
 	return scopedPS, candSnapID, pkgs, seq
+}
+
+// Gate and worktree use different session IDs. Bind approval to the
+// ordered file changes, including both sides of moves and file modes.
+func changesDigest(ps *workspace.PatchSet) string {
+	return (&workspace.PatchSet{Changes: ps.Changes}).Digest()
+}
+
+// AllowsApply checks the frozen patch that will actually be written.
+// Non-Go-only edits do not require verification if no checks ran.
+func (g *DeliveryGate) AllowsApply(ps *workspace.PatchSet) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lastOutcome != nil && g.lastOutcome.Ran {
+		return g.lastOutcome.Passed && g.verifiedPatch == changesDigest(ps)
+	}
+	for _, ch := range ps.Changes {
+		for _, p := range []string{ch.Path, ch.OldPath} {
+			if strings.HasSuffix(p, ".go") || filepath.Base(p) == "go.mod" || filepath.Base(p) == "go.sum" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func canonicalPath(p string) string {
