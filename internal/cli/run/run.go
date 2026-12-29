@@ -172,6 +172,10 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 type Env struct {
 	Cwd   string
 	Tools []agentcore.AgentTool
+	// Tools and AllTools share the assembled pool; Policy records the effective
+	// ToolPolicy so front-ends (such as Plan Mode fallback) distinguish
+	// tool_profile presets from explicit --allowed-tools/--disallowed-tools.
+	Policy ToolPolicy
 	// AllTools holds the complete pre-policy tool pool assembled by SetupEnv so
 	// callers (such as agent.Session.SetTools) can dynamically enable/disable
 	// tools via *, +name, -name rules at runtime.
@@ -668,6 +672,14 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	if swarmMgr != nil && (policy.Denies("swarm") || (!hasTool(tools, "swarm") && !policy.FromProfile)) {
 		swarmMgr.Close()
 		swarmMgr = nil
+		filteredAll := make([]agentcore.AgentTool, 0, len(allTools))
+		for _, t := range allTools {
+			if n := normalizeToolName(t.Name()); n == "swarm" || n == "swarm_board" {
+				continue
+			}
+			filteredAll = append(filteredAll, t)
+		}
+		allTools = filteredAll
 	}
 	if len(tools) == 0 && !noTools && !policy.IsZero() {
 		fmt.Fprintln(os.Stderr, "sparrow: warning: the tool policy removed every tool; the model will run without tools")
@@ -708,6 +720,7 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		Cwd:           cwd,
 		Tools:         tools,
 		AllTools:      allTools,
+		Policy:        policy,
 		Provider:      prov,
 		ProviderName:  resolvedName,
 		SysPrompt:     sysPrompt,
@@ -849,6 +862,25 @@ func PlanModeFallbackTools(cwd string) []agentcore.AgentTool {
 	}
 }
 
+// PlanModeFallbackToolsForPolicy returns temporary read-only inspection tools
+// only when the session's tool restriction came from a tool_profile preset
+// (policy.FromProfile), omitting any tool explicitly listed in policy.Deny.
+// Explicit --allowed-tools / --disallowed-tools policies stay strictly
+// fail-closed.
+func PlanModeFallbackToolsForPolicy(cwd string, policy ToolPolicy) []agentcore.AgentTool {
+	if !policy.FromProfile {
+		return nil
+	}
+	var out []agentcore.AgentTool
+	for _, t := range PlanModeFallbackTools(cwd) {
+		if policy.Denies(t.Name()) {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 func isPlanModeReadOnlyTool(t agentcore.AgentTool) bool {
 	switch t.(type) {
 	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool:
@@ -860,12 +892,13 @@ func isPlanModeReadOnlyTool(t agentcore.AgentTool) bool {
 }
 
 // PlanModeTools returns the Plan Mode read-only tool slice and an optional
-// temporary ToolRegistry. When tools are enabled (e.g. bash-only) but
-// filtering strips every tool, temporary read/grep/find tools are supplied for
-// the duration of Plan Mode so the model can still inspect code read-only.
-// When --no-tools left base empty, or read-only tools already exist, the
-// returned registry is nil.
-func PlanModeTools(cwd string, base []agentcore.AgentTool) ([]agentcore.AgentTool, *agenttool.ToolRegistry) {
+// temporary ToolRegistry. When tools are enabled under a tool_profile preset
+// (e.g. bash-only) and filtering strips every tool, temporary read/grep/find
+// tools (excluding any explicitly denied tool) are supplied for the duration of
+// Plan Mode so the model can still inspect code read-only. Explicit
+// --allowed-tools / --disallowed-tools policies and --no-tools are never
+// widened.
+func PlanModeTools(cwd string, base []agentcore.AgentTool, policy ToolPolicy) ([]agentcore.AgentTool, *agenttool.ToolRegistry) {
 	if len(base) == 0 {
 		return nil, nil
 	}
@@ -876,7 +909,10 @@ func PlanModeTools(cwd string, base []agentcore.AgentTool) ([]agentcore.AgentToo
 		}
 	}
 	if len(filtered) == 0 {
-		ro := PlanModeFallbackTools(cwd)
+		ro := PlanModeFallbackToolsForPolicy(cwd, policy)
+		if len(ro) == 0 {
+			return nil, nil
+		}
 		return ro, ToolRegistry(ro)
 	}
 	return filtered, nil

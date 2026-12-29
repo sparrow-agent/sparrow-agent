@@ -55,6 +55,7 @@ import (
 // by Run and reused across every prompt in the session.
 type replDeps struct {
 	swarmMgr         *swarm.Manager
+	toolPolicy       run.ToolPolicy
 	setSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	reviewGate       *run.ReviewGateSession
 	reviewCfg        config.ReviewConfig
@@ -816,7 +817,7 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		toolRoot = deps.workspace.ToolRoot()
 	}
 	deps.work.ConfigureWithPlanFallback(&cfg, deps.agentCtx, func() []agentcore.AgentTool {
-		return run.PlanModeFallbackTools(toolRoot)
+		return run.PlanModeFallbackToolsForPolicy(toolRoot, deps.toolPolicy)
 	})
 	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
 	// Must run AFTER watchRunInput (its outer call wraps cfg.Batch.BeforeToolCall

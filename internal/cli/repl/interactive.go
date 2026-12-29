@@ -105,6 +105,10 @@ type Options struct {
 	// the swarm tool on demand.
 	Swarm *swarm.Manager
 
+	// ToolPolicy records the effective tool boundary so Plan Mode fallback only
+	// triggers for tool_profile presets and honors explicit Deny entries.
+	ToolPolicy run.ToolPolicy
+
 	// ConfigPrompts holds prompt-template paths from the config.toml `prompts`
 	// array (settings tier); each is a file or dir loaded non-recursively.
 	ConfigPrompts []string
@@ -294,6 +298,7 @@ func Run(opts Options) error {
 		workspace:        opts.Workspace,
 		setSubagentHooks: opts.SetSubagentHooks,
 		swarmMgr:         swarmMgr,
+		toolPolicy:       opts.ToolPolicy,
 		reviewCfg:        opts.Review,
 		reviewGate:       newREPLReviewGate(opts.Review, mgr, cwd, opts.Workspace, run.ToolRegistry(opts.Tools)),
 		snap:             run.SnapshotRecorderFromTools(opts.Tools),

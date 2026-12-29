@@ -226,8 +226,8 @@ func TestSetupEnvRegistersSwarmBeforePolicyAndEnvCloseSwarm(t *testing.T) {
 	if SwarmFromTools(env.Tools) != nil {
 		t.Fatal("disallowed swarm must not appear in env.Tools")
 	}
-	if SwarmFromTools(env.AllTools) == nil {
-		t.Fatal("swarm should be in pre-policy AllTools")
+	if SwarmFromTools(env.AllTools) != nil {
+		t.Fatal("closed swarm tool must be removed from AllTools when swarm is disallowed")
 	}
 	if env.Swarm != nil {
 		t.Fatal("Env.Swarm must be nil when swarm is explicitly disallowed")

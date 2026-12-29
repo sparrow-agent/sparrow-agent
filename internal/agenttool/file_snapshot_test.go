@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -316,4 +317,85 @@ func TestRecorderGitShadowIndexRewindAndRealIndexUntouched(t *testing.T) {
 	if r.GitRoot() != gitRootBefore {
 		t.Fatalf("Reset cleared GitRoot: got %q, want %q", r.GitRoot(), gitRootBefore)
 	}
+}
+
+func TestRecorderGitRestoreSkipsExternalEdits(t *testing.T) {
+	dir := initTestGitRepo(t, map[string]string{
+		"a.txt":     "v0",
+		"b.txt":     "b0",
+		"other.txt": "o0",
+	})
+	r := NewFileSnapshotRecorder()
+	if !r.EnableGit(dir) {
+		t.Fatal("EnableGit failed")
+	}
+	bt := r.BeforeBash()
+	writeFileT(t, filepath.Join(dir, "a.txt"), "v1")
+	writeFileT(t, filepath.Join(dir, "b.txt"), "b1")
+	_ = r.AfterBash(bt)
+	if !r.Commit("leaf-1", "bash edit") {
+		t.Fatal("expected restore point")
+	}
+
+	// Simulate external edits after the turn ended: one on a tracked path, one unrelated.
+	writeFileT(t, filepath.Join(dir, "a.txt"), "external")
+	writeFileT(t, filepath.Join(dir, "other.txt"), "user-edit")
+
+	_, _, warnings, err := r.RestoreFiles(0)
+	if err != nil {
+		t.Fatalf("RestoreFiles: %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "changed externally") || !strings.Contains(warnings[0], "a.txt") {
+		t.Fatalf("expected external-edit warning for a.txt, got %v", warnings)
+	}
+	if got := readFileT(t, filepath.Join(dir, "a.txt")); got != "external" {
+		t.Fatalf("externally edited a.txt was overwritten: %q", got)
+	}
+	if got := readFileT(t, filepath.Join(dir, "other.txt")); got != "user-edit" {
+		t.Fatalf("unrelated other.txt was overwritten: %q", got)
+	}
+	if got := readFileT(t, filepath.Join(dir, "b.txt")); got != "b0" {
+		t.Fatalf("clean bash-changed b.txt should have restored to b0, got %q", got)
+	}
+
+	t.Run("intervening external edit between git turns", func(t *testing.T) {
+		dir2 := initTestGitRepo(t, map[string]string{
+			"a.txt": "v0",
+			"b.txt": "b0",
+		})
+		r2 := NewFileSnapshotRecorder()
+		if !r2.EnableGit(dir2) {
+			t.Fatal("EnableGit failed")
+		}
+		// Turn 1: bash edits a.txt.
+		bt1 := r2.BeforeBash()
+		writeFileT(t, filepath.Join(dir2, "a.txt"), "v1")
+		_ = r2.AfterBash(bt1)
+		if !r2.Commit("leaf-1", "turn1") {
+			t.Fatal("expected restore point 1")
+		}
+		// External edit between Turn 1 and Turn 2 on a.txt.
+		writeFileT(t, filepath.Join(dir2, "a.txt"), "external-mid")
+		// Turn 2: bash edits b.txt.
+		bt2 := r2.BeforeBash()
+		writeFileT(t, filepath.Join(dir2, "b.txt"), "b1")
+		_ = r2.AfterBash(bt2)
+		if !r2.Commit("leaf-2", "turn2") {
+			t.Fatal("expected restore point 2")
+		}
+
+		_, _, warns, rerr := r2.RestoreFiles(0)
+		if rerr != nil {
+			t.Fatalf("RestoreFiles(0): %v", rerr)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], "changed externally") || !strings.Contains(warns[0], "a.txt") {
+			t.Fatalf("expected intervening external-edit warning for a.txt, got %v", warns)
+		}
+		if got := readFileT(t, filepath.Join(dir2, "a.txt")); got != "external-mid" {
+			t.Fatalf("intervening external edit on a.txt was overwritten: %q", got)
+		}
+		if got := readFileT(t, filepath.Join(dir2, "b.txt")); got != "b0" {
+			t.Fatalf("clean bash-changed b.txt should have restored to b0, got %q", got)
+		}
+	})
 }

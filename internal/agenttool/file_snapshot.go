@@ -54,6 +54,7 @@ type RestorePoint struct {
 	Snapshots       []fileSnapshot
 	GitRoot         string
 	GitBaseTree     string
+	GitAfterTree    string
 	GitChangedPaths []string
 }
 
@@ -318,11 +319,13 @@ func (r *FileSnapshotRecorder) Commit(leafID, label string) bool {
 
 	var gitChanged []string
 	var recordedTree string
+	var afterTree string
 	if baseTree != "" && gitRoot != "" {
 		if curTree, err := captureGitTree(gitRoot); err == nil && curTree != baseTree {
 			if changed, derr := gitDiffTreePaths(gitRoot, baseTree, curTree); derr == nil && len(changed) > 0 {
 				gitChanged = changed
 				recordedTree = baseTree
+				afterTree = curTree
 			}
 		}
 	}
@@ -339,6 +342,7 @@ func (r *FileSnapshotRecorder) Commit(leafID, label string) bool {
 		Snapshots:       snaps,
 		GitRoot:         gitRoot,
 		GitBaseTree:     recordedTree,
+		GitAfterTree:    afterTree,
 		GitChangedPaths: gitChanged,
 	})
 	r.nextSeq++
@@ -396,65 +400,19 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 		return "", nil, nil, fmt.Errorf("restore point %d out of range", idx+1)
 	}
 
-	// If any point from idx onward recorded a git shadow-index baseline, restore
-	// the working tree against the earliest baseline tree first.
-	var gitRoot, targetTree string
-	firstGitIdx := -1
-	gitPathSet := map[string]struct{}{}
-	for i := idx; i < len(r.points); i++ {
-		pt := r.points[i]
-		if targetTree == "" && pt.GitBaseTree != "" && pt.GitRoot != "" {
-			gitRoot = pt.GitRoot
-			targetTree = pt.GitBaseTree
-			firstGitIdx = i
-		}
-		for _, rel := range pt.GitChangedPaths {
-			gitPathSet[rel] = struct{}{}
-		}
-	}
-	gitRestored := map[string]bool{}
-	if targetTree != "" && gitRoot != "" {
-		if curTree, err := captureGitTree(gitRoot); err != nil {
-			warnings = append(warnings, fmt.Sprintf("git snapshot failed: %v", err))
-		} else {
-			if diffPaths, derr := gitDiffTreePaths(gitRoot, targetTree, curTree); derr == nil {
-				for _, rel := range diffPaths {
-					gitPathSet[rel] = struct{}{}
-				}
-			} else {
-				warnings = append(warnings, fmt.Sprintf("git diff-tree failed: %v", derr))
-			}
-			paths := make([]string, 0, len(gitPathSet))
-			for rel := range gitPathSet {
-				paths = append(paths, rel)
-			}
-			sort.Strings(paths)
-			gRestored, gWarnings, _ := gitRestoreFromTree(gitRoot, targetTree, paths)
-			warnings = append(warnings, gWarnings...)
-			for _, abs := range gRestored {
-				clean := filepath.Clean(abs)
-				gitRestored[clean] = true
-				restored = append(restored, abs)
-				changed = append(changed, abs)
-				if s, ierr := inspectFile(clean, false); ierr == nil {
-					r.observe(clean, observation{version: s.before})
-				} else {
-					delete(r.versions, clean)
-				}
-			}
-		}
-	}
-
-	// Keep the earliest baseline and latest expected contents. Refuse to
-	// traverse an intervening external edit, even after a subsequent re-read.
+	// Keep the earliest baseline and latest expected contents for write/edit
+	// snapshots first so git restore can recognize files updated by a later
+	// write/edit turn without flagging them as external edits.
 	targets := map[string]fileSnapshot{}
 	latest := map[string]*fileSnapshot{}
 	firstSnapIdx := map[string]int{}
+	lastSnapIdx := map[string]int{}
 	var paths []string
 	for i := idx; i < len(r.points); i++ {
 		point := r.points[i]
 		for j, s := range point.Snapshots {
 			latest[s.Path] = &point.Snapshots[j]
+			lastSnapIdx[s.Path] = i
 			if first, ok := targets[s.Path]; ok {
 				first.conflict = first.conflict || s.conflict || first.after != s.before
 				first.after = s.after
@@ -466,10 +424,132 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 			}
 		}
 	}
+
+	// If any point from idx onward recorded a git shadow-index baseline, restore
+	// the tracked paths against the earliest baseline tree, skipping any file
+	// modified externally between consecutive turns or since the recorded
+	// post-turn state.
+	var gitRoot, targetTree string
+	firstGitIdx := -1
+	gitPathSet := map[string]struct{}{}
+	expectedEntry := map[string]string{}
+	lastGitTouchIdx := map[string]int{}
+	gitConflict := map[string]bool{}
+	gitMetaErr := ""
+	hasInterveningSnap := func(abs string, fromIdx, toIdx int) bool {
+		if targets[abs].conflict {
+			return false
+		}
+		for k := fromIdx; k <= toIdx; k++ {
+			for _, s := range r.points[k].Snapshots {
+				if filepath.Clean(s.Path) == abs && !s.conflict {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i := idx; i < len(r.points); i++ {
+		pt := r.points[i]
+		if pt.GitBaseTree != "" && pt.GitRoot != "" {
+			if targetTree == "" {
+				gitRoot = pt.GitRoot
+				targetTree = pt.GitBaseTree
+				firstGitIdx = i
+			}
+			if pt.GitAfterTree != "" {
+				ptBaseEntries, berr := gitTreeEntries(gitRoot, pt.GitBaseTree)
+				ptAfterEntries, aerr := gitTreeEntries(gitRoot, pt.GitAfterTree)
+				if berr != nil || aerr != nil {
+					gitMetaErr = fmt.Sprintf("git ls-tree failed: base=%v after=%v", berr, aerr)
+					break
+				}
+				for rel, prev := range expectedEntry {
+					if ptBaseEntries[rel] != prev {
+						abs := filepath.Clean(filepath.Join(gitRoot, filepath.FromSlash(rel)))
+						if !hasInterveningSnap(abs, lastGitTouchIdx[rel], i) {
+							gitConflict[rel] = true
+						}
+					}
+				}
+				for _, rel := range pt.GitChangedPaths {
+					expectedEntry[rel] = ptAfterEntries[rel]
+					lastGitTouchIdx[rel] = i
+				}
+			}
+		}
+		for _, rel := range pt.GitChangedPaths {
+			gitPathSet[rel] = struct{}{}
+		}
+	}
+	gitHandled := map[string]bool{}
+	if gitMetaErr != "" {
+		warnings = append(warnings, gitMetaErr)
+	} else if targetTree != "" && gitRoot != "" {
+		curTree, err := captureGitTree(gitRoot)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("git snapshot failed: %v", err))
+		} else {
+			curEntries, cerr := gitTreeEntries(gitRoot, curTree)
+			baseEntries, berr := gitTreeEntries(gitRoot, targetTree)
+			if cerr != nil || berr != nil {
+				warnings = append(warnings, fmt.Sprintf("git ls-tree failed: cur=%v base=%v", cerr, berr))
+			} else {
+				sorted := make([]string, 0, len(gitPathSet))
+				for rel := range gitPathSet {
+					sorted = append(sorted, rel)
+				}
+				sort.Strings(sorted)
+				var safePaths []string
+				for _, rel := range sorted {
+					abs := filepath.Clean(filepath.Join(gitRoot, filepath.FromSlash(rel)))
+					if gitConflict[rel] {
+						warnings = append(warnings, fmt.Sprintf("%s: skipped (changed externally)", abs))
+						gitHandled[abs] = true
+						continue
+					}
+					curEntry := curEntries[rel]
+					baseEntry := baseEntries[rel]
+					if curEntry == baseEntry {
+						gitHandled[abs] = true
+						continue
+					}
+					if exp, hasExp := expectedEntry[rel]; hasExp {
+						matchesLaterSnap := false
+						if snapPtr, ok := latest[abs]; ok && !targets[abs].conflict && lastSnapIdx[abs] > lastGitTouchIdx[rel] {
+							if s, ierr := inspectFile(abs, false); ierr == nil && s.before == snapPtr.after {
+								matchesLaterSnap = true
+							}
+						}
+						if curEntry != exp && !matchesLaterSnap {
+							warnings = append(warnings, fmt.Sprintf("%s: skipped (changed externally)", abs))
+							gitHandled[abs] = true
+							continue
+						}
+					}
+					safePaths = append(safePaths, rel)
+				}
+				gRestored, gWarnings, _ := gitRestoreFromTree(gitRoot, targetTree, safePaths)
+				warnings = append(warnings, gWarnings...)
+				for _, abs := range gRestored {
+					clean := filepath.Clean(abs)
+					gitHandled[clean] = true
+					restored = append(restored, abs)
+					changed = append(changed, abs)
+					if s, ierr := inspectFile(clean, false); ierr == nil {
+						r.observe(clean, observation{version: s.before})
+					} else {
+						delete(r.versions, clean)
+					}
+				}
+			}
+		}
+	}
+
 	for _, p := range paths {
 		s := targets[p]
 		clean := filepath.Clean(p)
-		if gitRestored[clean] && (firstGitIdx < firstSnapIdx[p] || (firstGitIdx == firstSnapIdx[p] && !s.beforeGit)) {
+		if gitHandled[clean] && (firstGitIdx < firstSnapIdx[p] || (firstGitIdx == firstSnapIdx[p] && !s.beforeGit)) {
 			if cur, ierr := inspectFile(clean, false); ierr == nil {
 				latest[p].after = cur.before
 			}
@@ -609,6 +689,27 @@ func gitDiffTreePaths(repoRoot, fromTree, toTree string) ([]string, error) {
 		return nil, err
 	}
 	return parseNULPaths(out), nil
+}
+
+func gitTreeEntries(repoRoot, tree string) (map[string]string, error) {
+	cmd := exec.Command("git", "ls-tree", "-r", "-z", tree)
+	cmd.Dir = repoRoot
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	entries := map[string]string{}
+	for _, rec := range bytes.Split(out, []byte{0}) {
+		if len(rec) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab <= 0 || tab+1 >= len(rec) {
+			continue
+		}
+		entries[string(rec[tab+1:])] = string(rec[:tab])
+	}
+	return entries, nil
 }
 
 func gitTreeFileSet(repoRoot, tree string) (map[string]struct{}, error) {

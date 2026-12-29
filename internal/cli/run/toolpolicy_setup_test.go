@@ -468,7 +468,8 @@ func TestSetupEnvBashOnlyProfileDecouplesSwarmAndRewind(t *testing.T) {
 		t.Fatalf("bash-only swarm worker tools = %v, want [bash]", child)
 	}
 
-	// Explicit --allowed-tools (FromProfile=false) stays strictly fail-closed.
+	// Explicit --allowed-tools (FromProfile=false) stays strictly fail-closed
+	// and must not retain closed swarm tools in AllTools.
 	explicitPol := NewToolPolicy([]string{"read"}, nil)
 	env2, err := SetupEnv("openrouter/free", "", "", "", "", false, true, "", nil, false, explicitPol, t.TempDir())
 	if err != nil {
@@ -477,12 +478,17 @@ func TestSetupEnvBashOnlyProfileDecouplesSwarmAndRewind(t *testing.T) {
 	if env2.Swarm != nil {
 		t.Fatal("explicit --allowed-tools read must keep env.Swarm nil")
 	}
+	if SwarmFromTools(env2.AllTools) != nil {
+		t.Fatal("closed swarm tool must be removed from AllTools under explicit --allowed-tools")
+	}
 }
 
 func TestPlanModeToolsFallbackForBashOnly(t *testing.T) {
 	dir := t.TempDir()
-	bashOnly := ApplyToolPolicy(BuiltinTools(dir, false), NewToolPolicy([]string{"bash"}, nil))
-	tools, reg := PlanModeTools(dir, bashOnly)
+	profilePol := NewToolPolicy([]string{"bash"}, nil)
+	profilePol.FromProfile = true
+	bashOnly := ApplyToolPolicy(BuiltinTools(dir, false), profilePol)
+	tools, reg := PlanModeTools(dir, bashOnly, profilePol)
 	if reg == nil {
 		t.Fatal("expected temporary read-only registry for bash-only Plan Mode")
 	}
@@ -491,15 +497,30 @@ func TestPlanModeToolsFallbackForBashOnly(t *testing.T) {
 		t.Fatalf("bash-only Plan Mode tools = %v, want [read grep find]", got)
 	}
 
+	// tool_profile=bash-only with explicit --disallowed-tools read omits read.
+	denyReadPol := NewToolPolicy([]string{"bash"}, []string{"read"})
+	denyReadPol.FromProfile = true
+	denyTools, denyReg := PlanModeTools(dir, bashOnly, denyReadPol)
+	if denyReg == nil || strings.Join(names(denyTools), ",") != "grep,find" {
+		t.Fatalf("bash-only + deny read Plan Mode tools = %v, want [grep find]", names(denyTools))
+	}
+
+	// Explicit --allowed-tools bash (FromProfile=false) must NOT widen in Plan Mode.
+	explicitPol := NewToolPolicy([]string{"bash"}, nil)
+	expTools, expReg := PlanModeTools(dir, bashOnly, explicitPol)
+	if expReg != nil || len(expTools) != 0 {
+		t.Fatalf("explicit --allowed-tools bash must not widen in Plan Mode, got reg=%v tools=%v", expReg, names(expTools))
+	}
+
 	// --no-tools stays empty (no widening).
-	tEmpty, rEmpty := PlanModeTools(dir, nil)
+	tEmpty, rEmpty := PlanModeTools(dir, nil, profilePol)
 	if rEmpty != nil || len(tEmpty) != 0 {
 		t.Fatalf("--no-tools Plan Mode must stay empty, got reg=%v tools=%v", rEmpty, tEmpty)
 	}
 
 	// Tool sets that already have read-only tools keep nil registry.
 	full := BuiltinTools(dir, false)
-	tFull, rFull := PlanModeTools(dir, full)
+	tFull, rFull := PlanModeTools(dir, full, ToolPolicy{})
 	if rFull != nil {
 		t.Fatal("expected nil registry when read-only tools already exist")
 	}

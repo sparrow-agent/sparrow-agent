@@ -57,6 +57,7 @@ import (
 type runSession struct {
 	steering        *cli.Steering
 	swarmMgr        *swarm.Manager
+	toolPolicy      run.ToolPolicy
 	reviewGate      *run.ReviewGateSession
 	work            goal.Mode
 	store           *session.Store
@@ -276,6 +277,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		resumeConfig:     opts.ResumeConfig,
 		overridePrompt:   opts.OverridePrompt,
 		startupWarnings:  slashWarnings,
+		toolPolicy:       opts.ToolPolicy,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
@@ -825,7 +827,7 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 		toolRoot = s.cwd
 	}
 	s.work.ConfigureWithPlanFallback(&cfg, s.agentCtx, func() []agentcore.AgentTool {
-		return run.PlanModeFallbackTools(toolRoot)
+		return run.PlanModeFallbackToolsForPolicy(toolRoot, s.toolPolicy)
 	})
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
