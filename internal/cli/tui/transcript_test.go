@@ -776,6 +776,156 @@ func TestTranscriptConsecutiveToolTurnsMergeIntoOneActivity(t *testing.T) {
 	}
 }
 
+// TestTranscriptNewToolCardsInheritCtrlOMode verifies that while a prompt is
+// still running, tool cards added after Ctrl+O follow the current expand or
+// collapse preference; a new prompt and reset() both reset it to collapsed.
+func TestTranscriptNewToolCardsInheritCtrlOMode(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+	tr.addUser("run checks")
+	tr.startActivity()
+
+	first := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "one"},
+		response: parseToolResult("first output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(first)
+	if !tr.toggleCollapsibles() {
+		t.Fatal("Ctrl+O should expand the first card")
+	}
+	if !first.expanded {
+		t.Fatal("first card should be expanded after Ctrl+O")
+	}
+
+	second := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "two"},
+		response: parseToolResult("second output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(second)
+	if !second.expanded {
+		t.Fatal("new tool card added while expanded should inherit expanded state")
+	}
+	if out := stripANSI(tr.renderAll()); !strings.Contains(out, "second output") {
+		t.Fatalf("new expanded card should show its output:\n%s", out)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("Ctrl+O should collapse the prompt's cards")
+	}
+	third := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "three"},
+		response: parseToolResult("third output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(third)
+	if third.expanded {
+		t.Fatal("new tool card added while collapsed should inherit collapsed state")
+	}
+	if out := stripANSI(tr.renderAll()); strings.Contains(out, "third output") {
+		t.Fatalf("new collapsed card should hide its output:\n%s", out)
+	}
+
+	// A new prompt resets the preference to collapsed.
+	tr.addUser("next prompt")
+	next := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "four"},
+		response: parseToolResult("fourth output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(next)
+	if next.expanded {
+		t.Fatal("a new prompt should not inherit the previous prompt's expanded state")
+	}
+
+	// Expand again, then verify reset() clears cardsExpanded too.
+	if !tr.toggleCollapsibles() {
+		t.Fatal("Ctrl+O should expand the current prompt's card")
+	}
+	tr.reset()
+	afterReset := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "five"},
+		response: parseToolResult("fifth output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(afterReset)
+	if afterReset.expanded {
+		t.Fatal("reset() should clear cardsExpanded so new cards start collapsed")
+	}
+}
+
+// TestTranscriptCtrlOFallbackDoesNotChangeCurrentPromptMode verifies that when
+// Ctrl+O falls back to an earlier prompt (because the new prompt has no
+// collapsible content yet), the new prompt still creates its tool cards
+// collapsed. It also verifies toggling an earlier prompt's activity or tool
+// block via toggleBlock does not mutate cardsExpanded for the current prompt.
+func TestTranscriptCtrlOFallbackDoesNotChangeCurrentPromptMode(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+	tr.addUser("first")
+	tr.startActivity()
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "one"},
+		response: parseToolResult("first output"),
+		state:    cardSuccess,
+	})
+	tr.closeActivity()
+	tr.addToolCard(&toolCard{
+		name:     "read",
+		input:    map[string]any{"path": "a.go"},
+		response: parseToolResult("standalone output"),
+		state:    cardSuccess,
+	})
+
+	tr.addUser("second")
+	if !tr.toggleCollapsibles() {
+		t.Fatal("Ctrl+O should fall back to the previous prompt")
+	}
+	card := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "two"},
+		response: parseToolResult("second output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(card)
+	if card.expanded {
+		t.Fatal("fallback toggle on an earlier prompt must not expand new cards of the current prompt")
+	}
+
+	// Toggling the earlier prompt's activity (index 1) or standalone tool (index 2)
+	// must not change cardsExpanded for the current prompt.
+	if !tr.toggleBlock(1) {
+		t.Fatal("expected earlier activity block to toggle")
+	}
+	if !tr.toggleBlock(2) {
+		t.Fatal("expected earlier standalone tool block to toggle")
+	}
+	tr.addUser("third")
+	if !tr.toggleBlock(1) {
+		t.Fatal("expected earlier activity block to toggle back to expanded")
+	}
+	if !tr.toggleBlock(2) {
+		t.Fatal("expected earlier standalone tool block to toggle back to expanded")
+	}
+	thirdCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "three"},
+		response: parseToolResult("third output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(thirdCard)
+	if thirdCard.expanded {
+		t.Fatal("toggling an earlier prompt block must not change current prompt cardsExpanded")
+	}
+}
+
 func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 30})
 	m.transcript.startActivity()
