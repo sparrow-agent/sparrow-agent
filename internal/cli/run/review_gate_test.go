@@ -2,14 +2,18 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
+	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/verification"
 )
 
 func TestReviewGateSessionOnStopCoexistenceAndRetries(t *testing.T) {
@@ -103,4 +107,74 @@ func TestReviewGateSessionOnStopCoexistenceAndRetries(t *testing.T) {
 	var nilSess *ReviewGateSession
 	nilSess.Install(&cfg)
 	nilSess.BeginRun(ctx)
+}
+
+func TestSetupEnvBashOnlyReviewInvalidatesEvidenceAndRecordsMutation(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/b\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package b\nvar X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	policy := NewToolPolicy([]string{"bash"}, nil)
+	policy.FromProfile = true
+
+	cfg := pubconfig.Config{}
+	env, err := SetupEnvWithDisabledPluginsAndConfig("gpt-4o-mini", "", "", "openai", "sk-test", false, true, "", nil, false, policy, dir, nil, &cfg)
+	if err != nil {
+		t.Fatalf("SetupEnvWithDisabledPluginsAndConfig: %v", err)
+	}
+	defer env.CloseSwarm(nil)
+	defer env.CloseSemantic()
+	if env.BashJobs != nil {
+		defer env.BashJobs.KillAll()
+	}
+
+	gateSession := NewReviewGateSession(true, "standard", env.EffectiveToolRoot(), SnapshotRecorderFromTools(env.Tools), func() bool { return true })
+	if gateSession == nil || gateSession.gate == nil {
+		t.Fatal("expected non-nil ReviewGateSession")
+	}
+	evStore := gateSession.gate.EvidenceStore()
+	evStore.Record(verification.Evidence{
+		CandidateSnapshotID: "cand-bash",
+		CriterionID:         "c1",
+		Provenance:          verification.ProvenanceRuntimeObserved,
+		Status:              verification.StatusPassed,
+	})
+	if !evStore.HasEffectivePass("cand-bash", "c1") {
+		t.Fatal("expected recorded evidence to be effective before bash edit")
+	}
+
+	bashTool, ok := ToolRegistry(env.Tools).Get("bash")
+	if !ok {
+		t.Fatal("bash tool missing")
+	}
+	args, _ := json.Marshal(map[string]any{"command": "printf 'package b\\nvar X = 2\\n' > a.go"})
+	res, err := bashTool.Execute(context.Background(), "1", args, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("bash failed: res=%+v err=%v", res, err)
+	}
+	if evStore.HasEffectivePass("cand-bash", "c1") {
+		t.Fatal("mutating a.go via bash must invalidate prior evidence under bash-only")
+	}
 }

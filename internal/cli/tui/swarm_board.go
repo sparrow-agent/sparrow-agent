@@ -751,5 +751,8 @@ func (m Model) currentSwarmManager() *swarm.Manager {
 			}
 		}
 	}
-	return run.SwarmFromTools(m.opts.Tools)
+	if mgr := run.SwarmFromTools(m.opts.Tools); mgr != nil {
+		return mgr
+	}
+	return m.opts.Swarm
 }

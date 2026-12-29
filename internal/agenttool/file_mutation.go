@@ -157,6 +157,7 @@ func (r *FileSnapshotRecorder) mutate(ctx context.Context, path string, original
 			first.after = s.after
 			s = first
 		} else {
+			s.beforeGit = r.turnBaseTree == ""
 			r.order = append(r.order, path)
 		}
 		r.pending[path] = s

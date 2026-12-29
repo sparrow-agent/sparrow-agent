@@ -296,7 +296,7 @@ func New(opts ...Option) (*Session, error) {
 	syncSubagentModelParams(&env, resolved.temperature, resolved.topP, resolved.imageLimits, activeEntry)
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
-		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
+		run.ToolRegistry(env.Tools), run.RemindersForEnv(env.Tools, env.Memory), env.Schedule,
 	)
 	runCfg.ContextWindow = contextWindow
 	runCfg.Compaction = resolved.compaction
@@ -680,7 +680,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 
 	runCfg := run.NewConfig(
 		model, env.ProviderName, thinking, env.Provider, creds,
-		run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule,
+		run.ToolRegistry(env.Tools), run.RemindersForEnv(env.Tools, env.Memory), env.Schedule,
 	)
 	runCfg.ContextWindow = contextWindow
 	runCfg.Compaction = resolved.compaction
@@ -1335,10 +1335,14 @@ func resolveSDKToolPolicy(c *sessionConfig) (run.ToolPolicy, bool, error) {
 		return run.ToolPolicy{}, false, err
 	}
 	allow := profileAllow
+	fromProfile := len(profileAllow) > 0
 	if len(c.allowedTools) > 0 {
 		allow = c.allowedTools
+		fromProfile = false
 	}
-	return run.NewToolPolicy(allow, c.disallowedTools), len(allow) > 0, nil
+	pol := run.NewToolPolicy(allow, c.disallowedTools)
+	pol.FromProfile = fromProfile
+	return pol, len(allow) > 0, nil
 }
 
 // resolveWorkingDir validates an explicit WithWorkingDir value: the path must

@@ -350,3 +350,60 @@ func TestRunShellCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestBashToolGitMutationCallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	dir := initTestGitRepo(t, map[string]string{"a.txt": "init"})
+	snap := NewFileSnapshotRecorder()
+	if !snap.EnableGit(dir) {
+		t.Fatal("EnableGit failed")
+	}
+	var gotPaths []string
+	tool := &BashTool{
+		Dir:  dir,
+		Snap: snap,
+		OnFilesMutated: func(paths []string) {
+			gotPaths = append(gotPaths, paths...)
+		},
+	}
+
+	// Read-only command must not fire callback or emit diff/modified_files.
+	roRes, err := runBash(t, tool, map[string]any{"command": "echo hi"}, nil)
+	if err != nil {
+		t.Fatalf("read-only bash failed: %v", err)
+	}
+	if len(gotPaths) != 0 {
+		t.Fatalf("unexpected mutation callback for read-only bash: %v", gotPaths)
+	}
+	if dm, ok := roRes.Details.(map[string]any); ok {
+		if _, has := dm["modified_files"]; has {
+			t.Fatalf("read-only bash must not set modified_files: %+v", dm)
+		}
+		if _, has := dm["diff"]; has {
+			t.Fatalf("read-only bash must not set diff: %+v", dm)
+		}
+	}
+
+	// Mutating command must report exact relative path and unified diff.
+	mutRes, err := runBash(t, tool, map[string]any{"command": "echo changed > a.txt"}, nil)
+	if err != nil {
+		t.Fatalf("mutating bash failed: %v", err)
+	}
+	if len(gotPaths) != 1 || gotPaths[0] != "a.txt" {
+		t.Fatalf("gotPaths = %v, want [a.txt]", gotPaths)
+	}
+	dm, ok := mutRes.Details.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map Details, got %T", mutRes.Details)
+	}
+	mf, _ := dm["modified_files"].([]string)
+	if len(mf) != 1 || mf[0] != "a.txt" {
+		t.Fatalf("modified_files = %#v, want [a.txt]", dm["modified_files"])
+	}
+	diffStr, _ := dm["diff"].(string)
+	if !strings.Contains(diffStr, "-init") || !strings.Contains(diffStr, "+changed") {
+		t.Fatalf("unexpected unified diff: %q", diffStr)
+	}
+}

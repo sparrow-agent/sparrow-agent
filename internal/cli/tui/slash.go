@@ -26,6 +26,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 )
 
 // maxMenuRows caps how many candidate rows the popup shows at once; a longer
@@ -63,7 +64,11 @@ func newSlashRegistryWithWarnings(opts Options, live *cli.LiveConfig, creds *pro
 	if err != nil {
 		warns = append(warns, fmt.Sprintf("slash-commands: %v", err))
 	}
-	run.RegisterSwarmCommand(reg, opts.Tools)
+	swarmMgr := run.SwarmFromTools(opts.Tools)
+	if swarmMgr == nil {
+		swarmMgr = opts.Swarm
+	}
+	swarm.RegisterCommand(reg, swarmMgr)
 	return reg, warns
 }
 

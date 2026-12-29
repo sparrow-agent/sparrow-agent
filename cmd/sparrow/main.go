@@ -949,6 +949,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				SkillWarnings:              env.SkillWarnings,
 				StartupWarnings:            opts.startupWarnings,
 				Plugins:                    env.Plugins,
+				Memory:                     env.Memory,
+				Swarm:                      env.Swarm,
+				ToolPolicy:                 env.Policy,
 				ConfigPrompts:              opts.configPrompts,
 				CliPrompts:                 opts.promptTemplates,
 				NoPromptTemplates:          opts.noPromptTemplates,
@@ -1016,6 +1019,9 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 			Approve:               opts.approve,
 			Skills:                env.Skills,
 			Plugins:               env.Plugins,
+			Memory:                env.Memory,
+			Swarm:                 env.Swarm,
+			ToolPolicy:            env.Policy,
 			ConfigPrompts:         opts.configPrompts,
 			CliPrompts:            opts.promptTemplates,
 			NoPromptTemplates:     opts.noPromptTemplates,
@@ -1125,10 +1131,14 @@ func resolveEffectiveToolPolicy(opts cliOptions) (run.ToolPolicy, error) {
 		return run.ToolPolicy{}, err
 	}
 	allow := profileAllow
+	fromProfile := len(profileAllow) > 0
 	if len(opts.allowedTools) > 0 {
 		allow = opts.allowedTools
+		fromProfile = false
 	}
-	return run.NewToolPolicy(allow, opts.disallowedTools), nil
+	pol := run.NewToolPolicy(allow, opts.disallowedTools)
+	pol.FromProfile = fromProfile
+	return pol, nil
 }
 
 // setupExitCode maps a run.SetupEnv failure to a process exit code. A bad tool

@@ -55,6 +55,7 @@ import (
 // by Run and reused across every prompt in the session.
 type replDeps struct {
 	swarmMgr         *swarm.Manager
+	toolPolicy       run.ToolPolicy
 	setSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	reviewGate       *run.ReviewGateSession
 	reviewCfg        config.ReviewConfig
@@ -692,6 +693,14 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			if outcome.Prompt == "" {
 				continue
 			}
+			if trimmed := strings.TrimSpace(line); trimmed == "/swarm" || strings.HasPrefix(trimmed, "/swarm ") {
+				if updated, added := run.EnsureSwarmTool(deps.agentCtx.Tools, deps.swarmMgr); added {
+					deps.agentCtx.Tools = updated
+					if deps.reg != nil {
+						_ = deps.reg.Register(deps.swarmMgr.Tool())
+					}
+				}
+			}
 			prompt = outcome.Prompt
 		}
 
@@ -803,7 +812,13 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 		deps.reviewGate = newREPLReviewGate(deps.reviewCfg, deps.trust, deps.cwd, deps.workspace, deps.reg)
 	}
 	deps.reviewGate.Install(&cfg)
-	deps.work.Configure(&cfg, deps.agentCtx)
+	toolRoot := deps.cwd
+	if deps.workspace != nil && deps.workspace.ToolRoot() != "" {
+		toolRoot = deps.workspace.ToolRoot()
+	}
+	deps.work.ConfigureWithPlanFallback(&cfg, deps.agentCtx, func() []agentcore.AgentTool {
+		return run.PlanModeFallbackToolsForPolicy(toolRoot, deps.toolPolicy)
+	})
 	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
 	// Must run AFTER watchRunInput (its outer call wraps cfg.Batch.BeforeToolCall
 	// with inputMu/stop/start terminal-reader serialization and q.Install wires

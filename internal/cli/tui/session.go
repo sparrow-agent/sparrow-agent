@@ -57,6 +57,7 @@ import (
 type runSession struct {
 	steering        *cli.Steering
 	swarmMgr        *swarm.Manager
+	toolPolicy      run.ToolPolicy
 	reviewGate      *run.ReviewGateSession
 	work            goal.Mode
 	store           *session.Store
@@ -247,6 +248,10 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		mgr.SetSessionTrust(cwd)
 	}
 	slash, slashWarnings := newSlashRegistryWithWarnings(opts, live, creds)
+	memstore := opts.Memory
+	if memstore == nil {
+		memstore = run.MemoryStoreFromTools(opts.Tools)
+	}
 	s := &runSession{
 		store:            store,
 		setSubagentHooks: opts.SetSubagentHooks,
@@ -254,7 +259,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		agentCtx:         agentCtx,
 		live:             live,
 		reg:              run.ToolRegistry(opts.Tools),
-		reminders:        run.TodoReminders(opts.Tools),
+		reminders:        run.RemindersForEnv(opts.Tools, opts.Memory),
 		schedule:         agenttool.ScheduleFromTools(opts.Tools),
 		creds:            creds,
 		subagentTracker:  subagentstatus.New(header.ID, cwd),
@@ -266,12 +271,13 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		persisted:        len(history),
 		msgEntryIDs:      msgEntryIDs,
 		saved:            saved,
-		memoryRoot:       run.MemoryRootFromTools(opts.Tools),
-		memstore:         run.MemoryStoreFromTools(opts.Tools),
+		memoryRoot:       run.MemoryRoot(opts.Tools, opts.Memory),
+		memstore:         memstore,
 		baseSysPrompt:    opts.SysPrompt,
 		resumeConfig:     opts.ResumeConfig,
 		overridePrompt:   opts.OverridePrompt,
 		startupWarnings:  slashWarnings,
+		toolPolicy:       opts.ToolPolicy,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
@@ -279,6 +285,9 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	run.RegisterHooksCommand(s.slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
 	run.RegisterWorkspaceCommand(s.slash, opts.Workspace)
 	s.swarmMgr = run.SwarmFromTools(opts.Tools)
+	if s.swarmMgr == nil {
+		s.swarmMgr = opts.Swarm
+	}
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated
 	// hook set, build the dispatcher, dispatch SessionStart once, and compose the
@@ -813,10 +822,30 @@ func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
 	s.cancelRun = cancel
 	cfg := s.buildConfig()
 	s.steering = &cli.Steering{}
-	s.work.Configure(&cfg, s.agentCtx)
+	toolRoot := s.hookDeps.ProjectDir
+	if toolRoot == "" {
+		toolRoot = s.cwd
+	}
+	s.work.ConfigureWithPlanFallback(&cfg, s.agentCtx, func() []agentcore.AgentTool {
+		return run.PlanModeFallbackToolsForPolicy(toolRoot, s.toolPolicy)
+	})
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
 	return startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
+}
+
+// ensureSwarmTool attaches the swarm coordinator tool on demand when /swarm
+// launches under a tool_profile preset that omits swarm from normal turns.
+func (s *runSession) ensureSwarmTool() {
+	if s == nil || s.swarmMgr == nil || s.agentCtx == nil {
+		return
+	}
+	if updated, added := run.EnsureSwarmTool(s.agentCtx.Tools, s.swarmMgr); added {
+		s.agentCtx.Tools = updated
+		if s.reg != nil {
+			_ = s.reg.Register(s.swarmMgr.Tool())
+		}
+	}
 }
 
 // interrupt cancels the in-flight run, if any. It is bound to Model.interruptFn
