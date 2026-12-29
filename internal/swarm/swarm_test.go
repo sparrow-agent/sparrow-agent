@@ -401,3 +401,19 @@ func TestWaitCollectsCompletedDetachedOnce(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestWaitForShutdownPrefersCompletedWorkers(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	m := &Manager{workers: map[string]*worker{"finished": {done: done}}}
+	if err := m.WaitForShutdown(ctx); err != context.Canceled {
+		t.Fatalf("pending worker: %v", err)
+	}
+	close(done)
+	for range 32 {
+		if err := m.WaitForShutdown(ctx); err != nil {
+			t.Fatalf("completed worker: %v", err)
+		}
+	}
+}

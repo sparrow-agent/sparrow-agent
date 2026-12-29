@@ -1632,7 +1632,12 @@ func (m *Manager) WaitForShutdown(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return ctx.Err()
+			// Completion takes precedence when both signals are ready.
+			select {
+			case <-done:
+			default:
+				return ctx.Err()
+			}
 		}
 	}
 	return nil

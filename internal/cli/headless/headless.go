@@ -286,8 +286,8 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 			autoApply = false
 			fmt.Fprintln(errOut, "sparrow: --workspace-apply refused because delivery review failed; candidate changes left unapplied")
 		}
-		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		env.CloseSwarm(errOut)
+		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		var summary string
 		var werr error
 		if env.Swarm != nil {
