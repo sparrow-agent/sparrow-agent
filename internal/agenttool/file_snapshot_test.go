@@ -811,4 +811,149 @@ func TestRecorderMixedBashAndSnapshotContinuity(t *testing.T) {
 			t.Fatalf("a.txt = %q, want v0", got)
 		}
 	})
+
+	t.Run("core.autocrlf=input bash then write(mutate) then bash restores cleanly", func(t *testing.T) {
+		dir := initTestGitRepo(t, map[string]string{"a.txt": "v0\r\n", "b.txt": "b0\n"})
+		setGitConfig(t, dir, "core.autocrlf", "input")
+		a := filepath.Join(dir, "a.txt")
+		b := filepath.Join(dir, "b.txt")
+		if real, err := evalSymlinksPreserveMissing(a); err == nil {
+			a = real
+		}
+		writeFileT(t, a, "v0\r\n")
+
+		r := NewFileSnapshotRecorder()
+		if !r.EnableGit(dir) {
+			t.Fatal("EnableGit failed")
+		}
+		bt0 := r.BeforeBash()
+		writeFileT(t, a, "v1\r\n")
+		_ = r.AfterBash(bt0)
+		if !r.Commit("leaf-0", "bash a") {
+			t.Fatal("expected restore point 0")
+		}
+
+		if err := r.mutate(t.Context(), a, nil, []byte("v2\r\n"), false); err != nil {
+			t.Fatalf("mutate a: %v", err)
+		}
+		if !r.Commit("leaf-1", "write a") {
+			t.Fatal("expected restore point 1")
+		}
+
+		bt2 := r.BeforeBash()
+		writeFileT(t, b, "b1\n")
+		_ = r.AfterBash(bt2)
+		if !r.Commit("leaf-2", "bash b") {
+			t.Fatal("expected restore point 2")
+		}
+
+		_, _, warns, err := r.RestoreFiles(0)
+		if err != nil {
+			t.Fatalf("RestoreFiles(0): %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("unexpected warnings under core.autocrlf=input bash->write->bash: %v", warns)
+		}
+		if got := readFileT(t, a); got != "v0\n" && got != "v0\r\n" {
+			t.Fatalf("a.txt = %q, want v0", got)
+		}
+		if got := readFileT(t, b); got != "b0\n" {
+			t.Fatalf("b.txt = %q, want b0", got)
+		}
+	})
+
+	t.Run("core.autocrlf=input same-turn write(Record) before bash restores cleanly", func(t *testing.T) {
+		dir := initTestGitRepo(t, map[string]string{"a.txt": "v0\r\n", "b.txt": "b0\n"})
+		setGitConfig(t, dir, "core.autocrlf", "input")
+		a := filepath.Join(dir, "a.txt")
+		b := filepath.Join(dir, "b.txt")
+		writeFileT(t, a, "v0\r\n")
+
+		r := NewFileSnapshotRecorder()
+		if !r.EnableGit(dir) {
+			t.Fatal("EnableGit failed")
+		}
+		bt0 := r.BeforeBash()
+		writeFileT(t, a, "v1\r\n")
+		_ = r.AfterBash(bt0)
+		if !r.Commit("leaf-0", "bash a") {
+			t.Fatal("expected restore point 0")
+		}
+
+		r.Record(a)
+		writeFileT(t, a, "v2\r\n")
+		bt1 := r.BeforeBash()
+		writeFileT(t, b, "b1\n")
+		_ = r.AfterBash(bt1)
+		if !r.Commit("leaf-1", "write a then bash b") {
+			t.Fatal("expected restore point 1")
+		}
+
+		_, _, warns, err := r.RestoreFiles(0)
+		if err != nil {
+			t.Fatalf("RestoreFiles(0): %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("unexpected warnings under core.autocrlf=input same-turn write->bash: %v", warns)
+		}
+		if got := readFileT(t, a); got != "v0\n" && got != "v0\r\n" {
+			t.Fatalf("a.txt = %q, want v0", got)
+		}
+		if got := readFileT(t, b); got != "b0\n" {
+			t.Fatalf("b.txt = %q, want b0", got)
+		}
+	})
+
+	t.Run("core.autocrlf=input external edit between write and bash still warns", func(t *testing.T) {
+		dir := initTestGitRepo(t, map[string]string{"a.txt": "v0\r\n", "b.txt": "b0\n"})
+		setGitConfig(t, dir, "core.autocrlf", "input")
+		a := filepath.Join(dir, "a.txt")
+		b := filepath.Join(dir, "b.txt")
+		if real, err := evalSymlinksPreserveMissing(a); err == nil {
+			a = real
+		}
+		writeFileT(t, a, "v0\r\n")
+
+		r := NewFileSnapshotRecorder()
+		if !r.EnableGit(dir) {
+			t.Fatal("EnableGit failed")
+		}
+		bt0 := r.BeforeBash()
+		writeFileT(t, a, "v1\r\n")
+		_ = r.AfterBash(bt0)
+		if !r.Commit("leaf-0", "bash a") {
+			t.Fatal("expected restore point 0")
+		}
+
+		if err := r.mutate(t.Context(), a, nil, []byte("v2\r\n"), false); err != nil {
+			t.Fatalf("mutate a: %v", err)
+		}
+		if !r.Commit("leaf-1", "write a") {
+			t.Fatal("expected restore point 1")
+		}
+
+		// External edit breaks continuity before Turn 2 bash.
+		writeFileT(t, a, "E2\r\n")
+
+		bt2 := r.BeforeBash()
+		writeFileT(t, b, "b1\n")
+		_ = r.AfterBash(bt2)
+		if !r.Commit("leaf-2", "bash b") {
+			t.Fatal("expected restore point 2")
+		}
+
+		_, _, warns, err := r.RestoreFiles(0)
+		if err != nil {
+			t.Fatalf("RestoreFiles(0): %v", err)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], "changed externally") || !strings.Contains(warns[0], "a.txt") {
+			t.Fatalf("expected changed externally warning for a.txt, got %v", warns)
+		}
+		if got := readFileT(t, a); got != "E2\r\n" {
+			t.Fatalf("a.txt overwritten: got %q, want %q", got, "E2\r\n")
+		}
+		if got := readFileT(t, b); got != "b0\n" {
+			t.Fatalf("b.txt = %q, want b0", got)
+		}
+	})
 }

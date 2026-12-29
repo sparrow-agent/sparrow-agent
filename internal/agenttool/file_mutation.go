@@ -150,11 +150,15 @@ func (r *FileSnapshotRecorder) mutate(ctx context.Context, path string, original
 	}
 	if r != nil {
 		s.after = versionOf(updated)
+		if r.gitRoot != "" {
+			s.afterGitOID = gitHashBytes(r.gitRoot, path, updated)
+		}
 		if first, ok := r.pending[path]; ok {
 			if first.after != s.before {
 				first.conflict = true
 			}
 			first.after = s.after
+			first.afterGitOID = s.afterGitOID
 			s = first
 		} else {
 			s.beforeGit = r.turnBaseTree == ""
