@@ -229,3 +229,39 @@ func call(){sample.Run()}`), 0600); err != nil {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestBlastMatchesDeclarationIdentity(t *testing.T) {
+	root := t.TempDir()
+	src := `package p
+type A struct{}
+type B struct{}
+func(A) Run(){}
+func(B) Run(){}
+func Run(){}
+func OnlyB(){B{}.Run()}
+func OnlyA(){A{}.Run()}
+func MethodValue(){ _=A{}.Run }
+func Top(){Run()}
+func Local(){Run:=func(){};Run()}
+func TestB(){B{}.Run()}
+func TestA(){A{}.Run()}
+`
+	if err := os.WriteFile(filepath.Join(root, "x_test.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := AnalyzeBlastRadius(root, []SymbolRef{{File: "x_test.go", Path: "func:(A).Run"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Callers) != 2 || r.Callers[0].Path != "func:MethodValue" || r.Callers[1].Path != "func:OnlyA" || len(r.AffectedTests) != 1 || r.AffectedTests[0].Function != "TestA" {
+		t.Fatalf("%+v", r)
+	}
+	r, err = AnalyzeBlastRadius(root, []SymbolRef{{File: "x_test.go", Path: "func:(Missing).Run"}})
+	if err != nil || len(r.Callers) == 0 || r.Confidence != ConfidenceLow || len(r.Unresolved) == 0 {
+		t.Fatalf("fallback: %+v %v", r, err)
+	}
+	r, err = AnalyzeBlastRadius(root, []SymbolRef{{File: "x_test.go", Path: "func:Renamed"}})
+	if err != nil || len(r.Callers) != 0 || r.Confidence != ConfidenceLow || len(r.Unresolved) != 1 || r.Unresolved[0].Symbol != "func:Renamed" {
+		t.Fatalf("missing declaration: %+v %v", r, err)
+	}
+}
