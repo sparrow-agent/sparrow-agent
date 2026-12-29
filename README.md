@@ -684,7 +684,7 @@ Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注�
 |---|---|---|
 | `repo_map` | L0（`go/parser`，纯标准库，无需 gopls） | 按 token 预算输出目录下非测试 `.go` 文件的顶层声明签名大纲；跳过 `.git`/`vendor`/`node_modules`/`testdata` |
 | `symbol_inspect` | L0（`go/parser`） | 返回指定符号的实现源码、文档中的行为约束线索、同包相关测试文件与未验证假设、估算 token 成本 |
-| `blast_radius` | L1（`go/types` 包内静态引用分析） | 给出包内调用方与优先运行的相关测试建议，并显式携带 `confidence`（low/medium/high）、`incomplete` 和 `unresolved`（包内识别到的接口动态分派、反射等）。跨包调用方不逐条扫描，仅通过 `incomplete=true` 表示可能遗漏 |
+| `blast_radius` | L1（`go/types` 包内静态引用分析） | 按声明对象区分同名方法和局部变量，类型信息不足时回退到短名匹配并标记低置信度。给出包内调用方与优先运行的相关测试建议，并显式携带 `confidence`（low/medium/high）、`incomplete` 和 `unresolved`（包内识别到的接口动态分派、反射等）。跨包调用方不逐条扫描，仅通过 `incomplete=true` 表示可能遗漏 |
 
 四个工具（含下方 `semantic_edit`）都在 `--allowed-tools`/`--disallowed-tools` 过滤和 SDK `SetTools` 动态工具管理之前注册，因此工具白名单/黑名单照常生效。**Plan 只读计划模式**只放行前三个带显式只读标记的工具，`semantic_edit` 与 `bash`/`write`/`edit`/`task`/`swarm` 一样被类型白名单拒绝。
 

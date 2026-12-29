@@ -38,8 +38,7 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 	if rr, err := agenttool.ResolveWithinRoot(root, ""); err == nil {
 		realRoot = rr
 	}
-	targetDirs := map[string]bool{}
-	wantNames := map[string]bool{}
+	targetDirs := map[string][]SymbolRef{}
 	for _, s := range symbols {
 		full, err := agenttool.ResolveWithinRoot(root, s.File)
 		if err != nil {
@@ -49,13 +48,14 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 			})
 			continue
 		}
-		targetDirs[filepath.Dir(full)] = true
-		wantNames[shortSymbolName(s.Path)] = true
+		s.File = full
+		dir := filepath.Dir(full)
+		targetDirs[dir] = append(targetDirs[dir], s)
 	}
 
 	callerSet := map[string]SymbolRef{}
 	testSet := map[string]TestRef{}
-	for dir := range targetDirs {
+	for dir, targets := range targetDirs {
 		fset := token.NewFileSet()
 		files, err := parseDirGoFiles(fset, dir)
 		if err != nil {
@@ -76,6 +76,7 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 		// Best-effort L1 go/types check (tolerates missing external imports).
 		info := &types.Info{
 			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			Uses:       make(map[*ast.Ident]types.Object),
 			Defs:       make(map[*ast.Ident]types.Object),
 		}
 		conf := types.Config{
@@ -87,6 +88,29 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 			report.Confidence = ConfidenceLow
 		}
 
+		wanted := map[types.Object]bool{}
+		names := map[string]bool{}
+		fallback := map[string]bool{}
+		for _, target := range targets {
+			name := shortSymbolName(target.Path)
+			names[name] = true
+			var obj types.Object
+			for _, pf := range files {
+				if pf.path == target.File {
+					obj = declaredObject(pf.file, target.Path, info)
+					break
+				}
+			}
+			if obj == nil {
+				fallback[name] = true
+			} else {
+				wanted[obj] = true
+			}
+		}
+		for sel, selection := range info.Selections {
+			info.Uses[sel.Sel] = selection.Obj()
+		}
+		warned := map[string]bool{}
 		for i, af := range astFiles {
 			relPath := filePaths[i]
 			if root != "" {
@@ -106,9 +130,6 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 					switch node := n.(type) {
 					case *ast.CallExpr:
 						if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
-							if wantNames[sel.Sel.Name] {
-								hits = true
-							}
 							if selection := info.Selections[sel]; selection != nil && selection.Kind() != types.FieldVal {
 								if _, isIface := selection.Recv().Underlying().(*types.Interface); isIface {
 									report.Unresolved = append(report.Unresolved, Reference{
@@ -127,12 +148,29 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 									Reason: "reflection hides static call edges",
 								})
 							}
-						} else if id, ok := node.Fun.(*ast.Ident); ok && wantNames[id.Name] {
-							hits = true
 						}
+
 					case *ast.Ident:
-						if wantNames[node.Name] {
+						if !names[node.Name] {
+							return true
+						}
+						if _, definition := info.Defs[node]; definition {
+							return true
+						}
+						obj := info.Uses[node]
+						// Instantiated generic methods have a distinct object per receiver.
+						if fn, ok := obj.(*types.Func); ok {
+							obj = fn.Origin()
+						}
+						if obj != nil && !fallback[node.Name] {
+							hits = hits || wanted[obj]
+						} else {
 							hits = true
+							if !warned[node.Name] {
+								warned[node.Name] = true
+								report.Confidence = ConfidenceLow
+								report.Unresolved = append(report.Unresolved, Reference{File: relPath, Line: fset.Position(node.Pos()).Line, Symbol: node.Name, Reason: "type information unavailable; matched by name only"})
+							}
 						}
 					}
 					return true
@@ -201,4 +239,34 @@ func parseDirGoFiles(fset *token.FileSet, dir string) ([]parsedGoFile, error) {
 		out = append(out, parsedGoFile{path: full, file: f})
 	}
 	return out, nil
+}
+
+// declaredObject resolves only the requested declaration, even inside
+// grouped declarations with multiple names.
+func declaredObject(file *ast.File, path string, info *types.Info) types.Object {
+	node, _, _, err := findDeclByPath(file, path)
+	if err != nil {
+		return nil
+	}
+	switch d := node.(type) {
+	case *ast.FuncDecl:
+		return info.Defs[d.Name]
+	case *ast.GenDecl:
+		name := shortSymbolName(path)
+		for _, spec := range d.Specs {
+			switch v := spec.(type) {
+			case *ast.TypeSpec:
+				if v.Name.Name == name {
+					return info.Defs[v.Name]
+				}
+			case *ast.ValueSpec:
+				for _, id := range v.Names {
+					if id.Name == name {
+						return info.Defs[id]
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
