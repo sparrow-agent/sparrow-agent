@@ -157,13 +157,23 @@ func (m Model) wrapInlineUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return nm, cmd
 	}
-	if wasModal && (nm.transcript.hasCommitted() || len(nm.pendingPrint) > 0 || nm.pendingClearScreen) {
+	if wasModal && (nm.transcript.hasCommitted() || nm.transcript.hasUnflushedActivity() || len(nm.pendingPrint) > 0 || nm.pendingClearScreen) {
 		nm.printDeferred = true
 		nm.lastFrameHeight = 0
 		return nm, batchInlineCmds(cmd, deferInlineScrollbackCmd())
 	}
 	if chunk := nm.transcript.drainCommitted(); chunk != "" {
 		nm.pendingPrint = append(nm.pendingPrint, chunk)
+	}
+	// A live activity group taller than the inline frame is clipped at the top by
+	// liveView, which would hide its summary line and all but the last few cards.
+	// Print the group's finished prefix into scrollback instead so nothing is
+	// hidden (an expanded group of many tool calls no longer collapses to a
+	// handful of visible cards).
+	if nm.transcript.hasUnflushedActivity() {
+		if chunk := nm.transcript.spillLiveOverflow(nm.liveRowBudget()); chunk != "" {
+			nm.pendingPrint = append(nm.pendingPrint, chunk)
+		}
 	}
 	nm.liveWasVisible = nm.transcript.hasLiveContent()
 	newFrameH := strings.Count(nm.renderContent(), "\n") + 1
@@ -204,9 +214,11 @@ func (m *Model) resetInlineFlushedForRedraw() {
 	if !m.inlineMode {
 		return
 	}
-	if m.transcript.flushed > 0 {
-		m.transcript.flushed = 0
+	if m.transcript.hasPrinted() {
+		m.transcript.resetFlush()
 		m.pendingClearScreen = true
+	} else {
+		m.transcript.resetSpill()
 	}
 	m.pendingPrint = nil
 	m.printDeferred = false
@@ -214,11 +226,10 @@ func (m *Model) resetInlineFlushedForRedraw() {
 	m.lastFrameHeight = 0
 }
 
-// renderInlineContent builds the inline bottom region: unflushed live tail (capped
-// to fit the terminal height), running spinner/subagents, queued preview, and
-// bottom chrome (btw panel or overlay menus + composer + status line). Modals
-// (theme/config picker) are rendered by renderContent before this is called.
-func (m Model) renderInlineContent() string {
+// inlineChromeLayout computes the running indicator block, bottom chrome block,
+// and remaining vertical row budget for the live inline transcript region.
+// Sharing this helper keeps liveRowBudget and renderInlineContent in lockstep.
+func (m Model) inlineChromeLayout() (runningStr, bottomStr string, maxLive int) {
 	width := m.width
 	if width <= 0 {
 		width = 80
@@ -267,7 +278,7 @@ func (m Model) renderInlineContent() string {
 		bottomB.WriteByte('\n')
 	}
 	bottomB.WriteString(status)
-	bottomStr := bottomB.String()
+	bottomStr = bottomB.String()
 	bottomH := strings.Count(bottomStr, "\n") + 1
 
 	var runningB strings.Builder
@@ -283,17 +294,34 @@ func (m Model) renderInlineContent() string {
 		}
 		runningB.WriteByte('\n')
 	}
-	runningStr := runningB.String()
+	runningStr = runningB.String()
 	runningH := strings.Count(runningStr, "\n")
 
 	extraSep := 1
 	if !m.running {
 		extraSep = 2
 	}
-	maxLive := height - bottomH - runningH - extraSep
+	maxLive = height - bottomH - runningH - extraSep
 	if maxLive < 0 {
 		maxLive = 0
 	}
+	return runningStr, bottomStr, maxLive
+}
+
+// liveRowBudget returns the number of rows renderInlineContent may spend on the
+// live transcript region so spillLiveOverflow and renderInlineContent agree on
+// the exact budget.
+func (m Model) liveRowBudget() int {
+	_, _, maxLive := m.inlineChromeLayout()
+	return maxLive
+}
+
+// renderInlineContent builds the inline bottom region: unflushed live tail (capped
+// to fit the terminal height), running spinner/subagents, queued preview, and
+// bottom chrome (btw panel or overlay menus + composer + status line). Modals
+// (theme/config picker) are rendered by renderContent before this is called.
+func (m Model) renderInlineContent() string {
+	runningStr, bottomStr, maxLive := m.inlineChromeLayout()
 	live := ""
 	if maxLive > 0 {
 		live = m.transcript.liveView(maxLive)
