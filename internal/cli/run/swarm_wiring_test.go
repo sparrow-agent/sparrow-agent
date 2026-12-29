@@ -229,8 +229,8 @@ func TestSetupEnvRegistersSwarmBeforePolicyAndEnvCloseSwarm(t *testing.T) {
 	if SwarmFromTools(env.AllTools) == nil {
 		t.Fatal("swarm should be in pre-policy AllTools")
 	}
-	if env.Swarm == nil {
-		t.Fatal("Env.Swarm should be populated when tools enabled")
+	if env.Swarm != nil {
+		t.Fatal("Env.Swarm must be nil when swarm is explicitly disallowed")
 	}
 
 	cfg2 := pubconfig.Config{}

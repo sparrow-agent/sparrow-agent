@@ -23,6 +23,17 @@ func SwarmFromTools(tools []agentcore.AgentTool) *swarm.Manager {
 	return nil
 }
 
+// EnsureSwarmTool appends mgr.Tool() to tools on demand when mgr is non-nil and
+// SwarmFromTools(tools) is nil, returning the updated slice and whether it was
+// added. Used when /swarm launches under a tool_profile that hides swarm from
+// ordinary turns.
+func EnsureSwarmTool(tools []agentcore.AgentTool, mgr *swarm.Manager) ([]agentcore.AgentTool, bool) {
+	if mgr == nil || SwarmFromTools(tools) != nil {
+		return tools, false
+	}
+	return append(tools, mgr.Tool()), true
+}
+
 // RegisterSwarmCommand installs the `/swarm` built-in slash command bound to the
 // manager backing tools (nil manager yields an explicit unavailable message).
 func RegisterSwarmCommand(reg *runtime.SlashRegistry, tools []agentcore.AgentTool) {
@@ -104,6 +115,9 @@ func buildSwarmWorkerRunConfig(sub *subagentRuntimeConfig, workDir string, llm s
 	snap := SnapshotRecorderFromTools(parentTools)
 	if !sameDir || snap == nil {
 		snap = agenttool.NewFileSnapshotRecorder()
+		if !sameDir {
+			snap.EnableGit(workDir)
+		}
 	}
 	for _, tool := range workerTools {
 		switch t := tool.(type) {
@@ -119,6 +133,8 @@ func buildSwarmWorkerRunConfig(sub *subagentRuntimeConfig, workDir string, llm s
 			if !sameDir {
 				t.ExtraRoots = nil
 			}
+		case *agenttool.BashTool:
+			t.Snap = snap
 		}
 	}
 	if inherited := agenttool.CollectAllowedReadRoots(parentTools); len(inherited) > 0 {

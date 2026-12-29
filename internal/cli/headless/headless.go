@@ -79,8 +79,9 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	}
 	// Handle /swarm commands directly in headless mode: informational actions
 	// print and exit without a model call, while `/swarm <goal>` runs the
-	// coordinator prompt. Tool policy filtering of `swarm` is enforced via
-	// SwarmFromTools(env.Tools). Also close any spawned background workers on exit.
+	// coordinator prompt. Under a tool_profile preset, env.Swarm stays set so
+	// /swarm still works and attaches the swarm tool only when launched.
+	// Explicit --disallowed-tools swarm / --allowed-tools leaves both nil.
 	if env.Swarm != nil {
 		defer func() {
 			if !wsHandled {
@@ -90,7 +91,11 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	}
 	if trimmed := strings.TrimSpace(p.Prompt); trimmed == "/swarm" || strings.HasPrefix(trimmed, "/swarm ") {
 		args := strings.TrimSpace(strings.TrimPrefix(trimmed, "/swarm"))
-		msg, prompt, serr := swarm.ExecuteCommand(run.SwarmFromTools(env.Tools), args)
+		swarmMgr := run.SwarmFromTools(env.Tools)
+		if swarmMgr == nil {
+			swarmMgr = env.Swarm
+		}
+		msg, prompt, serr := swarm.ExecuteCommand(swarmMgr, args)
 		if serr != nil {
 			fmt.Fprintf(errOut, "sparrow: %v\n", serr)
 			return 2
@@ -109,6 +114,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 		if msg != "" {
 			fmt.Fprintln(errOut, msg)
 		}
+		env.Tools, _ = run.EnsureSwarmTool(env.Tools, swarmMgr)
 		p.Prompt = prompt
 	}
 	// Best-effort plugin slash-command support in headless mode: if the prompt is
@@ -163,7 +169,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	// An explicit --api-key overrides env/config for the resolved provider.
 	creds := provider.NewCredentialStore(nil)
 	creds.SetOverride(env.ProviderName, p.APIKey)
-	runCfg := run.NewConfig(p.Model, env.ProviderName, thinking, env.Provider, creds, run.ToolRegistry(env.Tools), run.TodoReminders(env.Tools), env.Schedule)
+	runCfg := run.NewConfig(p.Model, env.ProviderName, thinking, env.Provider, creds, run.ToolRegistry(env.Tools), run.RemindersForEnv(env.Tools, env.Memory), env.Schedule)
 	window := p.ContextWindow
 	if window <= 0 {
 		window = cli.ResolveContextWindow(0, 0, env.ProviderName, p.Model, 0)
@@ -190,7 +196,7 @@ func Run(ctx context.Context, p RunParams, out, errOut io.Writer) int {
 	runCfg.Subagents = tracker
 	// Route auto-compaction checkpoints to the shared memory root so a rebuild can
 	// recover the pre-watermark prefix (no-op when memory is disabled → empty root).
-	runCfg.MemoryRoot = run.MemoryRootFromTools(env.Tools)
+	runCfg.MemoryRoot = run.MemoryRoot(env.Tools, env.Memory)
 	runCfg.OnCompacted = hs.handleCompacted
 
 	// Wire hooks uniformly with every other driver (#425): resolve the trust-gated

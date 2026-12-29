@@ -24,10 +24,12 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
+	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
+	"github.com/sparrow-agent/sparrow-agent/internal/swarm"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
 
@@ -93,6 +95,15 @@ type Options struct {
 	// Plugins holds the loaded plugin manager so the REPL can deliver lifecycle
 	// events to subscribed plugins (US-017, #133). It may be nil (no plugins).
 	Plugins *plugin.Manager
+
+	// Memory is the live persistent-memory store (nil when disabled). Passed
+	// directly so auto-recall works even when memory_search is hidden by a profile.
+	Memory *memory.Store
+
+	// Swarm is the swarm coordinator manager (nil when disabled or denied).
+	// Passed directly so /swarm works under tool_profile presets and attaches
+	// the swarm tool on demand.
+	Swarm *swarm.Manager
 
 	// ConfigPrompts holds prompt-template paths from the config.toml `prompts`
 	// array (settings tier); each is a file or dir loaded non-recursively.
@@ -232,7 +243,11 @@ func Run(opts Options) error {
 	trust.RegisterCommand(slash, mgr, cwd)
 	run.RegisterHooksCommand(slash, cwd, func() bool { return mgr != nil && mgr.IsTrusted(cwd) })
 	run.RegisterWorkspaceCommand(slash, opts.Workspace)
-	run.RegisterSwarmCommand(slash, opts.Tools)
+	swarmMgr := run.SwarmFromTools(opts.Tools)
+	if swarmMgr == nil {
+		swarmMgr = opts.Swarm
+	}
+	swarm.RegisterCommand(slash, swarmMgr)
 
 	// Replay the resumed conversation so the user sees history before re-prompting.
 	if len(history) > 0 {
@@ -247,6 +262,10 @@ func Run(opts Options) error {
 	// tool is wired into this session. Not-due / disabled is a cheap no-op.
 	maybeStartBackgroundDream(os.Stdout, dream.ResolveMemoryRoot(), cwd, opts.Dream, dreamcmd.NewParentModel(context.Background(), live, creds))
 
+	memstore := opts.Memory
+	if memstore == nil {
+		memstore = run.MemoryStoreFromTools(opts.Tools)
+	}
 	return runREPL(os.Stdin, os.Stdout, replDeps{
 		store:            store,
 		header:           header,
@@ -256,7 +275,7 @@ func Run(opts Options) error {
 		overridePrompt:   opts.OverridePrompt,
 		live:             live,
 		reg:              reg,
-		reminders:        run.TodoReminders(opts.Tools),
+		reminders:        run.RemindersForEnv(opts.Tools, opts.Memory),
 		schedule:         agenttool.ScheduleFromTools(opts.Tools),
 		slash:            slash,
 		creds:            creds,
@@ -269,12 +288,12 @@ func Run(opts Options) error {
 		curLeaf:          curLeaf,
 		persisted:        len(history),
 		msgEntryIDs:      msgEntryIDs,
-		memoryRoot:       run.MemoryRootFromTools(opts.Tools),
-		memstore:         run.MemoryStoreFromTools(opts.Tools),
+		memoryRoot:       run.MemoryRoot(opts.Tools, opts.Memory),
+		memstore:         memstore,
 		dreamCfg:         opts.Dream,
 		workspace:        opts.Workspace,
 		setSubagentHooks: opts.SetSubagentHooks,
-		swarmMgr:         run.SwarmFromTools(opts.Tools),
+		swarmMgr:         swarmMgr,
 		reviewCfg:        opts.Review,
 		reviewGate:       newREPLReviewGate(opts.Review, mgr, cwd, opts.Workspace, run.ToolRegistry(opts.Tools)),
 		snap:             run.SnapshotRecorderFromTools(opts.Tools),

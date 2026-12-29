@@ -120,6 +120,8 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 					t.Snap = snap
 				case *agenttool.EditTool:
 					t.Snap = snap
+				case *agenttool.BashTool:
+					t.Snap = snap
 				}
 			}
 		}
@@ -663,6 +665,10 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	allTools := append([]agentcore.AgentTool(nil), tools...)
 	bashJobs := BashJobStoreFromTools(allTools)
 	tools = ApplyToolPolicy(tools, policy)
+	if swarmMgr != nil && (policy.Denies("swarm") || (!hasTool(tools, "swarm") && !policy.FromProfile)) {
+		swarmMgr.Close()
+		swarmMgr = nil
+	}
 	if len(tools) == 0 && !noTools && !policy.IsZero() {
 		fmt.Fprintln(os.Stderr, "sparrow: warning: the tool policy removed every tool; the model will run without tools")
 	}
@@ -772,9 +778,10 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 	if disabled {
 		return nil
 	}
-	// A single recorder is shared by the write and edit tools so /rewind can roll
-	// back every mutation from a turn regardless of which tool made it.
+	// A single recorder is shared by the write, edit, and bash tools so /rewind
+	// can roll back mutations from a turn regardless of which tool made them.
 	snap := agenttool.NewFileSnapshotRecorder()
+	snap.EnableGit(cwd)
 	roots := ReadableExtraRoots()
 	// A single job store is shared by bash, bash_output and kill_bash so a
 	// background command launched by bash is visible to the drain/kill tools.
@@ -785,7 +792,7 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 		&agenttool.EditTool{Root: cwd, ExtraRoots: roots, Snap: snap},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
-		&agenttool.BashTool{Dir: cwd, Jobs: jobs},
+		&agenttool.BashTool{Dir: cwd, Jobs: jobs, Snap: snap},
 		&agenttool.BashOutputTool{Jobs: jobs},
 		&agenttool.BashKillTool{Jobs: jobs},
 		&agenttool.WebFetchTool{},
@@ -830,6 +837,51 @@ func ReadableExtraRoots() []string {
 	return nil
 }
 
+// PlanModeFallbackTools returns the temporary read-only inspection tools
+// supplied during Plan Mode when a tool profile (such as bash-only) omits all
+// built-in read-only tools.
+func PlanModeFallbackTools(cwd string) []agentcore.AgentTool {
+	roots := ReadableExtraRoots()
+	return []agentcore.AgentTool{
+		&agenttool.ReadTool{Root: cwd, ExtraRoots: roots},
+		&agenttool.GrepTool{Root: cwd},
+		&agenttool.FindTool{Root: cwd},
+	}
+}
+
+func isPlanModeReadOnlyTool(t agentcore.AgentTool) bool {
+	switch t.(type) {
+	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool:
+		return true
+	default:
+		ro, ok := t.(interface{ ReadOnlySemantic() bool })
+		return ok && ro.ReadOnlySemantic()
+	}
+}
+
+// PlanModeTools returns the Plan Mode read-only tool slice and an optional
+// temporary ToolRegistry. When tools are enabled (e.g. bash-only) but
+// filtering strips every tool, temporary read/grep/find tools are supplied for
+// the duration of Plan Mode so the model can still inspect code read-only.
+// When --no-tools left base empty, or read-only tools already exist, the
+// returned registry is nil.
+func PlanModeTools(cwd string, base []agentcore.AgentTool) ([]agentcore.AgentTool, *agenttool.ToolRegistry) {
+	if len(base) == 0 {
+		return nil, nil
+	}
+	filtered := make([]agentcore.AgentTool, 0, len(base))
+	for _, t := range base {
+		if isPlanModeReadOnlyTool(t) {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) == 0 {
+		ro := PlanModeFallbackTools(cwd)
+		return ro, ToolRegistry(ro)
+	}
+	return filtered, nil
+}
+
 // ToolRegistry builds a registry from the given tools (skipping any that fail to
 // register, e.g. a bad schema, which should not happen for built-ins).
 func ToolRegistry(tools []agentcore.AgentTool) *agenttool.ToolRegistry {
@@ -840,27 +892,39 @@ func ToolRegistry(tools []agentcore.AgentTool) *agenttool.ToolRegistry {
 	return reg
 }
 
-// TodoReminders builds the per-turn system-reminder registry for a tool set
-// (US-002). It registers a MemoryReminderProvider over the memory_search tool's
-// store (issue #481) when present, so relevant persisted memory is recalled each
-// turn (this is the recall channel used after auto-compaction/rebuild). The date
-// provider is always registered: the date left the system prompt for
-// cache-prefix stability and now arrives as an ephemeral per-turn reminder.
-// Returns a registry that always includes the date provider.
+// TodoReminders builds the per-turn system-reminder registry for a tool set.
+// It delegates to RemindersForEnv(tools, nil).
 func TodoReminders(tools []agentcore.AgentTool) *runtime.ReminderRegistry {
+	return RemindersForEnv(tools, nil)
+}
+
+// RemindersForEnv builds the per-turn system-reminder registry. The date
+// provider is always included; memory auto-recall binds to mem when non-nil,
+// falling back to a MemorySearchTool's store inside tools when mem is nil.
+// This keeps memory recall active even when memory_search is hidden by a tool
+// profile such as bash-only.
+func RemindersForEnv(tools []agentcore.AgentTool, mem *memory.Store) *runtime.ReminderRegistry {
 	providers := []runtime.ReminderProvider{&runtime.DateReminderProvider{}}
-	for _, t := range tools {
-		switch tool := t.(type) {
-		case *agenttool.MemorySearchTool:
-			if tool.Store != nil {
-				providers = append(providers, &runtime.MemoryReminderProvider{Store: tool.Store})
+	if mem != nil {
+		providers = append(providers, &runtime.MemoryReminderProvider{Store: mem})
+	} else {
+		for _, t := range tools {
+			if mt, ok := t.(*agenttool.MemorySearchTool); ok && mt.Store != nil {
+				providers = append(providers, &runtime.MemoryReminderProvider{Store: mt.Store})
+				break
 			}
 		}
 	}
-	if len(providers) == 0 {
-		return nil
-	}
 	return runtime.NewReminderRegistry(providers...)
+}
+
+// MemoryRoot returns mem.Root() when mem is non-nil, otherwise falling back to
+// MemoryRootFromTools(tools).
+func MemoryRoot(tools []agentcore.AgentTool, mem *memory.Store) string {
+	if mem != nil {
+		return mem.Root()
+	}
+	return MemoryRootFromTools(tools)
 }
 
 // MemoryRootFromTools returns the persistent memory root the run's memory_search
@@ -892,8 +956,7 @@ func MemoryStoreFromTools(tools []agentcore.AgentTool) *memory.Store {
 }
 
 // SnapshotRecorderFromTools returns the shared FileSnapshotRecorder backing the
-// run's write/edit tools, or nil when file tools are disabled (--no-tools). The
-// REPL uses it to commit a per-turn restore point and to serve /rewind.
+// run's write/edit/bash tools, or nil when tools are disabled (--no-tools).
 func SnapshotRecorderFromTools(tools []agentcore.AgentTool) *agenttool.FileSnapshotRecorder {
 	for _, t := range tools {
 		switch tool := t.(type) {
@@ -902,6 +965,10 @@ func SnapshotRecorderFromTools(tools []agentcore.AgentTool) *agenttool.FileSnaps
 				return tool.Snap
 			}
 		case *agenttool.EditTool:
+			if tool.Snap != nil {
+				return tool.Snap
+			}
+		case *agenttool.BashTool:
 			if tool.Snap != nil {
 				return tool.Snap
 			}

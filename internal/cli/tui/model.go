@@ -2002,6 +2002,9 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	if outcome.Kind == runtime.SlashAction || outcome.Prompt == "" {
 		return m, nil
 	}
+	if trimmed := strings.TrimSpace(line); trimmed == "/swarm" || strings.HasPrefix(trimmed, "/swarm ") {
+		m.session.ensureSwarmTool()
+	}
 	return m.startPrompt(outcome.Prompt)
 }
 

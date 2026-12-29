@@ -50,3 +50,46 @@ func TestPlanModeAllowsOnlyMarkedSemanticReadOnlyTools(t *testing.T) {
 		t.Fatalf("Plan Configure tool set = %v, want only marked read-only semantic + builtin reads", got)
 	}
 }
+
+func TestPlanModeBashOnlyUsesFallbackReadOnlyTools(t *testing.T) {
+	base := agenttool.NewToolRegistry()
+	bashTool := &agenttool.BashTool{}
+	_ = base.Register(bashTool)
+
+	fallback := []agentcore.AgentTool{
+		&agenttool.ReadTool{Root: t.TempDir()},
+		&agenttool.GrepTool{Root: t.TempDir()},
+		&agenttool.FindTool{Root: t.TempDir()},
+	}
+	m := Mode{Plan: true}
+	cfg := runtime.RunConfig{Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: base}}}
+	origTools := []agentcore.AgentTool{bashTool}
+	ac := &agentcore.AgentContext{Tools: origTools}
+	m.ConfigureWithPlanFallback(&cfg, ac, func() []agentcore.AgentTool { return fallback })
+
+	got := map[string]bool{}
+	for _, tl := range ac.Tools {
+		got[tl.Name()] = true
+	}
+	if !got["read"] || !got["grep"] || !got["find"] || got["bash"] {
+		t.Fatalf("bash-only Plan fallback tools = %v, want read/grep/find without bash", got)
+	}
+	m.Finish()
+	if len(ac.Tools) != 1 || ac.Tools[0].Name() != "bash" {
+		t.Fatalf("Finish() did not restore original tools: %v", ac.Tools)
+	}
+
+	// Empty base (--no-tools) must stay empty even with a fallback provider.
+	emptyBase := agenttool.NewToolRegistry()
+	cfgEmpty := runtime.RunConfig{Batch: agenttool.BatchConfig{ToolExecutorConfig: agenttool.ToolExecutorConfig{Registry: emptyBase}}}
+	acEmpty := &agentcore.AgentContext{}
+	called := false
+	mEmpty := Mode{Plan: true}
+	mEmpty.ConfigureWithPlanFallback(&cfgEmpty, acEmpty, func() []agentcore.AgentTool {
+		called = true
+		return fallback
+	})
+	if called || len(acEmpty.Tools) != 0 {
+		t.Fatalf("--no-tools Plan Mode must not invoke fallback, called=%v tools=%v", called, acEmpty.Tools)
+	}
+}

@@ -137,13 +137,18 @@ func message(text string) agentcore.UserMessage {
 }
 
 func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
+	m.ConfigureWithPlanFallback(cfg, ac, nil)
+}
+
+func (m *Mode) ConfigureWithPlanFallback(cfg *runtime.RunConfig, ac *agentcore.AgentContext, planFallback func() []agentcore.AgentTool) {
 	m.runningGoal = m.State != nil && m.State.Snapshot().Status == agenttool.GoalActive && !m.Plan
 	instruction := m.approved
 	if m.Plan || m.runningGoal {
 		original := ac.Tools
 		m.restore = func() { ac.Tools = original }
 		reg := agenttool.NewToolRegistry()
-		if base := cfg.Batch.Registry; base != nil {
+		base := cfg.Batch.Registry
+		if base != nil {
 			for _, t := range base.List() {
 				if m.Plan {
 					// Fail closed for plugins, delegation, scheduling and future edit tools.
@@ -161,6 +166,11 @@ func (m *Mode) Configure(cfg *runtime.RunConfig, ac *agentcore.AgentContext) {
 				if t.Name() != "goal_complete" && t.Name() != "goal_blocked" {
 					_ = reg.Register(t)
 				}
+			}
+		}
+		if m.Plan && base != nil && len(base.List()) > 0 && len(reg.List()) == 0 && planFallback != nil {
+			for _, t := range planFallback() {
+				_ = reg.Register(t)
 			}
 		}
 		if m.Plan {
