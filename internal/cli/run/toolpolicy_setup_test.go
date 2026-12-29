@@ -2,13 +2,18 @@ package run
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 )
 
 // writePolicySkill drops a minimal valid skill into dir so LoadSkills has
@@ -294,4 +299,135 @@ func TestSetupEnvNoToolsWithPolicyWarns(t *testing.T) {
 	if !strings.Contains(stderr, "--no-tools disables all tools") {
 		t.Errorf("expected an inert-policy warning on stderr, got %q", stderr)
 	}
+}
+
+func TestSetupEnvBashBackgroundRequiresControlTools(t *testing.T) {
+	hasBGProp := func(t *testing.T, tool agentcore.AgentTool) bool {
+		t.Helper()
+		var schema struct {
+			Properties map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(tool.Schema(), &schema); err != nil {
+			t.Fatalf("unmarshal bash schema: %v", err)
+		}
+		_, ok := schema.Properties["run_in_background"]
+		return ok
+	}
+	findBash := func(t *testing.T, tools []agentcore.AgentTool) *agenttool.BashTool {
+		t.Helper()
+		for _, tl := range tools {
+			if bt, ok := tl.(*agenttool.BashTool); ok {
+				return bt
+			}
+		}
+		t.Fatal("bash tool not found")
+		return nil
+	}
+
+	setup := func(t *testing.T, policy ToolPolicy) Env {
+		t.Helper()
+		t.Setenv("OPENROUTER_API_KEY", "test-key")
+		t.Setenv("SPARROW_HOME", t.TempDir())
+		env, err := SetupEnv("openrouter/free", "", "", "", "", false, true, "", nil, false, policy, "")
+		if err != nil {
+			t.Fatalf("SetupEnv(%+v): %v", policy, err)
+		}
+		if env.BashJobs != nil {
+			t.Cleanup(env.BashJobs.KillAll)
+		}
+		return env
+	}
+
+	for _, profile := range []string{"full", "coding"} {
+		t.Run("enabled/"+profile, func(t *testing.T) {
+			allow, err := ResolveToolProfile(profile)
+			if err != nil {
+				t.Fatalf("ResolveToolProfile(%q): %v", profile, err)
+			}
+			env := setup(t, NewToolPolicy(allow, nil))
+			bt := findBash(t, env.Tools)
+			if bt.DisableBackground || !hasBGProp(t, bt) || !strings.Contains(bt.Description(), "run_in_background") {
+				t.Fatalf("%s profile should expose run_in_background: desc=%q disabled=%v", profile, bt.Description(), bt.DisableBackground)
+			}
+			if runtime.GOOS != "windows" {
+				res, execErr := bt.Execute(context.Background(), "bg", json.RawMessage(`{"command":"sleep 10","run_in_background":true}`), nil)
+				if execErr != nil || res.IsError {
+					t.Fatalf("%s profile background start failed: err=%v res=%q", profile, execErr, agentcore.ContentToText(res.Content))
+				}
+			}
+		})
+	}
+
+	disabledCases := []struct {
+		name   string
+		policy func(t *testing.T) ToolPolicy
+	}{
+		{"minimal", func(t *testing.T) ToolPolicy {
+			allow, err := ResolveToolProfile("minimal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return NewToolPolicy(allow, nil)
+		}},
+		{"bash-only", func(t *testing.T) ToolPolicy {
+			allow, err := ResolveToolProfile("bash-only")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return NewToolPolicy(allow, nil)
+		}},
+		{"deny-bash_output", func(t *testing.T) ToolPolicy {
+			return NewToolPolicy(nil, []string{"bash_output"})
+		}},
+		{"deny-kill_bash", func(t *testing.T) ToolPolicy {
+			return NewToolPolicy(nil, []string{"kill_bash"})
+		}},
+	}
+	for _, tc := range disabledCases {
+		t.Run("disabled/"+tc.name, func(t *testing.T) {
+			env := setup(t, tc.policy(t))
+			bt := findBash(t, env.Tools)
+			if !bt.DisableBackground {
+				t.Fatalf("%s: expected DisableBackground=true", tc.name)
+			}
+			for _, tok := range []string{"run_in_background", "bash_output", "kill_bash"} {
+				if strings.Contains(bt.Description(), tok) {
+					t.Errorf("%s: Description() unexpectedly mentions %q: %q", tc.name, tok, bt.Description())
+				}
+			}
+			if hasBGProp(t, bt) {
+				t.Fatalf("%s: Schema() unexpectedly exposes run_in_background", tc.name)
+			}
+			res, execErr := bt.Execute(context.Background(), "bg", json.RawMessage(`{"command":"echo x","run_in_background":true}`), nil)
+			if execErr != nil {
+				t.Fatalf("%s: unexpected Go error: %v", tc.name, execErr)
+			}
+			if text := agentcore.ContentToText(res.Content); !res.IsError || !strings.Contains(text, "not available") {
+				t.Fatalf("%s: expected error result rejecting run_in_background, got isError=%v text=%q", tc.name, res.IsError, text)
+			}
+			if env.BashJobs != nil && len(env.BashJobs.List()) != 0 {
+				t.Fatalf("%s: expected no background jobs, got %d", tc.name, len(env.BashJobs.List()))
+			}
+			// Shared AllTools pool must not be mutated in place.
+			origBash := findBash(t, env.AllTools)
+			if origBash.DisableBackground {
+				t.Fatalf("%s: Env.AllTools BashTool was mutated in place", tc.name)
+			}
+		})
+	}
+
+	t.Run("child-tool-set-deny-kill_bash", func(t *testing.T) {
+		child := ChildToolSet(t.TempDir(), NewToolPolicy(nil, []string{"kill_bash"}))
+		bt := findBash(t, child)
+		if bt.Jobs != nil {
+			t.Cleanup(bt.Jobs.KillAll)
+		}
+		if !bt.DisableBackground || hasBGProp(t, bt) {
+			t.Fatalf("child bash should hide/disable run_in_background: disabled=%v desc=%q", bt.DisableBackground, bt.Description())
+		}
+		res, execErr := bt.Execute(context.Background(), "bg", json.RawMessage(`{"command":"echo x","run_in_background":true}`), nil)
+		if execErr != nil || !res.IsError {
+			t.Fatalf("child bash should reject run_in_background: err=%v res=%q", execErr, agentcore.ContentToText(res.Content))
+		}
+	})
 }

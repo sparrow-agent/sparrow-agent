@@ -162,3 +162,61 @@ func TestBashBackgroundKillAllConcurrentStartNoRace(t *testing.T) {
 		}
 	}
 }
+
+func TestBashBackgroundDisabledSchemaAndExecute(t *testing.T) {
+	hasBGProp := func(t *testing.T, tool *BashTool) bool {
+		t.Helper()
+		var schema struct {
+			Properties map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(tool.Schema(), &schema); err != nil {
+			t.Fatalf("unmarshal schema: %v", err)
+		}
+		_, ok := schema.Properties["run_in_background"]
+		return ok
+	}
+
+	assertHidden := func(t *testing.T, name string, tool *BashTool) {
+		t.Helper()
+		desc := tool.Description()
+		for _, tok := range []string{"run_in_background", "bash_output", "kill_bash"} {
+			if strings.Contains(desc, tok) {
+				t.Errorf("%s Description() unexpectedly mentions %q: %q", name, tok, desc)
+			}
+		}
+		if hasBGProp(t, tool) {
+			t.Errorf("%s Schema() unexpectedly exposes run_in_background", name)
+		}
+	}
+
+	assertHidden(t, "nil Jobs", &BashTool{})
+
+	jobs := NewBashJobStore()
+	defer jobs.KillAll()
+	disabled := &BashTool{Jobs: jobs, DisableBackground: true}
+	assertHidden(t, "DisableBackground", disabled)
+
+	res, err := runBGTool(t, disabled, map[string]any{"command": "echo x", "run_in_background": true})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := resultText(res)
+	if !strings.Contains(got, "not available") || !strings.Contains(got, "bash_output") || !strings.Contains(got, "kill_bash") {
+		t.Fatalf("unexpected disabled background message: %q", got)
+	}
+	if len(jobs.List()) != 0 {
+		t.Fatalf("expected no background jobs started, got %d", len(jobs.List()))
+	}
+
+	if runtime.GOOS != "windows" {
+		syncRes, syncErr := runBGTool(t, disabled, map[string]any{"command": "echo sync-ok"})
+		if syncErr != nil || !strings.Contains(resultText(syncRes), "sync-ok") {
+			t.Fatalf("sync command failed: res=%q err=%v", resultText(syncRes), syncErr)
+		}
+	}
+
+	enabled := &BashTool{Jobs: jobs}
+	if !strings.Contains(enabled.Description(), "run_in_background") || !hasBGProp(t, enabled) {
+		t.Fatalf("enabled BashTool must advertise run_in_background: %q", enabled.Description())
+	}
+}

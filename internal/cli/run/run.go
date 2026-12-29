@@ -108,6 +108,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 			}
 			childTools = append(childTools, t)
 		}
+		childTools = SyncBashBackgroundMode(childTools)
 	} else {
 		childTools = ChildToolSet(effectiveCwd, policy)
 		if snap := SnapshotRecorderFromTools(parentTools); snap != nil {

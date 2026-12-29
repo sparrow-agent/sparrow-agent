@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 )
 
 // ToolProfileError reports an unrecognized --tool-profile / tool_profile value.
@@ -232,8 +233,11 @@ func toolNameSet(tools []agentcore.AgentTool) map[string]struct{} {
 // never advertised and never dispatchable, which is why --approve (which only
 // waives per-call confirmation) cannot widen the boundary.
 func ApplyToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) []agentcore.AgentTool {
-	if len(tools) == 0 || policy.IsZero() {
+	if len(tools) == 0 {
 		return tools
+	}
+	if policy.IsZero() {
+		return SyncBashBackgroundMode(tools)
 	}
 	selected := tools
 	if len(policy.Allow) > 0 {
@@ -261,7 +265,7 @@ func ApplyToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) []agentcore
 		}
 	}
 	if len(policy.Deny) == 0 {
-		return selected
+		return SyncBashBackgroundMode(selected)
 	}
 	denySet := nameSet(policy.Deny)
 	out := make([]agentcore.AgentTool, 0, len(selected))
@@ -271,7 +275,59 @@ func ApplyToolPolicy(tools []agentcore.AgentTool, policy ToolPolicy) []agentcore
 		}
 		out = append(out, t)
 	}
-	return out
+	return SyncBashBackgroundMode(out)
+}
+
+// SyncBashBackgroundMode ensures each concrete *agenttool.BashTool in tools
+// exposes and permits run_in_background if and only if both *agenttool.BashOutputTool
+// and *agenttool.BashKillTool sharing its non-nil Jobs store are present in tools.
+// It copies the slice and shallow-copies a BashTool only when DisableBackground
+// needs to change, so shared tool pools (such as Env.AllTools) are never mutated.
+func SyncBashBackgroundMode(tools []agentcore.AgentTool) []agentcore.AgentTool {
+	if len(tools) == 0 {
+		return tools
+	}
+	var outJobs, killJobs map[*agenttool.BashJobStore]bool
+	for _, t := range tools {
+		switch ct := t.(type) {
+		case *agenttool.BashOutputTool:
+			if ct.Jobs != nil {
+				if outJobs == nil {
+					outJobs = make(map[*agenttool.BashJobStore]bool)
+				}
+				outJobs[ct.Jobs] = true
+			}
+		case *agenttool.BashKillTool:
+			if ct.Jobs != nil {
+				if killJobs == nil {
+					killJobs = make(map[*agenttool.BashJobStore]bool)
+				}
+				killJobs[ct.Jobs] = true
+			}
+		}
+	}
+	var out []agentcore.AgentTool
+	for i, t := range tools {
+		bt, ok := t.(*agenttool.BashTool)
+		if !ok {
+			continue
+		}
+		wantDisable := !(bt.Jobs != nil && outJobs[bt.Jobs] && killJobs[bt.Jobs])
+		if bt.DisableBackground == wantDisable {
+			continue
+		}
+		if out == nil {
+			out = make([]agentcore.AgentTool, len(tools))
+			copy(out, tools)
+		}
+		cp := *bt
+		cp.DisableBackground = wantDisable
+		out[i] = &cp
+	}
+	if out != nil {
+		return out
+	}
+	return tools
 }
 
 // EvaluateToolRules evaluates incremental tool rules ("*", "name", "+name",

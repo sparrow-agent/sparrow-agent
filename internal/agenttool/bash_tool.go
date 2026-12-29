@@ -78,6 +78,14 @@ type BashTool struct {
 	// Jobs holds background jobs launched with run_in_background. When nil,
 	// run_in_background is rejected (the front-end did not wire a store).
 	Jobs *BashJobStore
+	// DisableBackground hides run_in_background from Description/Schema and
+	// rejects background execution even when Jobs is non-nil (for example when
+	// bash_output or kill_bash is absent from the active tool set).
+	DisableBackground bool
+}
+
+func (t *BashTool) backgroundEnabled() bool {
+	return t.Jobs != nil && !t.DisableBackground
 }
 
 // bashToolArgs is the decoded argument shape for BashTool.
@@ -98,11 +106,25 @@ func (t *BashTool) Name() string { return "bash" }
 
 // Description implements AgentTool.
 func (t *BashTool) Description() string {
+	if !t.backgroundEnabled() {
+		return "Run a shell command (streams stdout/stderr; non-zero exit is an error)."
+	}
 	return "Run a shell command (streams stdout/stderr; non-zero exit is an error). Set run_in_background=true for long jobs (use bash_output/kill_bash)."
 }
 
 // Schema implements AgentTool.
 func (t *BashTool) Schema() json.RawMessage {
+	if !t.backgroundEnabled() {
+		return json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "command":    {"type": "string", "description": "Shell command."},
+    "timeout_ms": {"type": "integer", "description": "Timeout ms (max 10m).", "minimum": 0}
+  },
+  "required": ["command"],
+  "additionalProperties": false
+}`)
+	}
 	return json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -374,6 +396,9 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, error) {
 	if t.Jobs == nil {
 		return errorResult("bash: run_in_background is not available in this environment"), nil
+	}
+	if t.DisableBackground {
+		return errorResult("bash: run_in_background is not available because bash_output and kill_bash are not enabled"), nil
 	}
 
 	parentCtx := t.Jobs.baseContext()
