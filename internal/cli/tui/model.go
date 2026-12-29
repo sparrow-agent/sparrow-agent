@@ -1304,8 +1304,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		return m.handleEsc()
 	case "ctrl+o":
-		// Expand or collapse the current prompt's activity summaries, thoughts,
-		// and tool-card output; earlier prompts stay as they are.
+		// Expand or collapse the current prompt's tool-card output and
+		// thoughts; activity groups stay expanded and earlier prompts stay as
+		// they are.
 		if m.transcript.toggleCollapsibles() {
 			m.relayout()
 			if m.inlineMode {
