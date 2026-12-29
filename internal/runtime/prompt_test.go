@@ -275,6 +275,64 @@ func TestBuildSystemPromptNoSkillsWithoutReadTool(t *testing.T) {
 	}
 }
 
+func TestBuildSystemPromptSkillsWithBashFallback(t *testing.T) {
+	skills := []*Skill{{Frontmatter: SkillFrontmatter{Name: "weather", Description: "d"}, Path: "/s/weather.md"}}
+	got, err := BuildSystemPrompt(PromptConfig{
+		WorkingDir:        "/w",
+		Now:               fixedTime,
+		ReadFile:          func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Skills:            skills,
+		ReadToolAvailable: false,
+		BashToolAvailable: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSystemPrompt: %v", err)
+	}
+	if !strings.Contains(got, "<available_skills>") {
+		t.Fatalf("bash tool should advertise skills, got:\n%s", got)
+	}
+	if !strings.Contains(got, "Use the bash tool") {
+		t.Errorf("expected bash loader instruction, got:\n%s", got)
+	}
+}
+
+func TestBuildSystemPromptPrunesDisabledGuides(t *testing.T) {
+	empty, _ := BuildSystemPrompt(PromptConfig{
+		WorkingDir:   "/w",
+		Now:          fixedTime,
+		ReadFile:     func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		EnabledTools: []string{},
+	})
+	for _, unwanted := range []string{"todo tool", "task tool"} {
+		if strings.Contains(strings.ToLower(empty), unwanted) {
+			t.Errorf("empty EnabledTools must omit %q, got:\n%s", unwanted, empty)
+		}
+	}
+
+	taskOnly, _ := BuildSystemPrompt(PromptConfig{
+		WorkingDir:   "/w",
+		Now:          fixedTime,
+		ReadFile:     func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		EnabledTools: []string{"bash", "TASK"},
+	})
+	if !strings.Contains(taskOnly, taskGuide) {
+		t.Errorf("expected taskGuide when task is enabled, got:\n%s", taskOnly)
+	}
+	if strings.Contains(strings.ToLower(taskOnly), "todo tool") {
+		t.Errorf("expected todo absent, got:\n%s", taskOnly)
+	}
+
+	unspecified, _ := BuildSystemPrompt(PromptConfig{
+		WorkingDir:   "/w",
+		Now:          fixedTime,
+		ReadFile:     func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		EnabledTools: nil,
+	})
+	if !strings.Contains(unspecified, DefaultBaseInstruction) {
+		t.Errorf("nil EnabledTools must keep DefaultBaseInstruction, got:\n%s", unspecified)
+	}
+}
+
 // TestDisableModelInvocationCoexistence verifies the #305 coexistence contract:
 // a skill with disable-model-invocation:true is STILL exposed as a /skill-name
 // slash command (body expansion + $ARGUMENTS), while being EXCLUDED from the

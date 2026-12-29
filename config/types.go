@@ -548,12 +548,16 @@ type Config struct {
 	PredictPromptHistory *bool `toml:"predict_prompt_history,omitempty" json:"predictPromptHistory,omitempty"`
 	// InlineScroll switches TUI to optional primary-screen inline scrollback
 	// mode (default false keeps the existing full-screen AltScreen mode).
-	InlineScroll    bool         `toml:"inline_scroll,omitempty" json:"inlineScroll,omitempty"`
-	ContextWindow   IntOrString  `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
-	NoTools         bool         `toml:"no_tools,omitempty" json:"noTools,omitempty"`
-	NoSkills        bool         `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
-	Approve         bool         `toml:"approve,omitempty" json:"approve,omitempty"`
-	SystemPrompt    string       `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	InlineScroll  bool        `toml:"inline_scroll,omitempty" json:"inlineScroll,omitempty"`
+	ContextWindow IntOrString `toml:"context_window,omitempty" json:"contextWindow,omitzero"`
+	NoTools       bool        `toml:"no_tools,omitempty" json:"noTools,omitempty"`
+	NoSkills      bool        `toml:"no_skills,omitempty" json:"noSkills,omitempty"`
+	Approve       bool        `toml:"approve,omitempty" json:"approve,omitempty"`
+	SystemPrompt  string      `toml:"system_prompt,omitempty" json:"systemPrompt,omitempty"`
+	// ToolProfile selects a named tool preset (full|coding|minimal|bash-only).
+	// Empty means full (no restriction). AllowedTools overrides the preset allow
+	// list; DisallowedTools always applies on top (fail-closed).
+	ToolProfile     string       `toml:"tool_profile,omitempty" json:"toolProfile,omitempty"`
 	AllowedTools    []string     `toml:"allowed_tools,omitempty" json:"allowedTools,omitempty"`
 	DisallowedTools []string     `toml:"disallowed_tools,omitempty" json:"disallowedTools,omitempty"`
 	Prompts         []string     `toml:"prompts,omitempty" json:"prompts,omitempty"`
@@ -798,6 +802,13 @@ func Validate(cfg Config) []Diagnostic {
 	}
 	if f := strings.TrimSpace(cfg.OutputFormat); f != "" && f != "text" && f != "stream-json" {
 		addErr("output_format", fmt.Sprintf("output_format: invalid value %q (want text|stream-json)", f))
+	}
+	if tp := strings.ToLower(strings.TrimSpace(cfg.ToolProfile)); tp != "" {
+		switch tp {
+		case "full", "coding", "minimal", "four-tools", "bash-only", "bash":
+		default:
+			addErr("tool_profile", fmt.Sprintf("invalid tool_profile %q (want full|coding|minimal|bash-only)", cfg.ToolProfile))
+		}
 	}
 	if _, err := cfg.ContextWindow.ResolveContextWindow(); err != nil {
 		addErr("context_window", err.Error())

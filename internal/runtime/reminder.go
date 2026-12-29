@@ -109,7 +109,7 @@ func (r *ReminderRegistry) WithoutToolReminders() *ReminderRegistry {
 	out := NewReminderRegistry()
 	for _, p := range r.providers {
 		switch p.(type) {
-		case *TodoReminderProvider, *MemoryReminderProvider, *GoalReminderProvider:
+		case *MemoryReminderProvider, *GoalReminderProvider:
 			continue
 		default:
 			out.Register(p)
@@ -119,7 +119,7 @@ func (r *ReminderRegistry) WithoutToolReminders() *ReminderRegistry {
 }
 
 // DropOneShots removes any pending one-shot reminder providers while preserving
-// long-lived providers (such as todo, goal, and date). Used when switching
+// long-lived providers (such as memory, goal, and date). Used when switching
 // sessions (/clear, /resume) so unfired SessionStart or prompt reminders from
 // the previous session cannot leak into the new one.
 func (r *ReminderRegistry) DropOneShots() {
@@ -190,47 +190,8 @@ func (r *ReminderRegistry) wrapTransform(
 	}
 }
 
-// TodoReminderProvider is the built-in reference reminder provider (US-002): it
-// surfaces the current todo list as background context whenever there is
-// incomplete work, so the model is reminded of outstanding tasks each turn
-// without the list having to be re-sent as a durable message. It reads the same
-// TodoStore the todo tool writes, so the reminder always reflects the latest
-// plan. When the list is empty or every item is completed it stays silent.
-type TodoReminderProvider struct {
-	// Store is the session todo list. When nil the provider never fires.
-	Store *agenttool.TodoStore
-}
-
-// Name implements ReminderProvider.
-func (p *TodoReminderProvider) Name() string { return "todo" }
-
-// Reminder implements ReminderProvider. It fires only when the store holds at
-// least one item that is not yet completed, keeping the condition deterministic
-// and easy to test.
-func (p *TodoReminderProvider) Reminder(ctx context.Context, _ agentcore.MessageList) (string, bool) {
-	if p.Store == nil {
-		return "", false
-	}
-	items := p.Store.Snapshot()
-	if len(items) == 0 {
-		return "", false
-	}
-	incomplete := false
-	for _, it := range items {
-		if it.Status != agenttool.TodoCompleted {
-			incomplete = true
-			break
-		}
-	}
-	if !incomplete {
-		return "", false
-	}
-	return "Your todo list has unfinished items. Keep it up to date with the todo tool.\n\n" +
-		agenttool.RenderTodoList(items), true
-}
-
 // OneShotReminderProvider injects a fixed body on the NEXT turn only, then stays
-// silent forever. Unlike the always-on providers (todo/goal) it does not depend
+// silent forever. Unlike the always-on providers (memory/goal) it does not depend
 // on live state — it carries a snapshot of text captured at registration time.
 // It exists for events that produce a single ephemeral injection, such as a
 // UserPromptSubmit hook's additionalContext (US-007, FR-9): the hook's context

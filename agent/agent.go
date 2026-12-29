@@ -210,7 +210,10 @@ func New(opts ...Option) (*Session, error) {
 
 	// One ToolPolicy value carries both lists so they cannot be swapped; deny
 	// always wins over allow inside run.ApplyToolPolicy.
-	policy := run.NewToolPolicy(c.allowedTools, c.disallowedTools)
+	policy, _, err := resolveSDKToolPolicy(&c)
+	if err != nil {
+		return nil, err
+	}
 
 	// Resolve the session working directory up front: an explicit WithWorkingDir
 	// is normalized to an absolute path and validated to be an existing
@@ -483,7 +486,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		if !c.noTools && c.appCfg.NoTools {
 			c.noTools = true
 		}
-		if len(c.allowedTools) == 0 && len(c.appCfg.AllowedTools) > 0 {
+		if len(c.allowedTools) == 0 && !c.toolProfileSet && len(c.appCfg.AllowedTools) > 0 {
 			c.allowedTools = append([]string(nil), c.appCfg.AllowedTools...)
 		}
 		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {
@@ -539,7 +542,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		return nil, err
 	}
 
-	policy := run.NewToolPolicy(c.allowedTools, c.disallowedTools)
+	policy, hasAllow, err := resolveSDKToolPolicy(&c)
+	if err != nil {
+		return nil, err
+	}
 
 	effectiveCwd := targetDir
 	if effectiveCwd == "" {
@@ -749,7 +755,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 		s.resumeCustomTools = customNames
 	}
-	explicitBuiltinOverride := c.noTools || len(c.allowedTools) > 0
+	explicitBuiltinOverride := c.noTools || hasAllow || c.toolProfileSet
 	if explicitBuiltinOverride {
 		s.hasResumeUpperBound = true
 		s.resumeToolUpperBound = make(map[string]bool, len(env.Tools))
@@ -1314,6 +1320,25 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.pendingRootTools = false
 	s.persistMu.Unlock()
 	return nil
+}
+
+// resolveSDKToolPolicy combines WithToolProfile / appCfg.ToolProfile with
+// WithTools / WithDisallowedTools. An explicit allowedTools list overrides the
+// profile allowlist; disallowedTools always applies on top (fail-closed).
+func resolveSDKToolPolicy(c *sessionConfig) (run.ToolPolicy, bool, error) {
+	profile := c.toolProfile
+	if !c.toolProfileSet && c.appCfg != nil && strings.TrimSpace(c.appCfg.ToolProfile) != "" {
+		profile = c.appCfg.ToolProfile
+	}
+	profileAllow, err := run.ResolveToolProfile(profile)
+	if err != nil {
+		return run.ToolPolicy{}, false, err
+	}
+	allow := profileAllow
+	if len(c.allowedTools) > 0 {
+		allow = c.allowedTools
+	}
+	return run.NewToolPolicy(allow, c.disallowedTools), len(allow) > 0, nil
 }
 
 // resolveWorkingDir validates an explicit WithWorkingDir value: the path must

@@ -256,3 +256,23 @@ func TestMemoryScoreFloorValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestToolProfileValidation(t *testing.T) {
+	for _, valid := range []string{"", "full", "FULL", "coding", "minimal", "four-tools", "bash-only", "bash", " Coding "} {
+		for _, d := range Validate(Config{ToolProfile: valid}) {
+			if d.Field == "tool_profile" && d.Severity == SeverityError {
+				t.Errorf("Validate(tool_profile=%q) unexpected error: %+v", valid, d)
+			}
+		}
+	}
+	diags := Validate(Config{ToolProfile: "bogus"})
+	found := false
+	for _, d := range diags {
+		if d.Field == "tool_profile" && d.Severity == SeverityError && strings.Contains(d.Message, "invalid tool_profile") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected tool_profile error diagnostic, got %+v", diags)
+	}
+}

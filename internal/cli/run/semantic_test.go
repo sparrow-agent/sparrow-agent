@@ -4,18 +4,8 @@ import (
 	"testing"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
-	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/trust"
 )
-
-func hasTool(tools []agentcore.AgentTool, name string) bool {
-	for _, tl := range tools {
-		if tl.Name() == name {
-			return true
-		}
-	}
-	return false
-}
 
 func TestSetupEnvSemanticOptInAndToolPolicy(t *testing.T) {
 	cwd := t.TempDir()
