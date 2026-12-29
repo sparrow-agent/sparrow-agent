@@ -251,3 +251,20 @@ credential = "east-key"
 		t.Fatal("model route overrode top-level provider")
 	}
 }
+
+func TestDoctorValidatesToolProfile(t *testing.T) {
+	path := diagnosticHome(t)
+	diagnostics(t, 0, "init")
+	if err := os.WriteFile(path, []byte("tool_profile = \"coding\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diagnostics(t, 0, "doctor")
+
+	if err := os.WriteFile(path, []byte("tool_profile = \"bogus\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := diagnostics(t, 1, "doctor")
+	if !strings.Contains(out, "tool_profile") {
+		t.Fatalf("expected tool_profile diagnostic, got %q", out)
+	}
+}

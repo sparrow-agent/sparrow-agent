@@ -124,7 +124,7 @@ func applyConfigDefaults(c *sessionConfig, defaultBaseURL, defaultProtocol strin
 		if !c.noTools && c.appCfg.NoTools {
 			c.noTools = true
 		}
-		if len(c.allowedTools) == 0 && len(c.appCfg.AllowedTools) > 0 {
+		if len(c.allowedTools) == 0 && !c.toolProfileSet && len(c.appCfg.AllowedTools) > 0 {
 			c.allowedTools = append([]string(nil), c.appCfg.AllowedTools...)
 		}
 		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {

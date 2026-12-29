@@ -26,6 +26,8 @@ type sessionConfig struct {
 	thinking           string
 	thinkingSet        bool
 	noTools            bool
+	toolProfile        string
+	toolProfileSet     bool
 	allowedTools       []string
 	disallowedTools    []string
 	customTools        []Tool
@@ -128,6 +130,18 @@ func WithThinkingLevel(level string) Option {
 	return func(c *sessionConfig) {
 		c.thinking = level
 		c.thinkingSet = true
+	}
+}
+
+// WithToolProfile selects a named built-in tool preset ("full", "coding",
+// "minimal" / "four-tools", or "bash-only" / "bash"). An explicit [WithTools]
+// allowlist overrides the preset's allowlist, while [WithDisallowedTools]
+// always applies on top (fail-closed). Passing WithToolProfile also overrides
+// config.Config.ToolProfile and config.Config.AllowedTools from [WithConfig].
+func WithToolProfile(profile string) Option {
+	return func(c *sessionConfig) {
+		c.toolProfile = profile
+		c.toolProfileSet = true
 	}
 }
 

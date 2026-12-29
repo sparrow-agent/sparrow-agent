@@ -677,8 +677,8 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	// and diagnostics are carried on Env for the driver to render rather than
 	// printed here (see Env.SkillWarnings).
 	skills, skillWarnings := LoadSkillsWithWarnings(noSkills)
-	// The model can only load a skill's body when the read tool is present, so
-	// advertise skills in the prompt only then (mirrors pi's selectedTools check).
+	// The model can load a skill's body via read or bash (preferring read when
+	// both exist). EnabledTools prunes task guidance when absent.
 	if wsSession != nil {
 		appends = append(append([]string(nil), appends...),
 			"Workspace isolation: file tools and bash run inside the isolated candidate worktree "+toolCwd+" (an overlay of the original repository baseline including uncommitted changes). Keep relative paths within this working directory; the original repository is modified only by an explicit workspace apply step.")
@@ -689,7 +689,9 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 		Root:               toolCwd,
 		AppendInstructions: appends,
 		Skills:             skills,
-		ReadToolAvailable:  hasReadTool(tools),
+		ReadToolAvailable:  hasTool(tools, "read"),
+		BashToolAvailable:  hasTool(tools, "bash"),
+		EnabledTools:       toolNamesNonNil(tools),
 	})
 	if err != nil {
 		return Env{}, err
@@ -717,16 +719,24 @@ func SetupEnvWithDisabledPluginsAndConfig(model, baseURL, protocol, providerName
 	}, nil
 }
 
-// hasReadTool reports whether the read tool is present in the tool set. Skills
-// are advertised in the system prompt only when it is, since the model needs the
-// read tool to load a skill's body on demand.
-func hasReadTool(tools []agentcore.AgentTool) bool {
+// hasTool reports whether a tool matching name is present in the tool set.
+func hasTool(tools []agentcore.AgentTool, name string) bool {
 	for _, t := range tools {
-		if t.Name() == "read" {
+		if strings.EqualFold(t.Name(), name) {
 			return true
 		}
 	}
 	return false
+}
+
+// toolNamesNonNil returns a non-nil slice of tool names so BuildSystemPrompt
+// distinguishes "no tools enabled" from "unspecified (keep full default prompt)".
+func toolNamesNonNil(tools []agentcore.AgentTool) []string {
+	out := make([]string, len(tools))
+	for i, t := range tools {
+		out[i] = t.Name()
+	}
+	return out
 }
 
 // resolveAppendInstructions maps each --append-system-prompt value to the text
@@ -756,9 +766,7 @@ func resolveAppendInstructions(values []string) ([]string, error) {
 }
 
 // BuiltinTools returns the default file/shell tool set rooted at cwd, or nil
-// when tools are disabled. The todo tool is stateful: a single TodoStore is
-// created here and held by the one TodoTool instance, so the task list persists
-// across calls within a run (a later write replaces the plan).
+// when tools are disabled.
 func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 	if disabled {
 		return nil
@@ -779,7 +787,6 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 		&agenttool.BashTool{Dir: cwd, Jobs: jobs},
 		&agenttool.BashOutputTool{Jobs: jobs},
 		&agenttool.BashKillTool{Jobs: jobs},
-		&agenttool.TodoTool{Store: agenttool.NewTodoStore()},
 		&agenttool.WebFetchTool{},
 		&agenttool.WebSearchTool{},
 	}
@@ -833,11 +840,9 @@ func ToolRegistry(tools []agentcore.AgentTool) *agenttool.ToolRegistry {
 }
 
 // TodoReminders builds the per-turn system-reminder registry for a tool set
-// (US-002): it locates the stateful TodoTool and registers a TodoReminderProvider
-// over its shared store, so the model is reminded of unfinished tasks each turn.
-// It also registers a MemoryReminderProvider over the memory_search tool's store
-// (issue #481) when present, so relevant persisted memory is recalled each turn
-// (this is the recall channel used after auto-compaction/rebuild). The date
+// (US-002). It registers a MemoryReminderProvider over the memory_search tool's
+// store (issue #481) when present, so relevant persisted memory is recalled each
+// turn (this is the recall channel used after auto-compaction/rebuild). The date
 // provider is always registered: the date left the system prompt for
 // cache-prefix stability and now arrives as an ephemeral per-turn reminder.
 // Returns a registry that always includes the date provider.
@@ -845,10 +850,6 @@ func TodoReminders(tools []agentcore.AgentTool) *runtime.ReminderRegistry {
 	providers := []runtime.ReminderProvider{&runtime.DateReminderProvider{}}
 	for _, t := range tools {
 		switch tool := t.(type) {
-		case *agenttool.TodoTool:
-			if tool.Store != nil {
-				providers = append(providers, &runtime.TodoReminderProvider{Store: tool.Store})
-			}
 		case *agenttool.MemorySearchTool:
 			if tool.Store != nil {
 				providers = append(providers, &runtime.MemoryReminderProvider{Store: tool.Store})

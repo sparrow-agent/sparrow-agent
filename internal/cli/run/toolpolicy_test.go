@@ -190,3 +190,40 @@ func TestApplyToolPolicyIncrementalFailClosed(t *testing.T) {
 		t.Fatalf("ApplyToolPolicy(-bash) = %v, want [read grep]", gotSub)
 	}
 }
+
+func TestResolveToolProfile(t *testing.T) {
+	tests := []struct {
+		name    string
+		profile string
+		want    string
+		wantErr bool
+	}{
+		{"empty", "", "", false},
+		{"full", "full", "", false},
+		{"full uppercase", "FULL", "", false},
+		{"coding", "coding", "read,write,edit,grep,find,bash,bash_output,kill_bash", false},
+		{"minimal", "minimal", "read,write,edit,bash", false},
+		{"four-tools alias", "four-tools", "read,write,edit,bash", false},
+		{"bash-only", "bash-only", "bash", false},
+		{"bash alias", "bash", "bash", false},
+		{"unknown", "nope", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveToolProfile(tc.profile)
+			if tc.wantErr {
+				var pe *ToolProfileError
+				if !errors.As(err, &pe) {
+					t.Fatalf("err = %v, want *ToolProfileError", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Join(got, ",") != tc.want {
+				t.Fatalf("ResolveToolProfile(%q) = %q, want %q", tc.profile, got, tc.want)
+			}
+		})
+	}
+}

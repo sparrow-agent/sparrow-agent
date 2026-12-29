@@ -61,26 +61,26 @@ type PromptConfig struct {
 	// filtered out by FormatSkillsForPrompt. Empty means no skills block.
 	Skills []*Skill
 	// ReadToolAvailable signals whether the read tool is in the current tool set.
-	// Skills are advertised only when it is true, since the model needs the read
-	// tool to load a skill's body; otherwise the block is omitted entirely.
+	// Skills are advertised when either ReadToolAvailable or BashToolAvailable is
+	// true (preferring read when both are available).
 	ReadToolAvailable bool
+	// BashToolAvailable signals whether the bash tool is in the current tool set.
+	// When ReadToolAvailable is false and BashToolAvailable is true, skills are
+	// still advertised with bash loading instructions.
+	BashToolAvailable bool
+	// EnabledTools, when non-nil (including an empty slice), lets
+	// BuildSystemPrompt prune task guidance from the default base instruction to
+	// match the active tool set. nil preserves DefaultBaseInstruction.
+	EnabledTools []string
 }
+
+const coreBaseInstruction = "You are sparrow, a helpful coding agent. " +
+	"Use the available tools to inspect files and accomplish the user's request precisely and concisely."
 
 // DefaultBaseInstruction is the leading system-prompt text used when
 // PromptConfig.BaseInstruction is empty.
-const DefaultBaseInstruction = "You are sparrow, a helpful coding agent. " +
-	"Use the available tools to inspect files and accomplish the user's request precisely and concisely.\n\n" +
-	todoGuide + "\n\n" +
+const DefaultBaseInstruction = coreBaseInstruction + "\n\n" +
 	taskGuide
-
-// todoGuide instructs the model on how to drive the todo tool. It is appended to
-// the default base instruction so multi-step work is planned and its progress is
-// made visible to the user (US-011).
-const todoGuide = "When a task has multiple steps or is non-trivial, use the todo tool to plan " +
-	"and track your work. Submit the entire task list each call (it replaces the previous " +
-	"list); each item has a content string and a status of pending, in_progress, or completed. " +
-	"Keep exactly one item in_progress at a time, and mark an item completed as soon as it is " +
-	"done before starting the next. Skip the todo tool for trivial single-step requests."
 
 // taskGuide instructs the model on how to use the generic `task` tool (US-008,
 // #458). The task tool dispatches an independent sub-agent that runs its own
@@ -102,7 +102,7 @@ const taskGuide = "When work splits into independent subtasks, delegate them wit
 func BuildSystemPrompt(cfg PromptConfig) (string, error) {
 	base := cfg.BaseInstruction
 	if base == "" {
-		base = DefaultBaseInstruction
+		base = defaultBaseForTools(cfg.EnabledTools)
 	}
 	wd := cfg.WorkingDir
 	if wd == "" {
@@ -134,15 +134,33 @@ func BuildSystemPrompt(cfg PromptConfig) (string, error) {
 		b.WriteString(extra)
 	}
 
-	// Advertise model-invocable skills last (progressive disclosure), but only
-	// when the read tool is available — the model needs it to load a skill's
-	// body. FormatSkillsForPrompt returns "" when no visible skill remains, so
-	// this leaves a skill-free prompt byte-for-byte unchanged.
+	// Advertise model-invocable skills last (progressive disclosure) when either
+	// read or bash is available to load a skill's body on demand.
 	if cfg.ReadToolAvailable {
 		b.WriteString(FormatSkillsForPrompt(cfg.Skills))
+	} else if cfg.BashToolAvailable {
+		b.WriteString(FormatSkillsForPromptWithLoader(cfg.Skills, "bash"))
 	}
 
 	return b.String(), nil
+}
+
+// defaultBaseForTools builds the default base instruction filtered to guides
+// whose corresponding tool is present in enabled. When enabled is nil, the full
+// DefaultBaseInstruction is returned unchanged for backward compatibility.
+func defaultBaseForTools(enabled []string) string {
+	if enabled == nil {
+		return DefaultBaseInstruction
+	}
+	set := make(map[string]struct{}, len(enabled))
+	for _, n := range enabled {
+		set[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
+	}
+	parts := []string{coreBaseInstruction}
+	if _, ok := set["task"]; ok {
+		parts = append(parts, taskGuide)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // appendEnvironmentAndAgents appends the Environment block and any AGENTS.md

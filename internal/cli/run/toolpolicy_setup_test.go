@@ -1,6 +1,8 @@
 package run
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -82,13 +84,17 @@ func TestSetupEnvDenyWinsOverAllow(t *testing.T) {
 }
 
 // TestSetupEnvUnconstrainedIsUnchanged is the zero-regression check: no policy
-// means the full built-in set, including the side-effect tools.
+// means the full built-in set, including the side-effect tools, without the
+// removed todo tool.
 func TestSetupEnvUnconstrainedIsUnchanged(t *testing.T) {
 	got := setupToolNames(t, ToolPolicy{})
-	for _, want := range []string{"read", "write", "edit", "grep", "find", "bash", "todo", "webfetch", "websearch", "task"} {
+	for _, want := range []string{"read", "write", "edit", "grep", "find", "bash", "webfetch", "websearch", "task"} {
 		if !contains(got, want) {
 			t.Errorf("unconstrained run is missing %q: %q", want, got)
 		}
+	}
+	if contains(got, "todo") {
+		t.Errorf("unconstrained run must not expose removed todo tool: %q", got)
 	}
 }
 
@@ -136,9 +142,9 @@ func TestChildToolSetInheritsPolicy(t *testing.T) {
 }
 
 // TestSetupEnvSkillsGatedOnFilteredReadTool covers the ordering dependency: the
-// <available_skills> block is advertised only when `read` survives the policy,
-// because the model needs read to load a skill body. Filtering must therefore
-// happen before the system prompt is built.
+// <available_skills> block is advertised when either `read` or `bash` survives
+// the policy (preferring read, falling back to bash instructions), and omitted
+// only when neither is available.
 func TestSetupEnvSkillsGatedOnFilteredReadTool(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "test-key")
 	t.Setenv("SPARROW_HOME", t.TempDir())
@@ -150,16 +156,95 @@ func TestSetupEnvSkillsGatedOnFilteredReadTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SetupEnv (unconstrained): %v", err)
 	}
-	if !strings.Contains(withRead.SysPrompt, "<available_skills>") {
-		t.Fatal("unconstrained run must advertise skills; the fixture or gate is wrong")
+	if !strings.Contains(withRead.SysPrompt, "<available_skills>") || !strings.Contains(withRead.SysPrompt, "Use the read tool to load a skill's file") {
+		t.Fatal("unconstrained run must advertise skills with read tool instructions")
 	}
 
-	withoutRead, err := SetupEnv("openrouter/free", "", "", "", "", false, false, "", nil, false, NewToolPolicy(nil, []string{"read"}), "")
+	bashOnly, err := SetupEnv("openrouter/free", "", "", "", "", false, false, "", nil, false, NewToolPolicy([]string{"bash"}, nil), "")
 	if err != nil {
-		t.Fatalf("SetupEnv (read denied): %v", err)
+		t.Fatalf("SetupEnv (bash only): %v", err)
 	}
-	if strings.Contains(withoutRead.SysPrompt, "available_skills") {
-		t.Error("denying read must suppress <available_skills>: the model could not load a skill body")
+	if !strings.Contains(bashOnly.SysPrompt, "<available_skills>") || !strings.Contains(bashOnly.SysPrompt, "Use the bash tool") {
+		t.Errorf("bash-only run must still advertise skills with bash instructions, got:\n%s", bashOnly.SysPrompt)
+	}
+
+	neither, err := SetupEnv("openrouter/free", "", "", "", "", false, false, "", nil, false, NewToolPolicy(nil, []string{"read", "bash"}), "")
+	if err != nil {
+		t.Fatalf("SetupEnv (read and bash denied): %v", err)
+	}
+	if strings.Contains(neither.SysPrompt, "available_skills") {
+		t.Error("denying both read and bash must suppress <available_skills>")
+	}
+}
+
+func TestSetupEnvPrunesDisabledToolGuides(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	full, err := SetupEnv("openrouter/free", "", "", "", "", false, true, "", nil, false, ToolPolicy{}, "")
+	if err != nil {
+		t.Fatalf("SetupEnv (full): %v", err)
+	}
+	if !strings.Contains(full.SysPrompt, "with the task tool") {
+		t.Errorf("unconstrained prompt missing task guide:\n%s", full.SysPrompt)
+	}
+	if strings.Contains(strings.ToLower(full.SysPrompt), "todo tool") {
+		t.Errorf("full prompt must not mention removed todo tool, got:\n%s", full.SysPrompt)
+	}
+
+	bashOnly, err := SetupEnv("openrouter/free", "", "", "", "", false, true, "", nil, false, NewToolPolicy([]string{"bash"}, nil), "")
+	if err != nil {
+		t.Fatalf("SetupEnv (bash only): %v", err)
+	}
+	for _, unwanted := range []string{"todo tool", "with the task tool"} {
+		if strings.Contains(strings.ToLower(bashOnly.SysPrompt), unwanted) {
+			t.Errorf("bash-only prompt must prune %q, got:\n%s", unwanted, bashOnly.SysPrompt)
+		}
+	}
+}
+
+func TestToolProfileSchemaFootprintMonotonic(t *testing.T) {
+	base := BuiltinTools(t.TempDir(), false)
+	type def struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Schema      json.RawMessage `json:"schema"`
+	}
+	measure := func(profile string) (count, size int) {
+		allow, err := ResolveToolProfile(profile)
+		if err != nil {
+			t.Fatalf("ResolveToolProfile(%q): %v", profile, err)
+		}
+		tools := ApplyToolPolicy(base, NewToolPolicy(allow, nil))
+		defs := make([]def, 0, len(tools))
+		for _, tool := range tools {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, tool.Schema()); err != nil {
+				t.Fatalf("compact schema for %s: %v", tool.Name(), err)
+			}
+			defs = append(defs, def{
+				Name:        tool.Name(),
+				Description: tool.Description(),
+				Schema:      append(json.RawMessage(nil), compact.Bytes()...),
+			})
+		}
+		raw, err := json.Marshal(defs)
+		if err != nil {
+			t.Fatalf("marshal defs for %s: %v", profile, err)
+		}
+		return len(tools), len(raw)
+	}
+
+	bashCount, bashBytes := measure("bash-only")
+	minCount, minBytes := measure("minimal")
+	codeCount, codeBytes := measure("coding")
+	fullCount, fullBytes := measure("full")
+
+	if !(bashCount == 1 && bashCount < minCount && minCount < codeCount && codeCount < fullCount) {
+		t.Fatalf("expected tool counts bash-only(1) < minimal < coding < full, got %d < %d < %d < %d", bashCount, minCount, codeCount, fullCount)
+	}
+	if !(bashBytes < minBytes && minBytes < codeBytes && codeBytes < fullBytes) {
+		t.Fatalf("expected schema bytes bash-only < minimal < coding < full, got %d < %d < %d < %d", bashBytes, minBytes, codeBytes, fullBytes)
 	}
 }
 
