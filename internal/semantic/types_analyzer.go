@@ -103,6 +103,12 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 			}
 			if obj == nil {
 				fallback[name] = true
+				report.Confidence = ConfidenceLow
+				rel, _ := filepath.Rel(realRoot, target.File)
+				report.Unresolved = append(report.Unresolved, Reference{
+					File: filepath.ToSlash(rel), Symbol: target.Path,
+					Reason: "declaration not found or type information unavailable; using name matching",
+				})
 			} else {
 				wanted[obj] = true
 			}
@@ -166,7 +172,7 @@ func AnalyzeBlastRadius(root string, symbols []SymbolRef) (*BlastReport, error) 
 							hits = hits || wanted[obj]
 						} else {
 							hits = true
-							if !warned[node.Name] {
+							if !fallback[node.Name] && !warned[node.Name] {
 								warned[node.Name] = true
 								report.Confidence = ConfidenceLow
 								report.Unresolved = append(report.Unresolved, Reference{File: relPath, Line: fset.Position(node.Pos()).Line, Symbol: node.Name, Reason: "type information unavailable; matched by name only"})

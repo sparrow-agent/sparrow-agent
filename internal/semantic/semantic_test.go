@@ -260,4 +260,8 @@ func TestA(){A{}.Run()}
 	if err != nil || len(r.Callers) == 0 || r.Confidence != ConfidenceLow || len(r.Unresolved) == 0 {
 		t.Fatalf("fallback: %+v %v", r, err)
 	}
+	r, err = AnalyzeBlastRadius(root, []SymbolRef{{File: "x_test.go", Path: "func:Renamed"}})
+	if err != nil || len(r.Callers) != 0 || r.Confidence != ConfidenceLow || len(r.Unresolved) != 1 || r.Unresolved[0].Symbol != "func:Renamed" {
+		t.Fatalf("missing declaration: %+v %v", r, err)
+	}
 }
