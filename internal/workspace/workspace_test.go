@@ -268,9 +268,10 @@ func TestRecoverIncompleteAfterSimulatedCrash(t *testing.T) {
 		Completed: false,
 		Applied: []FileChange{{
 			Kind: ChangeModify, Path: "tracked.txt", BeforeKind: KindFile,
-			BeforeMode: 0o644, BeforeBackup: blobRel,
+			BeforeMode: 0o644, BeforeBackup: blobRel, BeforeBytes: []byte("base tracked\n"), AfterKind: KindFile, AfterMode: 0644, AfterBytes: []byte("HALF APPLIED AFTER CRASH\n"),
 		}},
 	}
+	normalizeChangeDigests(rec.Applied)
 	writeFile(t, filepath.Join(journalDir, "j-crash.json"), string(marshalJournal(&rec)))
 	// Simulate process crash leaving file half-applied.
 	writeFile(t, filepath.Join(repo, "tracked.txt"), "HALF APPLIED AFTER CRASH\n")
@@ -432,5 +433,91 @@ func TestAddedSymlinkRollbackRemovesPath(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(repo, "tracked.txt")); got != before {
 		t.Fatalf("tracked.txt not rolled back: %q", got)
+	}
+}
+
+func TestRecoveryPreservesUnexpectedDirectory(t *testing.T) {
+	root := t.TempDir()
+	j := t.TempDir()
+	rec := JournalRecord{ID: "j", TargetDir: root, Applied: []FileChange{{Path: "output", Kind: ChangeAdd, AfterKind: KindFile, AfterBytes: []byte("generated")}}}
+	normalizeChangeDigests(rec.Applied)
+	writeFile(t, filepath.Join(j, "j.json"), string(marshalJournal(&rec)))
+	p := filepath.Join(root, "output", "manual.txt")
+	writeFile(t, p, "manual work")
+	if _, err := RecoverIncomplete(j, root); err == nil {
+		t.Fatal("expected recovery conflict")
+	}
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		t.Error("post-crash manual work removed")
+	}
+}
+
+func TestRecoverRenameAndModifyConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, destination string
+		conflict                  bool
+	}{
+		{"before", "original", "", false}, {"partial", "original", "original", false}, {"after", "", "original", false},
+		{"edited source", "manual", "original", true}, {"edited destination", "", "manual", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			src, dst := filepath.Join(root, "old"), filepath.Join(root, "new")
+			if tc.source != "" {
+				writeFile(t, src, tc.source)
+			}
+			if tc.destination != "" {
+				writeFile(t, dst, tc.destination)
+			}
+			changes := []FileChange{{Kind: ChangeRename, OldPath: "old", Path: "new", BeforeKind: KindFile, AfterKind: KindFile, BeforeMode: 0644, AfterMode: 0644, BeforeBytes: []byte("original"), AfterBytes: []byte("original")}}
+			normalizeChangeDigests(changes)
+			err := rollbackEntries(root, changes, t.TempDir())
+			if (err != nil) != tc.conflict {
+				t.Fatalf("error: %v", err)
+			}
+			if tc.conflict {
+				if readFile(t, dst) != tc.destination {
+					t.Fatal("destination overwritten")
+				}
+				if tc.source != "" && readFile(t, src) != tc.source {
+					t.Fatal("source overwritten")
+				}
+				return
+			}
+			if readFile(t, src) != "original" {
+				t.Fatal("original not restored")
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) {
+				t.Fatal("destination remains")
+			}
+			changes[0].Kind = ChangeModify
+			changes[0].Path = "old"
+			writeFile(t, src, "manual")
+			if rollbackEntries(root, changes, t.TempDir()) == nil || readFile(t, src) != "manual" {
+				t.Fatal("external edit lost")
+			}
+		})
+	}
+}
+
+func TestCommittedPathsUseFinalDiskState(t *testing.T) {
+	root := initWorkspaceRepo(t)
+	ctx := t.Context()
+	base, err := CaptureBaseline(ctx, root, BaselineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "mv", "tracked.txt", "moved.txt")
+	runGit(t, root, "rm", "other.txt")
+	writeFile(t, filepath.Join(root, "new.txt"), "committed")
+	runGit(t, root, "add", "new.txt")
+	runGit(t, root, "commit", "-m", "changes")
+	writeFile(t, filepath.Join(root, "new.txt"), "edited")
+	ps, err := DiffAgainstBaseline(ctx, base, root, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps.Changes) != 3 || ps.Changes[0].Kind != ChangeRename || ps.Changes[0].OldPath != "tracked.txt" || string(ps.Changes[1].AfterBytes) != "edited" || ps.Changes[2].Kind != ChangeDelete {
+		t.Fatalf("unexpected changes: %+v", ps.Changes)
 	}
 }

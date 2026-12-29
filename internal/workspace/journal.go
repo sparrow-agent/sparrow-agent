@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -37,9 +38,9 @@ func PreflightCheck(targetDir string, ps *PatchSet) ([]Conflict, error) {
 				continue
 			}
 			oldAbs, _ := safeTargetAbs(targetDir, c.OldPath)
-			if st, err := os.Lstat(oldAbs); err != nil {
+			if _, err := os.Lstat(oldAbs); err != nil {
 				conflicts = append(conflicts, Conflict{Path: c.OldPath, Reason: "rename source missing"})
-			} else if cur, ok, err := stateFromDisk(targetDir, c.OldPath); err != nil || !ok || cur.Digest != c.BeforeDig || (st != nil && cur.Kind != c.BeforeKind) {
+			} else if cur, ok, err := stateFromDisk(targetDir, c.OldPath); err != nil || !ok || !matchesState(cur, c.BeforeKind, c.BeforeDig, c.BeforeMode) {
 				conflicts = append(conflicts, Conflict{Path: c.OldPath, Reason: "rename source changed since baseline"})
 			}
 			dstAbs, _ := safeTargetAbs(targetDir, c.Path)
@@ -67,7 +68,7 @@ func PreflightCheck(targetDir string, ps *PatchSet) ([]Conflict, error) {
 			continue
 		}
 		cur, ok, err := stateFromDisk(targetDir, c.Path)
-		if err != nil || !ok || cur.Kind != c.BeforeKind || cur.Digest != c.BeforeDig {
+		if err != nil || !ok || !matchesState(cur, c.BeforeKind, c.BeforeDig, c.BeforeMode) {
 			conflicts = append(conflicts, Conflict{Path: c.Path, Reason: "target file was modified since baseline"})
 		}
 	}
@@ -208,6 +209,14 @@ func normalizeChangeDigests(changes []FileChange) {
 		if c.AfterKind == "" && c.Kind != ChangeDelete {
 			c.AfterKind = KindFile
 		}
+		// Legacy hand-built bundles omit modes. Use the writer's default,
+		// never a wildcard that could overwrite a tightened permission.
+		if c.BeforeKind == KindFile && c.BeforeMode == 0 {
+			c.BeforeMode = 0644
+		}
+		if c.AfterKind == KindFile && c.AfterMode == 0 {
+			c.AfterMode = 0644
+		}
 		if c.AfterDig == "" && c.Kind != ChangeDelete {
 			if c.AfterKind == KindSymlink {
 				s := sha256.Sum256([]byte("symlink:" + c.AfterLink))
@@ -259,8 +268,8 @@ func verifyAppliedChange(targetDir string, c FileChange) error {
 	if err != nil {
 		return err
 	}
-	if !ok || cur.Kind != c.AfterKind || cur.Digest != c.AfterDig {
-		return fmt.Errorf("workspace: verify failed: %s digest/kind mismatch after apply", c.Path)
+	if !ok || !matchesState(cur, c.AfterKind, c.AfterDig, c.AfterMode) {
+		return fmt.Errorf("workspace: verify failed: %s digest/kind/mode mismatch after apply", c.Path)
 	}
 	if c.AfterKind == KindSymlink && cur.LinkTarget != c.AfterLink {
 		return fmt.Errorf("workspace: verify failed: %s symlink target mismatch", c.Path)
@@ -340,56 +349,103 @@ func rollbackEntries(root string, applied []FileChange, journalDir string) error
 	return errors.Join(errs...)
 }
 
+func matchesState(cur FileState, kind FileKind, digest string, mode os.FileMode) bool {
+	return cur.Kind == kind && cur.Digest == digest && (kind != KindFile || runtime.GOOS == "windows" || cur.Mode.Perm() == mode.Perm())
+}
+
+// A write-ahead entry may be untouched, applied, or already recovered.
+// Never treat a directory as an absent file, or remove unexpected content.
+func recoveryState(root, rel string) (FileState, error) {
+	abs, err := safeTargetAbs(root, rel)
+	if err != nil {
+		return FileState{}, err
+	}
+	st, err := os.Lstat(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		return FileState{}, nil
+	}
+	if err != nil {
+		return FileState{}, err
+	}
+	if !st.Mode().IsRegular() && st.Mode()&os.ModeSymlink == 0 {
+		return FileState{}, fmt.Errorf("unexpected file type at %s", rel)
+	}
+	return readFileState(rel, abs, st)
+}
+
 func restoreBeforeEntry(root string, c FileChange, journalDir string) error {
 	dst, err := safeTargetAbs(root, c.Path)
 	if err != nil {
 		return err
 	}
-	if c.BeforeKind == "" {
-		// Added in candidate (any change kind: file, symlink, type change) ->
-		// rollback removes the newly introduced path rather than writing a file.
-		return os.RemoveAll(dst)
+	cur, err := recoveryState(root, c.Path)
+	if err != nil {
+		return err
 	}
-	beforeData := c.BeforeBytes
+	before := func(f FileState) bool { return matchesState(f, c.BeforeKind, c.BeforeDig, c.BeforeMode) }
+	after := matchesState(cur, c.AfterKind, c.AfterDig, c.AfterMode)
+	restore := dst
+	if c.Kind == ChangeRename {
+		src, err := recoveryState(root, c.OldPath)
+		if err != nil {
+			return err
+		}
+		if (cur.Kind != "" && !after) || (src.Kind != "" && !before(src)) || (src.Kind == "" && cur.Kind == "") {
+			return fmt.Errorf("recovery conflict at %s -> %s", c.OldPath, c.Path)
+		}
+		// Rename writes the destination before removing the source. Restore
+		// source first, so interrupted recovery is itself retryable.
+		if before(src) {
+			if cur.Kind == "" {
+				return nil
+			}
+			return os.Remove(dst)
+		}
+		restore, err = safeTargetAbs(root, c.OldPath)
+		if err != nil {
+			return err
+		}
+	} else {
+		if before(cur) {
+			return nil
+		}
+		if !after {
+			return fmt.Errorf("recovery conflict at %s: file changed since apply", c.Path)
+		}
+		if c.BeforeKind == "" {
+			return os.Remove(dst)
+		}
+	}
+	data := c.BeforeBytes
+	if c.BeforeKind == KindSymlink {
+		data = []byte(c.BeforeLink)
+	}
 	if c.BeforeBackup != "" {
-		data, err := os.ReadFile(filepath.Join(journalDir, filepath.FromSlash(c.BeforeBackup)))
+		data, err = os.ReadFile(filepath.Join(journalDir, filepath.FromSlash(c.BeforeBackup)))
 		if err != nil {
 			return fmt.Errorf("read backup blob: %w", err)
 		}
-		beforeData = data
-	} else if c.BeforeKind == KindSymlink {
-		beforeData = []byte(c.BeforeLink)
 	}
-
-	restoreRegularOrLink := func(path string) error {
-		abs, err := safeTargetAbs(root, path)
-		if err != nil {
-			return err
-		}
-		if err := os.RemoveAll(abs); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return err
-		}
-		if c.BeforeKind == KindSymlink {
-			return os.Symlink(string(beforeData), abs)
-		}
-		perm := c.BeforeMode
-		if perm == 0 {
-			perm = 0o644
-		}
-		return writeRegularAtomic(abs, beforeData, perm)
+	digest := sha256.Sum256(data)
+	if c.BeforeKind == KindSymlink {
+		digest = sha256.Sum256([]byte("symlink:" + string(data)))
 	}
-
+	if hex.EncodeToString(digest[:]) != c.BeforeDig {
+		return fmt.Errorf("invalid backup for %s", c.Path)
+	}
+	if err := os.MkdirAll(filepath.Dir(restore), 0755); err != nil {
+		return err
+	}
+	if c.BeforeKind == KindSymlink {
+		return writeSymlinkAtomic(restore, string(data))
+	}
+	if err := writeRegularAtomic(restore, data, c.BeforeMode); err != nil {
+		return err
+	}
 	if c.Kind == ChangeRename {
-		// Remove new destination and restore original source.
-		if err := os.RemoveAll(dst); err != nil {
-			return err
-		}
-		return restoreRegularOrLink(c.OldPath)
+		return os.Remove(dst)
 	}
-	return restoreRegularOrLink(c.Path)
+	return nil
 }
 
 func applyChange(root string, c FileChange) error {
@@ -415,27 +471,32 @@ func applyChange(root string, c FileChange) error {
 			return err
 		}
 		return os.Remove(oldAbs)
-	case ChangeSymlink, ChangeTypeChange:
-		if err := os.RemoveAll(dst); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
-		}
+	default:
 		if c.AfterKind == KindSymlink {
-			return os.Symlink(c.AfterLink, dst)
-		}
-		return writeRegularAtomic(dst, c.AfterBytes, c.AfterMode)
-	default: // Add, Modify, ModeChange
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
-		}
-		if c.AfterKind == KindSymlink {
-			_ = os.RemoveAll(dst)
-			return os.Symlink(c.AfterLink, dst)
+			return writeSymlinkAtomic(dst, c.AfterLink)
 		}
 		return writeRegularAtomic(dst, c.AfterBytes, c.AfterMode)
 	}
+}
+
+// Stage the link beside its destination so a failed replacement never
+// leaves a missing path that recovery cannot distinguish from a user edit.
+func writeSymlinkAtomic(dst, target string) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(dir, ".sparrow-link-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staging)
+	link := filepath.Join(staging, "link")
+	if err := os.Symlink(target, link); err != nil {
+		return err
+	}
+	defer os.Remove(link)
+	return os.Rename(link, dst)
 }
 
 func writeRegularAtomic(dst string, data []byte, perm os.FileMode) error {
@@ -445,13 +506,6 @@ func writeRegularAtomic(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
-	}
-	// Remove destination first only if it is a directory (regular files are
-	// atomically replaced via Rename).
-	if st, err := os.Lstat(dst); err == nil && st.IsDir() {
-		if err := os.RemoveAll(dst); err != nil {
-			return err
-		}
 	}
 	tmp, err := os.CreateTemp(dir, ".sparrow-apply-*.tmp")
 	if err != nil {

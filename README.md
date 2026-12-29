@@ -721,6 +721,7 @@ Go 语义工具默认**全部关闭**（`[semantic].enabled = false` 时不注�
 - Git 忽略的未跟踪文件不进入补丁或恢复包，清理候选时会删除。交互式会话可在退出前用 `/workspace status` 检查并自行复制需要保留的文件。headless（`-p`）没有此命令入口，通常在清理后才输出退出警告，无法从恢复包找回这些文件。状态和退出摘要显示数量与前 20 个路径，跳过 node_modules 和 .venv 目录。扫描失败会保留候选。GitHub Review 服务使用独立的 PR 检出，启动固定为 direct。SDK 可通过 WithConfig 显式开启 worktree，关闭时不自动应用。
 - `sparrow -p "..." --workspace=worktree` **默认不自动修改原目录**：运行结束后把未应用的 Git 跟踪和非忽略未跟踪变更（含文件字节、权限、符号链接目标、重命名/类型变化）无损保存为 `$SPARROW_HOME/workspace-patches/*.json`（附人类可读 `.patch` 预览），随后销毁候选 worktree，并在 stderr 打印保存路径。事后可用内置命令 **`sparrow workspace apply <bundle.json> [--root <原仓库路径>]`**（省略 `--root` 时自动解析当前目录所属 git 仓库的顶层目录，不会误写到子目录） 冲突预检后回放该 JSON 恢复包（也可在隔离会话中用 `workspace.LoadPatchBundle` + `ApplyPatchBundle` 回放）。
 - 加上显式 `--workspace-apply` 时，运行结束后自动执行带冲突预检和日志回滚的应用：成功则退出码保持原运行结果；**冲突或应用失败时不覆盖用户文件**，同样保存恢复包到 `workspace-patches`、返回非零退出码，并**在磁盘上保留候选 worktree 目录**供手动恢复（stderr 打印保留路径）。若最终差异计算或恢复包写入本身失败，同样返回非零退出码并保留候选目录，绝不带着未保存改动删除候选。若基线本身不完整（非 git 仓库或无提交），`--workspace=worktree` 直接拒绝启动而不是静默退回 `direct`。
+- **候选提交与冲突**：候选内的 Git 提交按相对冻结基线的最终文件差异交付，不回放提交历史。POSIX 平台检查普通文件权限。恢复时只回滚仍匹配日志后态的文件，遇到外部修改会保留现场并报告冲突。
 - **退出清理顺序**：所有正常退出路径都会先停止接收候选新工作、取消工作区上下文并**在计算最终 diff/自动应用/保存恢复包之前**终止和回收候选后台 Bash 任务子进程（避免后台构建/格式化在快照后又写入文件），完成保存后再执行清理回调并用 `git worktree remove` 移除候选目录；若保存或自动应用失败则保留候选目录在磁盘上。持久化日志元数据保留在 `workspace-journal` 供审计。
 
 > **隔离边界说明**：worktree 提供的是**工具根目录与工作目录隔离**和可恢复的文件补丁应用，不是操作系统级容器沙箱。文件工具通过路径边界与可写根限制在候选内；但模型若在 `bash` 命令里显式写绝对路径（如 `/原仓库/...`）或访问网络，shell 本身仍具有当前用户权限。请始终在受信/经审批的权限模式下使用。`--workspace=worktree` 不能与 `--no-tools` 同用（没有内置工具就没有候选执行载体）。
@@ -749,7 +750,7 @@ level = "standard" # minimal | standard | thorough（默认 standard）
 - **展示、headless 退出码与 worktree 应用**：
   - TUI 在 `runEndMsg`（UI 线程）把回送通知与最终摘要写入 transcript 系统块；REPL 在 `streamRun` 结束打印到会话输出；headless 把通知与摘要写到 **stderr**（`stream-json` stdout 事件流保持干净 JSON）。只读或未改 Go 文件的轮次不输出验证摘要。
   - headless 只有在**实际运行了验证且最终未通过**时才在 run 本身成功的情况下返回非零退出码（`1`）；只读无变更、未信任跳过不影响原退出码。
-  - 同时开启 `--workspace=worktree` 与 `--review` 时，验证在候选 worktree 内执行；若同时指定 `--workspace-apply`，**验证未通过会拒绝自动应用**候选改动（保留未应用候选并返回非零），验证通过才按原规则自动应用。
+  - 同时开启 `--workspace=worktree` 与 `--review` 时，验证在候选 worktree 内执行；若同时指定 `--workspace-apply`，**验证未通过会拒绝自动应用**候选改动（保留未应用候选并返回非零），验证通过才按原规则自动应用。退出时先停止 Swarm worker 和后台任务，再核对最终补丁。Go 改动未验证（包括跳过验证）或最终补丁与验证版本不一致时，拒绝自动应用、保存恢复包并返回非零。
 - **成本**：启用 gate 本身不调用模型，但**每次验证会在本机执行真实的 `go build` / `go test`（thorough 还有 `-race`）消耗 CPU/时间**；若验证未通过触发回送，每次失败最多额外产生 **2 轮模型请求**（含失败摘要上下文）。子进程放在独立进程组，超时/取消时通过 `internal/procgroup` 杀死整棵进程树，避免遗留测试子进程。
 
 ## Hooks

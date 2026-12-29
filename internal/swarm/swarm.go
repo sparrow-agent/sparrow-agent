@@ -1616,3 +1616,29 @@ func workerSystemPrompt(name, workDir string, ws WorkspaceMode, branch string, h
 	b.WriteString("Complete your assigned brief thoroughly and return a concise, self-contained final report.")
 	return b.String()
 }
+
+// WaitForShutdown joins any workers still unwinding after Close's bounded
+// wait, before the caller snapshots or removes the shared worktree.
+func (m *Manager) WaitForShutdown(ctx context.Context) error {
+	m.mu.Lock()
+	var waits []chan struct{}
+	for _, w := range m.workers {
+		if w.done != nil {
+			waits = append(waits, w.done)
+		}
+	}
+	m.mu.Unlock()
+	for _, done := range waits {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			// Completion takes precedence when both signals are ready.
+			select {
+			case <-done:
+			default:
+				return ctx.Err()
+			}
+		}
+	}
+	return nil
+}

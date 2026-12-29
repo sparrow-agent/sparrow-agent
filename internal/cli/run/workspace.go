@@ -158,6 +158,10 @@ func (s *WorkspaceSession) applyLocked(ctx context.Context) (string, error) {
 	if ps.IsEmpty() {
 		return "candidate workspace has no unapplied changes to apply", nil
 	}
+	return s.applyPatchLocked(ps)
+}
+
+func (s *WorkspaceSession) applyPatchLocked(ps *workspace.PatchSet) (string, error) {
 	rec, err := workspace.ApplyWithJournal(s.OrigRoot, ps, s.journalDir)
 	if err != nil {
 		msg := fmt.Sprintf("apply failed (conflicts are never overwritten; partial writes rolled back when possible): %v", err)
@@ -245,7 +249,12 @@ func (s *WorkspaceSession) Recover(ctx context.Context) (string, error) {
 // If diffing, applying or bundle-saving fails, Close returns a non-nil error
 // AND preserves the candidate worktree on disk so changes can never be silently
 // lost. Repeated Close calls after a completed cleanup are no-ops.
-func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary string, retErr error) {
+func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (string, error) {
+	return s.CloseWithReview(ctx, autoApply, nil)
+}
+
+// CloseWithReview checks the exact final patch after background jobs stop.
+func (s *WorkspaceSession) CloseWithReview(ctx context.Context, autoApply bool, gate *ReviewGateSession) (summary string, retErr error) {
 	if s == nil {
 		return "", nil
 	}
@@ -263,7 +272,11 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 	// so a late background write cannot slip between diff/bundle and Destroy.
 	qctx, qcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	s.Manager.Quiesce(qctx, s.Candidate)
+	waitErr := qctx.Err()
 	qcancel()
+	if waitErr != nil {
+		return "background jobs did not stop; candidate preserved: " + s.Candidate.Dir, waitErr
+	}
 
 	var notes []string
 	preserveCandidate := false
@@ -274,8 +287,13 @@ func (s *WorkspaceSession) Close(ctx context.Context, autoApply bool) (summary s
 		preserveCandidate = true
 	}
 	if !preserveCandidate && ps != nil && !ps.IsEmpty() {
+		if autoApply && gate != nil && !gate.gate.AllowsApply(ps) {
+			autoApply = false
+			retErr = errors.New("--workspace-apply refused: final patch has no matching delivery review")
+			notes = append(notes, retErr.Error())
+		}
 		if autoApply {
-			msg, aerr := s.applyLocked(ctx)
+			msg, aerr := s.applyPatchLocked(ps)
 			notes = append(notes, msg)
 			if aerr != nil {
 				bundleNote, berr := s.saveBundleLocked(ps)
