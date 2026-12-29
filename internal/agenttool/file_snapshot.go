@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,7 @@ type fileSnapshot struct {
 	TooLarge      bool
 	Content       []byte
 	before, after fileVersion
+	afterGitOID   string
 	conflict      bool
 	beforeGit     bool
 }
@@ -308,6 +310,9 @@ func (r *FileSnapshotRecorder) Commit(leafID, label string) bool {
 				s.conflict = true
 			}
 			s.after = current.before
+			if r.gitRoot != "" && current.before.exists && !s.conflict {
+				s.afterGitOID = gitHashFile(r.gitRoot, p, current.before)
+			}
 		}
 		snaps = append(snaps, s)
 	}
@@ -437,7 +442,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 	lastGitTouchIdx := map[string]int{}
 	gitConflict := map[string]bool{}
 	gitMetaErr := ""
-	hasContinuousSnapChain := func(abs, rel string, fromIdx, toIdx int, prevEntry string, matchEnd func(fileVersion) bool, includeEndBeforeGit bool) bool {
+	hasContinuousSnapChain := func(abs, rel string, fromIdx, toIdx int, prevEntry string, matchEnd func(fileSnapshot) bool, includeEndBeforeGit bool) bool {
 		if targets[abs].conflict {
 			return false
 		}
@@ -476,7 +481,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 				return false
 			}
 		}
-		return matchEnd(chain[len(chain)-1].after)
+		return matchEnd(chain[len(chain)-1])
 	}
 	for i := idx; i < len(r.points); i++ {
 		pt := r.points[i]
@@ -497,8 +502,8 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 					if ptBaseEntries[rel] != prev {
 						abs := filepath.Clean(filepath.Join(gitRoot, filepath.FromSlash(rel)))
 						endEntry := ptBaseEntries[rel]
-						matchEnd := func(v fileVersion) bool {
-							return gitEntryMatchesVersion(gitRoot, rel, endEntry, v)
+						matchEnd := func(last fileSnapshot) bool {
+							return gitEntryMatchesSnapshotAfter(gitRoot, rel, endEntry, last)
 						}
 						if !hasContinuousSnapChain(abs, rel, lastGitTouchIdx[rel], i, prev, matchEnd, true) {
 							gitConflict[rel] = true
@@ -551,7 +556,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 						matchesLaterSnap := false
 						if curEntry != exp {
 							if s, ierr := inspectFile(abs, false); ierr == nil {
-								matchEnd := func(v fileVersion) bool { return v == s.before }
+								matchEnd := func(last fileSnapshot) bool { return last.after == s.before }
 								matchesLaterSnap = hasContinuousSnapChain(abs, rel, lastGitTouchIdx[rel], len(r.points)-1, exp, matchEnd, false)
 							}
 						}
@@ -586,6 +591,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 		if gitHandled[clean] && (firstGitIdx < firstSnapIdx[p] || (firstGitIdx == firstSnapIdx[p] && !s.beforeGit)) {
 			if cur, ierr := inspectFile(clean, false); ierr == nil {
 				latest[p].after = cur.before
+				latest[p].afterGitOID = gitHashFile(r.gitRoot, clean, cur.before)
 			}
 			continue
 		}
@@ -601,6 +607,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 		// The journal survives a partial rewind. Subsequent turns must
 		// descend from the restored bytes, not the pre-rewind tip.
 		latest[p].after = s.before
+		latest[p].afterGitOID = gitHashFile(r.gitRoot, clean, s.before)
 		r.observe(p, observation{version: s.before})
 	}
 	return r.points[idx].LeafID, restored, warnings, nil
@@ -770,6 +777,68 @@ func gitEntryMatchesVersion(repoRoot, rel, entry string, want fileVersion) bool 
 	return false
 }
 
+func gitRelPath(repoRoot, absPath string) (string, bool) {
+	if repoRoot == "" {
+		return "", false
+	}
+	if real, err := evalSymlinksPreserveMissing(repoRoot); err == nil {
+		repoRoot = real
+	}
+	if real, err := evalSymlinksPreserveMissing(absPath); err == nil {
+		absPath = real
+	}
+	rel, err := filepath.Rel(repoRoot, absPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func gitHashReader(repoRoot, rel string, src io.Reader) string {
+	cmd := exec.Command("git", "hash-object", "--stdin", "--path="+rel)
+	cmd.Dir = repoRoot
+	cmd.Stdin = src
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func gitHashBytes(repoRoot, absPath string, data []byte) string {
+	rel, ok := gitRelPath(repoRoot, absPath)
+	if !ok {
+		return ""
+	}
+	return gitHashReader(repoRoot, rel, bytes.NewReader(data))
+}
+
+func gitHashFile(repoRoot, absPath string, expected fileVersion) string {
+	if repoRoot == "" || !expected.exists {
+		return ""
+	}
+	rel, ok := gitRelPath(repoRoot, absPath)
+	if !ok {
+		return ""
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	oid := gitHashReader(repoRoot, rel, io.TeeReader(f, h))
+	if oid == "" {
+		return ""
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	if sum != expected.digest {
+		return ""
+	}
+	return oid
+}
+
 // gitEntryMatchesSnapshotBefore also handles one-way clean filters (such as
 // core.autocrlf=input on a CRLF file) by hashing the retained pre-image bytes
 // through git hash-object with the path's filter rules.
@@ -784,14 +853,21 @@ func gitEntryMatchesSnapshotBefore(repoRoot, rel, entry string, s fileSnapshot) 
 	if !ok {
 		return false
 	}
-	cmd := exec.Command("git", "hash-object", "--stdin", "--path="+rel)
-	cmd.Dir = repoRoot
-	cmd.Stdin = bytes.NewReader(s.Content)
-	out, err := cmd.Output()
-	if err != nil {
+	return gitHashReader(repoRoot, rel, bytes.NewReader(s.Content)) == oid
+}
+
+// gitEntryMatchesSnapshotAfter mirrors gitEntryMatchesSnapshotBefore for the
+// end of a snapshot chain crossing into a git tree boundary, comparing the
+// clean-filtered afterGitOID when raw/smudged hashes differ.
+func gitEntryMatchesSnapshotAfter(repoRoot, rel, entry string, s fileSnapshot) bool {
+	if gitEntryMatchesVersion(repoRoot, rel, entry, s.after) {
+		return true
+	}
+	if entry == "" || !s.after.exists || s.afterGitOID == "" {
 		return false
 	}
-	return strings.TrimSpace(string(out)) == oid
+	oid, ok := gitBlobOID(entry)
+	return ok && oid == s.afterGitOID
 }
 
 func gitTreeEntries(repoRoot, tree string) (map[string]string, error) {
