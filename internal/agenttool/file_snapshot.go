@@ -438,6 +438,9 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 	gitConflict := map[string]bool{}
 	gitMetaErr := ""
 	hasContinuousSnapChain := func(abs string, fromIdx, toIdx int, prevEntry string, endVer fileVersion, includeEndBeforeGit bool) bool {
+		if targets[abs].conflict {
+			return false
+		}
 		var chain []fileSnapshot
 		for k := fromIdx + 1; k < toIdx; k++ {
 			for _, s := range r.points[k].Snapshots {

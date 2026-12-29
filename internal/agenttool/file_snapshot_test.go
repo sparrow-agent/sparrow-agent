@@ -644,4 +644,46 @@ func TestRecorderMixedBashAndSnapshotContinuity(t *testing.T) {
 			t.Fatalf("b.txt = %q, want b0", got)
 		}
 	})
+
+	t.Run("write then bash then write with snapshot conflict preserves file", func(t *testing.T) {
+		dir := initTestGitRepo(t, map[string]string{"a.txt": "v0"})
+		r := NewFileSnapshotRecorder()
+		if !r.EnableGit(dir) {
+			t.Fatal("EnableGit failed")
+		}
+		a := filepath.Join(dir, "a.txt")
+
+		// Turn 0: write a (v0 -> v1).
+		r.Record(a)
+		writeFileT(t, a, "v1")
+		if !r.Commit("leaf-0", "write v1") {
+			t.Fatal("expected restore point 0")
+		}
+
+		// Turn 1: bash a (v1 -> v2).
+		bt1 := r.BeforeBash()
+		writeFileT(t, a, "v2")
+		_ = r.AfterBash(bt1)
+		if !r.Commit("leaf-1", "bash v2") {
+			t.Fatal("expected restore point 1")
+		}
+
+		// Turn 2: write a (v2 -> v3). targets["a"].conflict becomes true because v1 != v2.
+		r.Record(a)
+		writeFileT(t, a, "v3")
+		if !r.Commit("leaf-2", "write v3") {
+			t.Fatal("expected restore point 2")
+		}
+
+		_, _, warns, err := r.RestoreFiles(0)
+		if err != nil {
+			t.Fatalf("RestoreFiles(0): %v", err)
+		}
+		if len(warns) == 0 || !strings.Contains(warns[0], "changed externally") || !strings.Contains(warns[0], "a.txt") {
+			t.Fatalf("expected changed externally warning for a.txt, got %v", warns)
+		}
+		if got := readFileT(t, a); got != "v3" {
+			t.Fatalf("a.txt partially rolled back/corrupted: got %q, want %q", got, "v3")
+		}
+	})
 }

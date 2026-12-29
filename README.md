@@ -353,7 +353,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `kill_bash` | 终止后台 bash 任务 |
 | `webfetch` | 抓取 URL 并转为精简 Markdown 正文，HTTP 自动升级 HTTPS；支持可选 `prompt` 提取指令，跨域重定向会被拦截并返回目标 URL 供二次抓取 |
 | `websearch` | 联网搜索并返回标题/URL/摘要，按凭证自动选后端（`TAVILY_API_KEY`→Tavily，`BRAVE_API_KEY`→Brave，否则回落无 key 的 DuckDuckGo），支持 `count`（默认 5，上限 10）与 `allowed_domains`/`blocked_domains` 过滤 |
-| `web_search` | OpenAI Responses 原生服务端联网搜索（`web_search_preview`），仅对 OpenAI / Azure Responses 端点或显式声明 `SupportsNativeWebSearch` 的模型下发；其他协议与未验证的兼容网关（如 `deepseek`）默认跳过；可通过 `--disallowed-tools web_search` 关闭 |
+| `web_search` | OpenAI Responses 原生服务端联网搜索（`web_search_preview`），默认仅对 OpenAI / Azure Responses 端点下发；其他协议与未验证的兼容网关（如 `deepseek`）默认跳过；可通过 `--disallowed-tools web_search` 关闭（暂未提供配置文件字段；内部 `provider.Model.SupportsNativeWebSearch` 可显式启用） |
 | `memory_search` | 检索持久化记忆（`memory.enabled = false` 或 `--no-tools` 时不注册） |
 | `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` > `[swarm].max_workers` > 默认 4 决定。可选参数 `model`（模型 id、`[swarm.models]` 别名、`connection:model` 或 `模型 @effort` 后缀）、`connection`、`provider`、`thinking_level`；省略或 `model="inherit"` 继承父级实时模型与思考等级。跨 provider/连接切换凭据独立解析，不借用父级网关密钥；切模型会产生额外模型调用成本 |
 | `swarm` | 多 Agent 编排协调工具（副作用工具，已加入 `trust.SideEffectTools`）：`add`/`send`/`status`/`models`/`model`/`wait`/`kill`/`title`/`board`；worker 可独立指定 `model`/`models`/`provider`/`connection`/`thinking_level` 与 `workspace`（`inherit` 默认 \| `worktree` 隔离 git worktree），支持 `n`/`tasks`/`models` 扇出（单次最多 32 个）与 `wait=false` 后台运行。worker 不含 `task`/`swarm` 嵌套工具、继承父级审批与 Hook 与工具策略，硬并发由共享信号量 `[swarm].max_workers`（`SPARROW_MAX_SUBAGENTS` 优先）约束；默认模型可用 `[swarm].default_model`。会产生多路并行模型请求成本 |
