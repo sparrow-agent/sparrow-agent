@@ -88,7 +88,11 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 	}
 	client := responses.NewResponseService(opts...)
 
-	params := buildResponsesParamsFor(req, supportsPromptCacheKey(d.name, d.baseURL))
+	params := buildResponsesParamsWithCaps(
+		req,
+		supportsPromptCacheKey(d.name, d.baseURL),
+		supportsNativeWebSearch(d.name, d.baseURL, d.models, req.Model),
+	)
 
 	stream := NewAssistantMessageEventStream(1)
 	go d.pump(ctx, stream, &client, params)
@@ -354,7 +358,24 @@ func buildResponsesParams(req CompletionRequest) responses.ResponseNewParams {
 	return buildResponsesParamsFor(req, true)
 }
 
+// supportsNativeWebSearch reports whether the target Responses endpoint/model
+// accepts the provider-side web_search_preview tool. Models may explicitly opt
+// in via SupportsNativeWebSearch (for custom gateways); otherwise it is enabled
+// only for known OpenAI / Azure Responses endpoints.
+func supportsNativeWebSearch(providerName, baseURL string, models []Model, modelID string) bool {
+	for _, m := range models {
+		if m.ID == modelID && m.SupportsNativeWebSearch {
+			return true
+		}
+	}
+	return supportsPromptCacheKey(providerName, baseURL)
+}
+
 func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) responses.ResponseNewParams {
+	return buildResponsesParamsWithCaps(req, allowAutoCacheKey, true)
+}
+
+func buildResponsesParamsWithCaps(req CompletionRequest, allowAutoCacheKey, allowNativeWebSearch bool) responses.ResponseNewParams {
 	params := responses.ResponseNewParams{
 		Model: shared.ResponsesModel(req.Model), ServiceTier: responses.ResponseNewParamsServiceTier(req.Config.ServiceTier),
 	}
@@ -378,7 +399,7 @@ func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) resp
 			params.TopP = openai.Float(*req.Config.TopP)
 		}
 	}
-	if tools := buildResponsesTools(req.Context.Tools); len(tools) > 0 {
+	if tools := buildResponsesTools(req.Context.Tools, allowNativeWebSearch); len(tools) > 0 {
 		params.Tools = tools
 	}
 	if key := promptCacheKeyFor(req, allowAutoCacheKey); key != "" {
@@ -407,15 +428,17 @@ func buildResponsesParamsFor(req CompletionRequest, allowAutoCacheKey bool) resp
 // one round trip with no function_call for sparrow to dispatch. The Responses wire
 // only knows web_search_preview as a typed construct today; any other native
 // type is skipped rather than silently downgraded to a useless function tool.
-func buildResponsesTools(tools []agentcore.AgentTool) []responses.ToolUnionParam {
+func buildResponsesTools(tools []agentcore.AgentTool, allowNativeWebSearch bool) []responses.ToolUnionParam {
 	if len(tools) == 0 {
 		return nil
 	}
 	out := make([]responses.ToolUnionParam, 0, len(tools))
 	for _, t := range tools {
 		if nt, ok := t.(agentcore.NativeTool); ok {
-			if native, ok := nativeResponsesTool(nt.NativeType()); ok {
-				out = append(out, native)
+			if allowNativeWebSearch {
+				if native, ok := nativeResponsesTool(nt.NativeType()); ok {
+					out = append(out, native)
+				}
 			}
 			continue
 		}

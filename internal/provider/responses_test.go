@@ -842,7 +842,7 @@ func TestResponsesDriverSendsNativeTool(t *testing.T) {
 		}
 		return sseResponse(completedFrame("ok", "resp_1", "gpt-4o", 1, 1)), nil
 	})
-	d := newResponsesTestDriver("https://api.openai.test/v1", rt)
+	d := newResponsesTestDriver("https://api.openai.com/v1", rt)
 
 	stream, err := d.StreamCompletion(context.Background(), CompletionRequest{
 		Model: "gpt-4o",
@@ -927,7 +927,7 @@ func TestResponsesDriverIgnoresWebSearchCall(t *testing.T) {
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return sseResponse(frame), nil
 	})
-	d := newResponsesTestDriver("https://api.openai.test/v1", rt)
+	d := newResponsesTestDriver("https://api.openai.com/v1", rt)
 
 	stream, err := d.StreamCompletion(context.Background(), CompletionRequest{
 		Model: "gpt-4o",
@@ -979,5 +979,99 @@ func TestNonResponsesEncodersSkipNativeTools(t *testing.T) {
 	}
 	if got := encodeAnthropicTools([]agentcore.AgentTool{native}); got != nil {
 		t.Errorf("encodeAnthropicTools(native only) = %+v, want nil", got)
+	}
+}
+
+func TestResponsesDriverGatesNativeWebSearchByCapability(t *testing.T) {
+	native := nativeFakeTool{name: "web_search", nativeType: "web_search_preview"}
+	local := fakeTool{name: "read", desc: "reads", schema: json.RawMessage(`{"type":"object","properties":{}}`)}
+
+	cases := []struct {
+		name       string
+		provider   string
+		baseURL    string
+		models     []Model
+		modelID    string
+		wantNative bool
+	}{
+		{
+			name:       "deepseek preset omits native web_search",
+			provider:   "deepseek",
+			baseURL:    "https://api.deepseek.com",
+			modelID:    "deepseek-chat",
+			wantNative: false,
+		},
+		{
+			name:       "custom gateway omits native web_search by default",
+			provider:   "openai",
+			baseURL:    "https://my-gateway.example.com/v1",
+			modelID:    "my-model",
+			wantNative: false,
+		},
+		{
+			name:       "custom gateway with explicit model capability emits native web_search",
+			provider:   "openai",
+			baseURL:    "https://my-gateway.example.com/v1",
+			models:     []Model{{ID: "my-model", SupportsNativeWebSearch: true}},
+			modelID:    "my-model",
+			wantNative: true,
+		},
+		{
+			name:       "azure openai responses emits native web_search",
+			provider:   "azure-openai-responses",
+			baseURL:    "https://myres.openai.azure.com/openai/v1",
+			modelID:    "gpt-4o",
+			wantNative: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					b, _ := io.ReadAll(r.Body)
+					gotBody = string(b)
+				}
+				return sseResponse(completedFrame("ok", "resp_1", tc.modelID, 1, 1)), nil
+			})
+			d := NewOpenAIResponsesProvider(tc.provider, tc.baseURL, tc.models)
+			d.client = &http.Client{Transport: rt}
+
+			stream, err := d.StreamCompletion(context.Background(), CompletionRequest{
+				Model: tc.modelID,
+				Context: LlmContext{
+					Messages: agentcore.MessageList{userMsg("hi")},
+					Tools:    []agentcore.AgentTool{native, local},
+				},
+				Config: StreamConfig{APIKey: "sk-test"},
+			})
+			if err != nil {
+				t.Fatalf("StreamCompletion returned early error: %v", err)
+			}
+			drain(t, stream)
+
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(gotBody), &payload); err != nil {
+				t.Fatalf("request body not valid JSON: %v", err)
+			}
+			tools, _ := payload["tools"].([]any)
+			var sawNative, sawLocal bool
+			for _, raw := range tools {
+				m, _ := raw.(map[string]any)
+				if m["type"] == "web_search_preview" {
+					sawNative = true
+				}
+				if m["name"] == "read" {
+					sawLocal = true
+				}
+			}
+			if !sawLocal {
+				t.Fatalf("expected local function tool 'read' to stay present, got tools=%v", tools)
+			}
+			if sawNative != tc.wantNative {
+				t.Errorf("sawNative=%v, want %v (tools=%v)", sawNative, tc.wantNative, tools)
+			}
+		})
 	}
 }

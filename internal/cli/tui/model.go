@@ -1314,6 +1314,16 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "alt+o", "ctrl+shift+o", "ctrl+shift+O":
+		// Expand or collapse tool-card output and standalone thoughts across
+		// the entire transcript, including historical turns in inline mode.
+		if m.transcript.toggleAllCollapsibles() {
+			m.relayout()
+			if m.inlineMode {
+				m.resetInlineFlushedForRedraw()
+			}
+		}
+		return m, nil
 	case "ctrl+d":
 		// Ctrl+D quits only when idle, no overlay is active, and both the input
 		// buffer and follow-up queue are empty, avoiding accidental exit with an

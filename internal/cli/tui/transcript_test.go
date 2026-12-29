@@ -1294,11 +1294,14 @@ func TestTranscriptSpillDoesNotRepeatPrintedContent(t *testing.T) {
 		printed = append(printed, chunk)
 	}
 	spilled := stripANSI(strings.Join(printed, "\n"))
-	if !strings.Contains(spilled, "ran 6 shell commands") {
-		t.Fatalf("spilled prefix missing the group summary line:\n%s", spilled)
+	if strings.Contains(spilled, "ran 6 shell commands") {
+		t.Fatalf("live spill must not freeze a stale summary line in scrollback:\n%s", spilled)
 	}
 	if !strings.Contains(spilled, "first thought") {
 		t.Errorf("spilled prefix dropped the thought body:\n%s", spilled)
+	}
+	if !strings.Contains(stripANSI(tr.liveContent()), "ran 6 shell commands") {
+		t.Errorf("liveContent should keep the live summary line until close:\n%s", tr.liveContent())
 	}
 
 	// A still-running card must stop the prefix and remain in liveContent().
@@ -1318,8 +1321,8 @@ func TestTranscriptSpillDoesNotRepeatPrintedContent(t *testing.T) {
 	}
 
 	// Finish the late card, append a late thought, and close the group: drain
-	// must emit only the late card and late thought, never repeating the head
-	// or earlier cards.
+	// must emit only the late card, late thought, and the single accurate final
+	// summary, never repeating the earlier thought or cards.
 	running.state = cardSuccess
 	tr.finalizeActivity(time.Second, "late thought")
 	tr.closeActivity()
@@ -1328,17 +1331,179 @@ func TestTranscriptSpillDoesNotRepeatPrintedContent(t *testing.T) {
 		t.Errorf("drain after a late card missed it:\n%s", drained)
 	}
 	if !strings.Contains(drained, "late thought") {
-		t.Errorf("drain missed thought arriving after head freeze:\n%s", drained)
+		t.Errorf("drain missed thought arriving after live spill:\n%s", drained)
 	}
 	if strings.Contains(drained, "first thought") {
 		t.Errorf("drain re-printed the already-spilled thought:\n%s", drained)
 	}
-	if strings.Contains(drained, "ran 6 shell commands") || strings.Contains(drained, "ran 7 shell commands") {
-		t.Errorf("drain re-printed the already-spilled summary:\n%s", drained)
+	if !strings.Contains(drained, "Thought for 3s, ran 7 shell commands") {
+		t.Errorf("drain missing accurate closing summary:\n%s", drained)
+	}
+	if strings.Contains(drained, "ran 6 shell commands") {
+		t.Errorf("drain emitted stale summary count:\n%s", drained)
 	}
 	for i := 0; i < 6; i++ {
 		if strings.Contains(drained, fmt.Sprintf("cmd-%02d", i)) {
 			t.Errorf("drain re-printed card cmd-%02d:\n%s", i, drained)
 		}
+	}
+}
+
+func TestTranscriptSpillEmptyActivityDoesNotFreezeHead(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(80, 20)
+	tr.startActivity()
+	tr.appendDelta(strings.Repeat("streaming output line\n", 15))
+
+	_ = tr.spillLiveOverflow(5)
+	if tr.blocks[0].activity.spilledHead {
+		t.Fatal("empty activity must not freeze spilledHead during live overflow")
+	}
+
+	tr.finalizeActivity(2*time.Second, "deep thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{
+		RoleField:  agentcore.RoleAssistant,
+		Content:    agentcore.ContentList{agentcore.NewTextContent("done")},
+		StopReason: agentcore.StopReasonEndTurn,
+	})
+	drained := stripANSI(tr.drainCommitted())
+	if !strings.Contains(drained, "Thought for 2s") {
+		t.Fatalf("drain lost late thought summary after empty-activity spill:\n%s", drained)
+	}
+	if !strings.Contains(drained, "deep thought") {
+		t.Fatalf("drain lost late thought body after empty-activity spill:\n%s", drained)
+	}
+}
+
+func TestTranscriptCtrlOBlockedByVisibleActivityThought(t *testing.T) {
+	cases := []struct {
+		name     string
+		addTools func(*transcript)
+	}{
+		{
+			name:     "thought and answer only",
+			addTools: func(tr *transcript) {},
+		},
+		{
+			name: "thought and no-output tool",
+			addTools: func(tr *transcript) {
+				tr.addToolCard(&toolCard{
+					name:  "bash",
+					input: map[string]any{"command": "true"},
+					state: cardSuccess,
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTranscript(DefaultTheme())
+			tr.setSize(96, 40)
+			tr.addUser("earlier prompt")
+			tr.startActivity()
+			prev := &toolCard{
+				name:     "bash",
+				input:    map[string]any{"command": "echo old"},
+				response: parseToolResult("old output"),
+				state:    cardSuccess,
+			}
+			tr.addToolCard(prev)
+			tr.closeActivity()
+
+			tr.addUser("current prompt")
+			tr.startActivity()
+			tc.addTools(&tr)
+			tr.finalizeActivity(time.Second, "current reasoning")
+			tr.finalizeTurn(agentcore.AssistantMessage{
+				RoleField:  agentcore.RoleAssistant,
+				Content:    agentcore.ContentList{agentcore.NewTextContent("answer")},
+				StopReason: agentcore.StopReasonEndTurn,
+			})
+
+			if tr.toggleCollapsibles() {
+				t.Fatal("Ctrl+O must not fall back to earlier prompt when current prompt has visible activity thought")
+			}
+			if prev.expanded {
+				t.Fatal("earlier prompt tool card was unexpectedly expanded")
+			}
+		})
+	}
+}
+
+func TestTranscriptToggleActivityRowSyncsCardsExpanded(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+
+	tr.addUser("first")
+	tr.startActivity()
+	firstCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "one"},
+		response: parseToolResult("first output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(firstCard)
+	tr.finalizeActivity(time.Second, "first thought")
+	tr.closeActivity()
+
+	tr.addUser("second")
+	tr.startActivity()
+	secondCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "two"},
+		response: parseToolResult("second output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(secondCard)
+	tr.finalizeActivity(time.Second, "second thought")
+
+	findCardRow := func(idx int, substr string) int {
+		rendered := stripANSI(tr.renderActivity(tr.blocks[idx].activity))
+		for i, line := range strings.Split(rendered, "\n") {
+			if strings.Contains(line, substr) {
+				return i
+			}
+		}
+		t.Fatalf("card %q not found in activity %d:\n%s", substr, idx, rendered)
+		return -1
+	}
+
+	// Clicking a nested card in the current prompt updates cardsExpanded.
+	curRow := findCardRow(3, "bash(two)")
+	if !tr.toggleActivityRow(3, curRow) {
+		t.Fatal("expected current activity nested card click to toggle")
+	}
+	if !secondCard.expanded || !tr.cardsExpanded {
+		t.Fatalf("expected secondCard.expanded=true and cardsExpanded=true, got %v/%v", secondCard.expanded, tr.cardsExpanded)
+	}
+	thirdCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "three"},
+		response: parseToolResult("third output"),
+		state:    cardSuccess,
+	}
+	tr.addToolCard(thirdCard)
+	if !thirdCard.expanded {
+		t.Fatal("new tool card should inherit expanded state after clicking current nested card")
+	}
+
+	// Clicking a nested card in an earlier prompt must not change cardsExpanded.
+	oldRow := findCardRow(1, "bash(one)")
+	if !tr.toggleActivityRow(1, oldRow) {
+		t.Fatal("expected historical activity nested card click to toggle")
+	}
+	if !firstCard.expanded {
+		t.Fatal("historical card should toggle open")
+	}
+	if !tr.cardsExpanded {
+		t.Fatal("clicking historical nested card must not flip current cardsExpanded")
+	}
+	// Now click the historical card closed; current cardsExpanded must stay true.
+	if !tr.toggleActivityRow(1, oldRow) {
+		t.Fatal("expected historical activity nested card second click to collapse")
+	}
+	if firstCard.expanded || !tr.cardsExpanded {
+		t.Fatalf("expected firstCard collapsed and cardsExpanded=true, got %v/%v", firstCard.expanded, tr.cardsExpanded)
 	}
 }

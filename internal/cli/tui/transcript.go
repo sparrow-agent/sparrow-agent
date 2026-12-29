@@ -466,6 +466,9 @@ func (t *transcript) toggleCollapsibles() bool {
 		}
 		expand, found := t.scanCollapsibles(start, end)
 		if !found {
+			if t.hasVisibleActivityThought(start, end) {
+				return false
+			}
 			continue
 		}
 		t.applyCollapsibles(start, end, expand)
@@ -480,6 +483,38 @@ func (t *transcript) toggleCollapsibles() bool {
 		t.resetSpill()
 		t.reflow()
 		return true
+	}
+	return false
+}
+
+// toggleAllCollapsibles expands or collapses every visible collapsible block
+// across the whole transcript, allowing inline scrollback users to reach tool
+// outputs from earlier prompts.
+func (t *transcript) toggleAllCollapsibles() bool {
+	expand, found := t.scanCollapsibles(0, len(t.blocks))
+	if !found {
+		return false
+	}
+	t.applyCollapsibles(0, len(t.blocks), expand)
+	t.cardsExpanded = expand
+	t.resetSpill()
+	t.reflow()
+	return true
+}
+
+// hasVisibleActivityThought reports whether [start, end) contains an activity
+// group with visible reasoning text. Activity thoughts stay expanded and are
+// not toggled by Ctrl+O, so their presence prevents Ctrl+O from silently
+// falling back and toggling an earlier prompt's tool cards.
+func (t *transcript) hasVisibleActivityThought(start, end int) bool {
+	if !t.showThinking {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if t.blocks[i].role == roleActivity && t.blocks[i].activity != nil &&
+			strings.TrimSpace(t.blocks[i].activity.thought) != "" {
+			return true
+		}
 	}
 	return false
 }
@@ -636,11 +671,14 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 		}
 		if offset == row {
 			card.expanded = !card.expanded
+			if t.inCurrentTurn(index) {
+				t.cardsExpanded = card.expanded
+			}
 			t.resetSpill()
 			t.reflow()
 			return true
 		}
-		rendered := card.render(t.theme, t.width)
+		rendered := t.renderCard(card)
 		row += strings.Count(rendered, "\n") + 2
 	}
 	return false
@@ -932,12 +970,19 @@ func (t *transcript) renderBlockCached(index int) string {
 // assistant block is rendered as Markdown (fix #3, mirroring the REPL's
 // turn-end render); the still-streaming block (streaming==true) stays plain text
 // because Markdown can only be laid out once the whole block is known.
+func (t transcript) renderCard(c *toolCard) string {
+	if t.inlineMode {
+		return c.renderWithHint(t.theme, t.width, inlineCollapsedHint)
+	}
+	return c.render(t.theme, t.width)
+}
+
 func (t transcript) renderBlock(blk transcriptBlock, streaming bool) string {
 	if blk.role == roleTool && blk.card != nil {
 		if !t.showTools {
 			return ""
 		}
-		return blk.card.render(t.theme, t.width)
+		return t.renderCard(blk.card)
 	}
 	if blk.role == roleActivity && blk.activity != nil {
 		return t.renderActivity(blk.activity)
@@ -981,7 +1026,7 @@ func (t transcript) renderActivity(activity *activityBlock) string {
 	if t.showTools {
 		for _, card := range activity.tools {
 			if card != nil {
-				parts = append(parts, card.render(t.theme, t.width))
+				parts = append(parts, t.renderCard(card))
 			}
 		}
 	}
@@ -1013,13 +1058,13 @@ func (t transcript) activityThoughtParts(activity *activityBlock, from int) []st
 }
 
 // renderActivityRemainder renders only the part of an activity group that has
-// not been printed to scrollback yet: the summary and thought while the head is
-// still unspilled, a thought that arrived after the head was frozen, and the
-// cards past spilledCards. It is what the height-bounded live inline frame
-// renders, so a spilled group never hides cards behind the row cap.
+// not been printed to scrollback yet. Once a live spill has already emitted
+// thought or cards without freezing the summary line, the summary moves to the
+// bottom until the group closes so its counts and duration stay accurate.
 func (t transcript) renderActivityRemainder(activity *activityBlock) string {
 	var parts []string
-	if !activity.spilledHead {
+	hadSpilled := activity.spilledCards > 0 || activity.spilledThoughtLen > 0
+	if !hadSpilled && !activity.spilledHead {
 		parts = append(parts, t.activitySummaryParts(activity)...)
 		parts = append(parts, t.activityThoughtParts(activity, 0)...)
 	} else {
@@ -1028,9 +1073,12 @@ func (t transcript) renderActivityRemainder(activity *activityBlock) string {
 	if t.showTools {
 		for i := activity.spilledCards; i < len(activity.tools); i++ {
 			if card := activity.tools[i]; card != nil {
-				parts = append(parts, card.render(t.theme, t.width))
+				parts = append(parts, t.renderCard(card))
 			}
 		}
+	}
+	if hadSpilled && !activity.spilledHead {
+		parts = append(parts, t.activitySummaryParts(activity)...)
 	}
 	if len(parts) == 0 {
 		return ""
@@ -1038,35 +1086,63 @@ func (t transcript) renderActivityRemainder(activity *activityBlock) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// spillActivity prints the group's head and its contiguous prefix of finished
-// cards, recording how far it got so the live frame renders only the remainder.
-// A still-running card stops the prefix: its header icon and output are still
-// changing, so it must stay live. It returns the chunk to write to scrollback,
-// which is empty when there was nothing new to print.
-func (t transcript) spillActivity(activity *activityBlock) string {
+// spillActivity prints the group's newly finalized content into scrollback.
+// During live overflow (final == false), the summary line is kept live rather
+// than frozen early so later thoughts/cards never leave a missing or stale
+// summary in scrollback. Once final == true, the summary is emitted (at the top
+// if nothing spilled earlier, or as a closing summary otherwise) and only when
+// non-empty. A still-running card stops the card prefix.
+func (t transcript) spillActivity(activity *activityBlock, final bool) string {
 	if activity == nil {
 		return ""
 	}
 	var parts []string
-	if !activity.spilledHead {
-		parts = append(parts, t.activitySummaryParts(activity)...)
-		parts = append(parts, t.activityThoughtParts(activity, 0)...)
-		activity.spilledHead = true
-		activity.spilledThoughtLen = len(activity.thought)
-	} else {
-		parts = append(parts, t.activityThoughtParts(activity, activity.spilledThoughtLen)...)
-		activity.spilledThoughtLen = len(activity.thought)
-	}
+	hadSpilled := activity.spilledCards > 0 || activity.spilledThoughtLen > 0
+	thoughtParts := t.activityThoughtParts(activity, activity.spilledThoughtLen)
+	var cardParts []string
 	upTo := activity.spilledCards
 	for t.showTools && upTo < len(activity.tools) {
 		card := activity.tools[upTo]
 		if card == nil || card.state == cardRunning {
 			break
 		}
-		parts = append(parts, card.render(t.theme, t.width))
+		cardParts = append(cardParts, t.renderCard(card))
 		upTo++
 	}
-	activity.spilledCards = upTo
+	if !final {
+		parts = append(parts, thoughtParts...)
+		if len(thoughtParts) > 0 {
+			activity.spilledThoughtLen = len(activity.thought)
+		}
+		parts = append(parts, cardParts...)
+		activity.spilledCards = upTo
+	} else if !hadSpilled && !activity.spilledHead {
+		summaryParts := t.activitySummaryParts(activity)
+		if len(summaryParts) > 0 {
+			parts = append(parts, summaryParts...)
+			activity.spilledHead = true
+		}
+		parts = append(parts, thoughtParts...)
+		if len(thoughtParts) > 0 {
+			activity.spilledThoughtLen = len(activity.thought)
+		}
+		parts = append(parts, cardParts...)
+		activity.spilledCards = upTo
+	} else {
+		parts = append(parts, thoughtParts...)
+		if len(thoughtParts) > 0 {
+			activity.spilledThoughtLen = len(activity.thought)
+		}
+		parts = append(parts, cardParts...)
+		activity.spilledCards = upTo
+		if !activity.spilledHead {
+			summaryParts := t.activitySummaryParts(activity)
+			if len(summaryParts) > 0 {
+				parts = append(parts, summaryParts...)
+				activity.spilledHead = true
+			}
+		}
+	}
 	if len(parts) == 0 {
 		return ""
 	}
@@ -1111,7 +1187,7 @@ func (t *transcript) spillLiveOverflow(budget int) string {
 		if blk.role != roleActivity || blk.activity == nil {
 			continue
 		}
-		if chunk := t.spillActivity(blk.activity); chunk != "" {
+		if chunk := t.spillActivity(blk.activity, !t.blockMutable(i)); chunk != "" {
 			parts = append(parts, chunk)
 		}
 		if countRows(t.liveContent()) <= budget {
@@ -1361,7 +1437,7 @@ func (t *transcript) drainCommitted() string {
 		// remainder is still owed to scrollback.
 		var rendered string
 		if t.blocks[i].role == roleActivity {
-			rendered = t.spillActivity(t.blocks[i].activity)
+			rendered = t.spillActivity(t.blocks[i].activity, true)
 		} else {
 			rendered = t.renderBlockCached(i)
 		}

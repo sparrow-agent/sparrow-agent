@@ -304,3 +304,55 @@ func TestModelCtrlOExpandsTallActivityGroupWithoutClipping(t *testing.T) {
 		t.Fatal("full-screen mode must not spill activity groups into scrollback")
 	}
 }
+
+func TestInlineAltOExpandsHistoricalToolCardsAndShowsHint(t *testing.T) {
+	m := newInlineTestModel(t, 80, 24)
+
+	m.transcript.addUser("first prompt")
+	firstCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "echo first"},
+		response: parseToolResult("first-secret-output"),
+		state:    cardSuccess,
+	}
+	m.transcript.addToolCard(firstCard)
+
+	m.transcript.addUser("second prompt")
+	secondCard := &toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "echo second"},
+		response: parseToolResult("second-secret-output"),
+		state:    cardSuccess,
+	}
+	m.transcript.addToolCard(secondCard)
+
+	rendered := stripANSI(m.transcript.renderAll())
+	if !strings.Contains(rendered, inlineCollapsedHint) {
+		t.Fatalf("inline mode should display %q hint, got:\n%s", inlineCollapsedHint, rendered)
+	}
+
+	// Flush committed blocks to scrollback.
+	next, _ := m.Update(struct{}{})
+	m = next.(Model)
+	if m.transcript.flushed == 0 {
+		t.Fatal("expected historical blocks flushed in inline mode")
+	}
+
+	// Alt+O expands both historical and current prompt cards and resets flush for redraw.
+	altO := tea.KeyPressMsg{Code: 'o', Mod: tea.ModAlt}
+	next, _ = m.Update(altO)
+	m = next.(Model)
+	if !firstCard.expanded || !secondCard.expanded {
+		t.Fatalf("Alt+O should expand all cards, got first=%v second=%v", firstCard.expanded, secondCard.expanded)
+	}
+	if !strings.Contains(stripANSI(m.transcript.renderAll()), "first-secret-output") {
+		t.Fatal("expanded historical card output missing after Alt+O")
+	}
+
+	// Second Alt+O collapses all cards again.
+	next, _ = m.Update(altO)
+	m = next.(Model)
+	if firstCard.expanded || secondCard.expanded {
+		t.Fatalf("second Alt+O should collapse all cards, got first=%v second=%v", firstCard.expanded, secondCard.expanded)
+	}
+}
