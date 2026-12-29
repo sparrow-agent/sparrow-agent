@@ -92,10 +92,18 @@ func TestTUIShellContextAndLocalExecution(t *testing.T) {
 		if gm.shellOutput != "line1\nline2\n" {
 			t.Errorf("shellOutput = %q", gm.shellOutput)
 		}
+		if !gm.lastToolCard.expanded {
+			t.Errorf("user-initiated shell card should start expanded to show live output")
+		}
 		toggled, _ := gm.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 		gm = toggled.(Model)
+		if gm.lastToolCard.expanded {
+			t.Errorf("first Ctrl+O should collapse shell card")
+		}
+		toggled, _ = gm.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		gm = toggled.(Model)
 		if !gm.lastToolCard.expanded {
-			t.Errorf("Ctrl+O should toggle shell card expanded")
+			t.Errorf("second Ctrl+O should expand shell card again")
 		}
 
 		gm = drainActiveRun(t, gm)

@@ -55,6 +55,9 @@ type transcriptBlock struct {
 	card     *toolCard
 	activity *activityBlock
 	expanded bool
+	// midRun marks a roleUser echo recorded while a run is in flight (mid-run
+	// /steer guidance), so it does not start a new prompt boundary.
+	midRun bool
 
 	rendered          string
 	renderedWidth     int
@@ -151,6 +154,7 @@ func (t *transcript) reset() {
 	t.blocks = nil
 	t.flushed = 0
 	t.activeAssistant = -1
+	t.activeActivity = -1
 	t.follow = true
 	t.vp.GotoTop()
 	t.reflow()
@@ -180,7 +184,18 @@ func (t *transcript) setSize(width, height int) {
 // accumulate off-screen and look like nothing happened. Subsequent streaming
 // deltas keep the bottom via follow, which the user can pause by scrolling up.
 func (t *transcript) addUser(text string) {
-	t.blocks = append(t.blocks, transcriptBlock{role: roleUser, text: text})
+	t.addUserBlock(text, false)
+}
+
+// addUserMidRun records mid-run guidance (/steer) as a user echo without
+// starting a new prompt: the in-flight prompt's activity and collapsible scope
+// stay anchored to the original prompt.
+func (t *transcript) addUserMidRun(text string) {
+	t.addUserBlock(text, true)
+}
+
+func (t *transcript) addUserBlock(text string, midRun bool) {
+	t.blocks = append(t.blocks, transcriptBlock{role: roleUser, text: text, midRun: midRun})
 	t.activeAssistant = -1
 	t.follow = true
 	t.reflow()
@@ -263,11 +278,28 @@ func (t *transcript) addToolCard(c *toolCard) {
 }
 
 func (t *transcript) startActivity() {
+	// A previous turn of the same run may have produced only thinking/tool calls
+	// with no visible assistant text; keep extending that activity group instead
+	// of emitting a second summary line. Only reuse it when it is still the last
+	// block, so mid-run notices (/steer, compaction) keep their ordering.
+	if t.activeActivity >= 0 && t.activeActivity == len(t.blocks)-1 &&
+		t.blocks[t.activeActivity].role == roleActivity &&
+		t.blocks[t.activeActivity].activity != nil {
+		t.reflow()
+		return
+	}
 	t.blocks = append(t.blocks, transcriptBlock{
 		role:     roleActivity,
 		activity: &activityBlock{expanded: true},
 	})
 	t.activeActivity = len(t.blocks) - 1
+	t.reflow()
+}
+
+// closeActivity ends the current activity group so it can be flushed to
+// scrollback. Called when the run finishes or emits its final assistant text.
+func (t *transcript) closeActivity() {
+	t.activeActivity = -1
 	t.reflow()
 }
 
@@ -285,9 +317,6 @@ func (t *transcript) addThought(text string) {
 // the first delta of a turn. The re-flow auto-sticks to the bottom when the user
 // has not scrolled up.
 func (t *transcript) appendDelta(delta string) {
-	if strings.TrimSpace(delta) != "" {
-		t.collapseActivities()
-	}
 	if t.activeAssistant < 0 {
 		t.blocks = append(t.blocks, transcriptBlock{
 			role:   roleAssistant,
@@ -312,9 +341,6 @@ func (t *transcript) appendDelta(delta string) {
 func (t *transcript) finalizeTurn(msg agentcore.AssistantMessage) {
 	text := agentcore.ContentToText(msg.Content)
 	thought := thinkingFromContent(msg.Content)
-	if strings.TrimSpace(text) != "" {
-		t.collapseActivities()
-	}
 	if t.activeAssistant >= 0 {
 		blk := &t.blocks[t.activeAssistant]
 		if text != "" {
@@ -341,16 +367,10 @@ func (t *transcript) finalizeTurn(msg agentcore.AssistantMessage) {
 		}
 	}
 	t.activeAssistant = -1
-	t.activeActivity = -1
-	t.reflow()
-}
-
-func (t *transcript) collapseActivities() {
-	for i := range t.blocks {
-		if t.blocks[i].role == roleActivity && t.blocks[i].activity != nil {
-			t.blocks[i].activity.expanded = false
-		}
+	if strings.TrimSpace(text) != "" {
+		t.activeActivity = -1
 	}
+	t.reflow()
 }
 
 func (t *transcript) finalizeActivity(duration time.Duration, thought string) {
@@ -362,9 +382,13 @@ func (t *transcript) finalizeActivity(duration time.Duration, thought string) {
 		return
 	}
 	if thought != "" {
-		activity.thought = thought
+		if activity.thought == "" {
+			activity.thought = thought
+		} else {
+			activity.thought += "\n\n" + thought
+		}
 	}
-	activity.duration = duration
+	activity.duration += duration
 	if activity.thought == "" && len(activity.tools) == 0 {
 		t.blocks = append(t.blocks[:t.activeActivity], t.blocks[t.activeActivity+1:]...)
 		if t.activeAssistant > t.activeActivity {
@@ -394,30 +418,61 @@ func (t *transcript) update(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// toggleCollapsibles expands or collapses every collapsible transcript block
-// together. If any block is collapsed, one Ctrl+O reveals all of them; once all
-// are expanded, the next press collapses them again. This keeps earlier activity
-// summaries reachable even when a run produced several tool rounds.
+// toggleCollapsibles expands or collapses the collapsible blocks of the latest
+// prompt that has any (normally the current prompt: the blocks after the
+// latest user message). If any of them is collapsed, one Ctrl+O reveals all of
+// them; once all are expanded, the next press collapses them again. Earlier
+// prompts are left untouched. When the latest prompt has no collapsible blocks
+// (e.g. a slash-command echo), the search falls back to the previous prompt so
+// Ctrl+O is not a dead key. An activity group's tool cards toggle with it, so
+// expanding the group also reveals each card's capped output.
 func (t *transcript) toggleCollapsibles() bool {
-	expand := false
-	found := false
-	for i := range t.blocks {
+	starts := t.turnStarts()
+	for s := len(starts) - 1; s >= 0; s-- {
+		start := starts[s]
+		end := len(t.blocks)
+		if s+1 < len(starts) {
+			end = starts[s+1]
+		}
+		expand, found := t.scanCollapsibles(start, end)
+		if !found {
+			continue
+		}
+		t.applyCollapsibles(start, end, expand)
+		t.reflow()
+		return true
+	}
+	return false
+}
+
+// scanCollapsibles reports whether blocks [start, end) contain any collapsible
+// content and, if so, whether any of it is currently collapsed (so a toggle
+// should expand rather than collapse).
+func (t *transcript) scanCollapsibles(start, end int) (expand, found bool) {
+	for i := start; i < end; i++ {
 		switch t.blocks[i].role {
 		case roleActivity:
-			if t.blocks[i].activity == nil {
+			if t.blocks[i].activity == nil ||
+				activitySummary(t.blocks[i].activity, t.showThinking, t.showTools) == "" {
 				continue
 			}
 			found = true
 			if !t.blocks[i].activity.expanded {
 				expand = true
 			}
-			for _, card := range t.blocks[i].activity.tools {
-				if card != nil && !card.expanded {
-					expand = true
+			if t.showTools && t.blocks[i].activity.expanded {
+				for _, card := range t.blocks[i].activity.tools {
+					if card == nil || !card.hasOutput() {
+						continue
+					}
+					found = true
+					if !card.expanded {
+						expand = true
+					}
 				}
 			}
 		case roleTool:
-			if t.blocks[i].card == nil {
+			if !t.showTools || t.blocks[i].card == nil || !t.blocks[i].card.hasOutput() {
 				continue
 			}
 			found = true
@@ -425,36 +480,60 @@ func (t *transcript) toggleCollapsibles() bool {
 				expand = true
 			}
 		case roleThought:
+			if !t.showThinking {
+				continue
+			}
 			found = true
 			if !t.blocks[i].expanded {
 				expand = true
 			}
 		}
 	}
-	if !found {
-		return false
-	}
-	for i := range t.blocks {
+	return expand, found
+}
+
+// applyCollapsibles sets every visible collapsible block in [start, end) to
+// expand.
+func (t *transcript) applyCollapsibles(start, end int, expand bool) {
+	for i := start; i < end; i++ {
 		switch t.blocks[i].role {
 		case roleActivity:
 			if t.blocks[i].activity != nil {
 				t.blocks[i].activity.expanded = expand
-				for _, card := range t.blocks[i].activity.tools {
-					if card != nil {
-						card.expanded = expand
+				if t.showTools {
+					for _, card := range t.blocks[i].activity.tools {
+						if card != nil {
+							card.expanded = expand
+						}
 					}
 				}
 			}
 		case roleTool:
-			if t.blocks[i].card != nil {
+			if t.showTools && t.blocks[i].card != nil {
 				t.blocks[i].card.expanded = expand
 			}
 		case roleThought:
+			if !t.showThinking {
+				continue
+			}
 			t.blocks[i].expanded = expand
+			t.blocks[i].invalidateRender()
 		}
 	}
-	t.reflow()
-	return true
+}
+
+// turnStarts returns the block index where each user-prompt segment begins:
+// 0 (blocks before any user message) followed by the index after every
+// prompt-boundary roleUser block. Mid-run /steer echoes are skipped so they do
+// not split the in-flight prompt.
+func (t *transcript) turnStarts() []int {
+	starts := []int{0}
+	for i := range t.blocks {
+		if t.blocks[i].role == roleUser && !t.blocks[i].midRun {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
 }
 
 // toggleAtRow toggles the collapsible block whose header or summary occupies
@@ -551,6 +630,7 @@ func (t *transcript) toggleBlock(index int) bool {
 		t.blocks[index].card.expanded = !t.blocks[index].card.expanded
 	case roleThought:
 		t.blocks[index].expanded = !t.blocks[index].expanded
+		t.blocks[index].invalidateRender()
 	default:
 		return false
 	}

@@ -555,3 +555,66 @@ func TestApproveIsSessionOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedTranscriptRebuildsToolCardsCollapsedByDefault(t *testing.T) {
+	history := agentcore.MessageList{
+		agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content:   agentcore.ContentList{agentcore.NewTextContent("list files")},
+		},
+		agentcore.AssistantMessage{
+			RoleField: agentcore.RoleAssistant,
+			Content: agentcore.ContentList{
+				agentcore.NewToolCallContent("c1", "bash", []byte(`{"command":"ls -la"}`)),
+				agentcore.NewToolCallContent("c2", "read", []byte(`{"path":"missing.go"}`)),
+			},
+		},
+		agentcore.ToolResultMessage{
+			RoleField:  agentcore.RoleToolResult,
+			ToolCallID: "c1",
+			ToolName:   "bash",
+			Content:    agentcore.ContentList{agentcore.NewTextContent("a.go\nb.go")},
+		},
+		agentcore.ToolResultMessage{
+			RoleField:  agentcore.RoleToolResult,
+			ToolCallID: "c2",
+			ToolName:   "read",
+			IsError:    true,
+			Content:    agentcore.ContentList{agentcore.NewTextContent("not found")},
+		},
+	}
+
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(80, 30)
+	seedTranscript(&tr, history)
+
+	var cards []*toolCard
+	for i := range tr.blocks {
+		if tr.blocks[i].role == roleTool && tr.blocks[i].card != nil {
+			cards = append(cards, tr.blocks[i].card)
+		}
+	}
+	if len(cards) != 2 {
+		t.Fatalf("replayed cards = %d, want 2", len(cards))
+	}
+	out := stripANSI(tr.renderAll())
+	if !strings.Contains(out, "bash(ls -la)") {
+		t.Errorf("rendered replay missing bash card header:\n%s", out)
+	}
+	if strings.Contains(out, "a.go") || !strings.Contains(out, "... (ctrl+o to expand)") {
+		t.Errorf("replayed success card should hide its output behind the Ctrl+O hint:\n%s", out)
+	}
+	if strings.Contains(out, "not found") {
+		t.Errorf("replayed failed card should hide its output until expanded:\n%s", out)
+	}
+	for _, card := range cards {
+		card.expanded = true
+	}
+	tr.reflow()
+	expanded := stripANSI(tr.renderAll())
+	for _, want := range []string{"a.go", "not found"} {
+		if !strings.Contains(expanded, want) {
+			t.Errorf("expanded replay missing %q:\n%s", want, expanded)
+		}
+	}
+}
