@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -223,5 +225,82 @@ func TestInlineConfigRestartEffectiveAndSplitChunks(t *testing.T) {
 	}
 	if got := strings.Join(chunks, "\n"); got != "l1\nl2\nl3\nl4" {
 		t.Fatalf("chunk reassembly lost content: %q", got)
+	}
+}
+
+// TestModelCtrlOExpandsTallActivityGroupWithoutClipping is the model-level
+// guard for Ctrl+O on a live activity group of many finished tool calls in
+// inline scrollback mode: the expanded group is far taller than the inline
+// frame, so its finished prefix has to be printed into scrollback instead of
+// being cut off at the top. Full-screen mode must stay completely unaffected.
+func TestModelCtrlOExpandsTallActivityGroupWithoutClipping(t *testing.T) {
+	m := newInlineTestModel(t, 100, 45)
+	m.running = true
+	m.transcript.startActivity()
+	for i := 0; i < 13; i++ {
+		rows := make([]respNode, 0, 12)
+		for j := 0; j < 12; j++ {
+			rows = append(rows, respNode{text: fmt.Sprintf("cmd-%02d row%02d", i, j)})
+		}
+		m.transcript.addToolCard(&toolCard{
+			id:       fmt.Sprintf("c%d", i),
+			name:     "bash",
+			input:    map[string]any{"command": fmt.Sprintf("cmd-%02d", i)},
+			response: rows,
+			state:    cardSuccess,
+		})
+	}
+	m.transcript.finalizeActivity(2*time.Second, "inspect the build output")
+
+	next, _ := m.Update(nil)
+	m = next.(Model)
+	if !m.transcript.spilledAny {
+		t.Fatal("collapsed group overflows the frame and should have been spilled")
+	}
+	if rows := countRows(m.transcript.liveContent()); rows > m.liveRowBudget() {
+		t.Fatalf("live region clipped after the collapsed spill: %d rows > %d budget", rows, m.liveRowBudget())
+	}
+
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if !m.transcript.spilledAny {
+		t.Fatal("expanded group must spill its finished prefix into scrollback")
+	}
+	if rows := countRows(m.transcript.liveContent()); rows > m.liveRowBudget() {
+		t.Fatalf("expanded live region clipped: %d rows > %d budget", rows, m.liveRowBudget())
+	}
+	if got := countRows(stripANSI(m.renderContent())); got > m.height {
+		t.Fatalf("expanded frame is %d rows, taller than the %d-row terminal", got, m.height)
+	}
+	all := stripANSI(m.transcript.renderAll())
+	for i := 0; i < 13; i++ {
+		if !strings.Contains(all, fmt.Sprintf("cmd-%02d row08", i)) {
+			t.Errorf("expanded card cmd-%02d output missing from the transcript", i)
+		}
+	}
+
+	// Default full-screen mode must never spill activity groups.
+	fs := NewModel(Options{Dream: dream.NewConfig(nil, 7, 20)})
+	fs = apply(t, fs, tea.WindowSizeMsg{Width: 100, Height: 45})
+	fs.running = true
+	fs.transcript.startActivity()
+	for i := 0; i < 13; i++ {
+		rows := make([]respNode, 0, 12)
+		for j := 0; j < 12; j++ {
+			rows = append(rows, respNode{text: fmt.Sprintf("cmd-%02d row%02d", i, j)})
+		}
+		fs.transcript.addToolCard(&toolCard{
+			id:       fmt.Sprintf("c%d", i),
+			name:     "bash",
+			input:    map[string]any{"command": fmt.Sprintf("cmd-%02d", i)},
+			response: rows,
+			state:    cardSuccess,
+		})
+	}
+	fs.transcript.finalizeActivity(2*time.Second, "inspect the build output")
+	next, _ = fs.Update(nil)
+	fs = next.(Model)
+	if fs.transcript.spilledAny {
+		t.Fatal("full-screen mode must not spill activity groups into scrollback")
 	}
 }
