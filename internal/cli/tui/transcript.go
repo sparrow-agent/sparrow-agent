@@ -73,7 +73,6 @@ type activityBlock struct {
 	thought  string
 	tools    []*toolCard
 	duration time.Duration
-	expanded bool
 }
 
 func (b *transcriptBlock) invalidateRender() {
@@ -290,7 +289,7 @@ func (t *transcript) startActivity() {
 	}
 	t.blocks = append(t.blocks, transcriptBlock{
 		role:     roleActivity,
-		activity: &activityBlock{expanded: true},
+		activity: &activityBlock{},
 	})
 	t.activeActivity = len(t.blocks) - 1
 	t.reflow()
@@ -424,8 +423,8 @@ func (t *transcript) update(msg tea.Msg) tea.Cmd {
 // them; once all are expanded, the next press collapses them again. Earlier
 // prompts are left untouched. When the latest prompt has no collapsible blocks
 // (e.g. a slash-command echo), the search falls back to the previous prompt so
-// Ctrl+O is not a dead key. An activity group's tool cards toggle with it, so
-// expanding the group also reveals each card's capped output.
+// Ctrl+O is not a dead key. Activity groups themselves stay expanded; Ctrl+O
+// toggles each tool card's output inside them (and standalone thought blocks).
 func (t *transcript) toggleCollapsibles() bool {
 	starts := t.turnStarts()
 	for s := len(starts) - 1; s >= 0; s-- {
@@ -452,23 +451,18 @@ func (t *transcript) scanCollapsibles(start, end int) (expand, found bool) {
 	for i := start; i < end; i++ {
 		switch t.blocks[i].role {
 		case roleActivity:
-			if t.blocks[i].activity == nil ||
-				activitySummary(t.blocks[i].activity, t.showThinking, t.showTools) == "" {
+			a := t.blocks[i].activity
+			if a == nil || !t.showTools ||
+				activitySummary(a, t.showThinking, t.showTools) == "" {
 				continue
 			}
-			found = true
-			if !t.blocks[i].activity.expanded {
-				expand = true
-			}
-			if t.showTools && t.blocks[i].activity.expanded {
-				for _, card := range t.blocks[i].activity.tools {
-					if card == nil || !card.hasOutput() {
-						continue
-					}
-					found = true
-					if !card.expanded {
-						expand = true
-					}
+			for _, card := range a.tools {
+				if card == nil || !card.hasOutput() {
+					continue
+				}
+				found = true
+				if !card.expanded {
+					expand = true
 				}
 			}
 		case roleTool:
@@ -498,13 +492,10 @@ func (t *transcript) applyCollapsibles(start, end int, expand bool) {
 	for i := start; i < end; i++ {
 		switch t.blocks[i].role {
 		case roleActivity:
-			if t.blocks[i].activity != nil {
-				t.blocks[i].activity.expanded = expand
-				if t.showTools {
-					for _, card := range t.blocks[i].activity.tools {
-						if card != nil {
-							card.expanded = expand
-						}
+			if t.blocks[i].activity != nil && t.showTools {
+				for _, card := range t.blocks[i].activity.tools {
+					if card != nil {
+						card.expanded = expand
 					}
 				}
 			}
@@ -580,9 +571,6 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 	if offset == 0 {
 		return t.toggleBlock(index)
 	}
-	if !activity.expanded {
-		return false
-	}
 
 	// renderActivity joins the summary, optional thought, and tool cards with a
 	// blank line ("\n\n"), so each following part starts two rows after the
@@ -613,14 +601,26 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 func (t *transcript) toggleBlock(index int) bool {
 	switch t.blocks[index].role {
 	case roleActivity:
-		if t.blocks[index].activity == nil {
+		a := t.blocks[index].activity
+		if a == nil || !t.showTools {
 			return false
 		}
-		activity := t.blocks[index].activity
-		activity.expanded = !activity.expanded
-		for _, card := range activity.tools {
+		found := false
+		expand := false
+		for _, card := range a.tools {
+			if card != nil && card.hasOutput() {
+				found = true
+				if !card.expanded {
+					expand = true
+				}
+			}
+		}
+		if !found {
+			return false
+		}
+		for _, card := range a.tools {
 			if card != nil {
-				card.expanded = activity.expanded
+				card.expanded = expand
 			}
 		}
 	case roleTool:
@@ -906,13 +906,13 @@ func (t transcript) renderBlock(blk transcriptBlock, streaming bool) string {
 	}
 }
 
+// renderActivity renders an activity group. Groups are always expanded: the
+// summary line, any thought, and every tool card's header stay visible, while
+// each card's output toggles independently with Ctrl+O.
 func (t transcript) renderActivity(activity *activityBlock) string {
 	summary := activitySummary(activity, t.showThinking, t.showTools)
 	if summary == "" {
 		return ""
-	}
-	if !activity.expanded {
-		return t.renderMarked("✻", t.theme.Spinner, t.theme.System, summary, false)
 	}
 	parts := []string{t.renderMarked("✻", t.theme.Spinner, t.theme.System, summary, false)}
 	if t.showThinking && strings.TrimSpace(activity.thought) != "" {

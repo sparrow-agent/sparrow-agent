@@ -79,6 +79,8 @@ func TestToggleAtRowMatchesRenderedSeparators(t *testing.T) {
 	tr.setSize(60, 20)
 	tr.addSystem("notice")
 	tr.startActivity()
+	card1 := &toolCard{name: "bash", response: parseToolResult("out1"), state: cardSuccess}
+	tr.addToolCard(card1)
 	tr.finalizeActivity(time.Second, "reasoning")
 
 	// renderAll places the second block immediately on row 1: the single
@@ -86,12 +88,14 @@ func TestToggleAtRowMatchesRenderedSeparators(t *testing.T) {
 	if !tr.toggleAtRow(1) {
 		t.Fatal("activity header on row 1 was not toggled")
 	}
-	if tr.blocks[1].activity.expanded {
-		t.Fatal("activity should be collapsed after toggling its header")
+	if !card1.expanded {
+		t.Fatal("tool card should be expanded after toggling its activity header")
 	}
 
 	tr.addUser("next prompt")
 	tr.startActivity()
+	card2 := &toolCard{name: "bash", response: parseToolResult("out2"), state: cardSuccess}
+	tr.addToolCard(card2)
 	tr.finalizeActivity(time.Second, "more reasoning")
 	lines := strings.Split(stripANSI(tr.renderAll()), "\n")
 	want := -1
@@ -102,6 +106,9 @@ func TestToggleAtRowMatchesRenderedSeparators(t *testing.T) {
 	}
 	if want < 0 || !tr.toggleAtRow(want) {
 		t.Fatalf("later activity header on row %d was not toggled; output:\n%s", want, strings.Join(lines, "\n"))
+	}
+	if !card2.expanded {
+		t.Fatal("second tool card should be expanded after toggling its activity header")
 	}
 }
 
@@ -401,15 +408,24 @@ func TestTranscriptActivitySummaryAndExpansion(t *testing.T) {
 	}
 
 	if !tr.toggleCollapsibles() {
-		t.Fatal("second toggleCollapsibles should collapse the activity")
+		t.Fatal("second toggleCollapsibles should collapse the tool outputs")
 	}
 	collapsed := stripANSI(tr.renderAll())
-	if !strings.Contains(collapsed, "Thought for 2s, ran 2 shell commands") {
-		t.Fatalf("activity summary missing:\n%s", collapsed)
+	for _, want := range []string{
+		"Thought for 2s, ran 2 shell commands",
+		"inspect the response",
+		"bash(pwd)",
+		"bash(ls)",
+		"... (ctrl+o to expand)",
+	} {
+		if !strings.Contains(collapsed, want) {
+			t.Fatalf("collapsed transcript should keep the group and headers, missing %q:\n%s", want, collapsed)
+		}
 	}
-	if strings.Contains(collapsed, "inspect the response") ||
-		strings.Contains(collapsed, "bash(pwd)") {
-		t.Fatalf("collapsed activity should hide details:\n%s", collapsed)
+	for _, hidden := range []string{"  ⎿ first", "    second", "  ⎿ third"} {
+		if strings.Contains(collapsed, hidden) {
+			t.Fatalf("collapsed cards should hide output %q:\n%s", hidden, collapsed)
+		}
 	}
 }
 
@@ -515,11 +531,16 @@ func TestTranscriptToolOutputsCollapseUntilExpanded(t *testing.T) {
 	}
 
 	if !tr.toggleCollapsibles() {
-		t.Fatal("second toggleCollapsibles should collapse everything again")
+		t.Fatal("second toggleCollapsibles should collapse the tool outputs")
 	}
 	reCollapsed := stripANSI(tr.renderAll())
-	if strings.Contains(reCollapsed, "bash(one)") || strings.Contains(reCollapsed, "one-line-") {
-		t.Errorf("second toggle should hide activity and tool outputs:\n%s", reCollapsed)
+	for _, want := range []string{"bash(one)", "bash(two)", "... (ctrl+o to expand)"} {
+		if !strings.Contains(reCollapsed, want) {
+			t.Errorf("collapsed transcript should keep tool headers and hints, missing %q:\n%s", want, reCollapsed)
+		}
+	}
+	if strings.Contains(reCollapsed, "one-line-") || strings.Contains(reCollapsed, "two-line-") {
+		t.Errorf("second toggle should hide tool outputs:\n%s", reCollapsed)
 	}
 	if !strings.Contains(reCollapsed, "Thought for 1s, ran 2 shell commands") {
 		t.Errorf("collapsed transcript missing activity summary:\n%s", reCollapsed)
@@ -646,11 +667,16 @@ func TestTranscriptCtrlOScopesToLatestPrompt(t *testing.T) {
 	}
 
 	if !tr.toggleCollapsibles() {
-		t.Fatal("second toggleCollapsibles should collapse the latest prompt")
+		t.Fatal("second toggleCollapsibles should collapse the latest prompt's tool output")
 	}
 	reCollapsed := stripANSI(tr.renderAll())
-	if strings.Contains(reCollapsed, "second detail") || strings.Contains(reCollapsed, "second-cmd") || strings.Contains(reCollapsed, "second thought") {
-		t.Fatalf("latest prompt should collapse again:\n%s", reCollapsed)
+	if strings.Contains(reCollapsed, "second detail") {
+		t.Fatalf("latest prompt tool output should collapse again:\n%s", reCollapsed)
+	}
+	for _, want := range []string{"second thought", "second-cmd", "... (ctrl+o to expand)"} {
+		if !strings.Contains(reCollapsed, want) {
+			t.Fatalf("latest prompt group should stay expanded, missing %q:\n%s", want, reCollapsed)
+		}
 	}
 	if !strings.Contains(reCollapsed, "first thought") {
 		t.Fatalf("earlier prompt should be untouched by collapsing the latest prompt:\n%s", reCollapsed)
@@ -772,11 +798,6 @@ func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 	m.transcript.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
 		agentcore.NewTextContent("done"),
 	}})
-	for i := range m.transcript.blocks {
-		if m.transcript.blocks[i].role == roleActivity && m.transcript.blocks[i].activity != nil {
-			m.transcript.blocks[i].activity.expanded = false
-		}
-	}
 	m.relayout()
 
 	rows := strings.Split(stripANSI(m.renderContent()), "\n")
@@ -793,17 +814,17 @@ func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 
 	m = apply(t, m, tea.MouseClickMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
 	m = apply(t, m, tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
-	if !m.transcript.blocks[0].activity.expanded {
-		t.Fatal("clicking the first summary should expand its activity")
+	if !m.transcript.blocks[0].activity.tools[0].expanded {
+		t.Fatal("clicking the first summary should expand its tool output")
 	}
-	if m.transcript.blocks[2].activity.expanded {
-		t.Fatal("clicking the first summary should not expand the second activity")
+	if m.transcript.blocks[2].activity.tools[0].expanded {
+		t.Fatal("clicking the first summary should not expand the second activity's tool output")
 	}
 
 	m = apply(t, m, tea.MouseClickMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
 	m = apply(t, m, tea.MouseReleaseMsg{Button: tea.MouseLeft, X: 3, Y: firstSummary})
-	if m.transcript.blocks[0].activity.expanded {
-		t.Fatal("second click should collapse the first activity")
+	if m.transcript.blocks[0].activity.tools[0].expanded {
+		t.Fatal("second click should collapse the first activity's tool output")
 	}
 }
 
