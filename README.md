@@ -367,7 +367,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 `--no-tools` 是全有或全无，`--tool-profile`（或 `config.toml` 顶层 `tool_profile`）提供预设工具集以降低每轮 schema token 开销，`--allowed-tools` / `--disallowed-tools` 提供细粒度准入：
 
 - **预设（`--tool-profile` / `tool_profile`）**：`full`（默认，全部内置与运行时工具）、`coding`（`read,write,edit,grep,find,bash,bash_output,kill_bash`）、`minimal`（别名 `four-tools`，`read,write,edit,bash`）、`bash-only`（别名 `bash`，仅 `bash`）。
-- **优先级**：CLI `--tool-profile` 覆盖文件级 `tool_profile` 与 `allowed_tools`；显式 `--allowed-tools` 覆盖预设白名单；`--disallowed-tools` 始终叠在最上层生效（fail-closed）。系统提示词也会按活跃工具自动裁剪 `task` 指南。
+- **优先级**：CLI `--tool-profile` 覆盖文件级 `tool_profile` 与 `allowed_tools`；显式 `--allowed-tools` 覆盖预设白名单；`--disallowed-tools` 始终叠在最上层生效（fail-closed）。系统提示词也会按活跃工具自动裁剪 `task` 指南。当 `bash_output` 或 `kill_bash` 被预设或黑名单移除时（如 `minimal`、`bash-only`），`bash` 会自动隐藏并拒绝 `run_in_background`，避免引导调用不可用的后台控制工具。
 
 ```bash
 # 使用预设工具集（减少每轮 schema token）

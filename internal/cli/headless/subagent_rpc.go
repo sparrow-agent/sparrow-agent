@@ -131,7 +131,7 @@ func handleSubAgentRequest(ctx context.Context, enc *json.Encoder, req *jsonrpc.
 	if jobs := run.BashJobStoreFromTools(allBuiltin); jobs != nil {
 		defer jobs.KillAll()
 	}
-	tools := filterBuiltinTools(allBuiltin, params.Tools)
+	tools := run.SyncBashBackgroundMode(filterBuiltinTools(allBuiltin, params.Tools))
 	reg := run.ToolRegistry(tools)
 	creds := provider.NewCredentialStore(nil) // env-resolved
 	runCfg := runtime.RunConfig{

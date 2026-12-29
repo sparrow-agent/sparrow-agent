@@ -367,6 +367,7 @@ func (s *Session) SetTools(rules ...string) error {
 }
 
 func (s *Session) applyActiveToolsLocked(tools []agentcore.AgentTool) {
+	tools = run.SyncBashBackgroundMode(tools)
 	s.env.Tools = tools
 	s.agentCtx.Tools = tools
 	s.runCfg.Batch.Registry = run.ToolRegistry(tools)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -209,4 +210,67 @@ func TestSessionCloseKillsBackgroundBashJobs(t *testing.T) {
 			t.Fatalf("job status after active Close = %q, want %q", got, agenttool.BashExited)
 		}
 	})
+}
+
+func TestSetToolsSyncsBashBackgroundMode(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "test-key")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+
+	s, err := New(WithModel("openrouter/free"), WithToolProfile("coding"))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer s.Close()
+
+	bashOf := func(t *testing.T) *agenttool.BashTool {
+		t.Helper()
+		for _, tl := range s.env.Tools {
+			if bt, ok := tl.(*agenttool.BashTool); ok {
+				return bt
+			}
+		}
+		t.Fatal("bash tool not found")
+		return nil
+	}
+	hasBG := func(t *testing.T, bt *agenttool.BashTool) bool {
+		t.Helper()
+		var schema struct {
+			Properties map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(bt.Schema(), &schema); err != nil {
+			t.Fatalf("unmarshal schema: %v", err)
+		}
+		_, ok := schema.Properties["run_in_background"]
+		return ok
+	}
+
+	if bt := bashOf(t); bt.DisableBackground || !hasBG(t, bt) {
+		t.Fatalf("coding profile should start with run_in_background enabled")
+	}
+
+	if err := s.SetTools("-kill_bash"); err != nil {
+		t.Fatalf("SetTools(-kill_bash): %v", err)
+	}
+	bt := bashOf(t)
+	if !bt.DisableBackground || hasBG(t, bt) || strings.Contains(bt.Description(), "run_in_background") {
+		t.Fatalf("after -kill_bash, bash should hide/disable run_in_background: disabled=%v desc=%q", bt.DisableBackground, bt.Description())
+	}
+	res, err := bt.Execute(context.Background(), "bg", json.RawMessage(`{"command":"echo x","run_in_background":true}`), nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("after -kill_bash, run_in_background should be rejected: err=%v isError=%v", err, res.IsError)
+	}
+
+	if err := s.SetTools("+kill_bash"); err != nil {
+		t.Fatalf("SetTools(+kill_bash): %v", err)
+	}
+	bt = bashOf(t)
+	if bt.DisableBackground || !hasBG(t, bt) || !strings.Contains(bt.Description(), "run_in_background") {
+		t.Fatalf("after +kill_bash, bash should restore run_in_background: disabled=%v desc=%q", bt.DisableBackground, bt.Description())
+	}
+	if runtime.GOOS != "windows" {
+		res, err = bt.Execute(context.Background(), "bg", json.RawMessage(`{"command":"sleep 10","run_in_background":true}`), nil)
+		if err != nil || res.IsError {
+			t.Fatalf("after +kill_bash, run_in_background should work: err=%v isError=%v", err, res.IsError)
+		}
+	}
 }
