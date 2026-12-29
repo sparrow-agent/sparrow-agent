@@ -93,7 +93,7 @@ func TestSetupEnvDenyWinsOverAllow(t *testing.T) {
 // removed todo tool.
 func TestSetupEnvUnconstrainedIsUnchanged(t *testing.T) {
 	got := setupToolNames(t, ToolPolicy{})
-	for _, want := range []string{"read", "write", "edit", "grep", "find", "bash", "webfetch", "websearch", "task"} {
+	for _, want := range []string{"read", "write", "edit", "grep", "find", "bash", "webfetch", "websearch", "web_search", "task"} {
 		if !contains(got, want) {
 			t.Errorf("unconstrained run is missing %q: %q", want, got)
 		}

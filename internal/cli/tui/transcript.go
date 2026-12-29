@@ -131,6 +131,11 @@ type transcript struct {
 	flushed int
 	// inlineMode skips the custom scrollbar column and flushes finalized blocks.
 	inlineMode bool
+
+	// cardsExpanded is the current prompt's Ctrl+O tool-output preference. New
+	// tool cards created while a run is still in flight inherit it (expanded or
+	// collapsed), and a new prompt resets it to collapsed.
+	cardsExpanded bool
 }
 
 // newTranscript builds an empty transcript with the given theme. The viewport
@@ -152,6 +157,7 @@ func newTranscript(theme Theme) transcript {
 func (t *transcript) reset() {
 	t.blocks = nil
 	t.flushed = 0
+	t.cardsExpanded = false
 	t.activeAssistant = -1
 	t.activeActivity = -1
 	t.follow = true
@@ -194,6 +200,9 @@ func (t *transcript) addUserMidRun(text string) {
 }
 
 func (t *transcript) addUserBlock(text string, midRun bool) {
+	if !midRun {
+		t.cardsExpanded = false
+	}
 	t.blocks = append(t.blocks, transcriptBlock{role: roleUser, text: text, midRun: midRun})
 	t.activeAssistant = -1
 	t.follow = true
@@ -266,6 +275,9 @@ func (t *transcript) addWarning(text string) {
 // state change (toolEndMsg) or expand toggle (Ctrl+O) followed by reflow
 // re-renders it in place.
 func (t *transcript) addToolCard(c *toolCard) {
+	if t.cardsExpanded {
+		c.expanded = true
+	}
 	if t.activeActivity >= 0 && t.activeActivity < len(t.blocks) &&
 		t.blocks[t.activeActivity].activity != nil {
 		t.blocks[t.activeActivity].activity.tools = append(t.blocks[t.activeActivity].activity.tools, c)
@@ -438,6 +450,12 @@ func (t *transcript) toggleCollapsibles() bool {
 			continue
 		}
 		t.applyCollapsibles(start, end, expand)
+		// Only the current prompt's own toggle updates the sticky preference
+		// for cards that arrive later; a fallback into an earlier prompt must
+		// not change what the new prompt inherits.
+		if s == len(starts)-1 {
+			t.cardsExpanded = expand
+		}
 		t.reflow()
 		return true
 	}
@@ -598,6 +616,11 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 	return false
 }
 
+func (t *transcript) inCurrentTurn(index int) bool {
+	starts := t.turnStarts()
+	return len(starts) > 0 && index >= starts[len(starts)-1]
+}
+
 func (t *transcript) toggleBlock(index int) bool {
 	switch t.blocks[index].role {
 	case roleActivity:
@@ -623,11 +646,17 @@ func (t *transcript) toggleBlock(index int) bool {
 				card.expanded = expand
 			}
 		}
+		if t.inCurrentTurn(index) {
+			t.cardsExpanded = expand
+		}
 	case roleTool:
 		if t.blocks[index].card == nil {
 			return false
 		}
 		t.blocks[index].card.expanded = !t.blocks[index].card.expanded
+		if t.inCurrentTurn(index) {
+			t.cardsExpanded = t.blocks[index].card.expanded
+		}
 	case roleThought:
 		t.blocks[index].expanded = !t.blocks[index].expanded
 		t.blocks[index].invalidateRender()

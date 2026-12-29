@@ -352,12 +352,18 @@ func openAIUserContent(content agentcore.ContentList) any {
 }
 
 // encodeOpenAITools maps AgentTools onto the OpenAI function-tool schema.
+// agentcore.NativeTool entries are skipped: the Chat Completions wire has no
+// provider-side tool vocabulary, so encoding one as a function tool would invite
+// a function_call that nothing can execute.
 func encodeOpenAITools(tools []agentcore.AgentTool) []openAITool {
 	if len(tools) == 0 {
 		return nil
 	}
 	out := make([]openAITool, 0, len(tools))
 	for _, t := range tools {
+		if _, ok := t.(agentcore.NativeTool); ok {
+			continue
+		}
 		params := json.RawMessage(t.Schema())
 		if len(params) == 0 {
 			params = json.RawMessage("{}")
@@ -370,6 +376,9 @@ func encodeOpenAITools(tools []agentcore.AgentTool) []openAITool {
 				Parameters:  params,
 			},
 		})
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -855,6 +864,11 @@ func encodeAnthropicTools(tools []agentcore.AgentTool) []anthropicTool {
 	}
 	out := make([]anthropicTool, 0, len(tools))
 	for _, t := range tools {
+		// See encodeOpenAITools: a native tool has no Anthropic equivalent, so it
+		// is left off the wire rather than flattened into an unexecutable function.
+		if _, ok := t.(agentcore.NativeTool); ok {
+			continue
+		}
 		schema := json.RawMessage(t.Schema())
 		if len(schema) == 0 {
 			schema = json.RawMessage("{}")
@@ -864,6 +878,9 @@ func encodeAnthropicTools(tools []agentcore.AgentTool) []anthropicTool {
 			Description: t.Description(),
 			InputSchema: schema,
 		})
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
