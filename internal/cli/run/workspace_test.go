@@ -514,9 +514,13 @@ func TestWorkspaceRejectsPermissionConflict(t *testing.T) {
 		t.Skip("POSIX modes")
 	}
 	root := wsRepo(t)
+	p := filepath.Join(root, "tracked.txt")
+	// Ensure this really is a mode change even under umask 077.
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	env := setupTestWorktreeEnv(t, root)
 	defer env.CloseSwarm(nil)
-	p := filepath.Join(root, "tracked.txt")
 	wsWrite(t, filepath.Join(env.Workspace.Candidate.Dir, "tracked.txt"), "new")
 	if err := os.Chmod(p, 0600); err != nil {
 		t.Fatal(err)
@@ -529,5 +533,92 @@ func TestWorkspaceRejectsPermissionConflict(t *testing.T) {
 	}
 	if err == nil || st.Mode().Perm() != 0600 {
 		t.Errorf("0600 became %o err=%v", st.Mode().Perm(), err)
+	}
+}
+
+func TestWorkspaceCleanModeDelivery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions")
+	}
+	for _, delivery := range []string{"explicit", "auto", "bundle"} {
+		t.Run(delivery, func(t *testing.T) {
+			repo := wsRepo(t)
+			ctx := t.Context()
+			modes := map[string]os.FileMode{"private": 0600, "script": 0700, "normal": 0644, "normal script": 0755}
+			for name, mode := range modes {
+				path := filepath.Join(repo, name)
+				wsWrite(t, path, "initial")
+				if err := os.Chmod(path, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wsGit(t, repo, "add", "--", "private", "script", "normal", "normal script")
+			wsGit(t, repo, "commit", "-m", "add tracked files")
+			env := setupTestWorktreeEnv(t, repo)
+			defer env.CloseSwarm(nil)
+			check := func(dir, text string) {
+				t.Helper()
+				for name, want := range modes {
+					path := filepath.Join(dir, name)
+					st, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := st.Mode().Perm(); got != want {
+						t.Fatalf("%s mode %o want %o", path, got, want)
+					}
+					if got := wsRead(t, path); got != text {
+						t.Fatalf("%s = %q", path, got)
+					}
+				}
+			}
+			check(env.Workspace.ToolRoot(), "initial")
+			for name := range modes {
+				if result, err := writeToolCall(env.Tools, name, "edited"); err != nil || result.IsError {
+					t.Fatalf("write %s: %v %v", name, err, result)
+				}
+			}
+			check(env.Workspace.ToolRoot(), "edited")
+			check(repo, "initial")
+			switch delivery {
+			case "explicit":
+				if _, err := env.Workspace.Apply(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "auto":
+				if _, err := env.CloseWorkspace(ctx, true); err != nil {
+					t.Fatal(err)
+				}
+			case "bundle":
+				if _, err := env.CloseWorkspace(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+				paths, err := filepath.Glob(filepath.Join(env.Workspace.bundleDir, "*.json"))
+				if err != nil || len(paths) != 1 {
+					t.Fatalf("bundles: %v %v", paths, err)
+				}
+				ps, err := workspace.LoadPatchBundle(paths[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(repo, "private")
+				if err := os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := workspace.ApplyPatchBundle(repo, ps, t.TempDir()); err == nil {
+					t.Fatal("missed chmod after freeze")
+				}
+				if wsRead(t, path) != "initial" {
+					t.Fatal("conflicting file overwritten")
+				}
+				if err := os.Chmod(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := workspace.ApplyPatchBundle(repo, ps, t.TempDir()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(repo, "edited")
+		})
 	}
 }

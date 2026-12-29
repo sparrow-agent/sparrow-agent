@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -51,7 +52,10 @@ type Baseline struct {
 	BaseCommit string               `json:"base_commit"`
 	CreatedAt  time.Time            `json:"created_at"`
 	Files      map[string]FileState `json:"files"`
-	Skipped    []string             `json:"skipped,omitempty"`
+	// CleanModes is immutable and deliberately separate from Files: adding
+	// clean paths to Files would make every diff read their contents.
+	CleanModes map[string]os.FileMode `json:"clean_modes,omitempty"`
+	Skipped    []string               `json:"skipped,omitempty"`
 }
 
 type BaselineOptions struct {
@@ -173,9 +177,47 @@ func CaptureBaseline(ctx context.Context, repoRoot string, opts BaselineOptions)
 		}
 		b.Files[relSlash] = fs
 	}
+	if runtime.GOOS != "windows" {
+		if err := b.captureCleanModes(ctx); err != nil {
+			return nil, fmt.Errorf("workspace: capture tracked permissions: %w", err)
+		}
+	}
 	sort.Strings(b.Skipped)
 	b.ID = computeBaselineID(b)
 	return b, nil
+}
+
+// Git records the executable bit only. Freeze actual permissions at the
+// same boundary as dirty files, never by looking at the original during apply.
+func (b *Baseline) captureCleanModes(ctx context.Context) error {
+	raw, err := gitOutputBytes(ctx, b.RepoRoot, "ls-files", "--cached", "-z")
+	if err != nil {
+		return err
+	}
+	b.CleanModes = make(map[string]os.FileMode, bytes.Count(raw, []byte{0}))
+	for name := range bytes.SplitSeq(raw, []byte{0}) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(name) == 0 {
+			continue
+		}
+		rel := string(name)
+		if _, dirty := b.Files[rel]; dirty {
+			continue
+		}
+		st, err := os.Lstat(filepath.Join(b.RepoRoot, rel))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // sparse checkout
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode().IsRegular() {
+			b.CleanModes[rel] = st.Mode().Perm()
+		}
+	}
+	return nil
 }
 
 func readFileState(rel, abs string, st os.FileInfo) (FileState, error) {
@@ -226,6 +268,14 @@ func computeBaselineID(b *Baseline) string {
 		}
 		_, _ = fmt.Fprintf(h, "\n%s:%s:%o:%s", f.Kind, k, f.Mode, f.Digest)
 	}
+	keys = make([]string, 0, len(b.CleanModes))
+	for path := range b.CleanModes {
+		keys = append(keys, path)
+	}
+	sort.Strings(keys)
+	for _, path := range keys {
+		fmt.Fprintf(h, "\nM:%q:%o", path, b.CleanModes[path])
+	}
 	return "base-" + hex.EncodeToString(h.Sum(nil))[:12]
 }
 
@@ -239,6 +289,11 @@ func ApplyBaselineOverlay(b *Baseline, dstDir string) error {
 }
 
 func applyBaselineOverlay(b *Baseline, dstDir string) error {
+	if len(b.CleanModes) > 0 {
+		if err := b.restoreCleanModes(dstDir); err != nil {
+			return fmt.Errorf("workspace: restore tracked permissions: %w", err)
+		}
+	}
 	keys := make([]string, 0, len(b.Files))
 	for k := range b.Files {
 		if _, err := cleanRelPath(k); err != nil {
@@ -286,6 +341,31 @@ func applyBaselineOverlay(b *Baseline, dstDir string) error {
 		}
 		if err := writeRegularAtomic(dst, f.Content, f.Mode); err != nil {
 			return fmt.Errorf("workspace: overlay write %s: %w", k, err)
+		}
+	}
+	return nil
+}
+
+// Apply only to regular files in the fresh checkout. Even a default
+// source mode can differ from checkout permissions under a restrictive umask.
+func (b *Baseline) restoreCleanModes(dst string) error {
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for path, mode := range b.CleanModes {
+		st, err := root.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("expected regular file at %q", path)
+		}
+		if st.Mode().Perm() != mode {
+			if err := root.Chmod(path, mode); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

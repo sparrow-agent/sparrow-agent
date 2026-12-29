@@ -328,7 +328,9 @@ func stateFromBaseline(ctx context.Context, b *Baseline, rel string) (FileState,
 		return FileState{RelPath: rel, Kind: KindSymlink, Mode: 0o777, Digest: hex.EncodeToString(sum[:]), LinkTarget: target, Size: int64(len(target))}, true, nil
 	}
 	perm := os.FileMode(0o644)
-	if gitMode == "100755" {
+	if captured, ok := b.CleanModes[rel]; ok {
+		perm = captured
+	} else if gitMode == "100755" {
 		perm = 0o755
 	}
 	sum := sha256.Sum256(data)
