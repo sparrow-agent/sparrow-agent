@@ -195,8 +195,9 @@ type Model struct {
 	// ordered block (by pointer), so mutating one here re-renders it inline on the
 	// next reflow.
 	toolCards map[string]*toolCard
-	// lastToolCard points at the most recently started card; Ctrl+O toggles its
-	// expanded state and re-flows the transcript.
+	// lastToolCard points at the most recently started card (used by tests to
+	// observe card state transitions; Ctrl+O toggles the latest prompt's
+	// collapsible blocks).
 	lastToolCard *toolCard
 
 	// draggingScrollbar is set while the left mouse button is held after pressing
@@ -942,6 +943,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runInterrupted = false
 		m.running = false
 		m.runCh = nil
+		m.transcript.closeActivity()
 		m.fileIndexLoaded = false
 		m.absDirCache = nil
 		m.spinner.unpin()
@@ -1302,11 +1304,13 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		return m.handleEsc()
 	case "ctrl+o":
-		// Expand all collapsed activity summaries and details, or collapse them all.
-		m.transcript.toggleCollapsibles()
-		if m.inlineMode {
+		// Expand or collapse the current prompt's activity summaries, thoughts,
+		// and tool-card output; earlier prompts stay as they are.
+		if m.transcript.toggleCollapsibles() {
 			m.relayout()
-			m.resetInlineFlushedForRedraw()
+			if m.inlineMode {
+				m.resetInlineFlushedForRedraw()
+			}
 		}
 		return m, nil
 	case "ctrl+d":

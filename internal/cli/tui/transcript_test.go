@@ -355,14 +355,54 @@ func TestTranscriptActivitySummaryAndExpansion(t *testing.T) {
 	tr.finalizeActivity(2*time.Second, "inspect the response\nchoose the next step")
 
 	initial := stripANSI(tr.renderAll())
-	for _, want := range []string{"Thought for 2s, ran 2 shell commands", "inspect the response", "choose the next step", "bash(pwd)", "bash(ls)"} {
+	for _, want := range []string{
+		"Thought for 2s, ran 2 shell commands",
+		"inspect the response",
+		"choose the next step",
+		"bash(pwd)",
+		"bash(ls)",
+		"... (ctrl+o to expand)",
+	} {
 		if !strings.Contains(initial, want) {
 			t.Fatalf("activity should start expanded and include %q:\n%s", want, initial)
 		}
 	}
+	for _, hidden := range []string{"first", "second", "third"} {
+		if strings.Contains(initial, "  ⎿ "+hidden) {
+			t.Fatalf("cards should start collapsed, found output %q:\n%s", hidden, initial)
+		}
+	}
 
-	// Streaming response text collapses the activity to its summary.
+	// Streaming response text keeps the activity group expanded by default.
 	tr.appendDelta("answer")
+	afterDelta := stripANSI(tr.renderAll())
+	for _, want := range []string{
+		"Thought for 2s, ran 2 shell commands",
+		"inspect the response",
+		"bash(pwd)",
+		"● answer",
+	} {
+		if !strings.Contains(afterDelta, want) {
+			t.Fatalf("activity should stay expanded after streaming, missing %q:\n%s", want, afterDelta)
+		}
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should expand the collapsed tool cards")
+	}
+	expanded := stripANSI(tr.renderAll())
+	for _, want := range []string{"  ⎿ first", "    second", "  ⎿ third"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded tool output missing %q:\n%s", want, expanded)
+		}
+	}
+	if strings.Contains(expanded, "ctrl+o to expand") {
+		t.Fatalf("expanded transcript should not show the collapsed hint:\n%s", expanded)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("second toggleCollapsibles should collapse the activity")
+	}
 	collapsed := stripANSI(tr.renderAll())
 	if !strings.Contains(collapsed, "Thought for 2s, ran 2 shell commands") {
 		t.Fatalf("activity summary missing:\n%s", collapsed)
@@ -371,26 +411,18 @@ func TestTranscriptActivitySummaryAndExpansion(t *testing.T) {
 		strings.Contains(collapsed, "bash(pwd)") {
 		t.Fatalf("collapsed activity should hide details:\n%s", collapsed)
 	}
-
-	if !tr.toggleCollapsibles() {
-		t.Fatal("toggleCollapsibles should toggle the activity")
-	}
-	expanded := stripANSI(tr.renderAll())
-	for _, want := range []string{"Thought for 2s, ran 2 shell commands", "inspect the response", "choose the next step", "bash(pwd)", "bash(ls)"} {
-		if !strings.Contains(expanded, want) {
-			t.Fatalf("expanded activity missing %q:\n%s", want, expanded)
-		}
-	}
 }
 
-func TestTranscriptFinalizeTurnWithTextCollapsesAllActivities(t *testing.T) {
+func TestTranscriptFinalizeTurnWithTextKeepsActivitiesExpanded(t *testing.T) {
 	tr := newTranscript(DefaultTheme())
 	tr.setSize(96, 40)
 
 	tr.startActivity()
 	tr.addToolCard(&toolCard{name: "bash", response: []respNode{{text: "first detail"}}, state: cardSuccess})
 	tr.finalizeActivity(time.Second, "first thought")
-	tr.finalizeTurn(agentcore.AssistantMessage{})
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("intermediate answer"),
+	}})
 
 	tr.startActivity()
 	tr.addToolCard(&toolCard{name: "read_file", response: []respNode{{text: "second detail"}}, state: cardSuccess})
@@ -403,26 +435,38 @@ func TestTranscriptFinalizeTurnWithTextCollapsesAllActivities(t *testing.T) {
 	for _, want := range []string{
 		"Thought for 1s, ran 1 shell command",
 		"Thought for 1s, ran 1 tool",
-		"● final answer",
+		"first thought",
+		"second thought",
+		"intermediate answer",
+		"final answer",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered transcript missing %q:\n%s", want, out)
 		}
 	}
-	for _, hidden := range []string{"first detail", "first thought", "second detail", "second thought"} {
+	for _, hidden := range []string{"first detail", "second detail"} {
 		if strings.Contains(out, hidden) {
-			t.Fatalf("final response should collapse activity details, found %q:\n%s", hidden, out)
+			t.Fatalf("collapsed tool cards should hide %q:\n%s", hidden, out)
 		}
+	}
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should expand the collapsed tool cards")
+	}
+	if expanded := stripANSI(tr.renderAll()); !strings.Contains(expanded, "first detail") || !strings.Contains(expanded, "second detail") {
+		t.Fatalf("expanded transcript should reveal tool output:\n%s", expanded)
 	}
 }
 
-func TestTranscriptActivityCapsEachToolOutputAtTenLines(t *testing.T) {
+// TestTranscriptToolOutputsCollapseUntilExpanded verifies tool cards keep their
+// output hidden behind a one-line Ctrl+O hint inside an expanded activity and
+// reveal their capped output once toggleCollapsibles expands the transcript.
+func TestTranscriptToolOutputsCollapseUntilExpanded(t *testing.T) {
 	tr := newTranscript(DefaultTheme())
 	tr.setSize(120, 80)
 	tr.startActivity()
 	for _, prefix := range []string{"one", "two"} {
 		var b strings.Builder
-		for i := 0; i < maxToolOutputLines+5; i++ {
+		for i := 0; i < 13; i++ {
 			fmt.Fprintf(&b, "%s-line-%02d\n", prefix, i)
 		}
 		tr.addToolCard(&toolCard{
@@ -434,21 +478,51 @@ func TestTranscriptActivityCapsEachToolOutputAtTenLines(t *testing.T) {
 	}
 	tr.finalizeActivity(time.Second, "check both tools")
 
-	out := stripANSI(tr.renderAll())
+	collapsed := stripANSI(tr.renderAll())
+	for _, prefix := range []string{"one", "two"} {
+		if !strings.Contains(collapsed, "bash("+prefix+")") {
+			t.Errorf("expanded activity should show the %q tool header\n%s", prefix, collapsed)
+		}
+		if strings.Contains(collapsed, prefix+"-line-") {
+			t.Errorf("collapsed tool card should hide %q output\n%s", prefix, collapsed)
+		}
+	}
+	if got := strings.Count(collapsed, "  ⎿ ... (ctrl+o to expand)"); got != 2 {
+		t.Errorf("each collapsed tool card should show its hint, got %d:\n%s", got, collapsed)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should expand every collapsed tool card")
+	}
+	expanded := stripANSI(tr.renderAll())
 	for _, prefix := range []string{"one", "two"} {
 		for i := 0; i < maxToolOutputLines-1; i++ {
 			want := fmt.Sprintf("%s-line-%02d", prefix, i)
-			if !strings.Contains(out, want) {
-				t.Errorf("each tool should show its own first %d lines, missing %q:\n%s", maxToolOutputLines-1, want, out)
+			if !strings.Contains(expanded, want) {
+				t.Errorf("expanded transcript missing %q:\n%s", want, expanded)
 			}
 		}
 		hidden := fmt.Sprintf("%s-line-%02d", prefix, maxToolOutputLines-1)
-		if strings.Contains(out, hidden) {
-			t.Errorf("each tool output should be capped at %d lines, found %q:\n%s", maxToolOutputLines, hidden, out)
+		if strings.Contains(expanded, hidden) {
+			t.Errorf("expanded transcript should hide %q past the cap:\n%s", hidden, expanded)
 		}
 	}
-	if got := strings.Count(out, "\n    ..."); got != 2 {
-		t.Errorf("each tool should have its own ellipsis row, got %d:\n%s", got, out)
+	if got := strings.Count(expanded, "\n    ..."); got != 2 {
+		t.Errorf("each expanded tool should have its own ellipsis row, got %d:\n%s", got, expanded)
+	}
+	if strings.Contains(expanded, "ctrl+o to expand") {
+		t.Errorf("expanded transcript should not show the collapsed hint:\n%s", expanded)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("second toggleCollapsibles should collapse everything again")
+	}
+	reCollapsed := stripANSI(tr.renderAll())
+	if strings.Contains(reCollapsed, "bash(one)") || strings.Contains(reCollapsed, "one-line-") {
+		t.Errorf("second toggle should hide activity and tool outputs:\n%s", reCollapsed)
+	}
+	if !strings.Contains(reCollapsed, "Thought for 1s, ran 2 shell commands") {
+		t.Errorf("collapsed transcript missing activity summary:\n%s", reCollapsed)
 	}
 }
 
@@ -469,14 +543,15 @@ func TestTranscriptActivityToolOutputCanExpand(t *testing.T) {
 	tr.addToolCard(card)
 	tr.finalizeActivity(time.Second, "inspect output")
 
-	if strings.Contains(stripANSI(tr.renderAll()), "line-14") {
-		t.Fatal("tool output should start collapsed to its preview")
+	if strings.Contains(stripANSI(tr.renderAll()), "line-00") {
+		t.Fatal("tool output should start hidden behind the Ctrl+O hint")
 	}
 	if !tr.toggleCollapsibles() || !card.expanded {
 		t.Fatal("Ctrl+O should expand nested tool cards")
 	}
-	if !strings.Contains(stripANSI(tr.renderAll()), "line-14") {
-		t.Fatal("expanded nested tool card should show its full output")
+	expanded := stripANSI(tr.renderAll())
+	if !strings.Contains(expanded, "line-08") || strings.Contains(expanded, "line-09") {
+		t.Fatalf("expanded nested tool card should cap output at %d lines:\n%s", maxToolOutputLines, expanded)
 	}
 
 	card.expanded = false
@@ -501,7 +576,9 @@ func TestTranscriptCtrlOExpandsEveryActivitySummary(t *testing.T) {
 	tr.startActivity()
 	tr.addToolCard(&toolCard{name: "bash", response: []respNode{{text: "first summary detail"}}, state: cardSuccess})
 	tr.finalizeActivity(time.Second, "first thought")
-	tr.finalizeTurn(agentcore.AssistantMessage{})
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("middle"),
+	}})
 
 	tr.startActivity()
 	tr.addToolCard(&toolCard{name: "read_file", response: []respNode{{text: "second summary detail"}}, state: cardSuccess})
@@ -520,6 +597,159 @@ func TestTranscriptCtrlOExpandsEveryActivitySummary(t *testing.T) {
 	}
 }
 
+func TestTranscriptCtrlOScopesToLatestPrompt(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+
+	tr.addUser("first")
+	tr.startActivity()
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "first-cmd"},
+		response: parseToolResult("first detail"),
+		state:    cardSuccess,
+	})
+	tr.finalizeActivity(time.Second, "first thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("first answer"),
+	}})
+
+	tr.addUser("second")
+	tr.startActivity()
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "second-cmd"},
+		response: parseToolResult("second detail"),
+		state:    cardSuccess,
+	})
+	tr.finalizeActivity(time.Second, "second thought")
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("second answer"),
+	}})
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should expand the latest prompt")
+	}
+	expanded := stripANSI(tr.renderAll())
+	for _, want := range []string{"second thought", "second-cmd", "second detail"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded latest prompt missing %q:\n%s", want, expanded)
+		}
+	}
+	// Earlier prompt groups stay expanded by default, but Ctrl+O must not
+	// expand their collapsed tool cards.
+	if !strings.Contains(expanded, "first thought") || !strings.Contains(expanded, "first-cmd") {
+		t.Fatalf("earlier prompt group header should remain visible:\n%s", expanded)
+	}
+	if strings.Contains(expanded, "first detail") {
+		t.Fatalf("earlier prompt tool output should stay collapsed:\n%s", expanded)
+	}
+
+	if !tr.toggleCollapsibles() {
+		t.Fatal("second toggleCollapsibles should collapse the latest prompt")
+	}
+	reCollapsed := stripANSI(tr.renderAll())
+	if strings.Contains(reCollapsed, "second detail") || strings.Contains(reCollapsed, "second-cmd") || strings.Contains(reCollapsed, "second thought") {
+		t.Fatalf("latest prompt should collapse again:\n%s", reCollapsed)
+	}
+	if !strings.Contains(reCollapsed, "first thought") {
+		t.Fatalf("earlier prompt should be untouched by collapsing the latest prompt:\n%s", reCollapsed)
+	}
+
+	// A new prompt starting to stream must not re-collapse an earlier prompt
+	// the user explicitly expanded.
+	if !tr.toggleCollapsibles() {
+		t.Fatal("toggleCollapsibles should expand the latest prompt again")
+	}
+	tr.addUser("third")
+	tr.appendDelta("streaming")
+	stillExpanded := stripANSI(tr.renderAll())
+	if !strings.Contains(stillExpanded, "second detail") {
+		t.Fatalf("streaming a new prompt should leave earlier expanded output alone:\n%s", stillExpanded)
+	}
+}
+
+// TestTranscriptSteerKeepsCtrlOScope verifies a /steer message added mid-run
+// does not split the prompt scope: the activity before the steer echo stays
+// expanded by default and Ctrl+O reaches its collapsed tool card.
+func TestTranscriptSteerKeepsCtrlOScope(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+	tr.addUser("run tests")
+	tr.startActivity()
+	tr.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "ls"},
+		response: parseToolResult("hidden detail"),
+		state:    cardSuccess,
+	})
+	tr.addUserMidRun("/steer tighten the loop")
+	tr.appendDelta("answer")
+
+	out := stripANSI(tr.renderAll())
+	if !strings.Contains(out, "ran 1 shell command") || !strings.Contains(out, "bash(ls)") {
+		t.Fatalf("activity group should stay expanded after steer:\n%s", out)
+	}
+	if strings.Contains(out, "hidden detail") {
+		t.Fatalf("tool card output should stay collapsed by default:\n%s", out)
+	}
+	if !tr.toggleCollapsibles() {
+		t.Fatal("Ctrl+O should expand the run that the /steer message was part of")
+	}
+	if expanded := stripANSI(tr.renderAll()); !strings.Contains(expanded, "hidden detail") {
+		t.Fatalf("Ctrl+O should reach the activity preceding the /steer echo:\n%s", expanded)
+	}
+}
+
+// TestTranscriptConsecutiveToolTurnsMergeIntoOneActivity verifies that multiple
+// tool-calling turns with no visible assistant text in between share one
+// activity group, producing a single "ran 2 shell commands" summary instead of
+// one summary line per turn.
+func TestTranscriptConsecutiveToolTurnsMergeIntoOneActivity(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(96, 40)
+	tr.addUser("weather")
+
+	for i, cmd := range []string{"curl one", "curl two"} {
+		tr.startActivity()
+		tr.addToolCard(&toolCard{
+			id:       fmt.Sprintf("c%d", i),
+			name:     "bash",
+			input:    map[string]any{"command": cmd},
+			response: parseToolResult(cmd + " output"),
+			state:    cardSuccess,
+		})
+		tr.finalizeActivity(time.Second, "")
+		tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+			agentcore.NewToolCallContent(fmt.Sprintf("c%d", i), "bash", []byte(`{}`)),
+		}})
+	}
+
+	// Final turn: the model streams the visible answer and closes the group.
+	tr.startActivity()
+	tr.finalizeActivity(time.Second, "")
+	tr.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("final weather answer"),
+	}})
+
+	out := stripANSI(tr.renderAll())
+	if got := strings.Count(out, "✻ ran 2 shell commands"); got != 1 {
+		t.Fatalf("got %d merged activity summaries, want 1:\n%s", got, out)
+	}
+	if strings.Contains(out, "ran 1 shell command") {
+		t.Fatalf("unexpected per-turn summary:\n%s", out)
+	}
+	if !strings.Contains(out, "final weather answer") {
+		t.Fatalf("final answer missing:\n%s", out)
+	}
+	if got := len(tr.blocks); got != 3 {
+		t.Fatalf("blocks = %d, want user + activity + answer:\n%+v", got, tr.blocks)
+	}
+	if tr.blocks[1].role != roleActivity || len(tr.blocks[1].activity.tools) != 2 {
+		t.Fatalf("expected one merged activity with 2 tools, got %+v", tr.blocks[1].activity)
+	}
+}
+
 func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 	m := apply(t, NewModel(Options{}), tea.WindowSizeMsg{Width: 100, Height: 30})
 	m.transcript.startActivity()
@@ -529,7 +759,9 @@ func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 		state:    cardSuccess,
 	})
 	m.transcript.finalizeActivity(time.Second, "first thought")
-	m.transcript.finalizeTurn(agentcore.AssistantMessage{})
+	m.transcript.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("middle"),
+	}})
 	m.transcript.startActivity()
 	m.transcript.addToolCard(&toolCard{
 		name:     "bash",
@@ -537,8 +769,14 @@ func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 		state:    cardSuccess,
 	})
 	m.transcript.finalizeActivity(time.Second, "second thought")
-	m.transcript.finalizeTurn(agentcore.AssistantMessage{})
-	m.transcript.collapseActivities()
+	m.transcript.finalizeTurn(agentcore.AssistantMessage{Content: agentcore.ContentList{
+		agentcore.NewTextContent("done"),
+	}})
+	for i := range m.transcript.blocks {
+		if m.transcript.blocks[i].role == roleActivity && m.transcript.blocks[i].activity != nil {
+			m.transcript.blocks[i].activity.expanded = false
+		}
+	}
 	m.relayout()
 
 	rows := strings.Split(stripANSI(m.renderContent()), "\n")
@@ -558,7 +796,7 @@ func TestMouseClickTogglesIndividualActivitySummary(t *testing.T) {
 	if !m.transcript.blocks[0].activity.expanded {
 		t.Fatal("clicking the first summary should expand its activity")
 	}
-	if m.transcript.blocks[1].activity.expanded {
+	if m.transcript.blocks[2].activity.expanded {
 		t.Fatal("clicking the first summary should not expand the second activity")
 	}
 

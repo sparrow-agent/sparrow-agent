@@ -59,7 +59,7 @@ func TestToolCardSkipsBlankOutputRows(t *testing.T) {
 		b.WriteString("\r\n")
 	}
 	b.WriteString("<html>\n</html>\n")
-	card := toolCard{name: "bash", response: parseToolResult(b.String()), state: cardSuccess}
+	card := toolCard{name: "bash", response: parseToolResult(b.String()), state: cardSuccess, expanded: true}
 	out := stripANSI(card.render(theme, 80))
 	lines := strings.Split(out, "\n")
 	if len(lines) != 4 {
@@ -94,6 +94,7 @@ func TestToolCardRender(t *testing.T) {
 				input:    map[string]any{"path": "/tmp/x"},
 				response: parseToolResult("line one\n  nested"),
 				state:    tc.state,
+				expanded: true,
 			}
 			raw := card.render(theme, 60)
 			out := stripANSI(raw)
@@ -136,12 +137,13 @@ func TestToolCardRender(t *testing.T) {
 	}
 }
 
-// TestToolCardExpandTruncation verifies a collapsed tool card caps its output at
-// ten physical lines with an ellipsis, while an expanded card reveals every line.
-func TestToolCardExpandTruncation(t *testing.T) {
+// TestToolCardCollapsedHidesOutputUntilExpanded verifies a collapsed card shows
+// only its header and a one-line Ctrl+O hint, while an expanded card reveals
+// up to maxToolOutputLines rows with an ellipsis when truncated.
+func TestToolCardCollapsedHidesOutputUntilExpanded(t *testing.T) {
 	theme := DefaultTheme()
 	var b strings.Builder
-	for i := 0; i < maxToolOutputLines+3; i++ {
+	for i := 0; i < 13; i++ {
 		b.WriteString("resp-line-")
 		b.WriteByte(byte('a' + i))
 		b.WriteByte('\n')
@@ -149,34 +151,36 @@ func TestToolCardExpandTruncation(t *testing.T) {
 	card := toolCard{name: "grep", response: parseToolResult(b.String()), state: cardSuccess}
 
 	collapsed := stripANSI(card.render(theme, 60))
-	if !strings.HasSuffix(collapsed, "    ...") {
-		t.Errorf("collapsed card should end with an ellipsis\n%s", collapsed)
-	}
 	collapsedLines := strings.Split(collapsed, "\n")
-	if len(collapsedLines) != maxToolOutputLines+1 {
-		t.Fatalf("collapsed card has %d lines, want %d including the header\n%s", len(collapsedLines), maxToolOutputLines+1, collapsed)
+	if len(collapsedLines) != 2 {
+		t.Fatalf("collapsed card has %d lines, want header + hint\n%s", len(collapsedLines), collapsed)
 	}
-	if collapsedLines[1] != "  ⎿ resp-line-a" {
-		t.Errorf("first collapsed output = %q, want %q", collapsedLines[1], "  ⎿ resp-line-a")
+	if collapsedLines[0] != "⏺ grep" {
+		t.Errorf("collapsed header = %q, want %q", collapsedLines[0], "⏺ grep")
 	}
-	if collapsedLines[2] != "    resp-line-b" {
-		t.Errorf("continuation output = %q, want %q", collapsedLines[2], "    resp-line-b")
+	if collapsedLines[1] != "  ⎿ ... (ctrl+o to expand)" {
+		t.Errorf("collapsed hint = %q, want %q", collapsedLines[1], "  ⎿ ... (ctrl+o to expand)")
 	}
-	if collapsedLines[len(collapsedLines)-1] != "    ..." {
-		t.Errorf("collapsed ellipsis = %q, want %q", collapsedLines[len(collapsedLines)-1], "    ...")
-	}
-	lastLine := "resp-line-" + string(byte('a'+maxToolOutputLines+2))
-	if strings.Contains(collapsed, lastLine) {
-		t.Errorf("collapsed card should not show %q\n%s", lastLine, collapsed)
+	if strings.Contains(collapsed, "resp-line-") {
+		t.Errorf("collapsed card should hide output\n%s", collapsed)
 	}
 
 	card.expanded = true
 	expanded := stripANSI(card.render(theme, 60))
-	if strings.HasSuffix(expanded, "...") {
-		t.Errorf("expanded card should not end with an ellipsis\n%s", expanded)
+	if strings.Contains(expanded, "ctrl+o") {
+		t.Errorf("expanded card should not show the Ctrl+O hint\n%s", expanded)
 	}
-	if !strings.Contains(expanded, lastLine) {
-		t.Errorf("expanded card should show %q\n%s", lastLine, expanded)
+	if !strings.Contains(expanded, "resp-line-i") {
+		t.Errorf("expanded card should show output up to the cap\n%s", expanded)
+	}
+	if strings.Contains(expanded, "resp-line-j") {
+		t.Errorf("expanded card should hide output past the cap\n%s", expanded)
+	}
+	if got := strings.Count(expanded, "resp-line-"); got != maxToolOutputLines-1 {
+		t.Errorf("expanded card shows %d output lines, want %d\n%s", got, maxToolOutputLines-1, expanded)
+	}
+	if !strings.HasSuffix(expanded, "    ...") {
+		t.Errorf("expanded card should end with an ellipsis when truncated\n%s", expanded)
 	}
 }
 
@@ -189,6 +193,7 @@ func TestToolCardWrappedOutputHang(t *testing.T) {
 		input:    map[string]any{"command": "echo hi"},
 		response: parseToolResult("0123456789abcdefghij"),
 		state:    cardSuccess,
+		expanded: true,
 	}
 	out := stripANSI(card.render(theme, 20))
 	lines := strings.Split(out, "\n")
@@ -206,9 +211,10 @@ func TestToolCardWrappedOutputHang(t *testing.T) {
 	}
 }
 
-// TestToolCardCapsWrappedOutputAtTenLines verifies the cap applies to the final
-// rendered rows after wrapping, not only to logical response lines.
-func TestToolCardCapsWrappedOutputAtTenLines(t *testing.T) {
+// TestToolCardCollapsedHidesWrappedOutput verifies a collapsed card hides even
+// output that would wrap, while an expanded card renders wrapped rows up to
+// the cap.
+func TestToolCardCollapsedHidesWrappedOutput(t *testing.T) {
 	theme := DefaultTheme()
 	card := toolCard{
 		name:     "bash",
@@ -218,11 +224,30 @@ func TestToolCardCapsWrappedOutputAtTenLines(t *testing.T) {
 	}
 	out := stripANSI(card.render(theme, 20))
 	lines := strings.Split(out, "\n")
-	if len(lines) != maxToolOutputLines+1 {
-		t.Fatalf("render produced %d lines, want %d including header\n%s", len(lines), maxToolOutputLines+1, out)
+	if len(lines) != 2 {
+		t.Fatalf("render produced %d lines, want header + hint\n%s", len(lines), out)
 	}
-	if lines[len(lines)-1] != "    ..." {
-		t.Errorf("last output line = %q, want %q", lines[len(lines)-1], "    ...")
+	if !strings.HasPrefix(lines[1], "  ⎿ ...") {
+		t.Errorf("collapsed hint = %q, want the ⎿ ... prefix", lines[1])
+	}
+	if got := ui.Width(lines[1]); got > 20 {
+		t.Errorf("collapsed hint width = %d, want <= 20: %q", got, lines[1])
+	}
+
+	card.expanded = true
+	expanded := stripANSI(card.render(theme, 20))
+	if !strings.Contains(expanded, "0123456789abcdef") {
+		t.Errorf("expanded card should show wrapped output\n%s", expanded)
+	}
+	if strings.Contains(expanded, "ctrl+o") {
+		t.Errorf("expanded card should not show the Ctrl+O hint\n%s", expanded)
+	}
+	expandedLines := strings.Split(expanded, "\n")
+	if len(expandedLines) != maxToolOutputLines+1 {
+		t.Fatalf("expanded card has %d lines, want %d including header\n%s", len(expandedLines), maxToolOutputLines+1, expanded)
+	}
+	if expandedLines[len(expandedLines)-1] != "    ..." {
+		t.Errorf("expanded card last line = %q, want %q", expandedLines[len(expandedLines)-1], "    ...")
 	}
 }
 
@@ -273,6 +298,7 @@ func TestToolCardDiffSection(t *testing.T) {
 		response: parseToolResult("Edited f.txt (1 replacement(s))"),
 		diff:     diff,
 		state:    cardSuccess,
+		expanded: true,
 	}
 	raw := card.render(theme, 60)
 	out := stripANSI(raw)
@@ -312,13 +338,14 @@ func TestToolCardDiffSection(t *testing.T) {
 	}
 }
 
-// TestToolCardDiffCollapseExpand verifies response and diff share the per-tool
-// ten-line preview budget when collapsed, then fully render once expanded.
+// TestToolCardDiffCollapseExpand verifies the response and diff stay hidden
+// behind the Ctrl+O hint when collapsed, then render up to maxToolOutputLines
+// rows with an ellipsis once expanded.
 func TestToolCardDiffCollapseExpand(t *testing.T) {
 	theme := DefaultTheme()
 	var b strings.Builder
 	b.WriteString("--- a/f.txt\n+++ b/f.txt\n")
-	for i := 0; i < maxToolOutputLines+3; i++ {
+	for i := 0; i < 13; i++ {
 		b.WriteString("+line\n")
 	}
 	card := toolCard{
@@ -329,28 +356,35 @@ func TestToolCardDiffCollapseExpand(t *testing.T) {
 	}
 
 	collapsed := stripANSI(card.render(theme, 60))
-	if !strings.HasSuffix(collapsed, "    ...") {
-		t.Errorf("collapsed card should end with an ellipsis\n%s", collapsed)
+	lines := strings.Split(collapsed, "\n")
+	if len(lines) != 2 {
+		t.Fatalf("collapsed card has %d lines, want header + hint\n%s", len(lines), collapsed)
 	}
-	if !strings.Contains(collapsed, "  ⎿ Edited f.txt (1 replacement(s))") {
-		t.Errorf("collapsed card should render the response under the ⎿ gutter\n%s", collapsed)
+	if lines[1] != "  ⎿ ... (ctrl+o to expand)" {
+		t.Errorf("collapsed hint = %q, want %q", lines[1], "  ⎿ ... (ctrl+o to expand)")
 	}
-	if !strings.Contains(collapsed, "  ⎿ --- a/f.txt") {
-		t.Errorf("collapsed card should render the diff under the ⎿ gutter\n%s", collapsed)
-	}
-	// The response summary, two diff headers, and ellipsis leave six of the
-	// ten per-tool output lines for additions.
-	if got := strings.Count(collapsed, "+line"); got != maxToolOutputLines-4 {
-		t.Errorf("collapsed card shows %d additions, want %d\n%s", got, maxToolOutputLines-4, collapsed)
+	if strings.Contains(collapsed, "Edited f.txt") || strings.Contains(collapsed, "+line") {
+		t.Errorf("collapsed card should hide response and diff\n%s", collapsed)
 	}
 
 	card.expanded = true
 	expanded := stripANSI(card.render(theme, 60))
-	if strings.HasSuffix(expanded, "...") {
-		t.Errorf("expanded card should not end with an ellipsis\n%s", expanded)
+	if !strings.Contains(expanded, "  ⎿ Edited f.txt (1 replacement(s))") {
+		t.Errorf("expanded card should render the response under the ⎿ gutter\n%s", expanded)
 	}
-	if got := strings.Count(expanded, "+line"); got != maxToolOutputLines+3 {
-		t.Errorf("expanded card shows %d additions, want %d\n%s", got, maxToolOutputLines+3, expanded)
+	if !strings.Contains(expanded, "  ⎿ --- a/f.txt") {
+		t.Errorf("expanded card should render the diff under the ⎿ gutter\n%s", expanded)
+	}
+	// The response summary and two diff headers take three rows; the cap leaves
+	// seven rows, the last of which is the ellipsis, so six additions show.
+	if got := strings.Count(expanded, "+line"); got != maxToolOutputLines-4 {
+		t.Errorf("expanded card shows %d additions, want %d\n%s", got, maxToolOutputLines-4, expanded)
+	}
+	if !strings.HasSuffix(expanded, "    ...") {
+		t.Errorf("expanded card should end with an ellipsis when truncated\n%s", expanded)
+	}
+	if strings.Contains(expanded, "ctrl+o") {
+		t.Errorf("expanded card should not show the Ctrl+O hint\n%s", expanded)
 	}
 }
 

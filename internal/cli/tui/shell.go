@@ -31,10 +31,11 @@ func (m Model) startShell(rawLine, command string, exclude bool) (tea.Model, tea
 	m.remoteEcho("\n> " + rawLine + "\n")
 
 	card := &toolCard{
-		id:    id,
-		name:  name,
-		input: map[string]any{"command": command},
-		state: cardRunning,
+		id:       id,
+		name:     name,
+		input:    map[string]any{"command": command},
+		state:    cardRunning,
+		expanded: true,
 	}
 	m.transcript.addToolCard(card)
 	m.lastToolCard = card

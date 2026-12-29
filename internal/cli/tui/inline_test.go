@@ -144,6 +144,12 @@ func TestInlineUpdateFlushDeferShrinkAndModal(t *testing.T) {
 func TestInlineCtrlOResetClearsStalePendingAndInlineHeightCap(t *testing.T) {
 	m := newInlineTestModel(t, 30, 8)
 	m.transcript.addSystem("one")
+	m.transcript.addToolCard(&toolCard{
+		name:     "bash",
+		input:    map[string]any{"command": "echo hi"},
+		response: parseToolResult("hi"),
+		state:    cardSuccess,
+	})
 	tm, _ := m.Update(struct{}{})
 	m = tm.(Model)
 	if m.transcript.flushed == 0 {
