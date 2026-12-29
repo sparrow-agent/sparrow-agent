@@ -437,7 +437,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 	lastGitTouchIdx := map[string]int{}
 	gitConflict := map[string]bool{}
 	gitMetaErr := ""
-	hasContinuousSnapChain := func(abs string, fromIdx, toIdx int, prevEntry string, endVer fileVersion, includeEndBeforeGit bool) bool {
+	hasContinuousSnapChain := func(abs, rel string, fromIdx, toIdx int, prevEntry string, matchEnd func(fileVersion) bool, includeEndBeforeGit bool) bool {
 		if targets[abs].conflict {
 			return false
 		}
@@ -463,16 +463,12 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 		if len(chain) == 0 {
 			return false
 		}
-		prevVer, err := gitEntryVersion(gitRoot, prevEntry)
-		if err != nil {
-			return false
-		}
 		for _, s := range chain {
 			if s.conflict {
 				return false
 			}
 		}
-		if chain[0].before != prevVer {
+		if !gitEntryMatchesSnapshotBefore(gitRoot, rel, prevEntry, chain[0]) {
 			return false
 		}
 		for m := 0; m < len(chain)-1; m++ {
@@ -480,7 +476,7 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 				return false
 			}
 		}
-		return chain[len(chain)-1].after == endVer
+		return matchEnd(chain[len(chain)-1].after)
 	}
 	for i := idx; i < len(r.points); i++ {
 		pt := r.points[i]
@@ -500,8 +496,11 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 				for rel, prev := range expectedEntry {
 					if ptBaseEntries[rel] != prev {
 						abs := filepath.Clean(filepath.Join(gitRoot, filepath.FromSlash(rel)))
-						endVer, verr := gitEntryVersion(gitRoot, ptBaseEntries[rel])
-						if verr != nil || !hasContinuousSnapChain(abs, lastGitTouchIdx[rel], i, prev, endVer, true) {
+						endEntry := ptBaseEntries[rel]
+						matchEnd := func(v fileVersion) bool {
+							return gitEntryMatchesVersion(gitRoot, rel, endEntry, v)
+						}
+						if !hasContinuousSnapChain(abs, rel, lastGitTouchIdx[rel], i, prev, matchEnd, true) {
 							gitConflict[rel] = true
 						}
 					}
@@ -552,7 +551,8 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 						matchesLaterSnap := false
 						if curEntry != exp {
 							if s, ierr := inspectFile(abs, false); ierr == nil {
-								matchesLaterSnap = hasContinuousSnapChain(abs, lastGitTouchIdx[rel], len(r.points)-1, exp, s.before, false)
+								matchEnd := func(v fileVersion) bool { return v == s.before }
+								matchesLaterSnap = hasContinuousSnapChain(abs, rel, lastGitTouchIdx[rel], len(r.points)-1, exp, matchEnd, false)
 							}
 						}
 						if curEntry != exp && !matchesLaterSnap {
@@ -725,15 +725,16 @@ func gitDiffTreePaths(repoRoot, fromTree, toTree string) ([]string, error) {
 	return parseNULPaths(out), nil
 }
 
-func gitEntryVersion(repoRoot, entry string) (fileVersion, error) {
-	if entry == "" {
-		return fileVersion{}, nil
-	}
+func gitBlobOID(entry string) (string, bool) {
 	fields := strings.Fields(entry)
 	if len(fields) != 3 || fields[1] != "blob" {
-		return fileVersion{}, fmt.Errorf("unsupported git entry %q", entry)
+		return "", false
 	}
-	cmd := exec.Command("git", "cat-file", "blob", fields[2])
+	return fields[2], true
+}
+
+func gitCatFileHash(repoRoot string, args ...string) (fileVersion, error) {
+	cmd := exec.Command("git", append([]string{"cat-file"}, args...)...)
 	cmd.Dir = repoRoot
 	h := sha256.New()
 	cmd.Stdout = h
@@ -743,6 +744,54 @@ func gitEntryVersion(repoRoot, entry string) (fileVersion, error) {
 	var sum [sha256.Size]byte
 	copy(sum[:], h.Sum(nil))
 	return fileVersion{exists: true, digest: sum}, nil
+}
+
+// gitEntryMatchesVersion compares a git ls-tree blob entry against a
+// working-tree fileVersion digest. It checks the raw stored blob first, then
+// the smudged/filtered working-tree form so repositories with core.autocrlf or
+// clean/smudge filters stay aligned.
+func gitEntryMatchesVersion(repoRoot, rel, entry string, want fileVersion) bool {
+	if entry == "" {
+		return !want.exists
+	}
+	if !want.exists {
+		return false
+	}
+	oid, ok := gitBlobOID(entry)
+	if !ok {
+		return false
+	}
+	if raw, err := gitCatFileHash(repoRoot, "blob", oid); err == nil && raw == want {
+		return true
+	}
+	if filtered, err := gitCatFileHash(repoRoot, "--filters", "--path="+rel, oid); err == nil && filtered == want {
+		return true
+	}
+	return false
+}
+
+// gitEntryMatchesSnapshotBefore also handles one-way clean filters (such as
+// core.autocrlf=input on a CRLF file) by hashing the retained pre-image bytes
+// through git hash-object with the path's filter rules.
+func gitEntryMatchesSnapshotBefore(repoRoot, rel, entry string, s fileSnapshot) bool {
+	if gitEntryMatchesVersion(repoRoot, rel, entry, s.before) {
+		return true
+	}
+	if entry == "" || !s.Existed || s.TooLarge {
+		return false
+	}
+	oid, ok := gitBlobOID(entry)
+	if !ok {
+		return false
+	}
+	cmd := exec.Command("git", "hash-object", "--stdin", "--path="+rel)
+	cmd.Dir = repoRoot
+	cmd.Stdin = bytes.NewReader(s.Content)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(out)) == oid
 }
 
 func gitTreeEntries(repoRoot, tree string) (map[string]string, error) {
