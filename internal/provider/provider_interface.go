@@ -40,6 +40,10 @@ type Model struct {
 	// When false, an image block in the request is reported as a hard error
 	// rather than silently dropped, so the user learns the model cannot see it.
 	SupportsImages bool `json:"supportsImages,omitempty"`
+	// SupportsNativeWebSearch reports whether the model/endpoint accepts the
+	// provider-side OpenAI Responses web_search_preview tool even on a custom
+	// gateway URL.
+	SupportsNativeWebSearch bool `json:"supportsNativeWebSearch,omitempty"`
 	// ThinkingLevels maps unified thinking levels to this model's wire values.
 	// nil when the model does not support thinking (decision #10).
 	ThinkingLevels agentcore.ThinkingLevelMap `json:"-"`

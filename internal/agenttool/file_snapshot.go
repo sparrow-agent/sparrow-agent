@@ -12,6 +12,7 @@ package agenttool
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -436,18 +437,47 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 	lastGitTouchIdx := map[string]int{}
 	gitConflict := map[string]bool{}
 	gitMetaErr := ""
-	hasInterveningSnap := func(abs string, fromIdx, toIdx int) bool {
-		if targets[abs].conflict {
-			return false
-		}
-		for k := fromIdx; k <= toIdx; k++ {
+	hasContinuousSnapChain := func(abs string, fromIdx, toIdx int, prevEntry string, endVer fileVersion, includeEndBeforeGit bool) bool {
+		var chain []fileSnapshot
+		for k := fromIdx + 1; k < toIdx; k++ {
 			for _, s := range r.points[k].Snapshots {
-				if filepath.Clean(s.Path) == abs && !s.conflict {
-					return true
+				if filepath.Clean(s.Path) == abs {
+					chain = append(chain, s)
 				}
 			}
 		}
-		return false
+		if toIdx > fromIdx && toIdx < len(r.points) {
+			for _, s := range r.points[toIdx].Snapshots {
+				if filepath.Clean(s.Path) != abs {
+					continue
+				}
+				if includeEndBeforeGit && !s.beforeGit {
+					continue
+				}
+				chain = append(chain, s)
+			}
+		}
+		if len(chain) == 0 {
+			return false
+		}
+		prevVer, err := gitEntryVersion(gitRoot, prevEntry)
+		if err != nil {
+			return false
+		}
+		for _, s := range chain {
+			if s.conflict {
+				return false
+			}
+		}
+		if chain[0].before != prevVer {
+			return false
+		}
+		for m := 0; m < len(chain)-1; m++ {
+			if chain[m].after != chain[m+1].before {
+				return false
+			}
+		}
+		return chain[len(chain)-1].after == endVer
 	}
 	for i := idx; i < len(r.points); i++ {
 		pt := r.points[i]
@@ -467,7 +497,8 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 				for rel, prev := range expectedEntry {
 					if ptBaseEntries[rel] != prev {
 						abs := filepath.Clean(filepath.Join(gitRoot, filepath.FromSlash(rel)))
-						if !hasInterveningSnap(abs, lastGitTouchIdx[rel], i) {
+						endVer, verr := gitEntryVersion(gitRoot, ptBaseEntries[rel])
+						if verr != nil || !hasContinuousSnapChain(abs, lastGitTouchIdx[rel], i, prev, endVer, true) {
 							gitConflict[rel] = true
 						}
 					}
@@ -516,9 +547,9 @@ func (r *FileSnapshotRecorder) RestoreFiles(idx int) (leafID string, restored, w
 					}
 					if exp, hasExp := expectedEntry[rel]; hasExp {
 						matchesLaterSnap := false
-						if snapPtr, ok := latest[abs]; ok && !targets[abs].conflict && lastSnapIdx[abs] > lastGitTouchIdx[rel] {
-							if s, ierr := inspectFile(abs, false); ierr == nil && s.before == snapPtr.after {
-								matchesLaterSnap = true
+						if curEntry != exp {
+							if s, ierr := inspectFile(abs, false); ierr == nil {
+								matchesLaterSnap = hasContinuousSnapChain(abs, lastGitTouchIdx[rel], len(r.points)-1, exp, s.before, false)
 							}
 						}
 						if curEntry != exp && !matchesLaterSnap {
@@ -689,6 +720,26 @@ func gitDiffTreePaths(repoRoot, fromTree, toTree string) ([]string, error) {
 		return nil, err
 	}
 	return parseNULPaths(out), nil
+}
+
+func gitEntryVersion(repoRoot, entry string) (fileVersion, error) {
+	if entry == "" {
+		return fileVersion{}, nil
+	}
+	fields := strings.Fields(entry)
+	if len(fields) != 3 || fields[1] != "blob" {
+		return fileVersion{}, fmt.Errorf("unsupported git entry %q", entry)
+	}
+	cmd := exec.Command("git", "cat-file", "blob", fields[2])
+	cmd.Dir = repoRoot
+	h := sha256.New()
+	cmd.Stdout = h
+	if err := cmd.Run(); err != nil {
+		return fileVersion{}, err
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return fileVersion{exists: true, digest: sum}, nil
 }
 
 func gitTreeEntries(repoRoot, tree string) (map[string]string, error) {

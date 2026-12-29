@@ -81,6 +81,10 @@ const (
 	// toolResultHang is the continuation indent matching toolResultPrefix's
 	// display width, so wrapped and multi-line output lines align under the text.
 	toolResultHang = "    "
+	// defaultCollapsedHint is shown on collapsed tool cards in full-screen mode.
+	defaultCollapsedHint = "(ctrl+o to expand)"
+	// inlineCollapsedHint clarifies how to expand historical cards in inline mode.
+	inlineCollapsedHint = "(ctrl+o to expand, alt+o all)"
 )
 
 // statusIcon returns the compact transcript marker for the card's state. The
@@ -113,10 +117,14 @@ func (c toolCard) styledIcon(theme Theme) string {
 // show a dim "(no output)" row in both collapsed and expanded states so every
 // finished card has a result line. The header is always rendered.
 func (c toolCard) render(theme Theme, width int) string {
+	return c.renderWithHint(theme, width, defaultCollapsedHint)
+}
+
+func (c toolCard) renderWithHint(theme Theme, width int, hint string) string {
 	lines := c.renderHeader(theme, width)
 	if !c.expanded {
 		if c.hasOutput() {
-			lines = append(lines, collapsedToolHint(theme, width))
+			lines = append(lines, collapsedToolHint(theme, width, hint))
 		} else if c.state != cardRunning {
 			lines = append(lines, emptyOutputHint(theme, width))
 		}
@@ -175,8 +183,10 @@ func emptyOutputHint(theme Theme, width int) string {
 // collapsedToolHint renders the single dim row a collapsed card shows in place
 // of its hidden response/diff output. It uses the same ⎿ result gutter as the
 // expanded output so the hint reads as part of the card.
-func collapsedToolHint(theme Theme, width int) string {
-	const hint = "(ctrl+o to expand)"
+func collapsedToolHint(theme Theme, width int, hint string) string {
+	if hint == "" {
+		hint = defaultCollapsedHint
+	}
 	prefix := "  " + theme.ToolBody.Render("⎿") + " "
 	if width <= 0 {
 		return prefix + theme.System.Render("... "+hint)
