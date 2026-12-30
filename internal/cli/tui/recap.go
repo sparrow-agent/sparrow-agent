@@ -21,6 +21,7 @@ type recapState struct {
 	idle            time.Duration
 	timerSeq        int
 	requestSeq      int
+	manualInFlight  int
 	conversationRev int
 	lastAutoRev     int
 }
@@ -65,6 +66,7 @@ type recapDoneMsg struct {
 func (m *Model) invalidateRecap() {
 	m.recap.timerSeq++
 	m.recap.requestSeq++
+	m.recap.manualInFlight = 0
 }
 
 // scheduleAutoRecap arms a one-shot timer when the model is idle and has enough
@@ -125,6 +127,11 @@ func (m Model) startRecap(turns int, auto bool) (tea.Model, tea.Cmd) {
 	}
 	m.recap.timerSeq++
 	m.recap.requestSeq++
+	if !auto {
+		m.recap.manualInFlight = m.recap.requestSeq
+	} else {
+		m.recap.manualInFlight = 0
+	}
 	cmd := m.startRecapFn(turns, auto, m.recap.requestSeq)
 	if auto {
 		return m, cmd
@@ -162,10 +169,13 @@ func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
 			m.transcript.addSystem("recap discarded: superseded by a newer action")
 		}
 		m.relayout()
-		if m.running {
+		if m.running || m.recap.manualInFlight != 0 {
 			return m, nil
 		}
 		return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap discarded"))
+	}
+	if !msg.auto && m.recap.manualInFlight == msg.reqSeq {
+		m.recap.manualInFlight = 0
 	}
 	if msg.err != nil {
 		if msg.auto {

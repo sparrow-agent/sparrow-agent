@@ -456,6 +456,33 @@ func TestRecapManualSupersededPreservesRunningStatus(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("discarding a superseded manual recap while running must not emit StateIdle")
 	}
+
+	m2 := newRecapModel(t, 3, false)
+	m2.statusEnabled = true
+	m2.recap.requestSeq = 2
+	m2.recap.manualInFlight = 2
+	next, cmd = m2.Update(recapDoneMsg{
+		text:   "older manual summary",
+		auto:   false,
+		turns:  3,
+		reqSeq: 1,
+	})
+	m2 = next.(Model)
+	if cmd != nil {
+		t.Fatal("discarding an older manual recap while a newer manual recap is in flight must not emit StateIdle")
+	}
+	if m2.recap.manualInFlight != 2 {
+		t.Fatalf("stale manual recap cleared manualInFlight = %d, want 2", m2.recap.manualInFlight)
+	}
+	_, cmd = m2.Update(recapDoneMsg{
+		text:   "fresh manual summary",
+		auto:   false,
+		turns:  3,
+		reqSeq: 2,
+	})
+	if cmd == nil {
+		t.Fatal("completing the active manual recap should emit StateIdle")
+	}
 }
 
 func TestRecapManualTimeoutVisible(t *testing.T) {
