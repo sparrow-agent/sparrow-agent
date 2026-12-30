@@ -401,6 +401,12 @@ func buildResponsesParamsWithCaps(req CompletionRequest, allowAutoCacheKey, allo
 	}
 	if tools := buildResponsesTools(req.Context.Tools, allowNativeWebSearch); len(tools) > 0 {
 		params.Tools = tools
+		// Same rationale as the Chat Completions encoder: ask for parallel tool
+		// calls explicitly where the model accepts the field, so one batch of
+		// independent calls costs a single round trip.
+		if SupportsParallelToolCalls(req.Model) {
+			params.ParallelToolCalls = openai.Bool(true)
+		}
 	}
 	if key := promptCacheKeyFor(req, allowAutoCacheKey); key != "" {
 		// Responses shares the Chat prompt_cache_key semantics: requests with
