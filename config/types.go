@@ -1058,6 +1058,14 @@ func cloneConfig(cfg Config) Config {
 		v := *cfg.Review.Enabled
 		out.Review.Enabled = &v
 	}
+	if cfg.Recap.Enabled != nil {
+		v := *cfg.Recap.Enabled
+		out.Recap.Enabled = &v
+	}
+	if cfg.Recap.IdleSeconds != nil {
+		v := *cfg.Recap.IdleSeconds
+		out.Recap.IdleSeconds = &v
+	}
 	if cfg.Swarm.Models != nil {
 		out.Swarm.Models = maps.Clone(cfg.Swarm.Models)
 	}

@@ -152,6 +152,21 @@ func TestRecapSettings_IdleDelayAndTOML(t *testing.T) {
 	}
 }
 
+func TestCloneConfig_RecapPointersDeepCopied(t *testing.T) {
+	enabled := false
+	secs := 45
+	orig := Config{Recap: RecapSettings{Enabled: &enabled, IdleSeconds: &secs}}
+	cloned := cloneConfig(orig)
+	*cloned.Recap.Enabled = true
+	*cloned.Recap.IdleSeconds = 99
+	if orig.Recap.IsEnabled() {
+		t.Fatal("mutating cloned Recap.Enabled leaked into original")
+	}
+	if orig.Recap.IdleDelay() != 45*time.Second {
+		t.Fatalf("mutating cloned Recap.IdleSeconds leaked into original: %v", orig.Recap.IdleDelay())
+	}
+}
+
 func TestValidate_Diagnostics(t *testing.T) {
 	cfg := Config{
 		APIKey:          "sk-plaintext-leak",

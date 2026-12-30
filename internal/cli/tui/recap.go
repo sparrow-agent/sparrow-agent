@@ -147,15 +147,24 @@ func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
 	if m.session == nil {
 		return m, nil
 	}
-	if msg.reqSeq != m.recap.requestSeq || msg.turns != recap.TurnCount(m.session.agentCtx.Messages) {
+	turnsChanged := msg.turns != recap.TurnCount(m.session.agentCtx.Messages)
+	if msg.reqSeq != m.recap.requestSeq || turnsChanged {
 		// An automatic recap is opportunistic, so a stale result is simply
 		// dropped. A manual /recap was explicitly awaited: say it was discarded
-		// instead of going silent, and clear the working state it opened.
+		// instead of going silent, and only clear the working state when no
+		// newer run is active.
 		if msg.auto {
 			return m, nil
 		}
-		m.transcript.addSystem("recap discarded: the conversation changed while it was being generated")
+		if turnsChanged {
+			m.transcript.addSystem("recap discarded: the conversation changed while it was being generated")
+		} else {
+			m.transcript.addSystem("recap discarded: superseded by a newer action")
+		}
 		m.relayout()
+		if m.running {
+			return m, nil
+		}
 		return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap discarded"))
 	}
 	if msg.err != nil {

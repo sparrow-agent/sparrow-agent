@@ -437,6 +437,27 @@ func TestRecapManualStaleResultNotices(t *testing.T) {
 	}
 }
 
+func TestRecapManualSupersededPreservesRunningStatus(t *testing.T) {
+	m := newRecapModel(t, 3, false)
+	m.statusEnabled = true
+	m.running = true
+	m.recap.requestSeq = 2
+	next, cmd := m.Update(recapDoneMsg{
+		text:   "superseded manual summary",
+		auto:   false,
+		turns:  3,
+		reqSeq: 1,
+	})
+	m = next.(Model)
+	joined := strings.Join(blockTexts(m.transcript), "\n")
+	if !strings.Contains(joined, "superseded by a newer action") {
+		t.Fatalf("superseded manual recap should report why it was discarded, got:\n%s", joined)
+	}
+	if cmd != nil {
+		t.Fatal("discarding a superseded manual recap while running must not emit StateIdle")
+	}
+}
+
 func TestRecapManualTimeoutVisible(t *testing.T) {
 	m := newRecapModel(t, 1, false)
 	m = apply(t, m, recapDoneMsg{
