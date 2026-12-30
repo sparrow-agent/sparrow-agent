@@ -1,0 +1,163 @@
+# 每日定时或手动执行 Windows 原生回归与全平台快照打包；
+# PR 触及 Windows 关键路径时仅运行 Windows 原生回归。
+name: nightly
+
+on:
+  schedule:
+    - cron: "27 19 * * *" # 03:27 Asia/Shanghai
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "install.ps1"
+      - "scripts/spw.cmd"
+      - "scripts/smoke-test-install-ps1.ps1"
+      - "scripts/check-nightly-plan_test.sh"
+      - "internal/selfupdate/**"
+      - "internal/procgroup/**"
+      - "internal/subagentstatus/**"
+      - "**/*_windows*.go"
+      - ".github/workflows/nightly.yml"
+
+permissions: {}
+
+concurrency:
+  group: nightly-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOWORK: "off"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.history.outputs.skip }}
+    steps:
+      - name: Check previous nightly results on main
+        id: history
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 忽略仅跳过或 PR 触发的历史记录，只有最近一次有效运行同时通过
+          # windows-test 和 snapshot 上传才跳过本次定时执行。
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs=$(gh api "$api/workflows/nightly.yml/runs?branch=main&head_sha=$GITHUB_SHA&status=completed&per_page=100" \
+            --paginate --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | .id') || exit 0
+          for id in $runs; do
+            result=$(gh api "$api/runs/$id/jobs" --jq '
+              [ .jobs[] | select(.name == "windows-test" or .name == "snapshot") ] as $jobs |
+              if ($jobs | length) == 0 or all($jobs[]; .conclusion == "skipped") then
+                ""
+              elif any($jobs[]; .name == "windows-test" and .conclusion == "success") and
+                   any($jobs[]; .name == "snapshot" and .conclusion == "success" and
+                     any(.steps[]; .name == "Upload snapshot artifacts" and .conclusion == "success")) then
+                "complete"
+              else
+                "retry"
+              end') || break
+            [[ -n "$result" ]] || continue
+            if [[ "$result" == complete ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+            # 最近一次有效运行失败或被取消时覆盖更早的成功记录，触发重试。
+            break
+          done
+
+  windows-test:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build (Windows)
+        run: go build ./...
+
+      - name: Vet (Windows)
+        run: go vet ./...
+
+      - name: Test selfupdate (Windows)
+        run: go test -v ./internal/selfupdate/...
+
+      - name: Smoke test install.ps1 (PowerShell 5.1)
+        shell: powershell
+        run: '& ./scripts/smoke-test-install-ps1.ps1'
+
+  snapshot:
+    needs: [plan, windows-test]
+    if: needs.plan.outputs.skip != 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build snapshot artifacts
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
+
+      - name: Verify snapshot checksums
+        run: cd dist && sha256sum -c checksums.txt
+
+      - name: Upload snapshot artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparrow-snapshot
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  notify:
+    needs: [plan, windows-test, snapshot]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report failure to repository maintainers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          short_sha="${GITHUB_SHA:0:12}"
+          title="Nightly 回归/快照失败（main @ ${short_sha}）"
+          body="提交 \`$GITHUB_SHA\` 的 nightly 工作流失败，请查看 [Actions 日志]($url)。"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title ${short_sha}" --json number,title |
+            jq -r --arg title "$title" 'map(select(.title == $title))[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
