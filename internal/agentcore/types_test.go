@@ -157,13 +157,14 @@ func TestMessageUnknownRoleRejected(t *testing.T) {
 	}
 }
 
-// TestAgentEventCoverage asserts all 10 event types report a distinct,
+// TestAgentEventCoverage asserts all core event types report a distinct,
 // non-empty discriminant (PRD FR-24).
 func TestAgentEventCoverage(t *testing.T) {
 	events := []AgentEvent{
 		AgentStartEvent{}, AgentEndEvent{}, TurnStartEvent{}, TurnEndEvent{},
 		MessageStartEvent{}, MessageUpdateEvent{}, MessageEndEvent{},
 		ToolExecutionStartEvent{}, ToolExecutionUpdateEvent{}, ToolExecutionEndEvent{},
+		ToolBatchEndEvent{},
 	}
 	seen := map[string]bool{}
 	for _, e := range events {
@@ -176,7 +177,7 @@ func TestAgentEventCoverage(t *testing.T) {
 		}
 		seen[et] = true
 	}
-	if len(seen) != 10 {
-		t.Fatalf("want 10 distinct event types, got %d", len(seen))
+	if len(seen) != len(events) {
+		t.Fatalf("want %d distinct event types, got %d", len(events), len(seen))
 	}
 }

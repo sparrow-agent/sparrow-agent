@@ -48,6 +48,7 @@ func TestRenderDiffLine(t *testing.T) {
 	}{
 		{"--- a/f.txt", Dim},
 		{"+++ b/f.txt", Dim},
+		{"diff --git a/f.txt b/f.txt", Dim},
 		{"@@ -1,3 +1,3 @@", Cyan},
 		{"-removed", Red},
 		{"+added", Green},

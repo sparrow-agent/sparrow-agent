@@ -157,11 +157,13 @@ func newStreamHandlerWithInterval(ch chan tea.Msg, extra func(agentcore.AgentEve
 					turnDuration = time.Since(turnStarted)
 				}
 			case agentcore.ToolExecutionStartEvent:
-				ch <- toolStartMsg{id: e.ToolCallID, name: e.ToolName, input: argsToMap(e.Args)}
+				ch <- toolStartMsg{id: e.ToolCallID, name: e.ToolName, input: argsToMap(e.Args), batchID: e.BatchID, batchSize: e.BatchSize, index: e.Index}
 			case agentcore.ToolExecutionUpdateEvent:
 				ch <- toolUpdateMsg{id: e.ToolCallID, partial: agentcore.ContentToText(e.PartialResult.Content)}
 			case agentcore.ToolExecutionEndEvent:
 				ch <- toolEndMsg{id: e.ToolCallID, ok: !e.IsError, result: agentcore.ContentToText(e.Result.Content), details: e.Result.Details}
+			case agentcore.ToolBatchEndEvent:
+				ch <- toolBatchEndMsg{batchID: e.BatchID}
 			case agentcore.SubAgentProgressEvent:
 				ch <- subagentProgressMsg{id: e.ToolCallID, desc: e.Description, model: e.Model, activity: e.Activity, tokens: e.Tokens, done: e.Done}
 			case agentcore.TelemetryEvent:

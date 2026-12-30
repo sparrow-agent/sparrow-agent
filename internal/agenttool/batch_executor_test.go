@@ -225,3 +225,98 @@ func TestBatchEmpty(t *testing.T) {
 		t.Errorf("empty batch must return (nil, false), got (%v, %v)", results, term)
 	}
 }
+
+func TestBatchTagsStartEventsWithBatchIdentity(t *testing.T) {
+	t.Run("sequential", func(t *testing.T) {
+		reg := registerAll(t, echoTool("a", agentcore.ToolExecutionSequential, false), echoTool("b", agentcore.ToolExecutionSequential, false))
+		cfg := BatchConfig{ToolExecutorConfig: ToolExecutorConfig{Registry: reg}}
+		var starts []agentcore.ToolExecutionStartEvent
+		emit := func(_ context.Context, ev agentcore.AgentEvent) error {
+			if s, ok := ev.(agentcore.ToolExecutionStartEvent); ok {
+				starts = append(starts, s)
+			}
+			return nil
+		}
+		ExecuteToolCalls(context.Background(), cfg, callsFor("a", "b"), emit)
+		if len(starts) != 2 {
+			t.Fatalf("got %d start events, want 2", len(starts))
+		}
+		batchID := starts[0].BatchID
+		if batchID <= 0 {
+			t.Fatalf("BatchID = %d, want > 0", batchID)
+		}
+		for i, s := range starts {
+			if s.BatchID != batchID || s.BatchSize != 2 || s.Index != i {
+				t.Errorf("start[%d] = %+v, want BatchID=%d BatchSize=2 Index=%d", i, s, batchID, i)
+			}
+		}
+
+		var starts2 []agentcore.ToolExecutionStartEvent
+		emit2 := func(_ context.Context, ev agentcore.AgentEvent) error {
+			if s, ok := ev.(agentcore.ToolExecutionStartEvent); ok {
+				starts2 = append(starts2, s)
+			}
+			return nil
+		}
+		ExecuteToolCalls(context.Background(), cfg, callsFor("a"), emit2)
+		if len(starts2) != 1 || starts2[0].BatchID == batchID || starts2[0].BatchSize != 1 || starts2[0].Index != 0 {
+			t.Fatalf("second batch starts = %+v, want distinct BatchID, BatchSize=1, Index=0", starts2)
+		}
+	})
+
+	t.Run("parallel", func(t *testing.T) {
+		reg := registerAll(t, echoTool("p0", agentcore.ToolExecutionParallel, false), echoTool("p1", agentcore.ToolExecutionParallel, false), echoTool("p2", agentcore.ToolExecutionParallel, false))
+		cfg := BatchConfig{ToolExecutorConfig: ToolExecutorConfig{Registry: reg}}
+		var mu sync.Mutex
+		starts := map[string]agentcore.ToolExecutionStartEvent{}
+		emit := func(_ context.Context, ev agentcore.AgentEvent) error {
+			if s, ok := ev.(agentcore.ToolExecutionStartEvent); ok {
+				mu.Lock()
+				starts[s.ToolCallID] = s
+				mu.Unlock()
+			}
+			return nil
+		}
+		ExecuteToolCalls(context.Background(), cfg, callsFor("p0", "p1", "p2"), emit)
+		if len(starts) != 3 {
+			t.Fatalf("got %d start events, want 3", len(starts))
+		}
+		batchID := starts["c0"].BatchID
+		if batchID <= 0 {
+			t.Fatalf("BatchID = %d, want > 0", batchID)
+		}
+		for i := 0; i < 3; i++ {
+			id := fmt.Sprintf("c%d", i)
+			s := starts[id]
+			if s.BatchID != batchID || s.BatchSize != 3 || s.Index != i {
+				t.Errorf("start[%s] = %+v, want BatchID=%d BatchSize=3 Index=%d", id, s, batchID, i)
+			}
+		}
+	})
+
+	t.Run("emits batch end event even with prepare failure", func(t *testing.T) {
+		reg := registerAll(t, echoTool("ok", agentcore.ToolExecutionParallel, false))
+		cfg := BatchConfig{ToolExecutorConfig: ToolExecutorConfig{Registry: reg}}
+		var mu sync.Mutex
+		var starts []agentcore.ToolExecutionStartEvent
+		var batchEnds []agentcore.ToolBatchEndEvent
+		emit := func(_ context.Context, ev agentcore.AgentEvent) error {
+			mu.Lock()
+			defer mu.Unlock()
+			switch e := ev.(type) {
+			case agentcore.ToolExecutionStartEvent:
+				starts = append(starts, e)
+			case agentcore.ToolBatchEndEvent:
+				batchEnds = append(batchEnds, e)
+			}
+			return nil
+		}
+		ExecuteToolCalls(context.Background(), cfg, callsFor("ok", "missing"), emit)
+		if len(starts) != 1 || starts[0].BatchSize != 2 {
+			t.Fatalf("starts = %+v, want 1 start with BatchSize=2", starts)
+		}
+		if len(batchEnds) != 1 || batchEnds[0].BatchID != starts[0].BatchID {
+			t.Fatalf("batchEnds = %+v, want single ToolBatchEndEvent with BatchID=%d", batchEnds, starts[0].BatchID)
+		}
+	})
+}

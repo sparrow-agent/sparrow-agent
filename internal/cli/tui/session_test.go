@@ -601,11 +601,16 @@ func TestSeedTranscriptRebuildsToolCardsCollapsedByDefault(t *testing.T) {
 	if !strings.Contains(out, "bash(ls -la)") {
 		t.Errorf("rendered replay missing bash card header:\n%s", out)
 	}
-	if strings.Contains(out, "a.go") || !strings.Contains(out, "... (ctrl+o to expand)") {
-		t.Errorf("replayed success card should hide its output behind the Ctrl+O hint:\n%s", out)
+	if strings.Contains(out, "a.go") {
+		t.Errorf("replayed success card should hide its output until expanded:\n%s", out)
 	}
-	if strings.Contains(out, "not found") {
-		t.Errorf("replayed failed card should hide its output until expanded:\n%s", out)
+	if strings.Contains(out, "ctrl+o") {
+		t.Errorf("replayed card should not carry a Ctrl+O hint row:\n%s", out)
+	}
+	// A failed card keeps the first row of its error visible while collapsed: the
+	// colored marker alone is too little to act on.
+	if !strings.Contains(out, "not found") {
+		t.Errorf("replayed failed card should keep its error row visible:\n%s", out)
 	}
 	for _, card := range cards {
 		card.expanded = true
