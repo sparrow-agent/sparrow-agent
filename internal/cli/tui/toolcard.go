@@ -641,12 +641,12 @@ func parseToolResultDepth(result string, tree bool) []respNode {
 		if strings.TrimSpace(ln) == "" {
 			continue
 		}
-		leading := len(ln) - len(strings.TrimLeft(ln, " "))
-		depth := 0
 		if tree {
-			depth = leading / 2
+			leading := len(ln) - len(strings.TrimLeft(ln, " "))
+			nodes = append(nodes, respNode{text: ln[leading:], depth: leading / 2})
+			continue
 		}
-		nodes = append(nodes, respNode{text: ln[leading:], depth: depth})
+		nodes = append(nodes, respNode{text: ln, depth: 0})
 	}
 	return nodes
 }

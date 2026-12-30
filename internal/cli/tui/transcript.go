@@ -1180,39 +1180,19 @@ func cardRuns(tools []*toolCard) []cardRun {
 }
 
 // inFlightBatches reports the batches of this group that are still in flight:
-// at least one of their calls is executing, or not every call the batch holds
-// has reported its start yet. What a card of such a batch will finally show -
-// a merged row, an expanded body, its status marker - is not settled until the
-// batch completes, so its cards render compactly and stay out of scrollback
-// (see renderRun and spillActivityCards).
+// at least one of their calls is executing. We intentionally do NOT treat
+// count < batchSize as in-flight because prepareToolCall failures (unknown tool,
+// schema validation error, beforeToolCall block, abort) never emit
+// ToolExecutionStartEvent — checking count < batchSize would leave those
+// batches stuck in-flight forever.
 func (a *activityBlock) inFlightBatches() map[int]bool {
-	type progress struct {
-		count   int
-		size    int
-		running bool
-	}
-	seen := map[int]*progress{}
+	inFlight := map[int]bool{}
 	for _, card := range a.tools {
 		if card == nil || card.batch == 0 {
 			continue
 		}
-		p := seen[card.batch]
-		if p == nil {
-			p = &progress{}
-			seen[card.batch] = p
-		}
-		p.count++
-		if card.batchSize > p.size {
-			p.size = card.batchSize
-		}
 		if card.state == cardRunning {
-			p.running = true
-		}
-	}
-	inFlight := make(map[int]bool, len(seen))
-	for id, p := range seen {
-		if p.running || (p.size > 0 && p.count < p.size) {
-			inFlight[id] = true
+			inFlight[card.batch] = true
 		}
 	}
 	return inFlight

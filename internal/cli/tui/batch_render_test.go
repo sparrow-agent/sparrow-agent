@@ -299,3 +299,27 @@ func TestTranscriptToggleActivityRowOnMergedRun(t *testing.T) {
 		t.Error("toggling merged row in current turn should set cardsExpanded=true")
 	}
 }
+
+func TestTranscriptBatchMissingStartEventDoesNotStickInFlight(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(100, 45)
+	tr.startActivity()
+	// Batch of size 3 where call 1 failed in prepareToolCall and never emitted
+	// ToolExecutionStartEvent: once calls 0 and 2 complete, the batch must NOT
+	// stay stuck in-flight.
+	c0 := batchCard(8, 3, 0, "bash", "echo 0", cardSuccess, 2)
+	c0.expanded = true
+	c2 := batchCard(8, 3, 2, "bash", "echo 2", cardSuccess, 2)
+	c2.expanded = true
+	tr.addToolCard(c0)
+	tr.addToolCard(c2)
+	tr.finalizeActivity(time.Second, "")
+
+	if tr.blocks[0].activity.inFlightBatches()[8] {
+		t.Fatal("batch with missing start event must not stay stuck in-flight after remaining cards complete")
+	}
+	out := stripANSI(tr.renderAll())
+	if !strings.Contains(out, "echo 0 row00") || !strings.Contains(out, "echo 2 row00") {
+		t.Fatalf("completed expanded cards should show their output:\n%s", out)
+	}
+}

@@ -617,11 +617,11 @@ func TestToolCardStripDiffTailAndPrimaryArgAndParseFor(t *testing.T) {
 	}
 
 	codeNodes := parseToolResultFor("read", "  indented")
-	if len(codeNodes) != 1 || codeNodes[0].depth != 0 {
-		t.Errorf("read nodes = %+v, want depth 0", codeNodes)
+	if len(codeNodes) != 1 || codeNodes[0].depth != 0 || codeNodes[0].text != "  indented" {
+		t.Errorf("read nodes = %+v, want text=%q depth=0", codeNodes, "  indented")
 	}
 	treeNodes := parseToolResultFor("task", "  nested")
-	if len(treeNodes) != 1 || treeNodes[0].depth != 1 {
-		t.Errorf("task nodes = %+v, want depth 1", treeNodes)
+	if len(treeNodes) != 1 || treeNodes[0].depth != 1 || treeNodes[0].text != "nested" {
+		t.Errorf("task nodes = %+v, want text=%q depth=1", treeNodes, "nested")
 	}
 }
