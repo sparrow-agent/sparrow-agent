@@ -762,7 +762,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.running {
 			m.runTools++
 		}
-		card := &toolCard{id: msg.id, name: msg.name, input: msg.input, state: cardRunning}
+		card := &toolCard{
+			id: msg.id, name: msg.name, input: msg.input, state: cardRunning,
+			batch: msg.batchID, batchSize: msg.batchSize, index: msg.index,
+		}
 		m.toolCards[msg.id] = card
 		m.lastToolCard = card
 		m.transcript.addToolCard(card)
@@ -816,7 +819,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				card.diff = diff
 				result = stripDiffTail(result)
 			}
-			card.response = parseToolResult(result)
+			card.response = parseToolResultFor(card.name, result)
 			m.transcript.reflow()
 		}
 		// Retire the sub-agent's status-panel row (a no-op for non-task tools whose id
