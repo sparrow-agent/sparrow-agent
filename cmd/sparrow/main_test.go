@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -331,6 +332,22 @@ func TestApplyFileConfigPrompts(t *testing.T) {
 	applyFileConfig(&opts, cfg, func(string) bool { return false })
 	if len(opts.configPrompts) != 2 || opts.configPrompts[0] != "./my-prompts" || opts.configPrompts[1] != "/abs/x.md" {
 		t.Errorf("opts.configPrompts = %v, want [./my-prompts /abs/x.md]", opts.configPrompts)
+	}
+}
+
+func TestApplyFileConfig_RecapIdleSeconds(t *testing.T) {
+	opts := cliOptions{}
+	applyFileConfig(&opts, config.FileConfig{}, changedSet())
+	if want := config.DefaultRecapIdleSeconds * time.Second; opts.autoRecapIdle != want {
+		t.Fatalf("absent [recap] idle = %v, want %v", opts.autoRecapIdle, want)
+	}
+	secs := 45
+	applyFileConfig(&opts, config.FileConfig{Recap: config.RecapConfig{IdleSeconds: &secs}}, changedSet())
+	if opts.autoRecapIdle != 45*time.Second {
+		t.Fatalf("[recap] idle_seconds = 45 resolved to %v, want 45s", opts.autoRecapIdle)
+	}
+	if !opts.autoRecap {
+		t.Fatal("idle_seconds alone must leave auto recap enabled")
 	}
 }
 

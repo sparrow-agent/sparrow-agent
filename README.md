@@ -280,7 +280,7 @@ deepseek-main: sk-xxx
 
 TUI 支持 `theme`（或 `--theme`）选择七套内置主题，`show_thinking` 与 `show_tool_calls` 控制思考和工具卡片可见性；可用 `/theme` 和 `/config` 搜索、预览并即时保存。
 
-`/recap` 可在 TUI 与 `--no-tui` REPL 中生成不写入主会话的一行回顾。TUI 默认在终端失焦一段时间后后台生成回顾，可在 `[recap]` 中设置 `enabled = false` 或通过 `/config` 关闭。
+`/recap` 可在 TUI 与 `--no-tui` REPL 中生成不写入主会话的一行回顾。TUI 默认在至少完成一轮且该轮结束后静置达到 `[recap] idle_seconds`（默认 60 秒）后后台生成回顾并直接展示，无需终端失焦；可在 `[recap]` 中设置 `enabled = false` 或通过 `/config` 关闭。
 
 **状态栏与终端状态（OSC 7501 / `[status_line]`）**：内置底部状态栏为 Powerline 布局并保留现有字段。在真实终端运行时，TUI 还会通过 OSC 7501 向终端报告程序状态（就绪 idle、运行中/手动 `/recap` working、完成 done、失败 error、用户中断/退出清理），非终端输出或测试管道不会收到任何 OSC 序列。可选 `[status_line]` 配置外部状态栏命令（`type` 留空或 `"command"` 且 `command` 非空时启用）：命令经 shell 执行，stdin 收到 Claude Code 兼容 JSON（`session_id`、`model`、`workspace`、`context_window`、`cost`、`thinking`、`terminal_width` 等），stdout 可返回最多 6 行（上限 64KB），仅保留颜色/样式 SGR 转义序列（剥离 OSC 52 剪贴板、光标移动及 C0/C1 控制序列）。默认刷新间隔 2 秒、单次超时 5 秒（`refresh_ms` 最低 250ms，`timeout_ms` 范围 100ms–60s），超时按进程组终止整棵子进程树，非零退出或失败自动回退内置状态栏，并发在途请求最多一个，非终端输出不受影响。`[status_line].mirror_transcript` 默认 `false`（不生成镜像文件、不改 `CLAUDE_CONFIG_DIR`）；显式设为 `true` 才会把当前会话的 Claude Code 格式 JSONL 副本以 0600 权限写到 `$SPARROW_HOME/statusline-claude/projects/sparrow/<session-id>.jsonl`（默认 `~/.sparrow/...`），在 payload 传入 `transcript_path` 并在用户未设置 `CLAUDE_CONFIG_DIR` 时指向镜像目录，供 `claude-powerline` 等工具读取；切会话和正常退出只清理当前会话自己的镜像文件。子进程环境变量经 `provider.ScrubEnv` 清洗（剥离 `*_API_KEY`、`*_TOKEN`、`*_SECRET` 与内部 `SPARROW_*` 变量），只额外注入会话 ID/项目目录（镜像开启且用户未设 `CLAUDE_CONFIG_DIR` 时注入镜像目录）。外部命令拥有与当前 shell 相同的执行权限，其配置由本机用户显式提供，请勿使用来源不明的状态栏脚本。
 

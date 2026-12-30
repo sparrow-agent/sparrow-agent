@@ -1,44 +1,51 @@
 package tui
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
 )
 
-const (
-	autoRecapDelay = 3 * time.Minute
-)
-
-// recapState owns the automatic recap lifecycle: terminal focus, timer and
-// request generations, plus a monotonic conversation version so compaction
-// shrinking the message count cannot suppress future recaps.
+// recapState owns the automatic recap lifecycle: timer and request
+// generations, plus a monotonic conversation version so compaction shrinking
+// the message count cannot suppress future recaps.
 type recapState struct {
 	enabled         bool
-	focused         bool
+	idle            time.Duration
 	timerSeq        int
 	requestSeq      int
+	manualInFlight  int
 	conversationRev int
 	lastAutoRev     int
 }
 
-func newRecapState(enabled bool) recapState {
+// newRecapState builds the recap lifecycle state. A non-positive idle falls
+// back to the configured default so the timer is always armed with a real
+// delay.
+func newRecapState(enabled bool, idle time.Duration) recapState {
+	if idle <= 0 {
+		idle = config.DefaultRecapIdleSeconds * time.Second
+	}
 	return recapState{
 		enabled:     enabled,
-		focused:     true,
+		idle:        idle,
 		lastAutoRev: -1,
 	}
 }
 
 func (r recapState) timerEligible(turns int) bool {
-	return r.enabled && !r.focused && turns >= recap.MinAutoTurns && r.conversationRev > r.lastAutoRev
+	return r.enabled && turns >= recap.MinAutoTurns && r.conversationRev > r.lastAutoRev
 }
 
-// recapTimerMsg fires after the terminal has stayed unfocused long enough.
+// recapTimerMsg fires once the model has stayed idle long enough after the
+// turn that armed it.
 type recapTimerMsg struct {
 	seq   int
 	turns int
@@ -59,11 +66,14 @@ type recapDoneMsg struct {
 func (m *Model) invalidateRecap() {
 	m.recap.timerSeq++
 	m.recap.requestSeq++
+	m.recap.manualInFlight = 0
 }
 
-// scheduleAutoRecap arms a one-shot timer when the model is idle, unfocused,
-// and has enough completed turns. Calling it again replaces the prior timer by
-// advancing the generation.
+// scheduleAutoRecap arms a one-shot timer when the model is idle and has enough
+// completed turns. It is called as a turn finishes (and after a compaction or
+// rebuild rewrites the context), so the recap follows the conversation without
+// waiting for the terminal to lose focus. Calling it again replaces the prior
+// timer by advancing the generation.
 func (m *Model) scheduleAutoRecap() tea.Cmd {
 	if m.running || m.session == nil || m.startRecapFn == nil {
 		return nil
@@ -75,16 +85,24 @@ func (m *Model) scheduleAutoRecap() tea.Cmd {
 	m.recap.timerSeq++
 	seq := m.recap.timerSeq
 	rev := m.recap.conversationRev
-	return tea.Tick(autoRecapDelay, func(time.Time) tea.Msg {
+	return tea.Tick(m.recap.idle, func(time.Time) tea.Msg {
 		return recapTimerMsg{seq: seq, turns: turns, rev: rev}
 	})
 }
 
-// runRecapCommand handles manual /recap in the TUI.
-func (m Model) runRecapCommand() (tea.Model, tea.Cmd) {
-	m.transcript.addUser("/recap")
+// runRecapCommand handles manual /recap in the TUI. The command takes no
+// arguments: anything after "/recap" gets a usage note rather than falling
+// through to the registry's placeholder builtin, which would silently do
+// nothing.
+func (m Model) runRecapCommand(line string) (tea.Model, tea.Cmd) {
+	m.transcript.addUser(line)
 	m.input.Clear()
 	m.menu.close()
+	if arg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "/recap")); arg != "" {
+		m.transcript.addSystem("usage: /recap (no arguments — it summarizes the whole conversation)")
+		m.relayout()
+		return m, nil
+	}
 	if m.session == nil {
 		m.transcript.addSystem("(recap unavailable: no active session)")
 		m.relayout()
@@ -109,6 +127,11 @@ func (m Model) startRecap(turns int, auto bool) (tea.Model, tea.Cmd) {
 	}
 	m.recap.timerSeq++
 	m.recap.requestSeq++
+	if !auto {
+		m.recap.manualInFlight = m.recap.requestSeq
+	} else {
+		m.recap.manualInFlight = 0
+	}
 	cmd := m.startRecapFn(turns, auto, m.recap.requestSeq)
 	if auto {
 		return m, cmd
@@ -128,11 +151,31 @@ func (m Model) handleRecapTimer(msg recapTimerMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
-	if msg.reqSeq != m.recap.requestSeq || m.session == nil {
+	if m.session == nil {
 		return m, nil
 	}
-	if msg.turns != recap.TurnCount(m.session.agentCtx.Messages) {
-		return m, nil
+	turnsChanged := msg.turns != recap.TurnCount(m.session.agentCtx.Messages)
+	if msg.reqSeq != m.recap.requestSeq || turnsChanged {
+		// An automatic recap is opportunistic, so a stale result is simply
+		// dropped. A manual /recap was explicitly awaited: say it was discarded
+		// instead of going silent, and only clear the working state when no
+		// newer run is active.
+		if msg.auto {
+			return m, nil
+		}
+		if turnsChanged {
+			m.transcript.addSystem("recap discarded: the conversation changed while it was being generated")
+		} else {
+			m.transcript.addSystem("recap discarded: superseded by a newer action")
+		}
+		m.relayout()
+		if m.running || m.recap.manualInFlight != 0 {
+			return m, nil
+		}
+		return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap discarded"))
+	}
+	if !msg.auto && m.recap.manualInFlight == msg.reqSeq {
+		m.recap.manualInFlight = 0
 	}
 	if msg.err != nil {
 		if msg.auto {
@@ -141,11 +184,16 @@ func (m Model) handleRecapDone(msg recapDoneMsg) (tea.Model, tea.Cmd) {
 		if errors.Is(msg.err, recap.ErrNothingToRecap) {
 			m.transcript.addSystem("recap: nothing to recap yet")
 			m.relayout()
-			return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Idle"))
+			return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Nothing to recap"))
+		}
+		if errors.Is(msg.err, context.DeadlineExceeded) {
+			m.transcript.addSystem("recap timed out")
+			m.relayout()
+			return m, m.statusCmd(programstatus.Root(programstatus.StateError, "Recap timed out"))
 		}
 		m.transcript.addSystem("recap failed: " + msg.err.Error())
 		m.relayout()
-		return m, m.statusCmd(programstatus.Root(programstatus.StateIdle, "Recap failed"))
+		return m, m.statusCmd(programstatus.Root(programstatus.StateError, "Recap failed"))
 	}
 
 	m.transcript.addSystem("recap: " + msg.text)

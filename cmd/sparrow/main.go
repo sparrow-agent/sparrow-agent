@@ -173,8 +173,13 @@ type cliOptions struct {
 	showThinking bool
 	// showToolCalls controls tool-card visibility in the TUI transcript.
 	showToolCalls bool
-	// autoRecap controls the optional TUI focus-loss recap.
+	// autoRecap controls the optional TUI background recap after each finished
+	// turn.
 	autoRecap bool
+	// autoRecapIdle is how long the model must stay idle after a finished turn
+	// before an automatic recap fires. It is populated by applyFileConfig from
+	// [recap] idle_seconds and defaults to config.DefaultRecapIdleSeconds.
+	autoRecapIdle time.Duration
 	// predictPrompt and predictPromptHistory control optional TUI next-prompt
 	// prediction and whether it samples historical style sources.
 	predictPrompt        bool
@@ -278,7 +283,13 @@ func main() {
 		os.Exit(pkgcmd.Run(os.Args[1], os.Args[2:], os.Stdout, os.Stderr))
 	}
 
-	opts := cliOptions{showThinking: true, showToolCalls: true, autoRecap: true, predictPromptHistory: true}
+	opts := cliOptions{
+		showThinking:         true,
+		showToolCalls:        true,
+		autoRecap:            true,
+		autoRecapIdle:        config.DefaultRecapIdleSeconds * time.Second,
+		predictPromptHistory: true,
+	}
 	flag.StringVarP(&opts.prompt, "print", "p", "", "prompt to run in headless print mode")
 	flag.StringVar(&opts.connection, "connection", "", "select a named [connections.name] gateway")
 	flag.StringVarP(&opts.model, "model", "m", "openrouter/free", "model id to run against (a well-known model name like claude-opus-4-8 or deepseek-chat auto-selects its provider when --provider/--protocol/--base-url are unset)")
@@ -469,6 +480,7 @@ func applyFileConfig(opts *cliOptions, cfg config.FileConfig, changed func(strin
 	opts.showThinking = cfg.IsShowThinking()
 	opts.showToolCalls = cfg.IsShowToolCalls()
 	opts.autoRecap = cfg.Recap.IsEnabled()
+	opts.autoRecapIdle = cfg.Recap.IdleDelay()
 	opts.predictPrompt = cfg.IsPredictPrompt()
 	opts.predictPromptHistory = cfg.IsPredictPromptHistory()
 	opts.statusLine = cfg.StatusLine
@@ -959,6 +971,7 @@ func dispatch(ctx context.Context, opts cliOptions, out, errOut io.Writer) int {
 				HideThinking:               !opts.showThinking,
 				HideToolCalls:              !opts.showToolCalls,
 				AutoRecap:                  opts.autoRecap,
+				AutoRecapIdle:              opts.autoRecapIdle,
 				Dream:                      opts.dreamCfg,
 				PredictPrompt:              opts.predictPrompt,
 				PredictPromptHistory:       opts.predictPromptHistory,

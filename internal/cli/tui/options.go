@@ -122,9 +122,14 @@ type Options struct {
 	HideThinking bool
 	// HideToolCalls suppresses tool-call cards in the transcript.
 	HideToolCalls bool
-	// AutoRecap generates an isolated recap after the terminal stays unfocused.
+	// AutoRecap generates an isolated recap after each finished turn sits idle.
 	// Manual /recap remains available when this is false.
 	AutoRecap bool
+	// AutoRecapIdle is how long the model must stay idle after a finished turn
+	// before an automatic recap fires. cmd/sparrow sets it from [recap]
+	// idle_seconds; zero or negative falls back to
+	// config.DefaultRecapIdleSeconds.
+	AutoRecapIdle time.Duration
 	// Dream is the resolved [dream] configuration for manual /dream, /dream
 	// status, startup background consolidation, and the /memory dream section.
 	Dream dream.Config

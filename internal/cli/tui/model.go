@@ -107,8 +107,8 @@ type Model struct {
 	// prediction owns next-prompt prediction state.
 	prediction predictionState
 
-	// recap owns auto-recap focus tracking, timer/request generations, and the
-	// last turn count already recapped.
+	// recap owns the auto-recap timer/request generations and the monotonic
+	// conversation revision that was last recapped.
 	recap recapState
 
 	// session is the assembled run/persistence state (store, header, growing
@@ -349,7 +349,7 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 		sessionPicker: newSessionPicker(theme),
 		defaultModel:  opts.DefaultModel,
 		spinner:       newSpinner(theme),
-		recap:         newRecapState(opts.AutoRecap),
+		recap:         newRecapState(opts.AutoRecap, opts.AutoRecapIdle),
 		prediction:    newPredictionState(opts.PredictPrompt, opts.PredictPromptHistory),
 		inlineMode:    opts.InlineScroll,
 		pastes:        make(map[int]string),
@@ -528,17 +528,6 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resetInlineFlushedForRedraw()
 		}
 		return m, nil
-
-	case tea.FocusMsg:
-		// Returning to the terminal cancels a pending focus timer, but an
-		// already-started recap is allowed to finish so the user can see it.
-		m.recap.focused = true
-		m.recap.timerSeq++
-		return m, nil
-
-	case tea.BlurMsg:
-		m.recap.focused = false
-		return m, m.scheduleAutoRecap()
 
 	case recapTimerMsg:
 		return m.handleRecapTimer(msg)
@@ -876,11 +865,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner.stop()
 		m.running = false
 		m.rebuilding = false
+		var status, autoRecap tea.Cmd
 		if msg.err != nil {
 			m.transcript.addSystem("compaction failed: " + msg.err.Error() + " (context left unchanged)")
+			status = m.statusCmd(programstatus.Root(programstatus.StateError, msg.err.Error()))
 		} else {
 			m.recap.conversationRev++
 			m.transcript.addSystem(msg.summary)
+			status = m.statusCmd(programstatus.Root(programstatus.StateDone, "Conversation compacted"))
 			if m.session != nil && m.live != nil && m.live.ContextWindow > 0 {
 				tokens := compaction.EstimateContextTokens(m.session.agentCtx.Messages).Tokens
 				m.statusBar.SetTelemetry(telemetryEventView{
@@ -889,6 +881,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					tokens: tokens,
 				})
 			}
+			autoRecap = m.scheduleAutoRecap()
 		}
 		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
 			return m.dispatchQueued()
@@ -898,7 +891,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queued = nil
 		}
 		m.relayout()
-		return m, nil
+		return m, tea.Batch(status, autoRecap)
 
 	case dreamDoneMsg:
 		return m.handleDreamDone(msg)
@@ -919,11 +912,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.spinner.stop()
 		m.running = false
 		m.rebuilding = false
+		var autoRecap tea.Cmd
 		if msg.err != nil {
 			m.transcript.addSystem("rebuild failed: " + msg.err.Error() + " (context left unchanged)")
 		} else {
 			m.recap.conversationRev++
 			m.transcript.addSystem(msg.summary)
+			autoRecap = m.scheduleAutoRecap()
 		}
 		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
 			return m.dispatchQueued()
@@ -933,7 +928,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.queued = nil
 		}
 		m.relayout()
-		return m, nil
+		return m, autoRecap
 
 	case runEndMsg:
 		runElapsed := time.Since(m.spinner.start)
@@ -1815,7 +1810,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.running = true
 		m.rebuilding = true
 		m.relayout()
-		return m, tea.Batch(m.session.compactCmd(), m.tickSpinner())
+		return m, tea.Batch(m.session.compactCmd(), m.tickSpinner(), m.workingStatus("Compacting conversation"))
 	}
 	// /copy copies the most recent assistant reply to the clipboard.
 	if line == "/copy" {
@@ -1948,9 +1943,11 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	}
 	// /recap is intercepted before registry resolution (like /session): it reads
 	// the live conversation and runs an isolated request without mutating or
-	// persisting the session.
-	if line == "/recap" {
-		return m.runRecapCommand()
+	// persisting the session. The space-prefix guard routes "/recap <args>" to
+	// the same handler (which answers with a usage note) instead of letting it
+	// fall through to the registry's no-op placeholder.
+	if line == "/recap" || strings.HasPrefix(line, "/recap ") {
+		return m.runRecapCommand(line)
 	}
 	// /rebuild is intercepted before registry resolution (like /exit): it
 	// reconstructs the shared context from a persisted checkpoint (or falls back
@@ -2862,10 +2859,9 @@ func (m Model) View() tea.View {
 			mouseMode = tea.MouseModeCellMotion
 		}
 		return tea.View{
-			Content:     m.renderContent(),
-			AltScreen:   m.inlineModalActive(),
-			MouseMode:   mouseMode,
-			ReportFocus: true,
+			Content:   m.renderContent(),
+			AltScreen: m.inlineModalActive(),
+			MouseMode: mouseMode,
 		}
 	}
 
@@ -2875,7 +2871,7 @@ func (m Model) View() tea.View {
 	// alt-screen swallows the wheel (no native scrollback), so history could only
 	// be reached via PgUp/PgDn; enabling it lets the wheel scroll the transcript
 	// and drives both scrollbar drag and mouse text selection.
-	return tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion, ReportFocus: true}
+	return tea.View{Content: content, AltScreen: true, MouseMode: tea.MouseModeCellMotion}
 }
 
 // renderContent builds the full-screen shell string (transcript, autocomplete

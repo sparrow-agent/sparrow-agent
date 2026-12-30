@@ -33,6 +33,15 @@ type DreamConfig = pubconfig.DreamSettings
 // aliased to the public config.ReviewConfig type.
 type ReviewConfig = pubconfig.ReviewConfig
 
+// RecapConfig is the [recap] TOML table for automatic session recaps,
+// aliased to the public config.RecapSettings type.
+type RecapConfig = pubconfig.RecapSettings
+
+// DefaultRecapIdleSeconds is how long the model must stay idle after a finished
+// turn before an automatic recap is requested, unless [recap] idle_seconds
+// overrides it.
+const DefaultRecapIdleSeconds = pubconfig.DefaultRecapIdleSeconds
+
 // ParseThinkingLevel validates a configured reasoning-effort level
 // (off|minimal|low|medium|high|xhigh|max). Empty/whitespace input returns
 // ("", nil) so callers can treat an absent field as "use default".

@@ -426,15 +426,36 @@ type DreamSettings struct {
 	Model          string `toml:"model,omitempty" json:"model,omitempty"`
 }
 
+// DefaultRecapIdleSeconds is how long the model must stay idle after a finished
+// turn before an automatic recap is requested, unless [recap] idle_seconds
+// overrides it.
+const DefaultRecapIdleSeconds = 60
+
 // RecapSettings controls optional automatic TUI recaps. Manual /recap remains
-// available regardless of this setting.
+// available regardless of this setting. Enabled is a pointer so an absent key
+// (nil) stays distinct from an explicit false: nil is treated as true, only
+// enabled = false turns auto-recap off. IdleSeconds debounces the trigger:
+// automatic recaps only run once a finished turn has sat idle that long, so
+// typing the next prompt right away does not spend a provider request.
 type RecapSettings struct {
-	Enabled *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Enabled     *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	IdleSeconds *int  `toml:"idle_seconds,omitempty" json:"idleSeconds,omitempty"`
 }
 
 // IsEnabled reports the default-on automatic recap setting.
 func (r RecapSettings) IsEnabled() bool {
 	return r.Enabled == nil || *r.Enabled
+}
+
+// IdleDelay returns how long the model must stay idle after a finished turn
+// before an automatic recap is requested. An absent or non-positive
+// idle_seconds falls back to DefaultRecapIdleSeconds.
+func (r RecapSettings) IdleDelay() time.Duration {
+	secs := DefaultRecapIdleSeconds
+	if r.IdleSeconds != nil && *r.IdleSeconds > 0 {
+		secs = *r.IdleSeconds
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // ResolvedMemorySettings bundles the resolved [memory]/[checkpoint]/[compaction]
@@ -1036,6 +1057,14 @@ func cloneConfig(cfg Config) Config {
 	if cfg.Review.Enabled != nil {
 		v := *cfg.Review.Enabled
 		out.Review.Enabled = &v
+	}
+	if cfg.Recap.Enabled != nil {
+		v := *cfg.Recap.Enabled
+		out.Recap.Enabled = &v
+	}
+	if cfg.Recap.IdleSeconds != nil {
+		v := *cfg.Recap.IdleSeconds
+		out.Recap.IdleSeconds = &v
 	}
 	if cfg.Swarm.Models != nil {
 		out.Swarm.Models = maps.Clone(cfg.Swarm.Models)
