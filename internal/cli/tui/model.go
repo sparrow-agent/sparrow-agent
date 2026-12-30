@@ -851,6 +851,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.pumpNext()
 
+	case toolBatchEndMsg:
+		m.transcript.markBatchSettled(msg.batchID)
+		m.transcript.reflow()
+		return m, m.pumpNext()
+
 	case compactionStartMsg:
 		m.spinner.pin("Compacting conversation")
 		return m, m.pumpNext()

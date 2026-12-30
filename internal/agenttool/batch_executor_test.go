@@ -293,4 +293,30 @@ func TestBatchTagsStartEventsWithBatchIdentity(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("emits batch end event even with prepare failure", func(t *testing.T) {
+		reg := registerAll(t, echoTool("ok", agentcore.ToolExecutionParallel, false))
+		cfg := BatchConfig{ToolExecutorConfig: ToolExecutorConfig{Registry: reg}}
+		var mu sync.Mutex
+		var starts []agentcore.ToolExecutionStartEvent
+		var batchEnds []agentcore.ToolBatchEndEvent
+		emit := func(_ context.Context, ev agentcore.AgentEvent) error {
+			mu.Lock()
+			defer mu.Unlock()
+			switch e := ev.(type) {
+			case agentcore.ToolExecutionStartEvent:
+				starts = append(starts, e)
+			case agentcore.ToolBatchEndEvent:
+				batchEnds = append(batchEnds, e)
+			}
+			return nil
+		}
+		ExecuteToolCalls(context.Background(), cfg, callsFor("ok", "missing"), emit)
+		if len(starts) != 1 || starts[0].BatchSize != 2 {
+			t.Fatalf("starts = %+v, want 1 start with BatchSize=2", starts)
+		}
+		if len(batchEnds) != 1 || batchEnds[0].BatchID != starts[0].BatchID {
+			t.Fatalf("batchEnds = %+v, want single ToolBatchEndEvent with BatchID=%d", batchEnds, starts[0].BatchID)
+		}
+	})
 }

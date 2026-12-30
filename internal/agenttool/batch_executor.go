@@ -89,6 +89,10 @@ func ExecuteToolCalls(ctx context.Context, cfg BatchConfig, calls []agentcore.Ag
 		wg.Wait()
 	}
 
+	if emit != nil {
+		_ = emit(ctx, agentcore.ToolBatchEndEvent{BatchID: batchID})
+	}
+
 	// Whole batch terminates only when every result terminates (pi semantics).
 	allTerminate := true
 	for _, t := range terminates {

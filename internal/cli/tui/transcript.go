@@ -87,6 +87,10 @@ type activityBlock struct {
 	spilledCards      int
 	spilledThoughtLen int
 	spilledSummary    bool
+	// settledBatches records batches for which ToolBatchEndEvent has arrived,
+	// so a batch whose prepareToolCall failures skipped ToolExecutionStartEvent
+	// (leaving count < batchSize) still settles instead of sticking in-flight.
+	settledBatches map[int]bool
 }
 
 // spilled reports whether any part of the group has already gone to scrollback.
@@ -1179,20 +1183,76 @@ func cardRuns(tools []*toolCard) []cardRun {
 	return runs
 }
 
+// markBatchSettled records that all calls of batchID have finished executing.
+func (t *transcript) markBatchSettled(batchID int) {
+	if batchID == 0 {
+		return
+	}
+	var target *activityBlock
+	if t.activeActivity >= 0 && t.activeActivity < len(t.blocks) &&
+		t.blocks[t.activeActivity].activity != nil {
+		target = t.blocks[t.activeActivity].activity
+	} else {
+		for i := len(t.blocks) - 1; i >= 0; i-- {
+			a := t.blocks[i].activity
+			if a == nil {
+				continue
+			}
+			for _, c := range a.tools {
+				if c != nil && c.batch == batchID {
+					target = a
+					break
+				}
+			}
+			if target != nil {
+				break
+			}
+		}
+	}
+	if target == nil {
+		return
+	}
+	if target.settledBatches == nil {
+		target.settledBatches = make(map[int]bool)
+	}
+	target.settledBatches[batchID] = true
+}
+
 // inFlightBatches reports the batches of this group that are still in flight:
-// at least one of their calls is executing. We intentionally do NOT treat
-// count < batchSize as in-flight because prepareToolCall failures (unknown tool,
-// schema validation error, beforeToolCall block, abort) never emit
-// ToolExecutionStartEvent — checking count < batchSize would leave those
-// batches stuck in-flight forever.
+// at least one of their calls is executing, or fewer than batchSize starts have
+// arrived and ToolBatchEndEvent has not yet settled the batch. Keeping the
+// count < size guard until settlement prevents a fast high-index call from
+// spilling before a slower low-index sibling inserts ahead of it, while
+// settledBatches ensures prepareToolCall failures (which emit no start event)
+// never leave a batch stuck in-flight.
 func (a *activityBlock) inFlightBatches() map[int]bool {
-	inFlight := map[int]bool{}
+	type progress struct {
+		count   int
+		size    int
+		running bool
+	}
+	seen := map[int]*progress{}
 	for _, card := range a.tools {
 		if card == nil || card.batch == 0 {
 			continue
 		}
+		p := seen[card.batch]
+		if p == nil {
+			p = &progress{}
+			seen[card.batch] = p
+		}
+		p.count++
+		if card.batchSize > p.size {
+			p.size = card.batchSize
+		}
 		if card.state == cardRunning {
-			inFlight[card.batch] = true
+			p.running = true
+		}
+	}
+	inFlight := make(map[int]bool, len(seen))
+	for id, p := range seen {
+		if p.running || (!a.settledBatches[id] && p.size > 0 && p.count < p.size) {
+			inFlight[id] = true
 		}
 	}
 	return inFlight

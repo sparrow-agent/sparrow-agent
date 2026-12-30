@@ -22,6 +22,7 @@ const (
 	EventToolExecutionStart  = "tool_execution_start"
 	EventToolExecutionUpdate = "tool_execution_update"
 	EventToolExecutionEnd    = "tool_execution_end"
+	EventToolBatchEnd        = "tool_batch_end"
 	EventCompaction          = "compaction"
 	EventCompactionStart     = "compaction_start"
 	EventTelemetry           = "telemetry"
@@ -102,6 +103,14 @@ type ToolExecutionEndEvent struct {
 	ToolName   string
 	Result     AgentToolResult
 	IsError    bool
+}
+
+// ToolBatchEndEvent is emitted once all calls in an ExecuteToolCalls batch have
+// completed, including any calls that failed prepareToolCall or were aborted
+// before emitting ToolExecutionStartEvent. Consumers use it to settle a batch
+// whose observed start-event count is lower than BatchSize.
+type ToolBatchEndEvent struct {
+	BatchID int
 }
 
 // CompactionEvent is emitted when the loop compacts the context window, either
@@ -227,6 +236,7 @@ func (MessageEndEvent) isAgentEvent()          {}
 func (ToolExecutionStartEvent) isAgentEvent()  {}
 func (ToolExecutionUpdateEvent) isAgentEvent() {}
 func (ToolExecutionEndEvent) isAgentEvent()    {}
+func (ToolBatchEndEvent) isAgentEvent()        {}
 func (CompactionEvent) isAgentEvent()          {}
 func (CompactionStartEvent) isAgentEvent()     {}
 func (TelemetryEvent) isAgentEvent()           {}
@@ -242,6 +252,7 @@ func (MessageEndEvent) EventType() string          { return EventMessageEnd }
 func (ToolExecutionStartEvent) EventType() string  { return EventToolExecutionStart }
 func (ToolExecutionUpdateEvent) EventType() string { return EventToolExecutionUpdate }
 func (ToolExecutionEndEvent) EventType() string    { return EventToolExecutionEnd }
+func (ToolBatchEndEvent) EventType() string        { return EventToolBatchEnd }
 func (CompactionEvent) EventType() string          { return EventCompaction }
 func (CompactionStartEvent) EventType() string     { return EventCompactionStart }
 func (TelemetryEvent) EventType() string           { return EventTelemetry }

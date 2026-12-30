@@ -66,6 +66,12 @@ type toolEndMsg struct {
 	details any
 }
 
+// toolBatchEndMsg signals that all calls in an ExecuteToolCalls batch have
+// completed, even if some failed before emitting ToolExecutionStartEvent.
+type toolBatchEndMsg struct {
+	batchID int
+}
+
 // subagentProgressMsg carries a running sub-agent's structured progress
 // (translated from agentcore.SubAgentProgressEvent). id is the parent task
 // tool-call id (the row key, matching the task's toolStartMsg/toolEndMsg id);

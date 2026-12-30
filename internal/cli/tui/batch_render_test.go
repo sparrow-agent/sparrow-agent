@@ -305,8 +305,8 @@ func TestTranscriptBatchMissingStartEventDoesNotStickInFlight(t *testing.T) {
 	tr.setSize(100, 45)
 	tr.startActivity()
 	// Batch of size 3 where call 1 failed in prepareToolCall and never emitted
-	// ToolExecutionStartEvent: once calls 0 and 2 complete, the batch must NOT
-	// stay stuck in-flight.
+	// ToolExecutionStartEvent: before ToolBatchEndEvent arrives, the batch stays
+	// in-flight so a late sibling cannot be inserted behind spilledCards.
 	c0 := batchCard(8, 3, 0, "bash", "echo 0", cardSuccess, 2)
 	c0.expanded = true
 	c2 := batchCard(8, 3, 2, "bash", "echo 2", cardSuccess, 2)
@@ -315,11 +315,59 @@ func TestTranscriptBatchMissingStartEventDoesNotStickInFlight(t *testing.T) {
 	tr.addToolCard(c2)
 	tr.finalizeActivity(time.Second, "")
 
+	if !tr.blocks[0].activity.inFlightBatches()[8] {
+		t.Fatal("incomplete batch must stay in-flight before ToolBatchEndEvent settles it")
+	}
+
+	// Once ToolBatchEndEvent arrives, the batch settles even with count < size.
+	tr.markBatchSettled(8)
 	if tr.blocks[0].activity.inFlightBatches()[8] {
-		t.Fatal("batch with missing start event must not stay stuck in-flight after remaining cards complete")
+		t.Fatal("batch with missing start event must settle once markBatchSettled is called")
 	}
 	out := stripANSI(tr.renderAll())
 	if !strings.Contains(out, "echo 0 row00") || !strings.Contains(out, "echo 2 row00") {
 		t.Fatalf("completed expanded cards should show their output:\n%s", out)
+	}
+}
+
+func TestTranscriptBatchHighIndexFinishesBeforeLowIndexDoesNotDropCard(t *testing.T) {
+	tr := newTranscript(DefaultTheme())
+	tr.setSize(100, 45)
+	tr.startActivity()
+	// Call 2 of a 3-call parallel batch finishes before calls 0 and 1 start.
+	c2 := batchCard(12, 3, 2, "bash", "cmd-2", cardSuccess, 4)
+	c2.expanded = true
+	tr.addToolCard(c2)
+	tr.finalizeActivity(time.Second, "")
+
+	if chunk := tr.spillLiveOverflow(4); chunk != "" {
+		t.Fatalf("high-index card must not spill while lower-index siblings have not started:\n%s", stripANSI(chunk))
+	}
+
+	c0 := batchCard(12, 3, 0, "bash", "cmd-0", cardSuccess, 4)
+	c0.expanded = true
+	c1 := batchCard(12, 3, 1, "bash", "cmd-1", cardSuccess, 4)
+	c1.expanded = true
+	tr.addToolCard(c0)
+	tr.addToolCard(c1)
+
+	var printed []string
+	for i := 0; i < 16; i++ {
+		chunk := tr.spillLiveOverflow(8)
+		if chunk == "" {
+			break
+		}
+		printed = append(printed, chunk)
+	}
+	spilled := stripANSI(strings.Join(printed, "\n"))
+	visible := spilled + "\n" + stripANSI(tr.liveView(8))
+	for i := 0; i < 3; i++ {
+		label := fmt.Sprintf("bash(cmd-%d)", i)
+		if got := strings.Count(visible, label); got != 1 {
+			t.Errorf("%s appeared %d times (want 1) across spilled+live:\n%s", label, got, visible)
+		}
+	}
+	if i0, i1, i2 := strings.Index(visible, "bash(cmd-0)"), strings.Index(visible, "bash(cmd-1)"), strings.Index(visible, "bash(cmd-2)"); !(i0 < i1 && i1 < i2) {
+		t.Fatalf("cards out of source order (indices %d, %d, %d):\n%s", i0, i1, i2, visible)
 	}
 }
