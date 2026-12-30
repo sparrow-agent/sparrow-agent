@@ -42,10 +42,11 @@ model = "claude-opus-4-8"
 # predict_prompt = false
 # predict_prompt_history = true
 
-# Generate a private one-line recap after the TUI stays unfocused. Manual
+# Generate a private one-line recap after a finished turn sits idle. Manual
 # /recap is always available and never modifies the conversation.
 # [recap]
 # enabled = true
+# idle_seconds = 60    # idle time after a finished turn before a recap is requested
 
 # [status_line] configures an optional external TUI bottom status line command.
 # type defaults to "command". It runs through the shell with a Claude Code-style

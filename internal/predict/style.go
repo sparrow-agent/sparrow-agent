@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/digest"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 )
@@ -174,7 +175,7 @@ func buildStyleBlock(samples []string) string {
 	var lines []string
 	used := 0
 	for _, raw := range samples {
-		text := truncateRunes(oneLine(raw), maxStyleSampleChars)
+		text := digest.TruncateRunes(oneLine(raw), maxStyleSampleChars)
 		if text == "" || seen[text] {
 			continue
 		}
@@ -189,7 +190,7 @@ func buildStyleBlock(samples []string) string {
 			if room <= 0 {
 				break
 			}
-			line = "- " + truncateRunes(text, room)
+			line = "- " + digest.TruncateRunes(text, room)
 			n = utf8.RuneCountInString(line) + 1
 		}
 		lines = append(lines, line)

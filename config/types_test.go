@@ -3,8 +3,11 @@ package config
 import (
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -117,6 +120,35 @@ func TestConfig_JSONOmitsAPIKey(t *testing.T) {
 	}
 	if strings.Contains(string(data), "sk-super-secret-value") || strings.Contains(string(data), "api_key") || strings.Contains(string(data), "apiKey") {
 		t.Fatalf("APIKey leaked into JSON: %s", data)
+	}
+}
+
+func TestRecapSettings_IdleDelayAndTOML(t *testing.T) {
+	if got := (RecapSettings{}).IdleDelay(); got != DefaultRecapIdleSeconds*time.Second {
+		t.Fatalf("absent idle_seconds = %v, want %ds", got, DefaultRecapIdleSeconds)
+	}
+	zero, negative := 0, -5
+	for _, v := range []*int{&zero, &negative} {
+		if got := (RecapSettings{IdleSeconds: v}).IdleDelay(); got != DefaultRecapIdleSeconds*time.Second {
+			t.Fatalf("non-positive idle_seconds = %v, want default", got)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[recap]\nidle_seconds = 45\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := NewStore(path).Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", res.Diagnostics)
+	}
+	if got := res.Config.Recap.IdleDelay(); got != 45*time.Second {
+		t.Fatalf("idle_seconds = 45 resolved to %v, want 45s", got)
+	}
+	if !res.Config.Recap.IsEnabled() {
+		t.Fatal("idle_seconds alone must leave auto recap enabled")
 	}
 }
 
