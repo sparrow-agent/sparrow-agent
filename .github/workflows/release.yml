@@ -1,4 +1,4 @@
-# 推送形如 v* 的 tag 时，用 goreleaser 构建并发布 GitHub Release。
+# 推送形如 v* 的 tag 时，先独立完成 Ubuntu 与 Windows 全量验证，再用 goreleaser 构建并发布 GitHub Release。
 name: release
 
 on:
@@ -6,17 +6,137 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOWORK: "off"
 
 jobs:
-  goreleaser:
+  verify-ubuntu:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '>=22.19.0 <23'
+
+      - name: Run full checks
+        run: make check
+
+      - name: Build
+        run: go build ./...
+
+      - name: Cross-compile and vet for Windows (amd64)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Cross-compile for Windows (arm64)
+        env:
+          GOOS: windows
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Cross-compile for macOS (arm64)
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Test release note links
+        run: bash scripts/extract-release-notes_test.sh
+
+      - name: Test pigo release watcher
+        run: bash scripts/watch-pigo-release_test.sh
+
+      - name: Test AI review trigger guard
+        run: bash scripts/check-ai-review-trigger_test.sh
+
+      - name: Test AI review workflow
+        run: bash scripts/check-ai-review-workflow_test.sh
+
+      - name: Test AI review guard
+        run: node scripts/check-ai-review-guard_test.mjs
+
+      - name: Test nightly planner and notifier
+        run: bash scripts/check-nightly-plan_test.sh
+
+      - name: Verify release notes in CHANGELOG.md
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          prev_tag=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          PREV_TAG="${prev_tag}" bash scripts/extract-release-notes.sh "${GITHUB_REF_NAME}" CHANGELOG.md > /dev/null
+
+      - name: Check GoReleaser config
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+
+  verify-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build (Windows)
+        run: go build ./...
+
+      - name: Vet (Windows)
+        run: go vet ./...
+
+      - name: Test selfupdate (Windows)
+        run: go test -v ./internal/selfupdate/...
+
+      - name: Smoke test install.ps1 (PowerShell 5.1)
+        shell: powershell
+        run: '& ./scripts/smoke-test-install-ps1.ps1'
+
+  goreleaser:
+    needs: [verify-ubuntu, verify-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
