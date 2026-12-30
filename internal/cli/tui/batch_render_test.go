@@ -298,6 +298,38 @@ func TestTranscriptToggleActivityRowOnMergedRun(t *testing.T) {
 	if !tr.cardsExpanded {
 		t.Error("toggling merged row in current turn should set cardsExpanded=true")
 	}
+
+	// Clicking a forced-merged live run must not silently flip an already
+	// expanded preference off.
+	tr2 := newTranscript(DefaultTheme())
+	tr2.setSize(100, 45)
+	tr2.startActivity()
+	liveCards := make([]*toolCard, 2)
+	for i := range liveCards {
+		liveCards[i] = batchCard(6, 2, i, "bash", fmt.Sprintf("live-%d", i), cardRunning, 0)
+		liveCards[i].expanded = true
+		tr2.addToolCard(liveCards[i])
+	}
+	tr2.finalizeActivity(time.Second, "")
+	liveLines := strings.Split(stripANSI(tr2.renderAll()), "\n")
+	liveRow := -1
+	for i, ln := range liveLines {
+		if strings.Contains(ln, "bash × 2") {
+			liveRow = i
+			break
+		}
+	}
+	if liveRow < 0 {
+		t.Fatalf("live merged row not found:\n%s", strings.Join(liveLines, "\n"))
+	}
+	if tr2.toggleAtRow(liveRow) {
+		t.Fatal("clicking a live forced-merged row should be ignored")
+	}
+	for i, c := range liveCards {
+		if !c.expanded {
+			t.Errorf("live card[%d] lost expanded preference", i)
+		}
+	}
 }
 
 func TestTranscriptBatchMissingStartEventDoesNotStickInFlight(t *testing.T) {

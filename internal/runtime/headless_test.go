@@ -91,6 +91,9 @@ func TestRunHeadlessStreamJSON(t *testing.T) {
 	if !contains(types, agentcore.EventToolExecutionEnd) {
 		t.Errorf("expected a tool_execution_end event, got %v", types)
 	}
+	if contains(types, agentcore.EventToolBatchEnd) {
+		t.Errorf("internal tool_batch_end must not leak into stream-json, got %v", types)
+	}
 }
 
 // TestRunHeadlessStreamJSONSessionID verifies that when RunConfig.SessionID is

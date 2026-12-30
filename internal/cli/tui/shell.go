@@ -89,7 +89,7 @@ func (m Model) handleShellChunk(msg shellChunkMsg) (tea.Model, tea.Cmd) {
 			m.shellOutput = m.shellOutput[cut:]
 		}
 		if m.shellCard != nil && (msg.id == "" || m.shellCard.id == msg.id) {
-			m.shellCard.response = parseToolResult(m.shellOutput)
+			m.shellCard.response = parseToolResultFor(m.shellCard.name, m.shellOutput)
 			m.transcript.reflow()
 		}
 	}
@@ -113,7 +113,7 @@ func (m Model) handleShellDone(msg shellDoneMsg) (tea.Model, tea.Cmd) {
 		} else {
 			m.shellCard.state = cardWarn
 		}
-		m.shellCard.response = parseToolResult(formatShellCardResult(msg.res, msg.exclude))
+		m.shellCard.response = parseToolResultFor(m.shellCard.name, formatShellCardResult(msg.res, msg.exclude))
 		m.transcript.reflow()
 	}
 	m.shellCard = nil

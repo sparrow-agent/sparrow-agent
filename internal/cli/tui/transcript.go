@@ -722,6 +722,12 @@ func (t *transcript) toggleActivityRow(index, offset int) bool {
 		merge := len(cards) > 1 && !runWarns(cards) && (live || !runExpanded(cards))
 		if merge {
 			if offset == row {
+				// While the batch is live it is forced-collapsed regardless of
+				// card.expanded, so toggling based on runExpanded would flip
+				// an already-expanded preference off with no visible change.
+				if live {
+					return false
+				}
 				expand := !runExpanded(cards)
 				for _, c := range cards {
 					c.expanded = expand

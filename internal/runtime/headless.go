@@ -187,6 +187,11 @@ func writeProgressLine(w io.Writer, ev agentcore.SubAgentProgressEvent) {
 // by a newline, onto w. The envelope always carries a "type" discriminant so a
 // consumer can dispatch without positional knowledge.
 func writeEventJSON(w io.Writer, ev agentcore.AgentEvent) error {
+	// ToolBatchEndEvent is an internal TUI settlement signal; keep it out of
+	// the public stream-json wire protocol.
+	if _, ok := ev.(agentcore.ToolBatchEndEvent); ok {
+		return nil
+	}
 	env := eventEnvelope(ev)
 	b, err := json.Marshal(env)
 	if err != nil {
