@@ -13,6 +13,19 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 )
 
+// selectConfigEntry walks the highlight down until the row for key is selected.
+func selectConfigEntry(t *testing.T, m Model, key string) Model {
+	t.Helper()
+	for i := 0; i <= len(m.configPicker.entries); i++ {
+		if e := m.selectedConfigEntry(); e != nil && strings.EqualFold(e.key(), key) {
+			return m
+		}
+		m = apply(t, m, keyPress("down"))
+	}
+	t.Fatalf("config key %q not reachable in picker", key)
+	return m
+}
+
 func TestSlashConfigOpensPicker(t *testing.T) {
 	m := NewModel(Options{})
 	m.configPath = filepath.Join(t.TempDir(), "config.toml")
@@ -26,13 +39,14 @@ func TestSlashConfigOpensPicker(t *testing.T) {
 	for _, want := range []string{
 		"Settings", "Status", "Config", "Usage", "Stats",
 		"Search settings…",
+		"Tool profile",
 		"Show thinking",
 		"Show tool calls",
 		"Disable built-in tools",
 		"Persistent memory",
 		"on", "off",
 		"↑/↓ to navigate",
-		"space to toggle",
+		"space to toggle/pick",
 		"/ to search",
 		"esc to close",
 	} {
@@ -51,13 +65,14 @@ func TestConfigPickerTogglePersistsAndAppliesLive(t *testing.T) {
 	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	next, _ := m.runSlash("/config")
 	m = next.(Model)
-	if !m.configPicker.entries[0].value {
+	m = selectConfigEntry(t, m, "show_thinking")
+	if !m.selectedConfigEntry().value {
 		t.Fatal("show_thinking should start true")
 	}
 
-	// Space toggles the highlighted (first) setting and saves immediately.
+	// Space toggles the highlighted setting and saves immediately.
 	m = apply(t, m, keyPress("space"))
-	if m.configPicker.entries[0].value || m.transcript.showThinking {
+	if m.selectedConfigEntry().value || m.transcript.showThinking {
 		t.Error("space should toggle show_thinking off and apply it live")
 	}
 	cfg, err := config.LoadFileConfig(m.configPath)
@@ -244,8 +259,8 @@ func TestConfigPickerTabsSearchAndScroll(t *testing.T) {
 	if !strings.Contains(filtered, "Show thinking") || strings.Contains(filtered, "Auto recap") {
 		t.Errorf("search filtering wrong:\n%s", filtered)
 	}
-	if m.configPicker.selected != 0 {
-		t.Fatalf("filtered selection = %d, want show_thinking index 0", m.configPicker.selected)
+	if e := m.selectedConfigEntry(); e == nil || e.key() != "show_thinking" {
+		t.Fatalf("filtered selection = %+v, want show_thinking", e)
 	}
 	// Enter leaves search mode keeping the filter; space toggles the result.
 	m = apply(t, m, keyPress("enter"))
@@ -279,5 +294,118 @@ func TestConfigPickerTabsSearchAndScroll(t *testing.T) {
 	view := stripANSI(small.renderContent())
 	if !strings.Contains(view, "↓ ") || !strings.Contains(view, " more") {
 		t.Errorf("small config picker should show more-below indicator:\n%s", view)
+	}
+}
+
+func TestConfigToolProfilePickerPicksOption(t *testing.T) {
+	m := NewModel(Options{})
+	m.configPath = filepath.Join(t.TempDir(), "config.toml")
+	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	next, _ := m.runSlash("/config")
+	m = next.(Model)
+
+	entry := m.selectedConfigEntry()
+	if entry == nil || !entry.isChoice || entry.key() != "tool_profile" {
+		t.Fatalf("first row should be tool_profile, got %+v", entry)
+	}
+	if got := entry.choiceValue(); got != "full" {
+		t.Fatalf("unset tool_profile shows %q, want full", got)
+	}
+	if view := stripANSI(m.renderContent()); !strings.Contains(view, "Tool profile") {
+		t.Errorf("picker should render the tool profile row:\n%s", view)
+	}
+
+	// Enter expands the option list, ↑/↓ move inside it, Enter picks.
+	m = apply(t, m, keyPress("enter"))
+	if !m.configPicker.optionOpen {
+		t.Fatal("enter on tool_profile should expand its options")
+	}
+	view := stripANSI(m.renderContent())
+	for _, opt := range []string{"full", "coding", "minimal", "bash-only"} {
+		if !strings.Contains(view, opt) {
+			t.Errorf("expanded option list missing %q:\n%s", opt, view)
+		}
+	}
+	for range 3 {
+		m = apply(t, m, keyPress("down"))
+	}
+	m = apply(t, m, keyPress("enter"))
+	if m.configPicker.optionOpen {
+		t.Error("picking an option should collapse the list")
+	}
+	cfg, err := config.LoadFileConfig(m.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ToolProfile != "bash-only" {
+		t.Fatalf("tool_profile = %q, want bash-only", cfg.ToolProfile)
+	}
+	if m.selectedConfigEntry().choiceValue() != "bash-only" {
+		t.Errorf("row value = %q, want bash-only", m.selectedConfigEntry().choiceValue())
+	}
+	if !strings.Contains(stripANSI(m.renderContent()), "next launch") {
+		t.Errorf("picker should note the change applies next launch:\n%s", stripANSI(m.renderContent()))
+	}
+
+	// Esc inside the expanded list collapses it without changing anything.
+	m = apply(t, m, keyPress("enter"))
+	m = apply(t, m, keyPress("up"))
+	m = apply(t, m, keyPress("esc"))
+	if m.configPicker.optionOpen {
+		t.Error("esc should collapse the option list")
+	}
+	if !m.configPicker.active {
+		t.Error("esc inside the option list should not close the picker")
+	}
+	cfg, err = config.LoadFileConfig(m.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ToolProfile != "bash-only" {
+		t.Errorf("esc must not persist a highlight; tool_profile = %q", cfg.ToolProfile)
+	}
+}
+
+func TestSlashConfigToolProfileDirect(t *testing.T) {
+	m := NewModel(Options{})
+	m.configPath = filepath.Join(t.TempDir(), "config.toml")
+
+	next, _ := m.runSlash("/config tool_profile CODING")
+	m = next.(Model)
+	cfg, err := config.LoadFileConfig(m.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ToolProfile != "coding" {
+		t.Fatalf("tool_profile = %q, want coding", cfg.ToolProfile)
+	}
+
+	// Bare key advances to the next option (coding -> minimal).
+	next, _ = m.runSlash("/config tool_profile")
+	m = next.(Model)
+	cfg, _ = config.LoadFileConfig(m.configPath)
+	if cfg.ToolProfile != "minimal" {
+		t.Errorf("bare /config tool_profile = %q, want minimal", cfg.ToolProfile)
+	}
+
+	// An unknown option is rejected and leaves the file untouched.
+	before, _ := os.ReadFile(m.configPath)
+	next, _ = m.runSlash("/config tool_profile everything")
+	m = next.(Model)
+	joined := strings.Join(blockTexts(m.transcript), "\n")
+	if !strings.Contains(joined, `invalid tool_profile "everything"`) {
+		t.Errorf("expected invalid option error:\n%s", joined)
+	}
+	after, _ := os.ReadFile(m.configPath)
+	if string(after) != string(before) {
+		t.Error("invalid option should not modify config")
+	}
+
+	// /config list reports the enumerated setting.
+	next, _ = m.runSlash("/config list")
+	m = next.(Model)
+	joined = strings.Join(blockTexts(m.transcript), "\n")
+	if !strings.Contains(joined, "tool_profile") || !strings.Contains(joined, "minimal") {
+		t.Errorf("/config list missing tool_profile state:\n%s", joined)
 	}
 }

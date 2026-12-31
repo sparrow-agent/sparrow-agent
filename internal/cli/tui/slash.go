@@ -69,6 +69,12 @@ func newSlashRegistryWithWarnings(opts Options, live *cli.LiveConfig, creds *pro
 		swarmMgr = opts.Swarm
 	}
 	swarm.RegisterCommand(reg, swarmMgr)
+	reg.AddBuiltin(runtime.SlashCommand{
+		Name:         "config",
+		ArgumentHint: "[key] [value]",
+		Description:  "view or change config.toml options (switches and tool_profile)",
+		Action:       func(string) string { return "" },
+	})
 	return reg, warns
 }
 

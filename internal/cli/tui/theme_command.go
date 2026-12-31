@@ -66,23 +66,31 @@ func (m Model) runThemeCommand(line string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// applyTheme swaps the active palette across every themed component: the
-// transcript (including cached blocks and banner), status bar, slash menu,
-// spinner, sub-agent panel (rendered from m.theme), and the Markdown renderer.
-func (m *Model) applyTheme(th Theme) {
+// applyThemePalette swaps the active palette across every themed component
+// without requesting a full inline scrollback redraw. BackgroundColorMsg uses
+// this directly so a late OSC 11 reply after the banner pin has timed out
+// updates the live theme without reprinting already-flushed scrollback blocks.
+func (m *Model) applyThemePalette(th Theme) {
 	m.theme = th
 	SetMarkdownDark(th.Dark)
 	m.statusBar.theme = th
 	m.menu.theme = th
 	m.spinner.theme = th
 	m.input.setTheme(th)
-	m.transcript.replaceBanner(renderBanner(th, m.opts, m.cwd))
+	m.transcript.replaceBanner(renderBanner(th, m.bannerOptions(), m.cwd))
 	m.transcript.setTheme(th)
-	if m.inlineMode {
-		m.resetInlineFlushedForRedraw()
-	}
 	if m.width > 0 && m.height > 0 {
 		m.relayout()
+	}
+}
+
+// applyTheme swaps the active palette across every themed component: the
+// transcript (including cached blocks and banner), status bar, slash menu,
+// spinner, sub-agent panel (rendered from m.theme), and the Markdown renderer.
+func (m *Model) applyTheme(th Theme) {
+	m.applyThemePalette(th)
+	if m.inlineMode {
+		m.resetInlineFlushedForRedraw()
 	}
 }
 
