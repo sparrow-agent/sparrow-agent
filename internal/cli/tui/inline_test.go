@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
@@ -356,5 +357,193 @@ func TestInlineAltOExpandsHistoricalToolCardsAndShowsHint(t *testing.T) {
 	m = next.(Model)
 	if firstCard.expanded || secondCard.expanded {
 		t.Fatalf("second Alt+O should collapse all cards, got first=%v second=%v", firstCard.expanded, secondCard.expanded)
+	}
+}
+
+func TestInlineBackgroundColorMsgRepaintsPinnedBanner(t *testing.T) {
+	defer SetMarkdownDark(true)
+	m := NewModel(Options{InlineScroll: true, Theme: "auto"})
+	m.transcript.addBanner("STARTUP BANNER")
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+	if !m.awaitingBackground || !m.transcript.bannerPinned {
+		t.Fatal("inline auto theme should keep the banner pinned until the OSC 11 reply")
+	}
+	if m.transcript.flushed != 0 {
+		t.Fatalf("pinned banner must not be flushed before the probe resolves, flushed = %d", m.transcript.flushed)
+	}
+	if !strings.Contains(stripANSI(m.View().Content), "STARTUP BANNER") {
+		t.Fatal("pinned banner should render in the live inline view")
+	}
+
+	// Flip dark -> light via BackgroundColorMsg (white background).
+	next, _ := m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#ffffff")})
+	m = next.(Model)
+	if m.theme.Dark {
+		t.Fatal("expected auto theme to switch to light palette")
+	}
+	if m.awaitingBackground || m.transcript.bannerPinned {
+		t.Fatal("background reply must release the banner pin")
+	}
+	if m.pendingClearScreen {
+		t.Fatal("banner repaint must not request a clear screen; inline ClearScreen cannot erase scrollback")
+	}
+	if m.transcript.flushed != 1 || len(m.pendingPrint) != 1 {
+		t.Fatalf("expected the banner drained once after release, flushed=%d pending=%d",
+			m.transcript.flushed, len(m.pendingPrint))
+	}
+	if strings.Contains(stripANSI(m.View().Content), "STARTUP BANNER") {
+		t.Fatal("released banner should leave the live inline view")
+	}
+	if m.printDeferred {
+		next, flushCmd := m.Update(flushScrollbackMsg{})
+		m = next.(Model)
+		if flushCmd == nil {
+			t.Fatal("expected deferred banner flush on flushScrollbackMsg")
+		}
+		if len(m.pendingPrint) != 0 {
+			t.Fatalf("expected pendingPrint drained by the flush, got %d chunks", len(m.pendingPrint))
+		}
+	}
+}
+
+func TestInlineBackgroundProbeTimeoutReleasesBanner(t *testing.T) {
+	m := NewModel(Options{InlineScroll: true, Theme: "auto"})
+	m.transcript.addBanner("STARTUP BANNER")
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+	if m.transcript.flushed != 0 {
+		t.Fatalf("pinned banner flushed early: flushed = %d", m.transcript.flushed)
+	}
+	next, _ := m.Update(backgroundProbeTimeoutMsg{})
+	m = next.(Model)
+	if m.awaitingBackground || m.transcript.bannerPinned {
+		t.Fatal("probe timeout must release the banner pin")
+	}
+	if m.transcript.flushed != 1 || len(m.pendingPrint) != 1 {
+		t.Fatalf("expected the banner drained once after timeout, flushed=%d pending=%d",
+			m.transcript.flushed, len(m.pendingPrint))
+	}
+	if m.pendingClearScreen {
+		t.Fatal("timeout release must not request a clear screen")
+	}
+}
+
+func TestInlineLateBackgroundReplyDoesNotReprintBanner(t *testing.T) {
+	defer SetMarkdownDark(true)
+	m := NewModel(Options{InlineScroll: true, Theme: "auto"})
+	m.transcript.addBanner("STARTUP BANNER")
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+
+	// Probe timed out; banner flushes once into scrollback.
+	next, _ := m.Update(backgroundProbeTimeoutMsg{})
+	m = next.(Model)
+	if m.transcript.flushed != 1 {
+		t.Fatalf("timeout should flush the banner once, flushed = %d", m.transcript.flushed)
+	}
+	if m.printDeferred {
+		next, flushCmd := m.Update(flushScrollbackMsg{})
+		m = next.(Model)
+		if flushCmd == nil {
+			t.Fatal("expected deferred banner flush on flushScrollbackMsg")
+		}
+	}
+	if len(m.pendingPrint) != 0 {
+		t.Fatalf("banner should already be printed, pending = %d", len(m.pendingPrint))
+	}
+
+	// Slow reply arrives later with a light background.
+	next, _ = m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#ffffff")})
+	m = next.(Model)
+	if m.theme.Dark {
+		t.Fatal("expected auto theme to flip to light")
+	}
+	if m.transcript.flushed != 1 || len(m.pendingPrint) != 0 {
+		t.Fatalf("late reply must not queue a second banner: flushed=%d pending=%d",
+			m.transcript.flushed, len(m.pendingPrint))
+	}
+	if m.pendingClearScreen {
+		t.Fatal("late reply must not request a clear screen")
+	}
+	if strings.Contains(stripANSI(m.View().Content), "STARTUP BANNER") {
+		t.Fatal("late reply must not put the banner back into the live view")
+	}
+}
+
+func TestInlineFixedThemeDoesNotPinBanner(t *testing.T) {
+	m := NewModel(Options{InlineScroll: true, Theme: "dark"})
+	if m.awaitingBackground || m.transcript.bannerPinned {
+		t.Fatal("fixed theme must not pin the banner")
+	}
+	m.transcript.addBanner("STARTUP BANNER")
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+	if m.transcript.flushed != 1 {
+		t.Fatalf("fixed theme banner should flush immediately, flushed = %d", m.transcript.flushed)
+	}
+}
+
+func TestInlineSessionResetPreservesBannerPin(t *testing.T) {
+	m := NewModel(Options{InlineScroll: true, Theme: "auto"})
+	if !m.awaitingBackground || !m.transcript.bannerPinned {
+		t.Fatal("expected banner pin active before session reset")
+	}
+	m.resetTranscriptForSession()
+	if !m.awaitingBackground || !m.transcript.bannerPinned {
+		t.Fatal("session reset must preserve banner pin while awaiting background probe")
+	}
+}
+
+func TestInlineBackgroundReplyDuringDeferWindowRebuildsBanner(t *testing.T) {
+	defer SetMarkdownDark(true)
+	m := NewModel(Options{InlineScroll: true, Theme: "auto"})
+	darkBanner := renderBanner(m.theme, m.bannerOptions(), m.cwd)
+	m.transcript.addBanner(darkBanner)
+	m = apply(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+
+	// Timeout drains the dark banner into pendingPrint, still deferred (not printed yet).
+	next, _ := m.Update(backgroundProbeTimeoutMsg{})
+	m = next.(Model)
+	if !m.printDeferred || m.scrollbackPrinted || len(m.pendingPrint) != 1 {
+		t.Fatalf("expected deferred unprinted banner after timeout, deferred=%v printed=%v pending=%d",
+			m.printDeferred, m.scrollbackPrinted, len(m.pendingPrint))
+	}
+	staleChunk := m.pendingPrint[0]
+
+	// OSC 11 light reply lands before flushScrollbackMsg fires.
+	next, flushCmd := m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#ffffff")})
+	m = next.(Model)
+	if m.theme.Dark {
+		t.Fatal("expected auto theme to switch to light")
+	}
+	if m.pendingClearScreen {
+		t.Fatal("rebuilding deferred banner must not request ClearScreen")
+	}
+	if m.transcript.flushed != 1 {
+		t.Fatalf("expected banner re-drained once, flushed=%d", m.transcript.flushed)
+	}
+	lightBanner := renderBanner(m.theme, m.bannerOptions(), m.cwd)
+	if lightBanner == darkBanner {
+		t.Fatal("test setup expected light and dark banners to differ")
+	}
+	if got := m.transcript.blocks[0].text; got != lightBanner {
+		t.Fatalf("banner block still holds stale text after light flip")
+	}
+	if m.printDeferred {
+		if len(m.pendingPrint) != 1 {
+			t.Fatalf("expected 1 rebuilt banner chunk, got %d", len(m.pendingPrint))
+		}
+		if m.pendingPrint[0] == staleChunk {
+			t.Fatal("deferred pendingPrint still contains stale dark banner")
+		}
+		if !strings.Contains(m.pendingPrint[0], lightBanner) {
+			t.Fatal("rebuilt pendingPrint does not contain the light banner")
+		}
+		next, flushCmd = m.Update(flushScrollbackMsg{})
+		m = next.(Model)
+		if flushCmd == nil || !m.scrollbackPrinted || len(m.pendingPrint) != 0 {
+			t.Fatalf("expected rebuilt banner printed on flush, printed=%v pending=%d cmdNil=%v",
+				m.scrollbackPrinted, len(m.pendingPrint), flushCmd == nil)
+		}
+	} else if !m.scrollbackPrinted || flushCmd == nil || len(m.pendingPrint) != 0 {
+		t.Fatalf("expected immediate flush of rebuilt banner, printed=%v pending=%d cmdNil=%v",
+			m.scrollbackPrinted, len(m.pendingPrint), flushCmd == nil)
 	}
 }

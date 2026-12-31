@@ -102,6 +102,9 @@ func (m *Model) inlineFlushCmd() tea.Cmd {
 		m.pendingClearScreen = false
 		seq = append(seq, func() tea.Msg { return tea.ClearScreen() })
 	}
+	if len(m.pendingPrint) > 0 {
+		m.scrollbackPrinted = true
+	}
 	seq = append(seq, m.inlinePrintCommands()...)
 	m.pendingPrint = nil
 	switch len(seq) {
@@ -117,6 +120,9 @@ func (m *Model) inlineFlushCmd() tea.Cmd {
 // inlineFlushPrintOnlyCmd flushes buffered prints without clearing the screen,
 // used on quit so the user keeps the final visible screen plus its history.
 func (m *Model) inlineFlushPrintOnlyCmd() tea.Cmd {
+	if len(m.pendingPrint) > 0 {
+		m.scrollbackPrinted = true
+	}
 	seq := m.inlinePrintCommands()
 	m.pendingPrint = nil
 	m.pendingClearScreen = false
@@ -202,6 +208,7 @@ func (m *Model) resetInlineForRebuild() {
 	m.pendingClearScreen = true
 	m.pendingPrint = nil
 	m.printDeferred = false
+	m.scrollbackPrinted = false
 	m.liveWasVisible = false
 	m.lastFrameHeight = 0
 }
@@ -222,6 +229,7 @@ func (m *Model) resetInlineFlushedForRedraw() {
 	}
 	m.pendingPrint = nil
 	m.printDeferred = false
+	m.scrollbackPrinted = false
 	m.liveWasVisible = false
 	m.lastFrameHeight = 0
 }

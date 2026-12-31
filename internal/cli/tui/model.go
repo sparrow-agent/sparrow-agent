@@ -49,6 +49,12 @@ type Model struct {
 	// terminalDark records the terminal background reported by bubbletea, used
 	// to resolve the "auto" theme.
 	terminalDark bool
+	// awaitingBackground is true while inline mode with the "auto" theme has
+	// not yet heard back from the terminal-background probe (OSC 11, requested
+	// in Init). Until it resolves, the banner is pinned in the live region (see
+	// transcript.bannerPinned) so a dark→light flip repaints it in place instead
+	// of printing a second copy into scrollback.
+	awaitingBackground bool
 	// themePicker is the interactive /theme chooser modal.
 	themePicker themePicker
 	// configPicker is the interactive /config boolean-settings modal.
@@ -145,6 +151,7 @@ type Model struct {
 	pendingClearScreen bool
 	pendingPrint       []string
 	printDeferred      bool
+	scrollbackPrinted  bool
 	liveWasVisible     bool
 	lastFrameHeight    int
 
@@ -327,33 +334,40 @@ func newModelFromParts(opts Options, live *cli.LiveConfig, creds *provider.Crede
 	transcript.inlineMode = opts.InlineScroll
 	transcript.showThinking = !opts.HideThinking
 	transcript.showTools = !opts.HideToolCalls
+	// In inline mode, the "auto" theme assumes a dark terminal until the OSC 11
+	// reply lands, so keep the banner in the live region until then: it can
+	// repaint in place, whereas a banner already printed into scrollback cannot
+	// be erased.
+	awaitingBackground := opts.InlineScroll && theme.Name == "auto"
+	transcript.bannerPinned = awaitingBackground
 	live.ConfigPath = defaultConfigPath()
 	return Model{
-		opts:          opts,
-		theme:         theme,
-		configPath:    defaultConfigPath(),
-		terminalDark:  true,
-		transcript:    transcript,
-		input:         newInputWithTheme(theme),
-		cwd:           cwd,
-		statusBar:     newStatusBar(theme, opts, cwd),
-		statusEnabled: programstatus.IsTerminal(os.Stdout),
-		statusLine:    newStatusLineState(opts),
-		toolCards:     make(map[string]*toolCard),
-		slash:         slash,
-		live:          live,
-		creds:         creds,
-		menu:          newSlashMenu(theme),
-		fileMenu:      newFileMenu(theme),
-		picker:        newModelPicker(theme),
-		sessionPicker: newSessionPicker(theme),
-		defaultModel:  opts.DefaultModel,
-		spinner:       newSpinner(theme),
-		recap:         newRecapState(opts.AutoRecap, opts.AutoRecapIdle),
-		prediction:    newPredictionState(opts.PredictPrompt, opts.PredictPromptHistory),
-		inlineMode:    opts.InlineScroll,
-		pastes:        make(map[int]string),
-		images:        make(map[int]string),
+		opts:               opts,
+		theme:              theme,
+		configPath:         defaultConfigPath(),
+		terminalDark:       true,
+		awaitingBackground: awaitingBackground,
+		transcript:         transcript,
+		input:              newInputWithTheme(theme),
+		cwd:                cwd,
+		statusBar:          newStatusBar(theme, opts, cwd),
+		statusEnabled:      programstatus.IsTerminal(os.Stdout),
+		statusLine:         newStatusLineState(opts),
+		toolCards:          make(map[string]*toolCard),
+		slash:              slash,
+		live:               live,
+		creds:              creds,
+		menu:               newSlashMenu(theme),
+		fileMenu:           newFileMenu(theme),
+		picker:             newModelPicker(theme),
+		sessionPicker:      newSessionPicker(theme),
+		defaultModel:       opts.DefaultModel,
+		spinner:            newSpinner(theme),
+		recap:              newRecapState(opts.AutoRecap, opts.AutoRecapIdle),
+		prediction:         newPredictionState(opts.PredictPrompt, opts.PredictPromptHistory),
+		inlineMode:         opts.InlineScroll,
+		pastes:             make(map[int]string),
+		images:             make(map[int]string),
 	}
 }
 
@@ -418,7 +432,32 @@ func (m Model) Init() tea.Cmd {
 	if tick := m.statusLineTick(); tick != nil {
 		cmds = append(cmds, tick)
 	}
+	if m.awaitingBackground {
+		// Safety valve: terminals that never answer the OSC 11 probe must not
+		// keep the banner pinned in the live region forever.
+		cmds = append(cmds, tea.Tick(backgroundProbeTimeout, func(time.Time) tea.Msg {
+			return backgroundProbeTimeoutMsg{}
+		}))
+	}
 	return tea.Batch(cmds...)
+}
+
+// backgroundProbeTimeout bounds how long the startup banner waits for the OSC 11
+// reply before it is allowed into scrollback anyway. Terminals that never answer
+// the probe (some tmux / CI setups) would otherwise keep the banner pinned in the
+// live region forever.
+const backgroundProbeTimeout = 500 * time.Millisecond
+
+// backgroundProbeTimeoutMsg reports that the terminal-background probe went
+// unanswered, so startup stops waiting for it.
+type backgroundProbeTimeoutMsg struct{}
+
+// releaseBanner ends the wait for the terminal background probe, unpinning the
+// startup banner so the next Update flushes it into scrollback exactly once (in
+// whichever palette is current). Safe to call after it already ran.
+func (m *Model) releaseBanner() {
+	m.awaitingBackground = false
+	m.transcript.bannerPinned = false
 }
 
 // Update implements tea.Model. It tracks the terminal size, drives the minimal
@@ -515,18 +554,32 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Feed the terminal's real background to the Markdown renderer so glamour
 		// picks a matching light/dark palette WITHOUT issuing its own terminal
 		// query (which would leak its reply into the input — see SetMarkdownDark).
-		// Re-flow so any already-finalized assistant block re-renders in the right
-		// palette.
-		SetMarkdownDark(msg.IsDark())
-		for i := range m.transcript.blocks {
-			if m.transcript.blocks[i].role == roleAssistant {
-				m.transcript.blocks[i].invalidateRender()
+		m.terminalDark = msg.IsDark()
+		if m.theme.Name == "auto" {
+			// Use applyThemePalette instead of applyTheme so a late probe reply
+			// after backgroundProbeTimeout never clears/reprints already-flushed
+			// scrollback blocks. When the banner is still pinned, it repaints in
+			// place and releaseBanner lets it flush once in the resolved palette.
+			prevDark := m.theme.Dark
+			m.applyThemePalette(ResolveTheme("auto", m.terminalDark))
+			m.releaseBanner()
+			// If the timeout already drained the banner into pendingPrint during
+			// the 35ms defer window, nothing has been printed to scrollback yet:
+			// drop the stale buffer and rewind so it re-drains in the new palette.
+			if m.theme.Dark != prevDark && m.inlineMode && !m.scrollbackPrinted && len(m.pendingPrint) > 0 {
+				m.pendingPrint = nil
+				m.printDeferred = false
+				m.transcript.resetFlush()
 			}
+			return m, nil
 		}
+		m.releaseBanner()
+		SetMarkdownDark(m.theme.Dark)
 		m.transcript.reflow()
-		if m.inlineMode {
-			m.resetInlineFlushedForRedraw()
-		}
+		return m, nil
+
+	case backgroundProbeTimeoutMsg:
+		m.releaseBanner()
 		return m, nil
 
 	case recapTimerMsg:
@@ -2299,6 +2352,9 @@ func (m *Model) resetTranscriptForSession() {
 	m.fileIndexLoaded = false
 	m.absDirCache = nil
 	m.transcript.reset()
+	// Keep the startup-banner pin in sync: a session switch resets the transcript
+	// but must not release the wait for the terminal background probe early.
+	m.transcript.bannerPinned = m.awaitingBackground
 	m.transcript.addBanner(renderBanner(m.theme, m.bannerOptions(), m.cwd))
 	m.resetInlineForRebuild()
 }
