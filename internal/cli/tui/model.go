@@ -151,6 +151,7 @@ type Model struct {
 	pendingClearScreen bool
 	pendingPrint       []string
 	printDeferred      bool
+	scrollbackPrinted  bool
 	liveWasVisible     bool
 	lastFrameHeight    int
 
@@ -559,8 +560,17 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// after backgroundProbeTimeout never clears/reprints already-flushed
 			// scrollback blocks. When the banner is still pinned, it repaints in
 			// place and releaseBanner lets it flush once in the resolved palette.
+			prevDark := m.theme.Dark
 			m.applyThemePalette(ResolveTheme("auto", m.terminalDark))
 			m.releaseBanner()
+			// If the timeout already drained the banner into pendingPrint during
+			// the 35ms defer window, nothing has been printed to scrollback yet:
+			// drop the stale buffer and rewind so it re-drains in the new palette.
+			if m.theme.Dark != prevDark && m.inlineMode && !m.scrollbackPrinted && len(m.pendingPrint) > 0 {
+				m.pendingPrint = nil
+				m.printDeferred = false
+				m.transcript.resetFlush()
+			}
 			return m, nil
 		}
 		m.releaseBanner()
