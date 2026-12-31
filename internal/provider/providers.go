@@ -108,6 +108,7 @@ func (d *openAICompatDriver) StreamCompletion(ctx context.Context, req Completio
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("User-Agent", UserAgent())
 		if d.requiresAuth {
 			if d.name == "azure-openai-responses" {
 				httpReq.Header.Set("api-key", key)
@@ -479,6 +480,7 @@ func (d *anthropicCompatDriver) StreamCompletion(ctx context.Context, req Comple
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("User-Agent", UserAgent())
 		if d.authHeader != nil {
 			key := strings.TrimSpace(req.Config.APIKey)
 			if d.name == "anthropic" && req.Config.OAuth {

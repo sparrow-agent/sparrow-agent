@@ -76,6 +76,7 @@ func FetchRemoteModels(ctx context.Context, baseURL, protocol, apiKey string) ([
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", UserAgent())
 	if apiKey != "" {
 		auth(req, apiKey)
 	}

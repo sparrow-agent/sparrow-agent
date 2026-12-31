@@ -237,6 +237,11 @@ type cliOptions struct {
 }
 
 func main() {
+	// Tell providers and the gateways in front of them who is asking: sparrow
+	// sends "sparrow/<version>" as its User-Agent. Recorded before any
+	// subcommand dispatch so every path sends it.
+	provider.SetVersion(version)
+
 	// Best-effort cleanup of *.old binaries left behind by a Windows self-update.
 	selfupdate.CleanupOldBinary()
 

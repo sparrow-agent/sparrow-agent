@@ -86,6 +86,9 @@ func (d *responsesDriver) StreamCompletion(ctx context.Context, req CompletionRe
 	if key := strings.TrimSpace(req.Config.APIKey); key != "" {
 		opts = append(opts, option.WithAPIKey(key))
 	}
+	// The SDK sends its own User-Agent ("OpenAI/Go <version>"); override it so
+	// gateways can attribute requests to sparrow.
+	opts = append(opts, option.WithHeader("User-Agent", UserAgent()))
 	client := responses.NewResponseService(opts...)
 
 	params := buildResponsesParamsWithCaps(
