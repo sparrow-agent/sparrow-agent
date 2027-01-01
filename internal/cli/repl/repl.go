@@ -827,10 +827,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		runCtx, cancel := context.WithCancel(context.Background())
 		setCancel(cancel)
 		if deps.plugins != nil {
+			// Only a remote-triggered turn routes ui/ask prompts to the paired
+			// browser; locally-started turns always ask on the local terminal.
+			// The route channel is NOT registered here: askRemote registers and
+			// clears it only while an individual question awaits an answer.
 			var remoteCh chan string
-			if deps.remote.hasClient() {
+			if fromRemote && deps.remote.hasClient() {
 				remoteCh = make(chan string, 4)
-				deps.setAskRemoteRoute(remoteCh)
 			}
 			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient, deps.setAskRemoteRoute))
 		}

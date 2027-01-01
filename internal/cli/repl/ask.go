@@ -59,7 +59,7 @@ func (d *replDeps) setAskRemoteRoute(ch chan string) {
 // context.Background()). pauseFn pauses the steer reader while a local prompt
 // owns stdin; on a TTY it supplies a fresh cancelreader-backed input and
 // cr != nil so askLine can interrupt and join its reader goroutine on cancel.
-// Remote answers arriving while a question is open are taken from remoteCh
+// For remote-triggered turns (remoteCh != nil), remote answers arriving while a question is open are taken from remoteCh
 // (registered via setRemoteRoute only for the duration of that prompt).
 func replAsker(
 	runCtx context.Context,
@@ -129,7 +129,7 @@ func askRemote(ctx context.Context, out io.Writer, remoteCh chan string, setRemo
 		defer setRemoteRoute(nil)
 	}
 	writeAskPrompt(out, req)
-	fmt.Fprint(out, "(Answer from the paired browser, or press Esc/Ctrl+C here to cancel)\n")
+	fmt.Fprint(out, "(Answer from the paired browser, or press Ctrl+C here to cancel)\n")
 	select {
 	case <-ctx.Done():
 		return plugin.AskResponse{Cancelled: true}, nil

@@ -159,3 +159,36 @@ func TestRemoteAskRouteScopedToOpenPrompt(t *testing.T) {
 	}
 	d.askRemote.mu.Unlock()
 }
+
+func TestReplAskerLocalVsRemoteTurnRouting(t *testing.T) {
+	// Local turn (remoteCh == nil): uses local stdin even when browser is connected.
+	in := bufio.NewReader(strings.NewReader("2\n"))
+	localAsker := replAsker(context.Background(), in, &strings.Builder{}, nil, nil, nil, func() bool { return true }, nil)
+	got, err := localAsker(context.Background(), plugin.AskRequest{Question: "q", Options: []plugin.AskOption{{Label: "x"}, {Label: "y"}}})
+	if err != nil || got.Answer != "y" {
+		t.Fatalf("local turn answer = %+v, %v; want y", got, err)
+	}
+
+	// Remote turn: while askRemote waits, route is registered; once answered,
+	// route is cleared and subsequent remote input is not intercepted.
+	remoteCh := make(chan string, 4)
+	var sawRouteOpen bool
+	d := &replDeps{askRemote: &askRemoteRoute{}}
+	setRoute := func(ch chan string) {
+		d.setAskRemoteRoute(ch)
+		if ch != nil {
+			sawRouteOpen = d.routeAskRemoteInput("remote-answer")
+		}
+	}
+	remoteAsker := replAsker(context.Background(), in, &strings.Builder{}, nil, nil, remoteCh, func() bool { return true }, setRoute)
+	res, err := remoteAsker(context.Background(), plugin.AskRequest{Question: "q", Options: []plugin.AskOption{{Label: "a"}, {Label: "remote-answer"}}})
+	if err != nil || res.Answer != "remote-answer" {
+		t.Fatalf("remote turn answer = %+v, %v", res, err)
+	}
+	if !sawRouteOpen {
+		t.Fatal("route was not open while askRemote was waiting")
+	}
+	if d.routeAskRemoteInput("after prompt") {
+		t.Fatal("route remained registered after askRemote returned")
+	}
+}
