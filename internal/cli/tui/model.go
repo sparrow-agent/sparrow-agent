@@ -104,6 +104,10 @@ type Model struct {
 	// nil for a session-less model (the pure constructor / tests), in which case a
 	// submit records the prompt but starts no run.
 	startRunFn func(prompt string) (chan tea.Msg, tea.Cmd)
+	// startReminderRunFn launches a scheduled-reminder run as plain text
+	// (skipping @path/@image expansion and AllowReadRoots). Falls back to
+	// startRunFn when unset (e.g. unit tests that only stub startRunFn).
+	startReminderRunFn func(prompt string) (chan tea.Msg, tea.Cmd)
 	// startRecapFn launches an isolated background recap request. It is bound to
 	// runSession.recapCmd by withSession; nil for a session-less model.
 	startRecapFn func(turns int, auto bool, reqSeq int) tea.Cmd
@@ -383,6 +387,7 @@ func (m Model) withSession(s *runSession, history []agentcore.Message) Model {
 	m.session = s
 	m.statusLine.foldMetrics(history)
 	m.startRunFn = s.startRun
+	m.startReminderRunFn = s.startReminderRun
 	m.startRecapFn = s.recapCmd
 	m.startPredictFn = s.predictPromptCmd
 	m.interruptFn = s.interrupt
@@ -1874,6 +1879,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		}
 		m.invalidateRecap()
 		m.invalidatePrediction()
+		m.invalidateScheduleTimer()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Compacting conversation")
 		m.running = true
@@ -2034,6 +2040,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		}
 		m.invalidateRecap()
 		m.invalidatePrediction()
+		m.invalidateScheduleTimer()
 		m.spinner.begin(time.Now(), m.thinkingLabel())
 		m.spinner.pin("Preparing conversation context")
 		m.running = true
@@ -2352,7 +2359,7 @@ func (m *Model) resetTranscriptForSession() {
 	m.statusLine.resetSession()
 	m.invalidateRecap()
 	m.invalidatePrediction()
-	m.invalidateScheduleTimer()
+	m.resetScheduleTimer()
 	m.prediction.prefill = ""
 	m.recap.lastAutoRev = -1
 	m.cancelBtwRun()
@@ -2514,7 +2521,19 @@ func (m Model) historyNext(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // pre-#392 system note and stays idle. It is shared by a plain submit and by a
 // slash prompt/skill command.
 func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
-	if m.startRunFn == nil {
+	return m.startPromptWithMode(prompt, false)
+}
+
+func (m Model) startReminderPrompt(prompt string) (tea.Model, tea.Cmd) {
+	return m.startPromptWithMode(prompt, true)
+}
+
+func (m Model) startPromptWithMode(prompt string, reminder bool) (tea.Model, tea.Cmd) {
+	starter := m.startRunFn
+	if reminder && m.startReminderRunFn != nil {
+		starter = m.startReminderRunFn
+	}
+	if starter == nil {
 		m.transcript.addSystem("(run not wired up: see session assembly in #392)")
 		return m, nil
 	}
@@ -2522,7 +2541,7 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 	m.invalidatePrediction()
 	m.invalidateScheduleTimer()
 	m.prediction.prefill = ""
-	ch, cmd := m.startRunFn(prompt)
+	ch, cmd := starter(prompt)
 	m.runInterrupted = false
 	m.runCh = ch
 	m.running = true

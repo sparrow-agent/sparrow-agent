@@ -69,6 +69,7 @@ func (m Model) startShell(rawLine, command string, exclude bool) (tea.Model, tea
 		}
 	}()
 
+	m.invalidateScheduleTimer()
 	m.runCh = ch
 	m.running = true
 	m.shellRunning = true

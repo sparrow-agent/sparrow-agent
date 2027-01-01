@@ -202,6 +202,10 @@ type replDeps struct {
 	// recent `/resume` or `/resume --all` listing so a following `/resume <n>`
 	// resolves against what the user actually saw.
 	lastResumeIDs []string
+
+	// Optional test seams.
+	nowFn    func() time.Time
+	onEditor func(*replLineEditor)
 }
 
 // replScanBufInit is the initial size of the shared input reader. A REPL user
@@ -331,6 +335,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		}
 	}
 	editor := newREPLLineEditor(in, deps.in, out, deps.slash, priorInputs)
+	if deps.onEditor != nil {
+		deps.onEditor(editor)
+	}
+	nowFn := deps.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	if len(deps.live.ConfiguredModels) > 0 {
 		cfgIDs := make([]string, 0, len(deps.live.ConfiguredModels))
 		for _, m := range deps.live.ConfiguredModels {
@@ -375,12 +386,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 
 	for {
 		replPrompt := fmt.Sprintf("sparrow(%s)> ", deps.live.Model)
-		fmt.Fprintln(out)
 		var raw string
 		var fromRemote bool
 		var err error
 		fromReminder := false
 		if len(deps.pendingInputs) > 0 {
+			fmt.Fprintln(out)
 			item := deps.pendingInputs[0]
 			deps.pendingInputs = deps.pendingInputs[1:]
 			raw, fromRemote = item.text, item.remote
@@ -390,18 +401,19 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			// this also covers non-cancellable (piped/scripted) input where a
 			// background timer cannot interrupt ReadLine safely.
 			if deps.schedule != nil {
-				if due := deps.schedule.ClaimDue(time.Now()); len(due) > 0 {
+				if due := deps.schedule.ClaimDue(nowFn()); len(due) > 0 {
 					for _, p := range due {
 						deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
 					}
 					continue
 				}
 			}
+			fmt.Fprintln(out)
 			var remindTimer *time.Timer
 			var remindC <-chan time.Time
 			if deps.schedule != nil {
 				if next := deps.schedule.NextFire(); !next.IsZero() {
-					d := next.Sub(time.Now())
+					d := next.Sub(nowFn())
 					if d < 0 {
 						d = 0
 					}
@@ -420,13 +432,18 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				}
 			}
 			if remindFired {
-				// Claim due reminders atomically and run each as a normal local
-				// user prompt on subsequent loop iterations (hooks, trust,
-				// streamRun and PersistTurn all follow the standard path).
-				for _, p := range deps.schedule.ClaimDue(time.Now()) {
+				// Claim due reminders atomically and run the first immediately
+				// (avoiding a double blank line); queue any remaining ones.
+				due := deps.schedule.ClaimDue(nowFn())
+				if len(due) == 0 {
+					continue
+				}
+				raw = due[0]
+				fromReminder = true
+				err = nil
+				for _, p := range due[1:] {
 					deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
 				}
-				continue
 			}
 		}
 		if fromRemote || fromReminder {
@@ -771,7 +788,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
-		streamRun(runCtx, out, &deps, prompt, fromRemote)
+		streamRunWithMode(runCtx, out, &deps, prompt, fromRemote, fromReminder)
 		cancel()
 		setCancel(nil)
 
@@ -790,6 +807,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 // the run ends. The context grows in place so the next prompt continues the
 // conversation.
 func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string, fromRemote bool) {
+	streamRunWithMode(ctx, out, deps, prompt, fromRemote, false)
+}
+
+func streamRunWithMode(ctx context.Context, out io.Writer, deps *replDeps, prompt string, fromRemote, fromReminder bool) {
 	defer func() {
 		if notice := deps.work.Finish(); notice != "" {
 			fmt.Fprintln(out, notice)
@@ -803,10 +824,22 @@ func streamRun(ctx context.Context, out io.Writer, deps *replDeps, prompt string
 	if deps.baseSysPrompt == "" && deps.agentCtx != nil {
 		deps.baseSysPrompt = deps.agentCtx.SystemPrompt
 	}
-	content, refs, err := ui.BuildUserContentWithRefs(prompt, deps.cwd)
-	if err != nil {
-		fmt.Fprintf(out, "sparrow: %v\n", err)
-		return
+	var (
+		content agentcore.ContentList
+		refs    []ui.ReferencedPath
+		err     error
+	)
+	if fromReminder {
+		// Reminders come from model-supplied tool args, not user input: keep
+		// them strictly plain text so @path/@image cannot expand or widen
+		// dynamic read roots (matching FollowUpMessages during busy runs).
+		content = agentcore.ContentList{agentcore.NewTextContent(prompt)}
+	} else {
+		content, refs, err = ui.BuildUserContentWithRefs(prompt, deps.cwd)
+		if err != nil {
+			fmt.Fprintf(out, "sparrow: %v\n", err)
+			return
+		}
 	}
 	// UserPromptSubmit runs before the prompt is committed to the shared context,
 	// so a block aborts the turn without leaving a dangling user message; any

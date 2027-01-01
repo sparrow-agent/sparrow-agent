@@ -2,6 +2,7 @@ package repl
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/muesli/cancelreader"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -373,6 +375,9 @@ func (e *replLineEditor) readPlainLine(prompt string) (string, error) {
 	prefix := e.draft
 	e.draft = ""
 	line, err := e.in.ReadString('\n')
+	if errors.Is(err, cancelreader.ErrCanceled) {
+		fmt.Fprintln(e.out)
+	}
 	return prefix + line, err
 }
 
@@ -533,10 +538,20 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 		fmt.Fprint(e.out, "\r\n")
 		return buf.String(), true
 	}
+	clearRendered := func() {
+		if prevCursorRow > 0 {
+			fmt.Fprintf(e.out, "\033[%dA", prevCursorRow)
+		}
+		fmt.Fprint(e.out, "\r\033[J")
+		prevCursorRow = 0
+	}
 	render()
 	for {
 		b, err := e.in.ReadByte()
 		if err != nil {
+			if errors.Is(err, cancelreader.ErrCanceled) {
+				clearRendered()
+			}
 			return buf.String(), err
 		}
 		switch b {
@@ -576,6 +591,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 			// leaks into the submitted text.
 			b2, escErr := e.in.ReadByte()
 			if escErr != nil {
+				if errors.Is(escErr, cancelreader.ErrCanceled) {
+					clearRendered()
+				}
 				return buf.String(), escErr
 			}
 			if b2 == '[' || b2 == 'O' {
@@ -584,6 +602,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 				for {
 					c, cErr := e.in.ReadByte()
 					if cErr != nil {
+						if errors.Is(cErr, cancelreader.ErrCanceled) {
+							clearRendered()
+						}
 						return buf.String(), cErr
 					}
 					if c >= 0x40 && c <= 0x7e {
@@ -732,6 +753,9 @@ func (e *replLineEditor) editLoop(prompt string) (string, error) {
 			for len(bytes) < want {
 				next, readErr := e.in.ReadByte()
 				if readErr != nil {
+					if errors.Is(readErr, cancelreader.ErrCanceled) {
+						clearRendered()
+					}
 					return buf.String(), readErr
 				}
 				bytes = append(bytes, next)

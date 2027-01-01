@@ -18,10 +18,6 @@ type queuedInput struct {
 	expanded string
 	pastes   map[int]string
 	images   map[int]string
-	// reminder marks a prompt originating from a schedule reminder rather
-	// than user input: dispatch it as a plain model prompt even if it starts
-	// with "/" or "!".
-	reminder bool
 }
 
 // consumeComposer snapshots the current composer draft (raw + expanded text and
@@ -177,11 +173,7 @@ func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 		m.queued = m.queued[1:]
 		var next tea.Model = m
 		var cmd tea.Cmd
-		if item.reminder {
-			m.transcript.addUser(item.expanded)
-			m.remoteEcho("\n> " + item.expanded + "\n")
-			next, cmd = m.startPrompt(item.expanded)
-		} else if strings.HasPrefix(item.expanded, "/") {
+		if strings.HasPrefix(item.expanded, "/") {
 			next, cmd = m.execSlash(item.expanded, false)
 		} else if shellCmd, exclude, isShell := cli.ParseShellCommand(item.expanded); isShell {
 			if shellCmd == "" {

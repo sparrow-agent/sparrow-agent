@@ -33,12 +33,28 @@ func (e *replLineEditor) nextPromptRemind(prompt string, source *promptSource, r
 		e.queued = nil
 		return r.raw, false, false, r.err
 	}
-	if source == nil {
+	if (remote == nil && remind == nil) || source == nil {
 		raw, err := e.ReadLine(prompt)
 		return raw, false, false, err
 	}
 	// Never race two reads on a non-interruptible stream. Scripted input
 	// consumes queued remote commands only between complete local lines.
+	readNonCancellable := func() (string, bool, bool, error) {
+		select {
+		case line, ok := <-remote:
+			if ok {
+				return line, true, false, nil
+			}
+		default:
+		}
+		select {
+		case <-remind:
+			return "", false, true, nil
+		default:
+		}
+		raw, err := e.ReadLine(prompt)
+		return raw, false, false, err
+	}
 	select {
 	case line, ok := <-remote:
 		if ok {
@@ -48,17 +64,11 @@ func (e *replLineEditor) nextPromptRemind(prompt string, source *promptSource, r
 	}
 	file, ok := source.Reader.(cancelreader.File)
 	if !ok {
-		select {
-		case <-remind:
-			return "", false, true, nil
-		default:
-		}
-		raw, err := e.ReadLine(prompt)
-		return raw, false, false, err
+		return readNonCancellable()
 	}
 	reader, err := cancelreader.NewReader(file)
 	if err != nil {
-		return "", false, false, err
+		return readNonCancellable()
 	}
 	source.Reader = reader
 	defer func() { source.Reader = file; reader.Close() }()

@@ -109,6 +109,7 @@ func (m Model) runDreamCommand(line string) (tea.Model, tea.Cmd) {
 		label = "Analyzing memory (dry-run)"
 	}
 
+	m.invalidateScheduleTimer()
 	ctx, cancel := context.WithTimeout(context.Background(), dreamcmd.RunTimeout)
 	m.dreamCancel = cancel
 	m.spinner.begin(time.Now(), m.thinkingLabel())
