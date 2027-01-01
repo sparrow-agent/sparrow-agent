@@ -150,3 +150,18 @@ func TestScheduleTimerRearmedAfterBtwDone(t *testing.T) {
 		t.Fatal("expected schedule timer cmd after btwDoneMsg created a reminder")
 	}
 }
+
+func TestScheduleReminderSlashTextDispatchedAsPrompt(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	m, _, started := newScheduleTestModel(t, now)
+	m.queued = append(m.queued, queuedInput{raw: "/exit", expanded: "/exit", reminder: true})
+
+	next, _ := m.dispatchQueued()
+	m = next.(Model)
+	if len(*started) != 1 || (*started)[0] != "/exit" {
+		t.Fatalf("expected /exit reminder dispatched to startPrompt, got started=%v running=%v quitting=%v", *started, m.running, m.quitting)
+	}
+	if m.quitting {
+		t.Fatal("reminder text /exit must not quit the TUI")
+	}
+}

@@ -107,3 +107,40 @@ func TestREPLReminderEchoNotAddedToHistory(t *testing.T) {
 	}
 	t.Fatal("expected reminder user message in context")
 }
+
+func TestREPLReminderSlashAndShellTextSentAsPrompt(t *testing.T) {
+	p := &replProvider{reply: "handled as chat"}
+	deps, _ := newTestDeps(t, p)
+	sched := agenttool.NewSchedule()
+	deps.schedule = sched
+	past := time.Now().Add(-time.Second).UTC()
+	// A reminder whose text looks like a control slash command must NOT clear
+	// or exit the REPL; it must reach the model as a normal user prompt.
+	if _, err := sched.Create("/exit", &past, 0); err != nil {
+		t.Fatal(err)
+	}
+	pastShell := time.Now().Add(-2 * time.Second).UTC()
+	if _, err := sched.Create("!echo pwned", &pastShell, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	// User input is EOF (empty reader); reminders alone should drive two model
+	// turns, then the loop continues to EOF and exits cleanly.
+	if err := runREPL(strings.NewReader(""), &out, deps); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+	if p.calls != 2 {
+		t.Fatalf("provider calls = %d, want 2 (both reminders ran as chat prompts)", p.calls)
+	}
+	var userTexts []string
+	for _, m := range deps.agentCtx.Messages {
+		if u, ok := m.(agentcore.UserMessage); ok {
+			userTexts = append(userTexts, agentcore.ContentToText(u.Content))
+		}
+	}
+	joined := strings.Join(userTexts, "|")
+	if !strings.Contains(joined, "/exit") || !strings.Contains(joined, "!echo pwned") {
+		t.Fatalf("expected literal reminder texts in user messages, got %v", userTexts)
+	}
+}

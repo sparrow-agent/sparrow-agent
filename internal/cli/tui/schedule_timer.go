@@ -74,7 +74,7 @@ func (m Model) handleScheduleTick(msg scheduleTickMsg) (tea.Model, tea.Cmd) {
 		// Route through m.queued so multiple due reminders (and any user-queued
 		// items) execute sequentially as full runs with hooks and persistence.
 		for _, p := range prompts {
-			m.queued = append(m.queued, queuedInput{raw: p, expanded: p})
+			m.queued = append(m.queued, queuedInput{raw: p, expanded: p, reminder: true})
 		}
 	}
 	next, cmd := m.dispatchQueued()
