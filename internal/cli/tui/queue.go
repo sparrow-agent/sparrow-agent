@@ -173,7 +173,7 @@ func (m Model) dispatchQueued() (tea.Model, tea.Cmd) {
 		m.queued = m.queued[1:]
 		var next tea.Model = m
 		var cmd tea.Cmd
-		if strings.HasPrefix(item.expanded, "/") {
+		if strings.HasPrefix(item.expanded, "/") || cli.ReviewCommand(item.expanded) != "" {
 			next, cmd = m.execSlash(item.expanded, false)
 		} else if shellCmd, exclude, isShell := cli.ParseShellCommand(item.expanded); isShell {
 			if shellCmd == "" {

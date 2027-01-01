@@ -123,3 +123,31 @@ func TestTUINaturalReviewRunsLocally(t *testing.T) {
 		t.Fatal("natural review request entered model context")
 	}
 }
+
+func TestTUIQueuedNaturalReviewRunsLocally(t *testing.T) {
+	m, s := newBtwTestModel(t, "unexpected")
+	s.cwd = t.TempDir()
+	s.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: s.cwd, ManualOnly: true})
+	before := len(s.agentCtx.Messages)
+	m.queued = []queuedInput{{raw: "帮我查看上次验收报告", expanded: "帮我查看上次验收报告"}}
+
+	next, cmd := m.dispatchQueued()
+	m2 := next.(Model)
+	if !m2.running || cmd == nil {
+		t.Fatalf("queued natural review request did not start locally, running=%v", m2.running)
+	}
+	found := false
+	for _, batchMsg := range execTeaCmd(cmd) {
+		done, ok := batchMsg.(verifyDoneMsg)
+		if !ok {
+			continue
+		}
+		found = true
+		if !strings.Contains(string(done), "/verify --last") {
+			t.Fatalf("unexpected result: %s", done)
+		}
+	}
+	if !found || len(s.agentCtx.Messages) != before {
+		t.Fatal("queued natural review request entered model context")
+	}
+}
