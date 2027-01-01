@@ -44,6 +44,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
+	"github.com/sparrow-agent/sparrow-agent/internal/review"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
@@ -59,6 +60,7 @@ type replDeps struct {
 	toolPolicy       run.ToolPolicy
 	setSubagentHooks func(agentcore.BeforeToolCallFunc, agentcore.AfterToolCallFunc)
 	reviewGate       *run.ReviewGateSession
+	acceptEngine     *review.AcceptanceEngine
 	reviewCfg        config.ReviewConfig
 	pendingInputs    []pendingInput
 	resumeConfig     cli.ResumeFunc
@@ -290,6 +292,13 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	if deps.in == nil {
 		deps.source = &promptSource{Reader: in}
 		deps.in = bufio.NewReaderSize(deps.source, replScanBufInit)
+	}
+	if deps.acceptEngine == nil {
+		toolRoot := deps.cwd
+		if deps.workspace != nil && deps.workspace.ToolRoot() != "" {
+			toolRoot = deps.workspace.ToolRoot()
+		}
+		deps.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, TrustCwd: deps.cwd, ManualOnly: true})
 	}
 
 	// Mirror all REPL output to the remote browser while a /remote-control
@@ -668,6 +677,14 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				status.RunStatus(out, &deps)
 				continue
 			}
+			if cli.IsVerify(line) {
+				ctx, cancel := context.WithCancel(context.Background())
+				setCancel(cancel)
+				fmt.Fprintln(out, cli.Verify(ctx, &deps, deps.acceptEngine, line, deps.work.Plan))
+				cancel()
+				setCancel(nil)
+				continue
+			}
 			if line == "/memory" || strings.HasPrefix(line, "/memory ") {
 				// /memory prints the persistent-memory + infinite-context report.
 				// Like /status it needs live state (the memory store, memory root,
@@ -983,6 +1000,11 @@ func streamRunWithMode(ctx context.Context, out io.Writer, deps *replDeps, promp
 	notifier := deps.notifierHandle()
 	telemetry := deps.telemetry
 	deps.reviewGate.BeginRun(ctx)
+	if deps.acceptEngine != nil && !fromReminder {
+		// Reminder-driven runs are system prompts, not user coding tasks: they
+		// must not replace the task baseline that /verify compares against.
+		deps.acceptEngine.Start(ctx, deps.header.ID, "", prompt, cli.CanVerifyProject(deps))
+	}
 	stream := runtime.StartRun(ctx, deps.agentCtx, cfg)
 
 	// The assistant reply is Markdown, which can only be laid out once the whole

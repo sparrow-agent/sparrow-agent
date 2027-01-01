@@ -283,7 +283,8 @@ type Model struct {
 
 	// dreamCancel cancels an in-flight manual /dream subprocess. While non-nil
 	// m.running is true and Esc/Ctrl+C cancel the dream rather than the agent run.
-	dreamCancel context.CancelFunc
+	dreamCancel  context.CancelFunc
+	verifyCancel context.CancelFunc
 	// dreamMemoryRoot overrides dream root resolution in tests.
 	dreamMemoryRoot string
 
@@ -561,6 +562,21 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case shellDoneMsg:
 		next, cmd := m.handleShellDone(msg)
 		return withScheduleTimer(next, cmd)
+
+	case verifyDoneMsg:
+		if m.verifyCancel != nil {
+			m.verifyCancel()
+			m.verifyCancel = nil
+		}
+		m.running = false
+		m.spinner.unpin()
+		m.spinner.stop()
+		m.transcript.addSystem(string(msg))
+		m.relayout()
+		if len(m.queued) > 0 && !m.quitting {
+			return withScheduleTimer(m.dispatchQueued())
+		}
+		return withScheduleTimer(m, tea.Batch(m.input.Focus(), m.statusCmd(programstatus.Root(programstatus.StateIdle, "Verification finished"))))
 
 	case tea.BackgroundColorMsg:
 		// Feed the terminal's real background to the Markdown renderer so glamour
@@ -1736,6 +1752,30 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			}
 		}
 	}
+	if cli.IsVerify(line) {
+		clearIfInteractive()
+		m.transcript.addUser(line)
+		if m.session == nil || m.running || m.shellRunning || m.rebuilding {
+			m.transcript.addSystem("/verify requires an idle session")
+			m.relayout()
+			return m, nil
+		}
+		engine := m.session.acceptEngine
+		if engine == nil {
+			m.transcript.addSystem("Verification unavailable: no active session.")
+			m.relayout()
+			return m, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		m.verifyCancel = cancel
+		m.running = true
+		m.spinner.begin(time.Now(), m.thinkingLabel())
+		m.spinner.pin("Verifying project changes")
+		m.relayout()
+		session := m.session
+		planActive := session.work.Plan
+		return m, tea.Batch(func() tea.Msg { return verifyDoneMsg(cli.Verify(ctx, session, engine, line, planActive)) }, m.tickSpinner(), m.workingStatus("Verifying project changes"))
+	}
 	if line == "/btw" || strings.HasPrefix(line, "/btw ") {
 		return m.runBtwCommand(line)
 	}
@@ -2704,6 +2744,10 @@ func (m Model) handleEsc() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.running {
+		if m.verifyCancel != nil {
+			m.verifyCancel()
+			return m, nil
+		}
 		if m.dreamCancel != nil {
 			m.dreamCancel()
 			if len(m.queued) > 0 {
@@ -2772,6 +2816,10 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	}
 	if m.running {
 		m.redirectQueued = false
+		if m.verifyCancel != nil {
+			m.verifyCancel()
+			return m, m.armQuit()
+		}
 		if m.dreamCancel != nil {
 			m.dreamCancel()
 			m.transcript.addSystem("(canceling dream consolidation…)")
@@ -2840,6 +2888,9 @@ func (m Model) shutdownForExit() {
 	m.cleanupCurrentStatusLineMirror()
 	if m.dreamCancel != nil {
 		m.dreamCancel()
+	}
+	if m.verifyCancel != nil {
+		m.verifyCancel()
 	}
 	if m.shellExit != nil {
 		m.shellExit()
@@ -3280,3 +3331,5 @@ func (m Model) spinnerHint() string {
 	}
 	return "Esc interrupt"
 }
+
+type verifyDoneMsg string

@@ -75,6 +75,11 @@ type Evidence struct {
 // TestLedger records expected versus actually executed tests so zero-match runs
 // or dropped tests can never masquerade as a pass.
 type TestLedger struct {
+	// Observations are explicit SPARROW_OBSERVE lines, never arbitrary log output.
+	Observations map[string][]string `json:"observations,omitempty"`
+	// ErroredTests are failed cases with a runner/setup error, not a
+	// reproducible assertion failure.
+	ErroredTests    []string `json:"errored_tests,omitempty"`
 	ExpectedTests   []string `json:"expected_tests,omitempty"`
 	ExecutedTests   []string `json:"executed_tests,omitempty"`
 	PassedTests     []string `json:"passed_tests,omitempty"`
@@ -86,15 +91,18 @@ type TestLedger struct {
 
 // Criterion describes a single acceptance requirement in a ValidationPlan.
 type Criterion struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Verifier    string   `json:"verifier"` // "go_test" | "build" | "race"
-	Args        []string `json:"args,omitempty"`
-	RunPattern  string   `json:"run_pattern,omitempty"`
-	Expected    []string `json:"expected_tests,omitempty"`
-	ExpectExit  int      `json:"expect_exit,omitempty"`
-	MustContain string   `json:"must_contain,omitempty"`
-	Required    bool     `json:"required"`
+	Report         string   `json:"report,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+	Dir            string   `json:"dir,omitempty"` // project directory relative to snapshot root
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Verifier       string   `json:"verifier"` // "go_test" | "build" | "race"
+	Args           []string `json:"args,omitempty"`
+	RunPattern     string   `json:"run_pattern,omitempty"`
+	Expected       []string `json:"expected_tests,omitempty"`
+	ExpectExit     int      `json:"expect_exit,omitempty"`
+	MustContain    string   `json:"must_contain,omitempty"`
+	Required       bool     `json:"required"`
 }
 
 // ValidationPlan is the frozen set of acceptance criteria.

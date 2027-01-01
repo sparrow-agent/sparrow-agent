@@ -194,3 +194,33 @@ func TestSettingsOnlyModelUsesLiveGateway(t *testing.T) {
 		t.Fatalf("%+v %v", res, err)
 	}
 }
+
+func TestOutputStreamKeepsSmallerCallerBudget(t *testing.T) {
+	var seen provider.StreamConfig
+	base := func(ctx context.Context, model string, lc provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		seen = cfg
+		return nil, nil
+	}
+	stream := ResolvedLLM{MaxOutputTokens: 4096}.outputStream(base)
+	// A caller-requested smaller budget wins over the connection's model cap.
+	if _, err := stream(context.Background(), "m", provider.LlmContext{}, provider.StreamConfig{MaxOutputTokens: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if seen.MaxOutputTokens != 1024 || seen.Extra["max_tokens"] != 1024 {
+		t.Fatalf("smaller caller budget overwritten: %+v", seen)
+	}
+	// No caller budget: the connection's model cap applies.
+	if _, err := stream(context.Background(), "m", provider.LlmContext{}, provider.StreamConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if seen.MaxOutputTokens != 4096 || seen.Extra["max_tokens"] != 4096 {
+		t.Fatalf("connection cap not applied: %+v", seen)
+	}
+	// A larger caller budget is capped by the connection.
+	if _, err := stream(context.Background(), "m", provider.LlmContext{}, provider.StreamConfig{MaxOutputTokens: 9999}); err != nil {
+		t.Fatal(err)
+	}
+	if seen.MaxOutputTokens != 4096 || seen.Extra["max_tokens"] != 4096 {
+		t.Fatalf("connection cap not enforced: %+v", seen)
+	}
+}

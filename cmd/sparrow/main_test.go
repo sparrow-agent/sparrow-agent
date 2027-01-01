@@ -54,6 +54,8 @@ func TestWriteUsageListsSubcommands(t *testing.T) {
 		"subagents [--json] [--all]",
 		"show sub-agent snapshots",
 		"workspace apply <bundle.json>",
+		"verify",
+		"behavior diff",
 		"Flags:",
 		"-p, --print string",
 	} {

@@ -37,6 +37,7 @@ import (
 	pubconfig "github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/behaviorcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
@@ -48,6 +49,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/subagentscmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/tui"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/verifycmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/workspacecmd"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
@@ -254,6 +256,12 @@ func main() {
 	// Session subcommands (sparrow session export|list, issue #570) dispatch early
 	// like the package-management ones: they are standalone actions that never
 	// touch the interactive/headless flag surface.
+	if len(os.Args) > 1 && os.Args[1] == "verify" {
+		os.Exit(verifycmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "behavior" {
+		os.Exit(behaviorcmd.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "workspace" {
 		os.Exit(workspacecmd.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -1478,6 +1486,8 @@ func writeUsage(out io.Writer, prog string, printFlags func()) {
 		{"session list [--project|--all]", "list stored interactive sessions"},
 		{"subagents [--json] [--all]", "show sub-agent snapshots (also --pane <p>, --session <id>)"},
 		{"workspace apply <bundle.json>", "replay a saved worktree patch bundle (optional --root <repoDir>)"},
+		{"verify [--deep] [--base ref] [--strict] [--json]", "run project checks in an isolated worktree (see sparrow verify -h)"},
+		{"behavior diff|bisect|shrink|capture|contract ...", "compare behaviors across commits and manage behavior contracts"},
 	}
 	for _, c := range commands {
 		fmt.Fprintf(out, "  %-30s %s\n", c.usage, c.desc)

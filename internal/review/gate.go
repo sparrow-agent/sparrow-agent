@@ -52,19 +52,47 @@ type GateConfig struct {
 	// for evidence invalidation and non-git change tracking. Listeners are
 	// additive and never overwrite Snap.OnChange.
 	Snap *agenttool.FileSnapshotRecorder
+	// ManualOnly and Reviewer configure the standalone AcceptanceEngine used
+	// by `sparrow verify` and `/verify`; the automatic DeliveryGate ignores them.
+	ManualOnly bool
+	Reviewer   Reviewer
+	// TrustCwd keys `.sparrow/verify.toml` approvals (defaults to Cwd). It is
+	// needed when Cwd is a temporary candidate worktree while the user approved
+	// the project in its original directory.
+	TrustCwd string
 }
 
 // GateOutcome summarizes the final gate evaluation for a run. Ran is true only
 // when verification commands actually executed; Skipped marks a deliberate skip
 // (such as an untrusted workspace with Go changes).
 type GateOutcome struct {
-	Ran      bool
-	Skipped  bool
-	Passed   bool
-	Summary  string
-	Retries  int
-	Packages []string
-	Risks    []RiskFlag
+	Ran      bool       `json:"ran"`
+	Skipped  bool       `json:"skipped"`
+	Passed   bool       `json:"passed"`
+	Summary  string     `json:"summary"`
+	Retries  int        `json:"retries"`
+	Packages []string   `json:"packages"`
+	Risks    []RiskFlag `json:"risks,omitempty"`
+
+	// Fields produced by the standalone AcceptanceEngine (`sparrow verify` and
+	// `/verify`), also serialized by `sparrow verify --json` (version 1 report).
+	Independent      *IndependentReview      `json:"independent_review,omitempty"`
+	ContractID       string                  `json:"contract_id,omitempty"`
+	Requirements     []RequirementResult     `json:"requirements,omitempty"`
+	Coverage         *Coverage               `json:"coverage,omitempty"`
+	BaselineChecks   []verification.Evidence `json:"baseline_checks,omitempty"`
+	ReplayedTests    []string                `json:"replayed_tests,omitempty"`
+	Version          int                     `json:"version,omitempty"`
+	Verdict          string                  `json:"verdict,omitempty"`
+	Report           string                  `json:"-"`
+	Checks           []verification.Evidence `json:"checks,omitempty"`
+	Gaps             []string                `json:"gaps,omitempty"`
+	BaseCommit       string                  `json:"base_commit,omitempty"`
+	Candidate        string                  `json:"candidate,omitempty"`
+	ExecutionError   bool                    `json:"execution_error,omitempty"`
+	failures         []string
+	fingerprint, key string
+	task             *task
 }
 
 // DeliveryGate verifies changed Go packages at natural run end via an OnStop

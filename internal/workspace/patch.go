@@ -150,6 +150,12 @@ func safeTargetAbs(root, rel string) (string, error) {
 	return abs, nil
 }
 
+// DiffFromCommit includes paths committed between base and HEAD as well as
+// staged, unstaged and untracked worktree changes relative to base.
+func DiffFromCommit(ctx context.Context, base, current *Baseline) (*PatchSet, error) {
+	return DiffAgainstBaseline(ctx, base, current.RepoRoot, current.ID)
+}
+
 // DiffAgainstBaseline computes Candidate - Baseline (never Candidate - HEAD).
 func DiffAgainstBaseline(ctx context.Context, baseline *Baseline, candidateDir, candidateID string) (*PatchSet, error) {
 	if baseline == nil {
@@ -305,7 +311,7 @@ func stateFromBaseline(ctx context.Context, b *Baseline, rel string) (FileState,
 		}
 		return f, true, nil
 	}
-	lsOut, err := gitOutput(ctx, b.RepoRoot, "ls-tree", b.BaseCommit, "--", rel)
+	lsOut, err := gitOutput(ctx, b.RepoRoot, "--literal-pathspecs", "ls-tree", b.BaseCommit, "--", rel)
 	if err != nil {
 		return FileState{}, false, err
 	}

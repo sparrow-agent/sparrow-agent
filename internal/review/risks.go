@@ -122,12 +122,12 @@ func hasDirectiveDiff(before, after string) bool {
 type testMetrics struct {
 	funcs      map[string]bool
 	assertions int
-	skips      int
+	skips      map[string]int
 	errChecks  int
 }
 
 func inspectTestFile(src string) (testMetrics, bool) {
-	m := testMetrics{funcs: map[string]bool{}}
+	m := testMetrics{funcs: map[string]bool{}, skips: map[string]int{}}
 	if strings.TrimSpace(src) == "" {
 		return m, true
 	}
@@ -136,9 +136,15 @@ func inspectTestFile(src string) (testMetrics, bool) {
 	if err != nil {
 		return m, false
 	}
+	var function string
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncDecl:
+			function = node.Name.Name
+			if node.Recv != nil && len(node.Recv.List) > 0 {
+				function = exprString(node.Recv.List[0].Type) + "." + function
+			}
+			m.skips[function] = 0
 			if node.Recv == nil && strings.HasPrefix(node.Name.Name, "Test") {
 				m.funcs[node.Name.Name] = true
 			}
@@ -148,7 +154,7 @@ func inspectTestFile(src string) (testMetrics, bool) {
 				case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
 					m.assertions++
 				case "Skip", "Skipf", "SkipNow":
-					m.skips++
+					m.skips[function]++
 				}
 			}
 		case *ast.IfStmt:
@@ -182,8 +188,13 @@ func detectTestWeakening(before, after string) (hardMsg, softMsg string) {
 	if len(removedTests) > 0 {
 		hard = append(hard, "removed test function(s): "+strings.Join(removedTests, ", "))
 	}
-	if a.skips > b.skips {
-		hard = append(hard, "added t.Skip call(s)")
+	// A skip in a newly added test cannot remove prior coverage; skips added to
+	// functions that already existed still weaken test execution.
+	for fn, count := range b.skips {
+		if a.skips[fn] > count {
+			hard = append(hard, "added t.Skip call(s) in "+fn)
+			break
+		}
 	}
 	if a.assertions < b.assertions {
 		soft = append(soft, "fewer assertion calls (Error/Fatal/Fail) than before")

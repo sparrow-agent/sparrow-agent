@@ -535,12 +535,16 @@ func (r ResolvedLLM) outputStream(base provider.StreamFn) provider.StreamFn {
 	}
 	return func(ctx context.Context, model string, lc provider.LlmContext, cfg provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
 		if n > 0 {
-			cfg.MaxOutputTokens = n
+			// The connection's model cap is an upper bound: a caller asking for
+			// a smaller budget (bounded reviewer or hook calls) keeps it.
+			if cfg.MaxOutputTokens <= 0 || cfg.MaxOutputTokens > n {
+				cfg.MaxOutputTokens = n
+			}
 			extra := make(map[string]any, len(cfg.Extra)+1)
 			for k, v := range cfg.Extra {
 				extra[k] = v
 			}
-			extra["max_tokens"] = n
+			extra["max_tokens"] = cfg.MaxOutputTokens
 			cfg.Extra = extra
 		}
 		if tier != "" {
