@@ -10,6 +10,10 @@
 //     The handshake. The plugin declares everything it offers up front.
 //   - tools/call {name, arguments} → CallResult {content, isError}
 //     sparrow forwards a tool invocation; the plugin runs it and returns the text.
+//   - ui/ask {question, header?, options?, multiSelect?} (server → client request)
+//     While handling a tool call, the plugin may ask the user a question through
+//     the active front-end (the TUI dialog or line-based REPL). The host answers
+//     with AskResponse; a headless session has no UI and answers with an error.
 //   - event {type, data} (notification)
 //     sparrow pushes a subscribed agent lifecycle event (US-017, #133). One-way,
 //     fire-and-forget: the plugin never replies and a slow plugin is isolated.
