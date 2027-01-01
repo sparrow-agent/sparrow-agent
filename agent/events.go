@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 )
@@ -31,6 +32,7 @@ const (
 	EventCompactionStart  EventType = "compaction_start"
 	EventCompactionEnd    EventType = "compaction_end"
 	EventSubagentUpdate   EventType = "subagent_update"
+	EventReminderUpdate   EventType = "reminder_update"
 	EventError            EventType = "error"
 )
 
@@ -196,6 +198,17 @@ type SubagentUpdateEvent struct {
 	Done        bool   `json:"done,omitempty"`
 }
 
+// ReminderUpdateEvent reports changes to the session's in-memory reminders
+// (via schedule_create, schedule_delete, busy follow-up delivery,
+// ClaimDueReminders, Reset, or ResetReminders). Hosts driving idle reminder
+// wakeup can subscribe to reschedule their timer immediately without polling.
+type ReminderUpdateEvent struct {
+	Action       string    `json:"action"` // "created" | "deleted" | "claimed" | "cleared"
+	ReminderID   string    `json:"reminderId,omitempty"`
+	PendingCount int       `json:"pendingCount"`
+	NextFireAt   time.Time `json:"nextFireAt,omitzero"`
+}
+
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
 type ErrorEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
@@ -220,6 +233,7 @@ func (ApprovalResolvedEvent) isEvent()    {}
 func (CompactionStartEvent) isEvent()     {}
 func (CompactionEndEvent) isEvent()       {}
 func (SubagentUpdateEvent) isEvent()      {}
+func (ReminderUpdateEvent) isEvent()      {}
 func (ErrorEvent) isEvent()               {}
 
 func (MessageDeltaEvent) EventType() EventType        { return EventMessageDelta }
@@ -238,6 +252,7 @@ func (ApprovalResolvedEvent) EventType() EventType    { return EventApprovalReso
 func (CompactionStartEvent) EventType() EventType     { return EventCompactionStart }
 func (CompactionEndEvent) EventType() EventType       { return EventCompactionEnd }
 func (SubagentUpdateEvent) EventType() EventType      { return EventSubagentUpdate }
+func (ReminderUpdateEvent) EventType() EventType      { return EventReminderUpdate }
 func (ErrorEvent) EventType() EventType               { return EventError }
 
 type eventMapper struct {

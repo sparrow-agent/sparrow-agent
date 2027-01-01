@@ -14,6 +14,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
@@ -188,6 +189,12 @@ func New(opts ...Option) (*Session, error) {
 	if c.contextWindowSet && c.contextWindow < 0 {
 		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
 	}
+	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
+		return nil, err
+	}
+	if c.sessionReminderMode == SessionRemindersDisabled && !c.noTools {
+		c.disallowedTools = mergeDisallowedTools(c.disallowedTools, agenttool.ScheduleToolNames...)
+	}
 
 	// Validate the reasoning-effort level through the same layered config chain
 	// the CLI uses, so an invalid WithThinkingLevel value fails fast here.
@@ -273,6 +280,9 @@ func New(opts ...Option) (*Session, error) {
 	}
 	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
+	if agenttool.ScheduleFromTools(allPool) == nil {
+		env.Schedule = nil
+	}
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
 	if err != nil {
@@ -350,6 +360,7 @@ func New(opts ...Option) (*Session, error) {
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
+	s.wireSchedule(c.sessionReminderMode)
 	if s.store != nil {
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
@@ -410,6 +421,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	if c.contextWindowSet && c.contextWindow < 0 {
 		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
+	}
+	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
+		return nil, err
 	}
 
 	transcript, err := store.Get(id)
@@ -492,6 +506,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		if len(c.disallowedTools) == 0 && len(c.appCfg.DisallowedTools) > 0 {
 			c.disallowedTools = append([]string(nil), c.appCfg.DisallowedTools...)
 		}
+	}
+	if c.sessionReminderMode == SessionRemindersDisabled && !c.noTools {
+		c.disallowedTools = mergeDisallowedTools(c.disallowedTools, agenttool.ScheduleToolNames...)
 	}
 	lookupProv := providerArg
 	if lookupProv == "" && res.ActiveProvider != "" {
@@ -615,6 +632,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	allPool := buildAllToolsPool(env.AllTools, allTools, c.disallowedTools)
 	env.Tools = allTools
+	if agenttool.ScheduleFromTools(allPool) == nil {
+		env.Schedule = nil
+	}
 
 	approvalTools, err := buildApprovalToolsSet(c.approvalToolsSet, c.approvalTools, env.Tools)
 	if err != nil {
@@ -767,6 +787,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
+	s.wireSchedule(c.sessionReminderMode)
 	s.runCfg.OnCompacted = s.handleCompacted
 
 	modelOverridden := (c.modelSet && c.model != "" && (model != res.ActiveModel || modelAlias != res.ActiveModelAlias)) ||
@@ -1830,6 +1851,9 @@ func (s *Session) Reset() {
 		})
 	}
 	s.persistMu.Unlock()
+	if s.env.Schedule != nil && s.env.Schedule.ResetSilent() {
+		s.env.Schedule.FlushNotifications()
+	}
 }
 
 // ToolNames returns the names of the tools available to this session, in the
@@ -1950,6 +1974,11 @@ func (s *Session) closeResources() error {
 	s.queueOpen = false
 	s.runCancel = nil
 	s.stateMu.Unlock()
+
+	if s.env.Schedule != nil {
+		s.env.Schedule.SetOnChange(nil)
+		s.env.Schedule.ResetSilent()
+	}
 
 	return closeSessionEnv(&s.env)
 }

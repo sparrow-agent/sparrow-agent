@@ -255,6 +255,8 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 	if memstore == nil {
 		memstore = run.MemoryStoreFromTools(opts.Tools)
 	}
+	sched := agenttool.ScheduleFromTools(opts.Tools)
+	sched.SetIdleWakeup(true)
 	s := &runSession{
 		store:            store,
 		setSubagentHooks: opts.SetSubagentHooks,
@@ -263,7 +265,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		live:             live,
 		reg:              run.ToolRegistry(opts.Tools),
 		reminders:        run.RemindersForEnv(opts.Tools, opts.Memory),
-		schedule:         agenttool.ScheduleFromTools(opts.Tools),
+		schedule:         sched,
 		creds:            creds,
 		subagentTracker:  subagentstatus.New(header.ID, cwd),
 		cwd:              cwd,

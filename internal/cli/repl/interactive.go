@@ -270,6 +270,8 @@ func Run(opts Options) error {
 	if memstore == nil {
 		memstore = run.MemoryStoreFromTools(opts.Tools)
 	}
+	sched := agenttool.ScheduleFromTools(opts.Tools)
+	sched.SetIdleWakeup(true)
 	return runREPL(os.Stdin, os.Stdout, replDeps{
 		store:            store,
 		header:           header,
@@ -280,7 +282,7 @@ func Run(opts Options) error {
 		live:             live,
 		reg:              reg,
 		reminders:        run.RemindersForEnv(opts.Tools, opts.Memory),
-		schedule:         agenttool.ScheduleFromTools(opts.Tools),
+		schedule:         sched,
 		slash:            slash,
 		creds:            creds,
 		trust:            mgr,

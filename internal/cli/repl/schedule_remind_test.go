@@ -214,3 +214,41 @@ func TestREPLReminderSkipsFileRefAndReadRootExpansion(t *testing.T) {
 		t.Fatalf("REPL reminder text rewritten:\ngot:  %q\nwant: %q", got, prompt)
 	}
 }
+
+func TestREPLRunEnablesIdleWakeup(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	origIn, origOut := os.Stdin, os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		_ = r.Close()
+		t.Fatal(err)
+	}
+	os.Stdin = r
+	os.Stdout = devNull
+	defer func() {
+		os.Stdin = origIn
+		os.Stdout = origOut
+		_ = r.Close()
+		_ = devNull.Close()
+	}()
+
+	sched := agenttool.NewSchedule()
+	if sched.IdleWakeup() {
+		t.Fatal("default Schedule.IdleWakeup() = true, want false")
+	}
+	if err := Run(Options{
+		Model:        "test-model",
+		ProviderName: "test",
+		Tools:        agenttool.ScheduleTools(sched),
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !sched.IdleWakeup() {
+		t.Fatal("expected REPL Run to enable IdleWakeup on schedule")
+	}
+}

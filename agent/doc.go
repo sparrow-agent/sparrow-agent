@@ -105,7 +105,8 @@
 // [ThinkingDeltaEvent], [ToolExecutionStartEvent], [ToolExecutionUpdateEvent],
 // [ToolExecutionEndEvent], [UsageEvent], [QueueUpdateEvent],
 // [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
-// [CompactionEndEvent], [SubagentUpdateEvent], and [ErrorEvent]).
+// [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent], and
+// [ErrorEvent]).
 //
 // # Concurrency, runtime queue, and dynamic controls
 //
@@ -133,6 +134,41 @@
 //   - [Session.SetTools] (full replacement or incremental "*", "+name", "-name"
 //     rules, persisted in Schema v4 sessions)
 //   - [Session.Compact] (manual context compaction)
+//
+// # Session-local reminders
+//
+// By default ([SessionRemindersActiveRunOnly]), built-in schedule_create /
+// schedule_list / schedule_delete tools remain available for backward
+// compatibility, but a [Session] never spawns hidden background model calls
+// while idle, and schedule_create instructs the model not to promise automatic
+// follow-up after ending its turn.
+//
+// Interactive hosts (desktop apps, web UIs, bots) that want idle reminders
+// should opt in with [WithSessionReminders](SessionRemindersHostWakeup), listen
+// for [ReminderUpdateEvent] via [Session.Subscribe] to reschedule timers
+// immediately without polling, consult [Session.NextReminderFire] (both to arm
+// a one-shot timer and to protect sessions with pending reminders from idle
+// eviction), and claim due reminders with [Session.ClaimDueReminders]. While a
+// run is active, ClaimDueReminders returns nil without consuming reminders so
+// the active run keeps exclusive delivery via GetFollowUpMessages. Because
+// ClaimDueReminders does not reserve the session for the following run call,
+// hosts that initiate runs from multiple goroutines must serialize run starts
+// with ClaimDueReminders, or hold claimed prompts in a host-owned pending
+// queue and retry after [AgentSettledEvent] on [ErrSessionBusy]. When
+// rescheduling a timer from [ReminderUpdateEvent], consult
+// [Session.NextReminderFire] as authoritative. Use [Session.ResetReminders] to
+// clear reminders without wiping conversation history.
+//
+// Security boundary: claimed reminder prompts originate from model-supplied
+// tool arguments, not user input. Hosts MUST pass them straight to
+// [Session.Prompt], [Session.Stream], or [Session.StreamEvents] as plain text
+// (bypassing any host-side /, !, @path, or @image: preprocessing and read-root
+// widening), and keep pending reminders isolated from editable user drafts or
+// queues.
+//
+// For one-shot, batch, or external-scheduler ([schedule.Runner]) hosts, pass
+// [WithSessionReminders](SessionRemindersDisabled) (or [WithDisallowedTools])
+// to structurally remove all schedule_* tools.
 //
 // # Defaults
 //

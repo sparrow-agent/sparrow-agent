@@ -406,3 +406,21 @@ func TestScheduleTimerEndToEndRunEndAndBusyDedup(t *testing.T) {
 		t.Fatalf("busy-delivered reminder must not re-fire on idle, started=%v", *started)
 	}
 }
+
+func TestScheduleTimerRunSessionEnablesIdleWakeup(t *testing.T) {
+	sched := agenttool.NewSchedule()
+	if sched.IdleWakeup() {
+		t.Fatal("default Schedule.IdleWakeup() = true, want false")
+	}
+	s, _, err := newRunSessionWithStore(newTestStore(t), Options{
+		Model:        "test-model",
+		ProviderName: "test",
+		Tools:        agenttool.ScheduleTools(sched),
+	})
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+	if s.schedule == nil || !s.schedule.IdleWakeup() {
+		t.Fatalf("expected TUI runSession to enable IdleWakeup on schedule, got %v", s.schedule)
+	}
+}
