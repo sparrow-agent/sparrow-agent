@@ -77,6 +77,7 @@ type GateOutcome struct {
 	// Fields produced by the standalone AcceptanceEngine (`sparrow verify` and
 	// `/verify`), also serialized by `sparrow verify --json` (version 1 report).
 	Independent      *IndependentReview      `json:"independent_review,omitempty"`
+	Examples         map[string]ProbeResult  `json:"examples,omitempty"`
 	ContractID       string                  `json:"contract_id,omitempty"`
 	Requirements     []RequirementResult     `json:"requirements,omitempty"`
 	Coverage         *Coverage               `json:"coverage,omitempty"`

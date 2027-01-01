@@ -160,6 +160,9 @@ func parseGoTestJSON(stdout []byte, stderr string, expected []string, runErr, ct
 			continue
 		}
 		parsedEvents++
+		if strings.Contains(ev.Output, "WARNING: DATA RACE") || strings.Contains(ev.Output, "race detected during execution of test") {
+			ledger.RaceDetected = true
+		}
 		if ev.Test == "" {
 			if ev.Action == "fail" || strings.Contains(ev.Output, "[build failed]") {
 				if strings.Contains(ev.Output, "[build failed]") {
@@ -212,6 +215,8 @@ func parseGoTestJSON(stdout []byte, stderr string, expected []string, runErr, ct
 		}
 	}
 
+	ledger.BuildFailed = buildFailed
+	ledger.RaceDetected = ledger.RaceDetected || strings.Contains(stderr, "WARNING: DATA RACE")
 	ledger.ExecutedTests = sortedKeys(executed)
 	ledger.PassedTests = sortedKeys(passed)
 	ledger.FailedTests = sortedKeys(failed)

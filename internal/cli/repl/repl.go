@@ -677,10 +677,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				status.RunStatus(out, &deps)
 				continue
 			}
-			if cli.IsVerify(line) {
+			if cli.ReviewCommand(line) != "" {
 				ctx, cancel := context.WithCancel(context.Background())
 				setCancel(cancel)
-				fmt.Fprintln(out, cli.Verify(ctx, &deps, deps.acceptEngine, line, deps.work.Plan))
+				fmt.Fprintln(out, cli.RunReview(ctx, &deps, deps.acceptEngine, line, deps.work.Plan))
 				cancel()
 				setCancel(nil)
 				continue

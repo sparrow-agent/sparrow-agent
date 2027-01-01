@@ -724,12 +724,10 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		Description:  "alias of /think: view or switch the reasoning-effort level",
 		Action:       thinkAction,
 	})
-	reg.AddBuiltin(runtime.SlashCommand{
-		Name:         "verify",
-		ArgumentHint: "[--deep [--agent CONNECTION] | --diff | --last]",
-		Description:  "verify task changes in isolated worktrees without a model turn (--deep --agent sends excerpts)",
-		Action:       func(string) string { return "" },
-	})
+	for _, cmd := range cli.ReviewCommands {
+		cmd.Action = func(string) string { return "" }
+		reg.AddBuiltin(cmd)
+	}
 	reg.AddBuiltin(runtime.SlashCommand{
 		Name:        "help",
 		Description: "list available slash commands",

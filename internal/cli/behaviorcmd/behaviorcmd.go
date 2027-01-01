@@ -15,7 +15,6 @@ import (
 
 	"github.com/spf13/pflag"
 
-	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/review"
 )
 
@@ -30,6 +29,15 @@ Capture writes a draft from sparrow verify --json (named observations or indepen
 Exit 0: no violations, 1: violation (also unknown with --strict), 2: usage or execution error.`
 
 func Run(args []string, in io.Reader, out, diag io.Writer) int {
+	if len(args) > 0 && (args[0] == "capture" || args[0] == "contract") {
+		return invocation{}.behavior(context.Background(), args, in, out, diag)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return invocation{}.behavior(ctx, args, in, out, diag)
+}
+
+func (cmd invocation) behavior(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(diag, usage)
 		return 2
@@ -71,14 +79,14 @@ func Run(args []string, in io.Reader, out, diag io.Writer) int {
 		}
 		return 0
 	case "diff", "bisect", "shrink":
-		return compare(args[0], args[1:], out, diag)
+		return cmd.compare(ctx, args[0], args[1:], out, diag)
 	default:
 		fmt.Fprintln(diag, usage)
 		return 2
 	}
 }
 
-func compare(action string, args []string, out, diag io.Writer) int {
+func (cmd invocation) compare(ctx context.Context, action string, args []string, out, diag io.Writer) int {
 	fs := pflag.NewFlagSet("sparrow behavior "+action, pflag.ContinueOnError)
 	fs.SetOutput(diag)
 	var opts review.BehaviorOptions
@@ -95,7 +103,7 @@ func compare(action string, args []string, out, diag io.Writer) int {
 		fs.IntVar(&maxRuns, "max-runs", 48, "shrink comparison budget, including confirmation")
 		fs.StringVar(&output, "out", "", "write a confirmed reproducer to a new file relative to -C")
 	}
-	fs.StringVarP(&opts.Cwd, "cwd", "C", ".", "project directory")
+	cmd.project(fs, &opts.Cwd)
 	fs.StringVar(&opts.Rule, "rule", "", "select a live rule ID from --contract")
 	fs.StringVar(&contract, "contract", "", "run only the cases in this reviewed JSON file (relative to -C)")
 	fs.BoolVar(&opts.Approve, "approve", false, "trust all selected revisions and base checks for this invocation")
@@ -104,7 +112,7 @@ func compare(action string, args []string, out, diag io.Writer) int {
 	fs.BoolVar(&asJSON, "json", false, "write a versioned JSON report")
 	fs.DurationVar(&opts.Timeout, "timeout", 2*time.Minute, "total comparison budget")
 	fs.Usage = func() { fmt.Fprintln(diag, usage); fs.PrintDefaults() }
-	if err := fs.Parse(args); errors.Is(err, pflag.ErrHelp) {
+	if err := cmd.parse(fs, args); errors.Is(err, pflag.ErrHelp) {
 		return 0
 	} else if err != nil {
 		fmt.Fprintln(diag, err)
@@ -146,7 +154,7 @@ func compare(action string, args []string, out, diag io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	if !opts.Approve && !run.Trusted(opts.Cwd) {
+	if !opts.Approve && !cmd.trusted(opts.Cwd) {
 		return fail(fmt.Errorf("untrusted project: review all selected revisions and use --approve for this run"))
 	}
 	if contract != "" {
@@ -158,8 +166,6 @@ func compare(action string, args []string, out, diag io.Writer) int {
 			return fail(err)
 		}
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
 	ctx, stop := context.WithTimeout(ctx, opts.Timeout)
 	defer stop()
 	var minimized *review.BehaviorContract

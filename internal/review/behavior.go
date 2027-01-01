@@ -208,6 +208,23 @@ func (r *BehaviorReport) compareSuites(ctx context.Context, opts BehaviorOptions
 	return nil
 }
 
+func namedGoFailure(e verification.Evidence) bool {
+	l := e.Ledger
+	return e.Status == verification.StatusFailed && e.ExitCode == 1 && l != nil &&
+		len(l.FailedTests) > 0 && len(l.SkippedTests)+len(l.ErroredTests)+len(l.MissingTests) == 0 &&
+		len(l.ExecutedTests) == len(l.PassedTests)+len(l.FailedTests) && !l.BuildFailed && !l.RaceDetected
+}
+
+// The normal suite already accounts for these failing assertions. A race-only
+// failure or a different test set must still block a successful comparison.
+func raceRepeatsFailure(race verification.Evidence, checks map[string]verification.Evidence) bool {
+	regular := checks[strings.TrimSuffix(race.CriterionID, "/race")+"/go_test"]
+	return regular.Executor == "go_test" && race.Executor == "race" &&
+		namedGoFailure(regular) && namedGoFailure(race) &&
+		slices.Equal(regular.Ledger.FailedTests, race.Ledger.FailedTests) &&
+		slices.Equal(regular.Ledger.PassedTests, race.Ledger.PassedTests)
+}
+
 func (r *BehaviorReport) compareEvidence(plan verification.ValidationPlan, base, target string, unstable map[string]string) {
 	index := func(items []verification.Evidence, snapshot string) map[string]verification.Evidence {
 		m := map[string]verification.Evidence{}
@@ -240,7 +257,12 @@ func (r *BehaviorReport) compareEvidence(plan verification.ValidationPlan, base,
 			continue
 		}
 		switch c.Verifier {
-		case "race", "build", "python_compile", "node_lint", "node_typecheck", "node_build":
+		case "race":
+			if !(a.IsEffectivePass(base) || raceRepeatsFailure(a, before)) || !(b.IsEffectivePass(target) || raceRepeatsFailure(b, after)) {
+				r.Gaps = append(r.Gaps, fmt.Sprintf("%s: %s → %s", c.ID, a.Status, b.Status))
+			}
+			continue
+		case "build", "python_compile", "node_lint", "node_typecheck", "node_build":
 			if !a.IsEffectivePass(base) || !b.IsEffectivePass(target) {
 				r.Gaps = append(r.Gaps, fmt.Sprintf("%s: %s → %s", c.ID, a.Status, b.Status))
 			}

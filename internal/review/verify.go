@@ -247,6 +247,10 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 			return unknown(t, ctx.Err().Error())
 		}
 	}
+	report.checkExamples(ctx, contract, scope, ps, t.base, current)
+	if ctx.Err() != nil {
+		return unknown(t, ctx.Err().Error())
+	}
 	if stamp != fingerprint(ctx, cwd) {
 		return unknown(t, "files changed during verification")
 	}
@@ -259,6 +263,11 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	racePassed := false
 	contractLines, missing := report.assess(contract, plan.ID, baseline.ID, len(replayGaps) == 0 && current.ID != baseline.ID)
 	lines = append(lines, contractLines...)
+	for _, req := range report.Requirements {
+		if req.Source == "example" && req.Status == "violated" {
+			failures = append(failures, req.Text+" · "+req.Reason)
+		}
+	}
 	gaps = append(gaps, missing...)
 	if paired {
 		lines = append(lines, "Baseline "+t.base.ID+" → "+current.ID)
@@ -433,6 +442,11 @@ func runInTree(ctx context.Context, b *workspace.Baseline, tree, scope, base str
 			return nil, err
 		}
 		out = append(out, ev...)
+		// A named failure can be the regression we are trying to reproduce.
+		// Collect the race run too, so both snapshots have comparable evidence.
+		if c.Verifier == "go_test" && len(ev) == 1 && namedGoFailure(ev[0]) {
+			continue
+		}
 		if len(ev) == 0 || ev[0].Status != verification.StatusPassed {
 			blocked[group] = true
 		}
