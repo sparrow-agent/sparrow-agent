@@ -358,7 +358,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `task` | 派发通用子 Agent，继承父级工具边界（仅含内置文件/shell 工具，不含 `memory_search` / `schedule_*` / 插件工具），不能再次派发；并发上限由 `SPARROW_MAX_SUBAGENTS` > `[swarm].max_workers` > 默认 4 决定。可选参数 `model`（模型 id、`[swarm.models]` 别名、`connection:model` 或 `模型 @effort` 后缀）、`connection`、`provider`、`thinking_level`；省略或 `model="inherit"` 继承父级实时模型与思考等级。跨 provider/连接切换凭据独立解析，不借用父级网关密钥；切模型会产生额外模型调用成本 |
 | `swarm` | 多 Agent 编排协调工具（副作用工具，已加入 `trust.SideEffectTools`）：`add`/`send`/`status`/`models`/`model`/`wait`/`kill`/`title`/`board`；worker 可独立指定 `model`/`models`/`provider`/`connection`/`thinking_level` 与 `workspace`（`inherit` 默认 \| `worktree` 隔离 git worktree），支持 `n`/`tasks`/`models` 扇出（单次最多 32 个）与 `wait=false` 后台运行。worker 不含 `task`/`swarm` 嵌套工具、继承父级审批与 Hook 与工具策略，硬并发由共享信号量 `[swarm].max_workers`（`SPARROW_MAX_SUBAGENTS` 优先）约束；默认模型可用 `[swarm].default_model`。会产生多路并行模型请求成本 |
 | `swarm_board` | 共享留言板读写（纯内存消息，不直接产生文件/进程副作用）：主会话与 worker 均可 `read`/`post`；受 `--allowed-tools`/`--disallowed-tools swarm_board` 约束，Plan 模式不放行 |
-| `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；空闲时作为后续用户轮次投递；仅存活于当前会话，不持久化 |
+| `schedule_create` / `schedule_list` / `schedule_delete` | 会话内提醒：三选一指定触发方式——RFC 3339 `at`、`date`+`time`+`time_zone`（IANA 时区墙钟时间）或固定间隔 `every_seconds`（>= 300）；在交互式会话（TUI / REPL）进程存活期间到点且空闲时自动作为用户轮次投递（运行中到期则在当前轮次收尾时投递）；仅存活于当前会话，不持久化（headless 单次执行结束退出后不触发） |
 | `goal_complete` / `goal_blocked` | 仅在 `/goal` 自主目标运行期间注入，用于上报目标完成或受阻并结束本轮运行 |
 
 > `bash` / `write` / `edit` 属于"副作用工具"，在未信任目录下需确认（见[项目信任](#项目信任)）。

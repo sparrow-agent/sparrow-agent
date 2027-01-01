@@ -3,6 +3,7 @@ package repl
 import (
 	"errors"
 	"io"
+	"time"
 
 	"github.com/muesli/cancelreader"
 )
@@ -16,32 +17,48 @@ type promptResult struct {
 }
 
 func (e *replLineEditor) nextPrompt(prompt string, source *promptSource, remote <-chan string) (string, bool, error) {
+	raw, fromRemote, _, err := e.nextPromptRemind(prompt, source, remote, nil)
+	return raw, fromRemote, err
+}
+
+// nextPromptRemind behaves like nextPrompt and additionally listens on remind
+// (the next reminder timer channel). On a timer fire it returns remindFired=true
+// after cancelling and joining the in-flight ReadLine, preserving any half-typed
+// line in e.draft. Non-cancellable streams (pipes, scripted readers) only check
+// remind non-blockingly up front so no abandoned ReadLine goroutine can race
+// with tool confirmations or the next prompt.
+func (e *replLineEditor) nextPromptRemind(prompt string, source *promptSource, remote <-chan string, remind <-chan time.Time) (string, bool, bool, error) {
 	if e.queued != nil {
 		r := e.queued
 		e.queued = nil
-		return r.raw, false, r.err
+		return r.raw, false, false, r.err
 	}
-	if remote == nil || source == nil {
+	if source == nil {
 		raw, err := e.ReadLine(prompt)
-		return raw, false, err
+		return raw, false, false, err
 	}
 	// Never race two reads on a non-interruptible stream. Scripted input
 	// consumes queued remote commands only between complete local lines.
 	select {
 	case line, ok := <-remote:
 		if ok {
-			return line, true, nil
+			return line, true, false, nil
 		}
 	default:
 	}
 	file, ok := source.Reader.(cancelreader.File)
 	if !ok {
+		select {
+		case <-remind:
+			return "", false, true, nil
+		default:
+		}
 		raw, err := e.ReadLine(prompt)
-		return raw, false, err
+		return raw, false, false, err
 	}
 	reader, err := cancelreader.NewReader(file)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	source.Reader = reader
 	defer func() { source.Reader = file; reader.Close() }()
@@ -50,22 +67,28 @@ func (e *replLineEditor) nextPrompt(prompt string, source *promptSource, remote 
 		raw, err := e.ReadLine(prompt)
 		local <- promptResult{raw, err}
 	}()
-	select {
-	case r := <-local:
-		return r.raw, false, r.err
-	case line, ok := <-remote:
+	cancelAndJoin := func() {
 		// Join ReadLine before dispatch. Its defers restore stty and Kitty mode.
 		reader.Cancel()
 		r := <-local
 		if errors.Is(r.err, cancelreader.ErrCanceled) {
 			e.draft = r.raw
 		} else {
-			// Preserve a submission racing with the remote prompt.
+			// Preserve a submission racing with the remote/reminder prompt.
 			e.queued = &r
 		}
+	}
+	select {
+	case r := <-local:
+		return r.raw, false, false, r.err
+	case <-remind:
+		cancelAndJoin()
+		return "", false, true, nil
+	case line, ok := <-remote:
+		cancelAndJoin()
 		if !ok {
-			return "", false, errLineInterrupted
+			return "", false, false, errLineInterrupted
 		}
-		return line, true, nil
+		return line, true, false, nil
 	}
 }

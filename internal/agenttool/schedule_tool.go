@@ -197,6 +197,38 @@ func (s *Schedule) FollowUpMessages(_ context.Context, _ *agentcore.AgentContext
 	return msgs
 }
 
+// NextFire returns the earliest next fire time (UTC) among pending reminders,
+// or the zero time when no reminder is pending. It is read-only: it never
+// consumes or advances reminders.
+func (s *Schedule) NextFire() time.Time {
+	jobs := s.ensureStore().List()
+	var next time.Time
+	for _, j := range jobs {
+		if !j.Enabled || j.NextFireAt.IsZero() {
+			continue
+		}
+		if next.IsZero() || j.NextFireAt.Before(next) {
+			next = j.NextFireAt
+		}
+	}
+	return next
+}
+
+// ClaimDue atomically claims every reminder due at or before now (marking
+// one-shot reminders delivered and advancing interval reminders) and returns
+// their prompts in creation order. Returns nil when nothing is due.
+func (s *Schedule) ClaimDue(now time.Time) []string {
+	jobs := s.ensureStore().DrainDue(now.UTC(), false)
+	if len(jobs) == 0 {
+		return nil
+	}
+	out := make([]string, len(jobs))
+	for i, j := range jobs {
+		out[i] = j.Prompt
+	}
+	return out
+}
+
 // textResult builds a success AgentToolResult carrying a single text block.
 func textResult(msg string) agentcore.AgentToolResult {
 	return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(msg)}}
@@ -233,7 +265,7 @@ func (t *scheduleCreateTool) ExecutionMode() agentcore.ToolExecutionMode {
 }
 
 func (t *scheduleCreateTool) Description() string {
-	return "Create a session-local reminder (not persisted) using either `at`, `date`+`time`+`time_zone`, or `every_seconds` (>=300)."
+	return "Create a session-local reminder (not persisted) using `at`, `date`+`time`+`time_zone`, or `every_seconds` (>=300). Fires automatically when an interactive session (TUI/REPL) is idle at the due time; does not survive process exit and does not auto-fire in headless one-shot runs."
 }
 
 func (t *scheduleCreateTool) Schema() json.RawMessage {

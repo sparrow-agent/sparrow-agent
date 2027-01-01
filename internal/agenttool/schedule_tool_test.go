@@ -279,3 +279,61 @@ func TestScheduleBatchWriteOrder(t *testing.T) {
 		t.Fatalf("out of order: %+v", results)
 	}
 }
+
+func TestScheduleNextFireAndClaimDue(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := fixedSchedule(t0)
+
+	if got := s.NextFire(); !got.IsZero() {
+		t.Fatalf("empty NextFire = %v, want zero", got)
+	}
+	if got := s.ClaimDue(t0); got != nil {
+		t.Fatalf("empty ClaimDue = %v, want nil", got)
+	}
+
+	tLater := t0.Add(10 * time.Minute)
+	tSoon := t0.Add(2 * time.Minute)
+	if _, err := s.Create("later", &tLater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("soon", &tSoon, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("interval", nil, 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// NextFire is read-only and picks the earliest NextFireAt (2m one-shot).
+	for i := 0; i < 2; i++ {
+		if got := s.NextFire(); !got.Equal(tSoon) {
+			t.Fatalf("NextFire = %v, want %v", got, tSoon)
+		}
+	}
+	if got := s.ClaimDue(t0.Add(time.Minute)); got != nil {
+		t.Fatalf("ClaimDue before due = %v, want nil", got)
+	}
+
+	got := s.ClaimDue(tSoon)
+	if len(got) != 1 || got[0] != "soon" {
+		t.Fatalf("ClaimDue(tSoon) = %v, want [soon]", got)
+	}
+	if again := s.ClaimDue(tSoon); again != nil {
+		t.Fatalf("second ClaimDue must not redeliver one-shot, got %v", again)
+	}
+
+	// At t0+5m both interval (5m) and later (10m? no, later is 10m) — check interval.
+	got = s.ClaimDue(t0.Add(5 * time.Minute))
+	if len(got) != 1 || got[0] != "interval" {
+		t.Fatalf("ClaimDue(t0+5m) = %v, want [interval]", got)
+	}
+	if nf := s.NextFire(); !nf.Equal(t0.Add(10 * time.Minute)) {
+		// interval NextFireAt was reset to claim time (t0+5m) + 5m = t0+10m,
+		// which ties with "later" at t0+10m.
+		t.Fatalf("NextFire after interval claim = %v, want %v", nf, t0.Add(10*time.Minute))
+	}
+
+	s.Reset()
+	if got := s.NextFire(); !got.IsZero() {
+		t.Fatalf("NextFire after Reset = %v, want zero", got)
+	}
+}

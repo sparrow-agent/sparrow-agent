@@ -16,8 +16,9 @@ import (
 )
 
 type pendingInput struct {
-	text   string
-	remote bool
+	text     string
+	remote   bool
+	reminder bool
 }
 
 // While a run owns the prompt, only /steer is consumed immediately. Preserve
@@ -46,7 +47,7 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 			fmt.Fprintln(out, "input queue full; prompt not queued")
 			return
 		}
-		d.pendingInputs = append(d.pendingInputs, pendingInput{text, remote})
+		d.pendingInputs = append(d.pendingInputs, pendingInput{text: text, remote: remote})
 	}
 	var remoteDone sync.WaitGroup
 	if ch := d.remote.inputChan(); ch != nil {

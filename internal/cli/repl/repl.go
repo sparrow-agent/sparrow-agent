@@ -379,14 +379,57 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		var raw string
 		var fromRemote bool
 		var err error
+		fromReminder := false
 		if len(deps.pendingInputs) > 0 {
 			item := deps.pendingInputs[0]
 			deps.pendingInputs = deps.pendingInputs[1:]
 			raw, fromRemote = item.text, item.remote
+			fromReminder = item.reminder
 		} else {
-			raw, fromRemote, err = editor.nextPrompt(replPrompt, deps.source, deps.remote.inputChan())
+			// Drain reminders that are already due before blocking on input;
+			// this also covers non-cancellable (piped/scripted) input where a
+			// background timer cannot interrupt ReadLine safely.
+			if deps.schedule != nil {
+				if due := deps.schedule.ClaimDue(time.Now()); len(due) > 0 {
+					for _, p := range due {
+						deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
+					}
+					continue
+				}
+			}
+			var remindTimer *time.Timer
+			var remindC <-chan time.Time
+			if deps.schedule != nil {
+				if next := deps.schedule.NextFire(); !next.IsZero() {
+					d := next.Sub(time.Now())
+					if d < 0 {
+						d = 0
+					}
+					remindTimer = time.NewTimer(d)
+					remindC = remindTimer.C
+				}
+			}
+			var remindFired bool
+			raw, fromRemote, remindFired, err = editor.nextPromptRemind(replPrompt, deps.source, deps.remote.inputChan(), remindC)
+			if remindTimer != nil {
+				if !remindTimer.Stop() {
+					select {
+					case <-remindTimer.C:
+					default:
+					}
+				}
+			}
+			if remindFired {
+				// Claim due reminders atomically and run each as a normal local
+				// user prompt on subsequent loop iterations (hooks, trust,
+				// streamRun and PersistTurn all follow the standard path).
+				for _, p := range deps.schedule.ClaimDue(time.Now()) {
+					deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
+				}
+				continue
+			}
 		}
-		if fromRemote {
+		if fromRemote || fromReminder {
 			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
 		}
 		if errors.Is(err, errLineInterrupted) {
@@ -401,7 +444,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			return err
 		}
 		line := strings.TrimSpace(raw)
-		if !fromRemote {
+		if !fromRemote && !fromReminder {
 			editor.remember(line)
 		}
 		if line == "" {
@@ -412,265 +455,268 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			continue
 		}
-		if cli.IsSteer(line) {
-			fmt.Fprintln(out, "steer: no running prompt")
-			continue
-		}
-		if deps.work.Plan {
-			cmd, _, _ := strings.Cut(line, " ")
-			_, _, shell := cli.ParseShellCommand(line)
-			if shell || cmd == "/btw" || cmd == "/rewind" || cmd == "/dream" {
-				fmt.Fprintln(out, "disabled in read-only plan mode")
+		label := line
+		if !fromReminder {
+			if cli.IsSteer(line) {
+				fmt.Fprintln(out, "steer: no running prompt")
 				continue
 			}
-		}
-		if line == "/exit" || line == "/quit" {
-			return nil
-		}
-		if line == "/branch" || strings.HasPrefix(line, "/branch ") {
-			cli.PersistTurn(out, &deps)
-			if deps.persisted != len(deps.agentCtx.Messages) {
-				continue
+			if deps.work.Plan {
+				cmd, _, _ := strings.Cut(line, " ")
+				_, _, shell := cli.ParseShellCommand(line)
+				if shell || cmd == "/btw" || cmd == "/rewind" || cmd == "/dream" {
+					fmt.Fprintln(out, "disabled in read-only plan mode")
+					continue
+				}
 			}
-			if deps.curLeaf == "" && len(deps.agentCtx.Messages) == 0 {
-				fmt.Fprintln(out, "nothing to branch yet — send a message first")
-				continue
+			if line == "/exit" || line == "/quit" {
+				return nil
 			}
-			fork, err := deps.store.Public().Fork(deps.header.ID, deps.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: deps.cwd})
-			if err != nil {
-				fmt.Fprintf(out, "branch failed: %v\n", err)
-				continue
-			}
-			runResume(out, &deps, "/resume "+fork.ID)
-			continue
-		}
-		if line == "/clear" || strings.HasPrefix(line, "/clear ") || line == "/new" {
-			if name := cli.PathCommandArg(line, "/clear"); name != "" {
+			if line == "/branch" || strings.HasPrefix(line, "/branch ") {
 				cli.PersistTurn(out, &deps)
 				if deps.persisted != len(deps.agentCtx.Messages) {
 					continue
 				}
-				if err := cli.TitleBeforeClear(deps.store, deps.header, name); err != nil {
-					fmt.Fprintf(out, "rename failed: %v\n", err)
+				if deps.curLeaf == "" && len(deps.agentCtx.Messages) == 0 {
+					fmt.Fprintln(out, "nothing to branch yet — send a message first")
 					continue
 				}
-				deps.header.Title = name
-			}
-			runClear(out, &deps)
-			continue
-		}
-		if line == "/resume" || strings.HasPrefix(line, "/resume ") {
-			runResume(out, &deps, line)
-			continue
-		}
-		if line == "/rename" || strings.HasPrefix(line, "/rename ") {
-			runRename(out, &deps, line)
-			continue
-		}
-		if line == "/compact" {
-			// /compact is intercepted here (like /exit) because compaction must run
-			// an agent stream and mutate the shared context — neither of which a
-			// slash Action closure (string in, string out) can do. runManualCompact
-			// appends a non-destructive EntryTypeCompaction node via CompactionHook
-			// without overwriting other branches in the session file.
-			runManualCompact(out, &deps)
-			continue
-		}
-		if line == "/rebuild" {
-			// /rebuild is intercepted here for the same reason as /compact: it
-			// reconstructs the whole message list (checkpoint summary + retained
-			// tail) and mutates the shared context, which a slash Action closure
-			// cannot do. It reloads a persisted checkpoint when present, else falls
-			// back to lossy compaction.
-			runManualRebuild(out, &deps)
-			continue
-		}
-		if line == "/clone" || line == "/fork" || strings.HasPrefix(line, "/fork ") {
-			// /fork and /clone are intercepted here (like /compact) because they
-			// switch the active session — replacing the header and the shared
-			// context in place — which a slash Action closure (pure string→string)
-			// cannot do. runForkClone saves the current session, forks it, and
-			// swaps deps.header / deps.agentCtx to the new branch on success.
-			runForkClone(out, &deps, line)
-			continue
-		}
-		if line == "/tree" || strings.HasPrefix(line, "/tree ") {
-			// /tree is intercepted here (like /fork) because "/tree <n>" moves the
-			// active leaf and rebuilds the shared context in place — mutating
-			// per-run state a slash Action closure cannot reach. With no argument
-			// it just prints the tree.
-			runTree(out, &deps, line)
-			continue
-		}
-		if line == "/rewind" || strings.HasPrefix(line, "/rewind ") {
-			// /rewind is intercepted here (like /tree) because "/rewind <n>" restores
-			// files on disk AND moves the active leaf, rebuilding the shared context in
-			// place — per-run state a slash Action closure cannot reach. With no
-			// argument it lists the restore points.
-			runRewind(out, &deps, line)
-			continue
-		}
-		if line == "/export" || strings.HasPrefix(line, "/export ") {
-			// /export writes the current session to a file. It is intercepted here
-			// (not a slash Action) because it must first persist the live turn so the
-			// export reflects unsaved messages. The exact-or-space-prefix guard keeps
-			// "/exporter" from being mistaken for "/export".
-			runExport(out, &deps, line)
-			continue
-		}
-		if line == "/import" || strings.HasPrefix(line, "/import ") {
-			// /import loads a JSONL export as a fresh session and switches to it,
-			// swapping deps.header / deps.agentCtx in place — which a slash Action
-			// closure cannot do. The guard keeps "/important" from matching.
-			runImport(out, &deps, line)
-			continue
-		}
-		if line == "/copy" {
-			// /copy writes the most recent assistant text to the clipboard. It is
-			// intercepted here (not a slash Action) because it must read the live
-			// message list, which an Action closure cannot reach.
-			runCopy(out, &deps)
-			continue
-		}
-		if line == "/session" {
-			// /session prints live session stats (message count, tokens, compactions)
-			// derived from deps.header + the in-memory context — state a pure
-			// string→string Action closure cannot see.
-			runSession(out, &deps)
-			continue
-		}
-		if line == "/recap" || strings.HasPrefix(line, "/recap ") {
-			// /recap generates a one-line orientation summary without changing the
-			// conversation or persisted session. It runs an isolated provider request
-			// with a bounded timeout and reuses the SIGINT cancel plumbing so
-			// Ctrl-C stops it cleanly. The command takes no arguments: a trailing
-			// argument gets a usage note instead of falling through to the
-			// registry's placeholder builtin, which silently does nothing.
-			if arg := strings.TrimSpace(strings.TrimPrefix(line, "/recap")); arg != "" {
-				fmt.Fprintln(out, "usage: /recap (no arguments — it summarizes the whole conversation)")
-				continue
-			}
-			runCtx, cancel := context.WithTimeout(context.Background(), recap.RequestTimeout)
-			setCancel(cancel)
-			runRecap(runCtx, out, deps)
-			cancel()
-			setCancel(nil)
-			continue
-		}
-		if line == "/status" || strings.HasPrefix(line, "/status ") {
-			// /status prints a colored multi-section status report with runtime
-			// config, context usage, and more — state a pure string→string Action
-			// closure cannot see. The exact-or-space-prefix guard keeps "/statusfoo"
-			// from being mistaken for "/status".
-			status.RunStatus(out, &deps)
-			continue
-		}
-		if line == "/memory" || strings.HasPrefix(line, "/memory ") {
-			// /memory prints the persistent-memory + infinite-context report.
-			// Like /status it needs live state (the memory store, memory root,
-			// session id, and messages) that a string→string Action closure
-			// cannot reach, so it is intercepted here.
-			memstatus.RunMemoryWithSettings(out, deps.memstore, deps.memoryRoot, deps.header.ID,
-				deps.agentCtx.Messages, deps.live.ContextWindow, deps.live.CompactionSettings(), deps.dreamCfg)
-			continue
-		}
-		if line == "/dream" || strings.HasPrefix(line, "/dream ") {
-			// /dream is intercepted here (like /memory/status) because it spawns the
-			// process-isolated consolidation subprocess (sparrow --dream) and renders the
-			// returned Report against live state (deps.cwd / deps.memoryRoot) — work a
-			// string→string Action closure cannot do. It never mutates the shared
-			// context, so no session re-save/leaf reset is needed. The
-			// exact-or-space-prefix guard keeps "/dreamer" from matching, and
-			// "/dream --dry-run" runs the same analysis without writing.
-			runDream(out, deps, line)
-			continue
-		}
-		label := line
-		if goal.IsCommand(line) {
-			if fromRemote {
-				fmt.Fprintln(out, strings.Fields(line)[0]+" requires local terminal input")
-				continue
-			}
-			notice, next := deps.work.Command(line)
-			fmt.Fprintln(out, notice)
-			if next == "" {
-				continue
-			}
-			line = next
-		}
-		if line == "/btw" || strings.HasPrefix(line, "/btw ") {
-			if fromRemote {
-				fmt.Fprintln(out, "/btw requires local terminal input")
-				continue
-			}
-			// /btw is intercepted here (like /goal) because it must run an agent
-			// stream against a COPY of the main context and must NOT mutate or
-			// persist the main conversation — none of which a slash Action closure
-			// can express. The exact-or-space-prefix guard keeps "/btweak" from
-			// being mistaken for "/btw". It reuses the same SIGINT cancel plumbing
-			// as a normal turn via setCancel.
-			btw.RunBtw(setCancel, out, &deps, editor, line)
-			continue
-		}
-		if line == "/remote-control" || strings.HasPrefix(line, "/remote-control ") {
-			// /remote-control is intercepted here (not a slash Action) because it
-			// starts/stops the in-process server and toggles deps.remote / the
-			// output tee in place — per-session state a pure string→string Action
-			// closure cannot reach (#443). The exact-or-space-prefix guard keeps a
-			// longer command from being mistaken for it.
-			runRemoteControl(out, &deps, line)
-			continue
-		}
-
-		if shellCmd, exclude, isShell := cli.ParseShellCommand(line); isShell {
-			if fromRemote {
-				fmt.Fprintln(out, "sparrow: remote shell commands (!) are disabled; run ! locally")
-				continue
-			}
-			if shellCmd == "" {
-				fmt.Fprintln(out, cli.ShellCommandUsage)
-				continue
-			}
-			runCtx, cancel := context.WithCancel(context.Background())
-			setCancel(cancel)
-			var outMu sync.Mutex
-			var wroteAny bool
-			var lastByte byte
-			runFn := deps.shellRunFn
-			if runFn == nil {
-				runFn = agenttool.RunShellCommand
-			}
-			res := runFn(runCtx, deps.cwd, "", shellCmd, 0, func(chunk string) {
-				if chunk == "" {
-					return
+				fork, err := deps.store.Public().Fork(deps.header.ID, deps.curLeaf, pubsession.ForkOptions{Title: cli.PathCommandArg(line, "/branch"), Cwd: deps.cwd})
+				if err != nil {
+					fmt.Fprintf(out, "branch failed: %v\n", err)
+					continue
 				}
-				outMu.Lock()
-				_, _ = io.WriteString(out, chunk)
-				wroteAny = true
-				lastByte = chunk[len(chunk)-1]
-				outMu.Unlock()
-			})
-			cancel()
-			setCancel(nil)
-			if wroteAny && lastByte != '\n' {
-				fmt.Fprintln(out)
+				runResume(out, &deps, "/resume "+fork.ID)
+				continue
 			}
-			switch {
-			case res.Canceled:
-				fmt.Fprintln(out, "[canceled]")
-			case res.TimedOut:
-				fmt.Fprintln(out, "[timed out]")
-			case res.ExitCode > 0:
-				fmt.Fprintf(out, "[exit code %d]\n", res.ExitCode)
-			case res.Err != nil:
-				fmt.Fprintf(out, "sparrow: %v\n", res.Err)
+			if line == "/clear" || strings.HasPrefix(line, "/clear ") || line == "/new" {
+				if name := cli.PathCommandArg(line, "/clear"); name != "" {
+					cli.PersistTurn(out, &deps)
+					if deps.persisted != len(deps.agentCtx.Messages) {
+						continue
+					}
+					if err := cli.TitleBeforeClear(deps.store, deps.header, name); err != nil {
+						fmt.Fprintf(out, "rename failed: %v\n", err)
+						continue
+					}
+					deps.header.Title = name
+				}
+				runClear(out, &deps)
+				continue
 			}
-			if !exclude {
-				deps.agentCtx.Messages = append(deps.agentCtx.Messages, cli.ShellContextUserMessage(res))
-				cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
-				cli.PersistTurn(out, &deps)
+			if line == "/resume" || strings.HasPrefix(line, "/resume ") {
+				runResume(out, &deps, line)
+				continue
 			}
-			continue
+			if line == "/rename" || strings.HasPrefix(line, "/rename ") {
+				runRename(out, &deps, line)
+				continue
+			}
+			if line == "/compact" {
+				// /compact is intercepted here (like /exit) because compaction must run
+				// an agent stream and mutate the shared context — neither of which a
+				// slash Action closure (string in, string out) can do. runManualCompact
+				// appends a non-destructive EntryTypeCompaction node via CompactionHook
+				// without overwriting other branches in the session file.
+				runManualCompact(out, &deps)
+				continue
+			}
+			if line == "/rebuild" {
+				// /rebuild is intercepted here for the same reason as /compact: it
+				// reconstructs the whole message list (checkpoint summary + retained
+				// tail) and mutates the shared context, which a slash Action closure
+				// cannot do. It reloads a persisted checkpoint when present, else falls
+				// back to lossy compaction.
+				runManualRebuild(out, &deps)
+				continue
+			}
+			if line == "/clone" || line == "/fork" || strings.HasPrefix(line, "/fork ") {
+				// /fork and /clone are intercepted here (like /compact) because they
+				// switch the active session — replacing the header and the shared
+				// context in place — which a slash Action closure (pure string→string)
+				// cannot do. runForkClone saves the current session, forks it, and
+				// swaps deps.header / deps.agentCtx to the new branch on success.
+				runForkClone(out, &deps, line)
+				continue
+			}
+			if line == "/tree" || strings.HasPrefix(line, "/tree ") {
+				// /tree is intercepted here (like /fork) because "/tree <n>" moves the
+				// active leaf and rebuilds the shared context in place — mutating
+				// per-run state a slash Action closure cannot reach. With no argument
+				// it just prints the tree.
+				runTree(out, &deps, line)
+				continue
+			}
+			if line == "/rewind" || strings.HasPrefix(line, "/rewind ") {
+				// /rewind is intercepted here (like /tree) because "/rewind <n>" restores
+				// files on disk AND moves the active leaf, rebuilding the shared context in
+				// place — per-run state a slash Action closure cannot reach. With no
+				// argument it lists the restore points.
+				runRewind(out, &deps, line)
+				continue
+			}
+			if line == "/export" || strings.HasPrefix(line, "/export ") {
+				// /export writes the current session to a file. It is intercepted here
+				// (not a slash Action) because it must first persist the live turn so the
+				// export reflects unsaved messages. The exact-or-space-prefix guard keeps
+				// "/exporter" from being mistaken for "/export".
+				runExport(out, &deps, line)
+				continue
+			}
+			if line == "/import" || strings.HasPrefix(line, "/import ") {
+				// /import loads a JSONL export as a fresh session and switches to it,
+				// swapping deps.header / deps.agentCtx in place — which a slash Action
+				// closure cannot do. The guard keeps "/important" from matching.
+				runImport(out, &deps, line)
+				continue
+			}
+			if line == "/copy" {
+				// /copy writes the most recent assistant text to the clipboard. It is
+				// intercepted here (not a slash Action) because it must read the live
+				// message list, which an Action closure cannot reach.
+				runCopy(out, &deps)
+				continue
+			}
+			if line == "/session" {
+				// /session prints live session stats (message count, tokens, compactions)
+				// derived from deps.header + the in-memory context — state a pure
+				// string→string Action closure cannot see.
+				runSession(out, &deps)
+				continue
+			}
+			if line == "/recap" || strings.HasPrefix(line, "/recap ") {
+				// /recap generates a one-line orientation summary without changing the
+				// conversation or persisted session. It runs an isolated provider request
+				// with a bounded timeout and reuses the SIGINT cancel plumbing so
+				// Ctrl-C stops it cleanly. The command takes no arguments: a trailing
+				// argument gets a usage note instead of falling through to the
+				// registry's placeholder builtin, which silently does nothing.
+				if arg := strings.TrimSpace(strings.TrimPrefix(line, "/recap")); arg != "" {
+					fmt.Fprintln(out, "usage: /recap (no arguments — it summarizes the whole conversation)")
+					continue
+				}
+				runCtx, cancel := context.WithTimeout(context.Background(), recap.RequestTimeout)
+				setCancel(cancel)
+				runRecap(runCtx, out, deps)
+				cancel()
+				setCancel(nil)
+				continue
+			}
+			if line == "/status" || strings.HasPrefix(line, "/status ") {
+				// /status prints a colored multi-section status report with runtime
+				// config, context usage, and more — state a pure string→string Action
+				// closure cannot see. The exact-or-space-prefix guard keeps "/statusfoo"
+				// from being mistaken for "/status".
+				status.RunStatus(out, &deps)
+				continue
+			}
+			if line == "/memory" || strings.HasPrefix(line, "/memory ") {
+				// /memory prints the persistent-memory + infinite-context report.
+				// Like /status it needs live state (the memory store, memory root,
+				// session id, and messages) that a string→string Action closure
+				// cannot reach, so it is intercepted here.
+				memstatus.RunMemoryWithSettings(out, deps.memstore, deps.memoryRoot, deps.header.ID,
+					deps.agentCtx.Messages, deps.live.ContextWindow, deps.live.CompactionSettings(), deps.dreamCfg)
+				continue
+			}
+			if line == "/dream" || strings.HasPrefix(line, "/dream ") {
+				// /dream is intercepted here (like /memory/status) because it spawns the
+				// process-isolated consolidation subprocess (sparrow --dream) and renders the
+				// returned Report against live state (deps.cwd / deps.memoryRoot) — work a
+				// string→string Action closure cannot do. It never mutates the shared
+				// context, so no session re-save/leaf reset is needed. The
+				// exact-or-space-prefix guard keeps "/dreamer" from matching, and
+				// "/dream --dry-run" runs the same analysis without writing.
+				runDream(out, deps, line)
+				continue
+			}
+			if goal.IsCommand(line) {
+				if fromRemote {
+					fmt.Fprintln(out, strings.Fields(line)[0]+" requires local terminal input")
+					continue
+				}
+				notice, next := deps.work.Command(line)
+				fmt.Fprintln(out, notice)
+				if next == "" {
+					continue
+				}
+				line = next
+			}
+			if line == "/btw" || strings.HasPrefix(line, "/btw ") {
+				if fromRemote {
+					fmt.Fprintln(out, "/btw requires local terminal input")
+					continue
+				}
+				// /btw is intercepted here (like /goal) because it must run an agent
+				// stream against a COPY of the main context and must NOT mutate or
+				// persist the main conversation — none of which a slash Action closure
+				// can express. The exact-or-space-prefix guard keeps "/btweak" from
+				// being mistaken for "/btw". It reuses the same SIGINT cancel plumbing
+				// as a normal turn via setCancel.
+				btw.RunBtw(setCancel, out, &deps, editor, line)
+				continue
+			}
+			if line == "/remote-control" || strings.HasPrefix(line, "/remote-control ") {
+				// /remote-control is intercepted here (not a slash Action) because it
+				// starts/stops the in-process server and toggles deps.remote / the
+				// output tee in place — per-session state a pure string→string Action
+				// closure cannot reach (#443). The exact-or-space-prefix guard keeps a
+				// longer command from being mistaken for it.
+				runRemoteControl(out, &deps, line)
+				continue
+			}
+
+			if shellCmd, exclude, isShell := cli.ParseShellCommand(line); isShell {
+				if fromRemote {
+					fmt.Fprintln(out, "sparrow: remote shell commands (!) are disabled; run ! locally")
+					continue
+				}
+				if shellCmd == "" {
+					fmt.Fprintln(out, cli.ShellCommandUsage)
+					continue
+				}
+				runCtx, cancel := context.WithCancel(context.Background())
+				setCancel(cancel)
+				var outMu sync.Mutex
+				var wroteAny bool
+				var lastByte byte
+				runFn := deps.shellRunFn
+				if runFn == nil {
+					runFn = agenttool.RunShellCommand
+				}
+				res := runFn(runCtx, deps.cwd, "", shellCmd, 0, func(chunk string) {
+					if chunk == "" {
+						return
+					}
+					outMu.Lock()
+					_, _ = io.WriteString(out, chunk)
+					wroteAny = true
+					lastByte = chunk[len(chunk)-1]
+					outMu.Unlock()
+				})
+				cancel()
+				setCancel(nil)
+				if wroteAny && lastByte != '\n' {
+					fmt.Fprintln(out)
+				}
+				switch {
+				case res.Canceled:
+					fmt.Fprintln(out, "[canceled]")
+				case res.TimedOut:
+					fmt.Fprintln(out, "[timed out]")
+				case res.ExitCode > 0:
+					fmt.Fprintf(out, "[exit code %d]\n", res.ExitCode)
+				case res.Err != nil:
+					fmt.Fprintf(out, "sparrow: %v\n", res.Err)
+				}
+				if !exclude {
+					deps.agentCtx.Messages = append(deps.agentCtx.Messages, cli.ShellContextUserMessage(res))
+					cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
+					cli.PersistTurn(out, &deps)
+				}
+				continue
+			}
+
 		}
 
 		// Resolve slash-commands: an action command runs and prints its message
@@ -679,7 +725,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// (notifications), then runs the returned prompt if non-empty; an unknown
 		// command prints an error and returns to the prompt.
 		prompt := line
-		if strings.HasPrefix(line, "/") {
+		if !fromReminder && strings.HasPrefix(line, "/") {
 			if deps.work.Plan && strings.Fields(line)[0] == "/swarm" {
 				if cmd, err := swarm.ParseCommand(strings.TrimSpace(strings.TrimPrefix(line, "/swarm"))); err == nil && cmd.Kind == swarm.CmdLaunch {
 					fmt.Fprintln(out, "/swarm launch disabled in read-only plan mode")
