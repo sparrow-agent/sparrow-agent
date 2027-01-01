@@ -1188,7 +1188,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		var next tea.Model = m
-		if strings.HasPrefix(text, "/") {
+		if strings.HasPrefix(text, "/") || cli.ReviewCommand(text) != "" {
 			next, cmd = m.execSlash(text, false)
 		} else {
 			m.transcript.addUser(text)
@@ -1665,7 +1665,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	// A "/name ..." line is a slash-command invocation, not a prompt: resolve it
 	// against the shared registry (same as the REPL) rather than sending it to the
 	// agent verbatim.
-	if strings.HasPrefix(prompt, "/") {
+	if strings.HasPrefix(prompt, "/") || cli.ReviewCommand(prompt) != "" {
 		return m.runSlash(prompt)
 	}
 	if shellCmd, exclude, isShell := cli.ParseShellCommand(prompt); isShell {
@@ -1752,16 +1752,16 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			}
 		}
 	}
-	if cli.IsVerify(line) {
+	if name := cli.ReviewCommand(line); name != "" {
 		clearIfInteractive()
 		m.transcript.addUser(line)
 		if m.session == nil || m.running || m.shellRunning || m.rebuilding {
-			m.transcript.addSystem("/verify requires an idle session")
+			m.transcript.addSystem(name + " requires an idle session")
 			m.relayout()
 			return m, nil
 		}
 		engine := m.session.acceptEngine
-		if engine == nil {
+		if name == "/verify" && engine == nil {
 			m.transcript.addSystem("Verification unavailable: no active session.")
 			m.relayout()
 			return m, nil
@@ -1774,7 +1774,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.relayout()
 		session := m.session
 		planActive := session.work.Plan
-		return m, tea.Batch(func() tea.Msg { return verifyDoneMsg(cli.Verify(ctx, session, engine, line, planActive)) }, m.tickSpinner(), m.workingStatus("Verifying project changes"))
+		return m, tea.Batch(func() tea.Msg { return verifyDoneMsg(cli.RunReview(ctx, session, engine, line, planActive)) }, m.tickSpinner(), m.workingStatus("Verifying project changes"))
 	}
 	if line == "/btw" || strings.HasPrefix(line, "/btw ") {
 		return m.runBtwCommand(line)

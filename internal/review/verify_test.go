@@ -38,6 +38,7 @@ func TestVerifyManualTaskLifecycle(t *testing.T) {
 	call("/verify", "unassessed")
 	call("/verify --last", "No verification")
 	call("/verify --deep --last", "usage:")
+	call("/verify --status", "[review] enabled=false level=")
 	call("/verify --bad", "usage:")
 	t.Setenv("SPARROW_FAKE_TOKEN", "secret")
 	change(t, dir, "2") // dirty before task, unlike HEAD

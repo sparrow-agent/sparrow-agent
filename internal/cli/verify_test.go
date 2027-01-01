@@ -22,20 +22,23 @@ func (h verifyTestHost) Trust() *trust.Manager             { return nil }
 func (h verifyTestHost) Cwd() string                       { return "" }
 func (h verifyTestHost) Registry() *agenttool.ToolRegistry { return nil }
 
-func TestIsVerify(t *testing.T) {
+func TestReviewCommand(t *testing.T) {
 	for _, tc := range []struct {
-		in   string
-		want bool
+		in, want string
 	}{
-		{"/verify", true},
-		{"/verify --deep --agent reviewer", true},
-		{"  /verify --last  ", true},
-		{"/verifyfoo", false},
-		{"/verifyall", false},
-		{"verify", false},
+		{"/verify", "/verify"},
+		{"/verify --deep --agent reviewer", "/verify"},
+		{"  /verify --last  ", "/verify"},
+		{"/behavior diff main feature/shop", "/behavior"},
+		{"/verifyfoo", ""},
+		{"/verifyall", ""},
+		{"verify", ""},
+		{"比较 main 和 feature/shop 这两个分支", "/behavior"},
+		{"查看自动验收配置", "/verify"},
+		{"怎么查看自动验收配置？", ""},
 	} {
-		if got := IsVerify(tc.in); got != tc.want {
-			t.Errorf("IsVerify(%q) = %v, want %v", tc.in, got, tc.want)
+		if got := ReviewCommand(tc.in); got != tc.want {
+			t.Errorf("ReviewCommand(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

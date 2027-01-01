@@ -264,3 +264,11 @@ func TestLeaky(t *testing.T) {
 		t.Fatalf("expected failure summary to still include test error text, got %s", evs[0].Summary)
 	}
 }
+
+func TestGoTestRecordsDetectorAndBuildErrors(t *testing.T) {
+	data := []byte("{\"Action\":\"output\",\"Output\":\"WARNING: DATA RACE\"}\n{\"Action\":\"fail\",\"Test\":\"TestPrice\",\"Package\":\"shop\"}\n")
+	ledger, status, _ := parseGoTestJSON(data, "[build failed]", nil, nil, nil)
+	if !ledger.RaceDetected || !ledger.BuildFailed || status != StatusFailed {
+		t.Fatalf("ledger=%+v status=%s", ledger, status)
+	}
+}
