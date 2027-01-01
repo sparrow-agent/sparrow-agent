@@ -784,13 +784,33 @@ func (s *runSession) btwCmd(ctx context.Context, question string, mainRunning bo
 // waitForEvent Cmd so Update can pump the run's events. The context grows in
 // place (agentCtx is a pointer), so the next turn continues the conversation.
 func (s *runSession) startRun(prompt string) (chan tea.Msg, tea.Cmd) {
+	return s.startRunWithMode(prompt, false)
+}
+
+func (s *runSession) startReminderRun(prompt string) (chan tea.Msg, tea.Cmd) {
+	return s.startRunWithMode(prompt, true)
+}
+
+func (s *runSession) startRunWithMode(prompt string, plainText bool) (chan tea.Msg, tea.Cmd) {
 	s.syncIdleMessages()
-	content, refs, err := ui.BuildUserContentWithRefs(prompt, s.cwd)
-	if err != nil {
-		// A malformed image reference must not swallow the turn: fall back to the
-		// raw prompt as plain text so the run still starts.
+	var (
+		content agentcore.ContentList
+		refs    []ui.ReferencedPath
+		err     error
+	)
+	if plainText {
+		// Reminders come from model-supplied tool args, not user input: keep
+		// them strictly plain text so @path/@image cannot expand or widen
+		// dynamic read roots (matching FollowUpMessages during busy runs).
 		content = agentcore.ContentList{agentcore.NewTextContent(prompt)}
-		refs = nil
+	} else {
+		content, refs, err = ui.BuildUserContentWithRefs(prompt, s.cwd)
+		if err != nil {
+			// A malformed image reference must not swallow the turn: fall back to the
+			// raw prompt as plain text so the run still starts.
+			content = agentcore.ContentList{agentcore.NewTextContent(prompt)}
+			refs = nil
+		}
 	}
 	// UserPromptSubmit runs before the prompt is committed to the context: a block
 	// aborts the turn (emitting a runEndMsg carrying the reason) without leaving a

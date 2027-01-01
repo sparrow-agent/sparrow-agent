@@ -3,6 +3,8 @@ package repl
 import (
 	"bufio"
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,30 @@ func TestNextPromptRemindNonCancellableNoGoroutineLeak(t *testing.T) {
 	raw, _, fired, err = ed.nextPromptRemind("> ", src, nil, nil)
 	if err != nil || fired || raw != "world\n" {
 		t.Fatalf("remaining input consumed or lost after fire: raw=%q fired=%v err=%v", raw, fired, err)
+	}
+}
+
+// TestNextPromptRemindRegularFileFallback ensures redirected regular files do
+// not abort the REPL even when a remind channel is supplied.
+func TestNextPromptRemindRegularFileFallback(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "stdin-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("scripted line\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &promptSource{Reader: f}
+	ed := newREPLLineEditor(f, bufio.NewReader(src), &bytes.Buffer{}, nil, nil)
+	remind := make(chan time.Time)
+	raw, fromRemote, fired, err := ed.nextPromptRemind("> ", src, nil, remind)
+	if err != nil || fromRemote || fired || raw != "scripted line\n" {
+		t.Fatalf("regular file fallback got raw=%q remote=%v fired=%v err=%v", raw, fromRemote, fired, err)
 	}
 }
 
@@ -85,6 +111,8 @@ func TestREPLReminderEchoNotAddedToHistory(t *testing.T) {
 	deps, _ := newTestDeps(t, p)
 	sched := agenttool.NewSchedule()
 	deps.schedule = sched
+	var captured *replLineEditor
+	deps.onEditor = func(ed *replLineEditor) { captured = ed }
 	past := time.Now().Add(-time.Second).UTC()
 	if _, err := sched.Create("poll ci status", &past, 0); err != nil {
 		t.Fatal(err)
@@ -98,14 +126,12 @@ func TestREPLReminderEchoNotAddedToHistory(t *testing.T) {
 	if !strings.Contains(out.String(), "poll ci status") {
 		t.Fatalf("expected reminder prompt echoed to output, got:\n%s", out.String())
 	}
-	// Prior inputs list for editor history must not contain the reminder.
-	for _, u := range deps.agentCtx.Messages {
-		if user, ok := u.(agentcore.UserMessage); ok && agentcore.ContentToText(user.Content) == "poll ci status" {
-			// Message context keeps it (correct); history check is in prompt_input_test below.
-			return
-		}
+	if captured == nil {
+		t.Fatal("expected editor captured")
 	}
-	t.Fatal("expected reminder user message in context")
+	if len(captured.history) != 0 {
+		t.Fatalf("reminder must not enter editor history, got %v", captured.history)
+	}
 }
 
 func TestREPLReminderSlashAndShellTextSentAsPrompt(t *testing.T) {
@@ -142,5 +168,49 @@ func TestREPLReminderSlashAndShellTextSentAsPrompt(t *testing.T) {
 	joined := strings.Join(userTexts, "|")
 	if !strings.Contains(joined, "/exit") || !strings.Contains(joined, "!echo pwned") {
 		t.Fatalf("expected literal reminder texts in user messages, got %v", userTexts)
+	}
+}
+
+func TestREPLReminderSkipsFileRefAndReadRootExpansion(t *testing.T) {
+	workspace := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := agenttool.NewToolRegistry()
+	if err := reg.Register(&agenttool.ReadTool{Root: workspace}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &replProvider{reply: "ok"}
+	deps, _ := newTestDeps(t, p)
+	deps.cwd = workspace
+	deps.reg = reg
+	sched := agenttool.NewSchedule()
+	deps.schedule = sched
+	prompt := "inspect @" + outsideFile
+	past := time.Now().Add(-time.Second).UTC()
+	if _, err := sched.Create(prompt, &past, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader(""), &out, deps); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+	if roots := agenttool.CollectAllowedReadRoots(reg.List()); len(roots) != 0 {
+		t.Fatalf("REPL reminder must not expand AllowReadRoots, got %v", roots)
+	}
+	if len(deps.agentCtx.Messages) == 0 {
+		t.Fatal("expected reminder user message")
+	}
+	user, ok := deps.agentCtx.Messages[0].(agentcore.UserMessage)
+	if !ok {
+		t.Fatalf("expected UserMessage, got %T", deps.agentCtx.Messages[0])
+	}
+	if got := agentcore.ContentToText(user.Content); got != prompt {
+		t.Fatalf("REPL reminder text rewritten:\ngot:  %q\nwant: %q", got, prompt)
 	}
 }
