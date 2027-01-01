@@ -132,6 +132,10 @@ type replDeps struct {
 	goal *agenttool.GoalState
 	work goal.Mode
 
+	// shellRunFn overrides execution of user-entered `!` / `!!` commands in
+	// tests; nil uses agenttool.RunShellCommand.
+	shellRunFn func(ctx context.Context, dir, explicitShell, command string, timeout time.Duration, onChunk func(chunk string)) agenttool.ShellCommandResult
+
 	// lastBtw holds the most recent /btw side thread from this process (US-004,
 	// #281), so a bare "/btw" reopens it and shows its history. It is nil until
 	// the first /btw and is reset to nil on any session switch (/fork, /clone,
@@ -632,7 +636,11 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			var outMu sync.Mutex
 			var wroteAny bool
 			var lastByte byte
-			res := agenttool.RunShellCommand(runCtx, deps.cwd, "", shellCmd, 0, func(chunk string) {
+			runFn := deps.shellRunFn
+			if runFn == nil {
+				runFn = agenttool.RunShellCommand
+			}
+			res := runFn(runCtx, deps.cwd, "", shellCmd, 0, func(chunk string) {
 				if chunk == "" {
 					return
 				}

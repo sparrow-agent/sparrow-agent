@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -274,6 +275,9 @@ func TestRunShellCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash not available on windows")
 	}
+	// Pin SHELL empty so resolveShellForUser uses bash on PATH regardless of the
+	// developer's login shell (e.g. fish or csh).
+	t.Setenv("SHELL", "")
 
 	t.Run("success and streaming", func(t *testing.T) {
 		dir := t.TempDir()
@@ -405,5 +409,37 @@ func TestBashToolGitMutationCallback(t *testing.T) {
 	diffStr, _ := dm["diff"].(string)
 	if !strings.Contains(diffStr, "-init") || !strings.Contains(diffStr, "+changed") {
 		t.Fatalf("unexpected unified diff: %q", diffStr)
+	}
+}
+
+func TestResolveShellForUser(t *testing.T) {
+	t.Setenv("SHELL", "  /bin/zsh  ")
+	foundBash := func(string) (string, error) { return "/opt/bash", nil }
+	noLook := func(string) (string, error) { return "", os.ErrNotExist }
+
+	shell, flag := resolveShellForUser("", "darwin", foundBash)
+	if shell != "/bin/zsh" || flag != "-c" {
+		t.Errorf("$SHELL should win: got %q %q", shell, flag)
+	}
+
+	t.Setenv("SHELL", "   ")
+	shell, flag = resolveShellForUser("", "linux", foundBash)
+	if shell != "/opt/bash" || flag != "-c" {
+		t.Errorf("blank $SHELL should fall back to bash on PATH: got %q %q", shell, flag)
+	}
+
+	shell, flag = resolveShellForUser("", "linux", noLook)
+	if shell != "sh" || flag != "-c" {
+		t.Errorf("missing bash should fall back to sh: got %q %q", shell, flag)
+	}
+
+	shell, flag = resolveShellForUser("fish", "linux", noLook)
+	if shell != "fish" || flag != "-c" {
+		t.Errorf("explicit shell should still win: got %q %q", shell, flag)
+	}
+
+	shell, flag = resolveShellForUser("", "windows", noLook)
+	if shell != "cmd" || flag != "/C" {
+		t.Errorf("windows fallback = %q %q, want cmd /C", shell, flag)
 	}
 }

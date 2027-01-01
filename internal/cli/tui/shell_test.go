@@ -273,3 +273,48 @@ func TestTUIShellBareUsageCancelQueueAndRemoteGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestTUIShellLocalOnlyEscapeMatchesUpstream(t *testing.T) {
+	store := newTestStore(t)
+	s, history, err := newRunSessionWithStore(store, Options{Model: "test-model", ProviderName: "test"})
+	if err != nil {
+		t.Fatalf("newRunSessionWithStore: %v", err)
+	}
+	m := newModelWithSession(Options{Model: "test-model"}, s, history)
+	m.width = 80
+	m.height = 24
+	m.shellRunFn = func(ctx context.Context, cwd, command string, exclude bool, ch chan tea.Msg) {
+		ch <- shellChunkMsg{chunk: "secret-out\n"}
+		ch <- shellDoneMsg{
+			res:     agenttool.ShellCommandResult{Command: command, Output: "secret-out\n", ExitCode: 0},
+			exclude: exclude,
+		}
+	}
+
+	m1 := typeInto(t, m, "!!echo secret")
+	submitted, _ := m1.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	gm := drainActiveRun(t, submitted.(Model))
+	if len(s.agentCtx.Messages) != 0 {
+		t.Fatalf("!! must not enter conversation context, got %d messages", len(s.agentCtx.Messages))
+	}
+	if _, msgs, err := store.Load(s.header.ID); err == nil && len(msgs) != 0 {
+		t.Fatalf("!! must not persist shell output, got %d messages", len(msgs))
+	}
+	rendered := ""
+	if gm.lastToolCard != nil {
+		rendered = gm.lastToolCard.render(gm.theme, 80)
+	}
+	if !strings.Contains(rendered, "secret-out") || !strings.Contains(rendered, "(excluded from context)") {
+		t.Fatalf("expected local output in shell card, got: %q", rendered)
+	}
+}
+
+func TestTUIShellLocalModeStatusHint(t *testing.T) {
+	m := NewModel(Options{})
+	m.width = 80
+	m.height = 24
+	m2 := typeInto(t, m, "!!ls").(Model)
+	if m2.input.shellMode != shellModeLocal || !strings.Contains(m2.effectiveStatusHint(), "local only") {
+		t.Errorf("!! should show local-only shell mode hint, got %q", m2.effectiveStatusHint())
+	}
+}
