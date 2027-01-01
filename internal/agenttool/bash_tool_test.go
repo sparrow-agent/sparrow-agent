@@ -275,6 +275,9 @@ func TestRunShellCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash not available on windows")
 	}
+	// Pin SHELL empty so resolveShellForUser uses bash on PATH regardless of the
+	// developer's login shell (e.g. fish or csh).
+	t.Setenv("SHELL", "")
 
 	t.Run("success and streaming", func(t *testing.T) {
 		dir := t.TempDir()

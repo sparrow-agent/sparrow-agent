@@ -16,6 +16,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1021,6 +1022,12 @@ func TestPlanBlocksOnlySwarmLaunch(t *testing.T) {
 }
 
 func TestREPLShellEscapes(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell commands not available on windows")
+	}
+	// Use deterministic bash fallback rather than the developer's login shell.
+	t.Setenv("SHELL", "")
+
 	t.Run("double bang runs locally without context or persistence", func(t *testing.T) {
 		p := &replProvider{reply: "should-not-run"}
 		deps, store := newTestDeps(t, p)
