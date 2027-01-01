@@ -27,6 +27,12 @@ func TestNaturalReview(t *testing.T) {
 	if naturalReview("帮我比较这两个分支").hint == "" {
 		t.Fatal("missing refs")
 	}
+	for _, text := range []string{"预览本次验收计划", "查看验收历史", "分析哪些改动修复了问题", "验收并精简本次修复"} {
+		r := naturalReview(text)
+		if r.command == "" || r.hint == "" || len(r.args) != 0 {
+			t.Fatalf("%s must report an unported command without running anything: %+v", text, r)
+		}
+	}
 	if r := naturalReview("帮我比较 fix 和 free，挑出更好的实现"); r.command != "/behavior" || r.hint == "" {
 		t.Fatalf("compete is not ported and must not run: %+v", r)
 	}

@@ -42,6 +42,17 @@ func naturalReview(line string) reviewRequest {
 		return reviewRequest{command: "/verify", args: []string{"--status"}}
 	case "比较这两个分支，挑出更好的实现", "比较这两个分支", "对比这两个分支":
 		return reviewRequest{command: "/behavior", hint: "请写明两个分支名，例如“比较 fix 和 free 这两个分支”。"}
+	// Upstream pigo maps these requests to /auto and /cause, which are not
+	// ported here. Recognize them so the user gets an explicit notice instead
+	// of a model turn silently improvising an answer.
+	case "预览本次验收计划", "看看这次改动怎么验收":
+		return reviewRequest{command: "/auto", hint: "/auto 尚未移植；可用 /verify 验收本次改动，或 sparrow verify --help 查看独立验收入口。"}
+	case "验收并精简本次修复", "验收并精简这次修复":
+		return reviewRequest{command: "/auto", hint: "/auto 尚未移植；可用 /verify 验收本次改动。"}
+	case "查看项目验收历史", "查看验收历史":
+		return reviewRequest{command: "/auto", hint: "/auto 尚未移植；可用 /verify --last 查看本会话最近报告。"}
+	case "分析本次修改的必要性", "分析哪些改动修复了问题":
+		return reviewRequest{command: "/cause", hint: "/cause 尚未移植；可用 /behavior diff BASE TARGET 比较两个提交的行为。"}
 	}
 	m := compareRequest.FindStringSubmatch(s)
 	if m == nil {
