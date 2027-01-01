@@ -298,7 +298,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		if deps.workspace != nil && deps.workspace.ToolRoot() != "" {
 			toolRoot = deps.workspace.ToolRoot()
 		}
-		deps.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, ManualOnly: true})
+		deps.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, TrustCwd: deps.cwd, ManualOnly: true})
 	}
 
 	// Mirror all REPL output to the remote browser while a /remote-control

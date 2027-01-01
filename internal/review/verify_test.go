@@ -156,3 +156,23 @@ func TestWait(t *testing.T){if err:=os.WriteFile(%q,nil,0600);err!=nil{t.Fatal(e
 		t.Fatal("verification did not stop")
 	}
 }
+
+func TestVerifyFollowsNewestCodingTask(t *testing.T) {
+	dir := verifyRepo(t)
+	ctx := context.Background()
+	g := NewAcceptanceEngine(GateConfig{Cwd: dir, ManualOnly: true})
+	g.BeginTask(ctx, "s", "first task", true)
+	change(t, dir, "2")
+	wantReport(t, g.Verify(ctx, "s", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
+	// A turn with no workspace changes must not displace the previous task.
+	g.BeginTask(ctx, "s", "just a question", true)
+	wantReport(t, g.Verify(ctx, "s", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
+	// A new coding task replaces the previous one as /verify's comparison point.
+	g.BeginTask(ctx, "s", "second task", true)
+	change(t, dir, "3")
+	got := g.Verify(ctx, "s", "/verify --diff", true, false)
+	wantReport(t, got, "[violated]", "TestAdd: pass → fail")
+	if strings.Contains(got, "first task") || !strings.Contains(got, "second task") {
+		t.Fatalf("report kept the previous task: %s", got)
+	}
+}

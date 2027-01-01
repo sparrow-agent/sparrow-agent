@@ -320,7 +320,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		if opts.Workspace != nil && opts.Workspace.ToolRoot() != "" {
 			toolRoot = opts.Workspace.ToolRoot()
 		}
-		s.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, ManualOnly: true})
+		s.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, TrustCwd: s.cwd, ManualOnly: true})
 	}
 	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {

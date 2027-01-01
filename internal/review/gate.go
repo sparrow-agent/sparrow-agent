@@ -56,6 +56,10 @@ type GateConfig struct {
 	// by `sparrow verify` and `/verify`; the automatic DeliveryGate ignores them.
 	ManualOnly bool
 	Reviewer   Reviewer
+	// TrustCwd keys `.sparrow/verify.toml` approvals (defaults to Cwd). It is
+	// needed when Cwd is a temporary candidate worktree while the user approved
+	// the project in its original directory.
+	TrustCwd string
 }
 
 // GateOutcome summarizes the final gate evaluation for a run. Ran is true only

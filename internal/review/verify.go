@@ -149,6 +149,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 		}
 	} else {
 		groups = projects(cwd, rest)
+		inheritGoModule(cwd, scope, rest, groups)
 	}
 	if len(groups) == 0 && len(checks) == 0 {
 		if len(t.contract.selected(nil).items) > 0 && len(t.paths) > 0 {
@@ -176,7 +177,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	if len(checks) > 0 {
 		once := t.standalone != nil && t.standalone.ApproveConfig
 		remember := t.standalone != nil && t.standalone.RememberConfig
-		if err := cfg.authorize(cwd, once, remember); err != nil {
+		if err := cfg.authorize(g.trustCwd(), once, remember); err != nil {
 			return unknown(t, err.Error())
 		}
 	} else if t.standalone != nil && t.standalone.RememberConfig {

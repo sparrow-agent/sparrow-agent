@@ -184,10 +184,15 @@ func (g *AcceptanceEngine) VerifyWithReviewer(ctx context.Context, session, line
 		return "Verification unassessed: no recent code task in this session."
 	}
 	// Automatic delivery promotes active→recent inside evaluate. Sessions that
-	// never run the automatic gate (ManualOnly, e.g. REPL/TUI /verify) fall
-	// back to the active task once, without letting a later unrelated prompt
-	// replace an already recorded task baseline.
+	// never run the automatic gate (ManualOnly, e.g. REPL/TUI /verify) only call
+	// Start per turn, so promote here: a new task that changed the workspace
+	// replaces the previous task, while a turn that changed nothing (a pure
+	// question) keeps the previous task as the comparison point.
 	t := g.recent
+	if g.active != nil && g.active.base != nil && g.active != g.recent && g.taskChanged(ctx, g.active) {
+		t = g.active
+		g.recent = t
+	}
 	if t == nil && g.active != nil && g.active.base != nil {
 		t = g.active
 		g.recent = t
@@ -309,6 +314,35 @@ func (g *AcceptanceEngine) relPathInCwd(path string) (string, bool) {
 		return "", false
 	}
 	return rel, true
+}
+
+// taskChanged reports whether the task left changes relative to its own frozen
+// baseline. It mirrors the automatic gate's read-only skip so that a turn with
+// no workspace changes (a pure question) never displaces the last code task.
+func (g *AcceptanceEngine) taskChanged(ctx context.Context, t *task) bool {
+	if t == nil || t.base == nil {
+		return false
+	}
+	if len(t.paths) > 0 {
+		return true
+	}
+	current, err := workspace.CaptureBaseline(ctx, g.cfg.Cwd, workspace.BaselineOptions{})
+	if err != nil {
+		// Cannot tell whether anything changed; prefer the new task so /verify
+		// surfaces the real baseline error instead of a stale report.
+		return true
+	}
+	return current.ID != t.base.ID
+}
+
+// trustCwd is the directory whose `.sparrow/verify.toml` approvals apply. It
+// defaults to Cwd and exists because workspace mode runs the engine inside a
+// temporary candidate worktree whose path changes on every run.
+func (g *AcceptanceEngine) trustCwd() string {
+	if strings.TrimSpace(g.cfg.TrustCwd) != "" {
+		return g.cfg.TrustCwd
+	}
+	return g.cfg.Cwd
 }
 
 // LastSummary returns the concise summary of the engine's most recent evaluation.

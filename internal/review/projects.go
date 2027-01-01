@@ -126,6 +126,46 @@ func projects(root string, paths []string) map[project][]string {
 	return groups
 }
 
+// inheritGoModule recovers Go packages whose module lives above the invocation
+// directory. locate() only searches inside it, so `--base`, `--diff` and
+// `/verify` runs started from a module subdirectory would otherwise classify
+// changed .go files as unsupported and skip Go checks. The search stops at the
+// snapshot root (scope).
+func inheritGoModule(cwd, scope string, paths []string, groups map[project][]string) {
+	if scope == "." || exists(cwd, "go.mod") {
+		return
+	}
+	var goFiles, other []string
+	for _, name := range paths {
+		rel := filepath.FromSlash(name)
+		if filepath.Ext(rel) == ".go" && locate(cwd, rel).kind != "go" {
+			goFiles = append(goFiles, filepath.ToSlash(rel))
+			continue
+		}
+		other = append(other, name)
+	}
+	if len(goFiles) == 0 {
+		return
+	}
+	for dir, rel := cwd, scope; rel != "."; rel = filepath.Dir(rel) {
+		dir = filepath.Dir(dir)
+		if !exists(dir, "go.mod") {
+			continue
+		}
+		// Regroup without the reclassified files so the stale "unsupported"
+		// entry does not turn the verdict into unknown.
+		fresh := projects(cwd, other)
+		fresh[project{"go", "."}] = goFiles
+		for key := range groups {
+			delete(groups, key)
+		}
+		for key, files := range fresh {
+			groups[key] = files
+		}
+		return
+	}
+}
+
 // Both sides of --diff use the same ordered set of commands, selected once.
 func projectPlan(root, mode string, groups map[project][]string) ([]verification.Criterion, []string, []string) {
 	var keys []project

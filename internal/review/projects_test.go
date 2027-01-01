@@ -154,3 +154,16 @@ func TestVerifyRejectsExternalDependencyLink(t *testing.T) {
 		t.Fatal("copied link to external tree")
 	}
 }
+
+func TestVerifyScopedGoModuleInheritsRootGoMod(t *testing.T) {
+	needTools(t, "go")
+	root := initGateTestRepo(t, map[string]string{
+		"go.mod":          "module example.org/mono\n\ngo 1.24\n",
+		"api/api.go":      "package api\nfunc Add(a, b int) int { return a + b }\n",
+		"api/api_test.go": "package api\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n",
+	})
+	dir := filepath.Join(root, "api")
+	writeProject(t, dir, "api.go", "package api\nfunc Add(a, b int) int { return b + a }\n")
+	got := VerifyWorkspace(context.Background(), VerifyOptions{Cwd: dir, Base: "HEAD"})
+	wantReport(t, got.Report, "[satisfied]", "go@./go_test")
+}

@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -100,4 +101,34 @@ func TestVerifySkipInNewTestPreservesExistingCoverage(t *testing.T) {
 	if hard, _ := detectTestWeakening(original+added, changed+strings.Replace(added, "t.Skip()", "", 1)); hard == "" {
 		t.Error("missed skip moved into an existing test")
 	}
+}
+
+func TestVerifyTrustConfigKeyedByProjectRoot(t *testing.T) {
+	needTools(t, "sh")
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	root := initGateTestRepo(t, map[string]string{
+		checksPath: `version=1
+[[checks]]
+name="contract"
+command=["sh","run.sh"]
+report="tap"
+`,
+		"run.sh": "echo 'ok 1 - contract'\n",
+	})
+	ctx := context.Background()
+	if r := VerifyWorkspace(ctx, VerifyOptions{Cwd: root, RememberConfig: true}); !r.Passed {
+		t.Fatalf("approving project config failed: %s", r.Report)
+	}
+	// Workspace mode runs the engine in a temporary candidate worktree, whose
+	// path differs from the directory the user approved with --trust-config.
+	worktree := filepath.Join(t.TempDir(), "cand")
+	if out, err := exec.Command("git", "-C", root, "worktree", "add", "--detach", worktree, "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v\n%s", err, out)
+	}
+	g := NewAcceptanceEngine(GateConfig{Cwd: worktree, TrustCwd: root, ManualOnly: true})
+	g.BeginTask(ctx, "s", "edit project", true)
+	// The candidate edits the project; the approved config digest still matches
+	// because approvals are keyed by the project root, not the worktree path.
+	writeProject(t, worktree, "run.sh", "echo 'ok 1 - contract'\n# edited\n")
+	wantReport(t, g.Verify(ctx, "s", "/verify", true, false), "[satisfied]", "contract")
 }
