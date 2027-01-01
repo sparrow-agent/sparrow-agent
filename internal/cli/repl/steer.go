@@ -112,7 +112,14 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 		}
 	}
 	start()
-	d.setRunInputPause(func(fn func()) {
+	// readExclusive pauses the steer reader, hands stdin to fn, and resumes
+	// steering afterwards. On an interactive terminal it wraps stdin in a
+	// fresh cancelreader and forwards ctx cancellation to Cancel() so fn's
+	// blocking ReadString is interrupted immediately; fn's signature receives
+	// interruptible=true in that mode and must join its reader goroutine before
+	// returning. On non-TTY input (pipes/buffers in tests) fn runs synchronously
+	// with interruptible=false and must not leave background readers.
+	d.setRunInputPause(func(fn func(bool, cancelreader.CancelReader)) {
 		inputMu.Lock()
 		defer inputMu.Unlock()
 		stop()
@@ -120,7 +127,30 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 		if ctx.Err() != nil {
 			return
 		}
-		fn()
+		file, isFile := d.source.Reader.(*os.File)
+		if !isFile {
+			fn(false, nil)
+			return
+		}
+		info, statErr := file.Stat()
+		if statErr != nil || info.Mode()&os.ModeCharDevice == 0 {
+			fn(false, nil)
+			return
+		}
+		cr, crErr := cancelreader.NewReader(d.source.Reader)
+		if crErr != nil {
+			fn(false, nil)
+			return
+		}
+		prev := d.source.Reader
+		d.source.Reader = cr
+		defer func() {
+			d.source.Reader = prev
+			_ = cr.Close()
+		}()
+		// fn must call cr.Cancel() on cancellation and join its reader before
+		// returning so the input source is never restored mid-read.
+		fn(true, cr)
 	})
 	if gate := cfg.Batch.BeforeToolCall; gate != nil {
 		cfg.Batch.BeforeToolCall = func(c context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {

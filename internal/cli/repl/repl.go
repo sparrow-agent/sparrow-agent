@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/muesli/cancelreader"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
@@ -232,10 +233,10 @@ const replScanBufInit = 64 * 1024
 
 type replInputPause struct {
 	mu sync.Mutex
-	f  func(func())
+	f  func(func(bool, cancelreader.CancelReader))
 }
 
-func (d *replDeps) setRunInputPause(f func(func())) {
+func (d *replDeps) setRunInputPause(f func(func(bool, cancelreader.CancelReader))) {
 	if d.runInputPause == nil {
 		d.runInputPause = &replInputPause{}
 	}
@@ -244,7 +245,7 @@ func (d *replDeps) setRunInputPause(f func(func())) {
 	d.runInputPause.mu.Unlock()
 }
 
-func (d *replDeps) getRunInputPause() func(func()) {
+func (d *replDeps) getRunInputPause() func(func(bool, cancelreader.CancelReader)) {
 	if d.runInputPause == nil {
 		return nil
 	}
@@ -831,7 +832,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				remoteCh = make(chan string, 4)
 				deps.setAskRemoteRoute(remoteCh)
 			}
-			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient))
+			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient, deps.setAskRemoteRoute))
 		}
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
@@ -840,7 +841,11 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		if deps.plugins != nil {
 			deps.plugins.SetAsker(nil)
 		}
-		deps.setAskRemoteRoute(nil)
+		if deps.askRemote != nil {
+			deps.askRemote.mu.Lock()
+			deps.askRemote.ch = nil
+			deps.askRemote.mu.Unlock()
+		}
 		cancel()
 		setCancel(nil)
 

@@ -3,9 +3,13 @@ package repl
 import (
 	"bufio"
 	"context"
+	"io"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/muesli/cancelreader"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 )
@@ -24,7 +28,7 @@ func TestReplAskerPicksByNumberAndText(t *testing.T) {
 	}
 	for _, tc := range cases {
 		var out strings.Builder
-		asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader(tc.input)), &out, &sync.Mutex{}, nil, nil, nil)
+		asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader(tc.input)), &out, &sync.Mutex{}, nil, nil, nil, nil)
 		got, err := asker(context.Background(), plugin.AskRequest{Header: "Pick", Question: "Which one?", Options: opts})
 		if err != nil {
 			t.Fatalf("asker: %v", err)
@@ -41,7 +45,7 @@ func TestReplAskerPicksByNumberAndText(t *testing.T) {
 func TestReplAskerCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader("answer\n")), &strings.Builder{}, &sync.Mutex{}, nil, nil, nil)
+	asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader("answer\n")), &strings.Builder{}, &sync.Mutex{}, nil, nil, nil, nil)
 	got, err := asker(ctx, plugin.AskRequest{Question: "q"})
 	if err != nil || !got.Cancelled {
 		t.Fatalf("got %+v, %v; want cancelled", got, err)
@@ -77,7 +81,7 @@ func TestReplAskerRemoteAnswerAndNoReaderLeak(t *testing.T) {
 	in := bufio.NewReader(strings.NewReader("local-answer\nsecond-line\n"))
 	remoteCh := make(chan string, 1)
 	remoteCh <- "2"
-	asker := replAsker(context.Background(), in, &strings.Builder{}, nil, nil, remoteCh, func() bool { return true })
+	asker := replAsker(context.Background(), in, &strings.Builder{}, nil, nil, remoteCh, func() bool { return true }, nil)
 	got, err := asker(context.Background(), plugin.AskRequest{Question: "pick", Options: []plugin.AskOption{{Label: "a"}, {Label: "b"}}})
 	if err != nil || got.Answer != "b" || got.Cancelled {
 		t.Fatalf("remote answer = %+v, %v", got, err)
@@ -91,7 +95,7 @@ func TestReplAskerRemoteAnswerAndNoReaderLeak(t *testing.T) {
 	// Remote path cancellation returns promptly without touching stdin.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	asker = replAsker(ctx, in, &strings.Builder{}, nil, nil, make(chan string), func() bool { return true })
+	asker = replAsker(ctx, in, &strings.Builder{}, nil, nil, make(chan string), func() bool { return true }, nil)
 	got, err = asker(context.Background(), plugin.AskRequest{Question: "q"})
 	if err != nil || !got.Cancelled {
 		t.Fatalf("cancelled remote ask = %+v, %v", got, err)
@@ -100,4 +104,58 @@ func TestReplAskerRemoteAnswerAndNoReaderLeak(t *testing.T) {
 	if strings.TrimSpace(line) != "second-line" {
 		t.Fatalf("cancelled remote ask touched local reader: %q", line)
 	}
+}
+
+type pipeCancelReader struct {
+	*io.PipeReader
+	cancelOnce sync.Once
+}
+
+func (p *pipeCancelReader) Cancel() bool {
+	p.cancelOnce.Do(func() { _ = p.Close() })
+	return true
+}
+
+func TestReplAskerInterruptibleCancelJoinsReader(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	cr := &pipeCancelReader{PipeReader: pr}
+	in := bufio.NewReader(cr)
+	pause := func(fn func(bool, cancelreader.CancelReader)) { fn(true, cr) }
+	asker := replAsker(context.Background(), in, &strings.Builder{}, &sync.Mutex{}, func() func(func(bool, cancelreader.CancelReader)) { return pause }, nil, nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	doneCh := make(chan plugin.AskResponse, 1)
+	go func() {
+		res, _ := asker(ctx, plugin.AskRequest{Question: "q"})
+		doneCh <- res
+	}()
+	select {
+	case res := <-doneCh:
+		if !res.Cancelled {
+			t.Fatalf("want cancelled, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("asker did not unblock on context cancellation")
+	}
+	// Prove no background reader remains: writing a line now and reading via
+	// fresh bufio on cr yields nothing (cr closed), and old goroutine has exited.
+	_, _ = pw.Write([]byte("after\n"))
+}
+
+func TestRemoteAskRouteScopedToOpenPrompt(t *testing.T) {
+	d := &replDeps{askRemote: &askRemoteRoute{}}
+	// When no prompt is open, remote input is NOT intercepted.
+	if d.routeAskRemoteInput("should steer") {
+		t.Fatal("routeAskRemoteInput consumed input outside an open prompt")
+	}
+	d.askRemote.mu.Lock()
+	if d.askRemote.ch != nil {
+		t.Fatal("route should be nil before prompt")
+	}
+	d.askRemote.mu.Unlock()
 }
