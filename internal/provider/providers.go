@@ -353,6 +353,20 @@ func encodeOpenAIMessage(m agentcore.Message) []openAIMessage {
 				entry.Content = text
 			}
 		} else {
+			// Strict OpenAI-compatible gateways (e.g. Kimi/Moonshot) reject an
+			// assistant message with no non-empty content and no tool_calls
+			// ("the message at position N with role 'assistant' must not be
+			// empty"). This happens when a turn is aborted mid-thinking or
+			// truncated by max_tokens before emitting any text (#297), leaving
+			// only ThinkingContent behind which OpenAI chat does not echo.
+			// Drop such empty shells from the wire history; they carry no
+			// visible turn and have no tool calls to answer.
+			if text == "" {
+				if !hasNonEmptyAssistantImage(msg.Content) {
+					return nil
+				}
+				text = " "
+			}
 			entry.Content = text
 		}
 		return []openAIMessage{entry}
@@ -1127,4 +1141,15 @@ func NewBedrockProvider(baseURL string, models []Model) Provider {
 	d := newAnthropicCompat("bedrock", bedrockBaseURL, baseURL, models, anthropicAuthHeaderFor(AuthBearer)).(*anthropicCompatDriver)
 	d.pathFor = func(string) string { return "/anthropic/v1/messages" }
 	return d
+}
+
+// hasNonEmptyAssistantImage reports whether content carries an image block with
+// non-empty data, used to avoid dropping an image-only assistant turn.
+func hasNonEmptyAssistantImage(content agentcore.ContentList) bool {
+	for _, c := range content {
+		if img, ok := c.(agentcore.ImageContent); ok && img.Data != "" {
+			return true
+		}
+	}
+	return false
 }
