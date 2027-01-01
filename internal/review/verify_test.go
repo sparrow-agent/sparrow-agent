@@ -176,3 +176,17 @@ func TestVerifyFollowsNewestCodingTask(t *testing.T) {
 		t.Fatalf("report kept the previous task: %s", got)
 	}
 }
+
+func TestVerifyKeepsChangedTaskBeforeQuestionTurn(t *testing.T) {
+	dir := verifyRepo(t)
+	ctx := context.Background()
+	g := NewAcceptanceEngine(GateConfig{Cwd: dir, ManualOnly: true})
+	g.BeginTask(ctx, "s", "fix add", true)
+	change(t, dir, "2")
+	// A pure question asked before the first /verify must not hide the change:
+	// Start keeps the previous task's frozen baseline as the recent code task.
+	g.BeginTask(ctx, "s", "just a question", true)
+	wantReport(t, g.Verify(ctx, "s", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
+	g.BeginTask(ctx, "s", "another question", true)
+	wantReport(t, g.Verify(ctx, "s", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
+}

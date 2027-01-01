@@ -31,7 +31,13 @@ type task struct {
 // not replace Sparrow's automatic DeliveryGate (gate.go). It binds frozen task
 // contracts to isolated worktree checks for `sparrow verify` and `/verify`.
 type AcceptanceEngine struct {
-	mu                       sync.Mutex
+	// mu guards the state fields below; it is never held across I/O so that
+	// LastSummary / LastOutcome / RecordMutationPath stay responsive while a
+	// verification (git, tests, optional model reviewer) is running.
+	mu sync.Mutex
+	// evalMu serializes Start and the long-running evaluations (Verify /
+	// Deliver). Lock order: evalMu first, then mu for short field access.
+	evalMu                   sync.Mutex
 	cfg                      GateConfig
 	active, recent, goalTask *task
 	lastReport               *GateOutcome
@@ -75,6 +81,8 @@ func (g *AcceptanceEngine) BeginTask(ctx context.Context, session, title string,
 
 // Start reuses the frozen baseline when an autonomous goal is resumed.
 func (g *AcceptanceEngine) Start(ctx context.Context, session, goalID, title string, allowed bool) {
+	g.evalMu.Lock()
+	defer g.evalMu.Unlock()
 	t := &task{goalID: goalID, title: strings.Join(strings.Fields(title), " "), paths: map[string]bool{}}
 	t.contract = taskContract(title)
 	if allowed && g.cfg.Cwd != "" {
@@ -97,6 +105,12 @@ func (g *AcceptanceEngine) Start(ctx context.Context, session, goalID, title str
 		g.recent = nil
 		g.lastReport = nil
 		g.goalTask = nil
+	}
+	// The previous active task's frozen baseline no longer matching the
+	// workspace means it changed files: keep it as the recent code task so that
+	// a pure question asked before the first /verify never hides that change.
+	if prev := g.active; prev != nil && prev.base != nil && t.base != nil && prev.base.ID != t.base.ID && (goalID == "" || prev.goalID != goalID) {
+		g.recent = prev
 	}
 	if goalID != "" {
 		if g.goalTask != nil && g.goalTask.goalID == goalID {
@@ -155,12 +169,12 @@ func (g *AcceptanceEngine) VerifyWithReviewer(ctx context.Context, session, line
 		switch args[1] {
 		case "--last":
 			g.mu.Lock()
-			defer g.mu.Unlock()
-			r := g.lastReport
-			if session != g.session || r == nil {
+			r, recent, sameSession := g.lastReport, g.recent, session == g.session
+			g.mu.Unlock()
+			if !sameSession || r == nil {
 				return "No verification report in this session."
 			}
-			if r.fingerprint != "" && (r.task != g.recent || r.fingerprint != fingerprint(ctx, g.cfg.Cwd)) {
+			if r.fingerprint != "" && (r.task != recent || r.fingerprint != fingerprint(ctx, g.cfg.Cwd)) {
 				return "STALE — historical evidence only. Run /verify again.\n" + r.Report
 			}
 			return r.Report
@@ -178,24 +192,27 @@ func (g *AcceptanceEngine) VerifyWithReviewer(ctx context.Context, session, line
 	if !allowed {
 		return "Verification unknown: trusted project and allowed bash tool required."
 	}
+	g.evalMu.Lock()
+	defer g.evalMu.Unlock()
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if session != g.session {
+	active, recent, sameSession := g.active, g.recent, session == g.session
+	g.mu.Unlock()
+	if !sameSession {
 		return "Verification unassessed: no recent code task in this session."
 	}
 	// Automatic delivery promotes active→recent inside evaluate. Sessions that
-	// never run the automatic gate (ManualOnly, e.g. REPL/TUI /verify) only call
-	// Start per turn, so promote here: a new task that changed the workspace
-	// replaces the previous task, while a turn that changed nothing (a pure
-	// question) keeps the previous task as the comparison point.
-	t := g.recent
-	if g.active != nil && g.active.base != nil && g.active != g.recent && g.taskChanged(ctx, g.active) {
-		t = g.active
-		g.recent = t
+	// never run the automatic gate (ManualOnly, e.g. REPL/TUI /verify) promote
+	// here as well: a task that changed the workspace replaces the previous
+	// task, while a turn that changed nothing (a pure question) keeps the
+	// previous task as the comparison point.
+	t := recent
+	if active != nil && active.base != nil && active != recent && g.taskChanged(ctx, active) {
+		t = active
+		g.noteRecent(t)
 	}
-	if t == nil && g.active != nil && g.active.base != nil {
-		t = g.active
-		g.recent = t
+	if t == nil && active != nil && active.base != nil {
+		t = active
+		g.noteRecent(t)
 	}
 	if t == nil {
 		return "Verification unassessed: no recent code task in this session."
@@ -204,7 +221,9 @@ func (g *AcceptanceEngine) VerifyWithReviewer(ctx context.Context, session, line
 	if r == nil {
 		return "Verification unknown: no applicable checks."
 	}
+	g.mu.Lock()
 	g.lastReport = r
+	g.mu.Unlock()
 	return r.Report
 }
 
@@ -223,28 +242,33 @@ func (g *AcceptanceEngine) FollowUpMessages(ctx context.Context, _ *agentcore.Ag
 }
 
 func (g *AcceptanceEngine) Deliver(ctx context.Context, canRepair bool) []agentcore.AgentMessage {
-	g.mu.Lock()
-	var notify func()
-	defer func() {
-		g.mu.Unlock()
-		if notify != nil {
-			notify()
-		}
-	}()
-	if ctx.Err() != nil || g.active == nil {
+	g.evalMu.Lock()
+	defer g.evalMu.Unlock()
+	if ctx.Err() != nil {
 		return nil
 	}
-	t := g.active
+	g.mu.Lock()
+	t, allowed, notify := g.active, g.allowed, g.onNotice
+	mutated := make(map[string]struct{}, len(g.mutated))
 	for p := range g.mutated {
+		mutated[p] = struct{}{}
+	}
+	g.mu.Unlock()
+	if t == nil {
+		return nil
+	}
+	for p := range mutated {
 		t.paths[p] = true
 	}
-	if !g.allowed || t.base == nil {
+	if !allowed || t.base == nil {
 		if len(t.paths) > 0 || (t.initialFiles != "" && t.initialFiles != fingerprint(ctx, g.cfg.Cwd)) {
+			g.mu.Lock()
 			g.recent = t
 			if !g.cfg.ManualOnly {
 				g.lastOutcome = unknown(t, "no authorized Git baseline")
 				g.lastReport = g.lastOutcome
 			}
+			g.mu.Unlock()
 		}
 		return nil
 	}
@@ -252,15 +276,21 @@ func (g *AcceptanceEngine) Deliver(ctx context.Context, canRepair bool) []agentc
 	if r == nil || g.cfg.ManualOnly {
 		return nil
 	}
+	g.mu.Lock()
 	g.lastOutcome = r
 	g.lastReport = r
-	if !canRepair || ctx.Err() != nil || r.Verdict != "violated" || g.retries >= g.cfg.MaxRetries {
+	retries := g.retries
+	g.mu.Unlock()
+	if !canRepair || ctx.Err() != nil || r.Verdict != "violated" || retries >= g.cfg.MaxRetries {
 		return nil
 	}
+	g.mu.Lock()
 	g.retries++
-	if cb := g.onNotice; cb != nil {
-		msg := fmt.Sprintf("delivery gate: %s — asking agent to fix (%d/%d)…", firstShortReason([]string{r.Summary}), g.retries, g.cfg.MaxRetries)
-		notify = func() { cb(msg) }
+	attempt := g.retries
+	g.mu.Unlock()
+	if notify != nil {
+		// Called outside every engine lock: the notice may reach UI code.
+		notify(fmt.Sprintf("delivery gate: %s — asking agent to fix (%d/%d)…", firstShortReason([]string{r.Summary}), attempt, g.cfg.MaxRetries))
 	}
 	prompt := r.remediationPrompt()
 	return []agentcore.AgentMessage{agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent(prompt)}}}
@@ -314,6 +344,37 @@ func (g *AcceptanceEngine) relPathInCwd(path string) (string, bool) {
 		return "", false
 	}
 	return rel, true
+}
+
+// noteRecent records the task `/verify` compares against.
+func (g *AcceptanceEngine) noteRecent(t *task) {
+	g.mu.Lock()
+	g.recent = t
+	g.mu.Unlock()
+}
+
+func (g *AcceptanceEngine) lastReportSnapshot() *GateOutcome {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lastReport
+}
+
+func (g *AcceptanceEngine) retriesCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retries
+}
+
+// claimAutoKey records the automatic evaluation key and reports whether the
+// same candidate snapshot was already checked.
+func (g *AcceptanceEngine) claimAutoKey(key string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lastCheckedDigest == key {
+		return true
+	}
+	g.lastCheckedDigest = key
+	return false
 }
 
 // taskChanged reports whether the task left changes relative to its own frozen

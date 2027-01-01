@@ -89,7 +89,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 		return unknown(t, err.Error())
 	}
 	if t.standalone == nil && current.BaseCommit != t.base.BaseCommit {
-		g.recent = t
+		g.noteRecent(t)
 		return unknown(t, "HEAD changed during task")
 	}
 	if auto && len(t.paths) == 0 && current.ID == t.base.ID {
@@ -129,7 +129,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	full := t.standalone != nil && t.standalone.Base == ""
 	cfg, err := loadChecks(cwd)
 	if err != nil {
-		g.recent = t
+		g.noteRecent(t)
 		return unknown(t, err.Error())
 	}
 	digest := ""
@@ -137,7 +137,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 		digest = cfg.digest
 	}
 	if t.baselineErr != "" || digest != t.contract.configDigest {
-		g.recent = t
+		g.noteRecent(t)
 		return unknown(t, "verification config changed since task start. Review .sparrow/verify.toml, run sparrow verify --trust-config and start a new task")
 	}
 	checks, labels, rest := cfg.selectChecks(pathsOf(t), full, mode == "thorough")
@@ -153,7 +153,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	}
 	if len(groups) == 0 && len(checks) == 0 {
 		if len(t.contract.selected(nil).items) > 0 && len(t.paths) > 0 {
-			g.recent = t
+			g.noteRecent(t)
 			return noChecks(t, "no applicable checks for selected paths")
 		}
 		if t.standalone != nil && t.standalone.RememberConfig && cfg == nil {
@@ -161,7 +161,7 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 		}
 		return nil
 	}
-	g.recent = t
+	g.noteRecent(t)
 	if auto && g.cfg.ManualOnly {
 		return nil
 	}
@@ -204,11 +204,8 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	if reviewer != nil {
 		key += "/independent"
 	}
-	if auto && key == g.lastCheckedDigest {
+	if auto && g.claimAutoKey(key) {
 		return nil
-	}
-	if auto {
-		g.lastCheckedDigest = key
 	}
 	// Local interpreters, installed packages and build caches can change
 	// independently of the Git snapshot. Rerun non-Go suites on request.
@@ -216,11 +213,11 @@ func (g *AcceptanceEngine) evaluate(ctx context.Context, t *task, mode string, a
 	for p := range groups {
 		goOnly = goOnly && p.kind == "go"
 	}
-	if prev := g.lastReport; reviewer == nil && goOnly && !auto && prev != nil && prev.task == t && prev.key == key && prev.fingerprint == stamp && prev.Verdict == "satisfied" {
+	if prev := g.lastReportSnapshot(); reviewer == nil && goOnly && !auto && prev != nil && prev.task == t && prev.key == key && prev.fingerprint == stamp && prev.Verdict == "satisfied" {
 		return prev
 	}
 	report := newOutcome(t)
-	report.Packages, report.Retries, report.fingerprint, report.key = labels, g.retries, stamp, key
+	report.Packages, report.Retries, report.fingerprint, report.key = labels, g.retriesCount(), stamp, key
 	report.Candidate = current.ID
 	var before []verification.Evidence
 	var replayGaps []string
