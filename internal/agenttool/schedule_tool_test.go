@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -503,6 +504,45 @@ func TestScheduleOnChangeNotificationsAndReentrancy(t *testing.T) {
 			changes[i].PendingCount != want[i].PendingCount ||
 			!changes[i].NextFireAt.Equal(want[i].NextFireAt) {
 			t.Fatalf("change[%d] = %+v, want %+v", i, changes[i], want[i])
+		}
+	}
+}
+
+func TestScheduleResetAndCreateAtomicity(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := t0.Add(time.Minute)
+
+	for i := 0; i < 100; i++ {
+		s := fixedSchedule(t0)
+		var (
+			cleared atomic.Bool
+			wg      sync.WaitGroup
+		)
+		s.SetOnChange(func(ch ScheduleChange) {
+			if ch.Action == "cleared" {
+				cleared.Store(true)
+			}
+			// Re-entering read methods must stay deadlock-free.
+			_ = s.NextFire()
+			_ = s.List()
+		})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := s.Create("atomic", &at, 0); err != nil {
+				t.Errorf("Create: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			s.Reset()
+		}()
+		wg.Wait()
+
+		// Because Create and Reset are serialized by s.mu, if the reminder was
+		// wiped by Reset, a "cleared" notification must have been emitted.
+		if len(s.List()) == 0 && !cleared.Load() {
+			t.Fatalf("iteration %d: reminder was cleared without emitting cleared event", i)
 		}
 	}
 }

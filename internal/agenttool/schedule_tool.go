@@ -104,6 +104,7 @@ type Schedule struct {
 	// TokenSource.Now); nil falls back to the wall clock.
 	Now func() time.Time
 
+	mu         sync.Mutex // serializes mutations with pendingSummary/hadAny snapshots
 	storeOnce  sync.Once
 	store      *schedule.MemoryStore
 	idleWakeup atomic.Bool
@@ -233,12 +234,15 @@ func (s *Schedule) Create(prompt string, at *time.Time, interval time.Duration) 
 		in.Kind = schedule.KindInterval
 		in.IntervalSeconds = int64(interval / time.Second)
 	}
+	s.mu.Lock()
 	j, err := s.ensureStore().Create(in)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 	r := reminderFromJob(*j)
 	next, count := s.pendingSummary()
+	s.mu.Unlock()
 	s.notifyChange(ScheduleChange{
 		Action:       "created",
 		ReminderID:   r.ID,
@@ -253,9 +257,17 @@ func (s *Schedule) Delete(id string) bool {
 	if s == nil {
 		return false
 	}
+	s.mu.Lock()
 	ok := s.ensureStore().Delete(id)
+	var (
+		next  time.Time
+		count int
+	)
 	if ok {
-		next, count := s.pendingSummary()
+		next, count = s.pendingSummary()
+	}
+	s.mu.Unlock()
+	if ok {
 		s.notifyChange(ScheduleChange{
 			Action:       "deleted",
 			ReminderID:   id,
@@ -273,9 +285,11 @@ func (s *Schedule) ResetSilent() bool {
 	if s == nil {
 		return false
 	}
+	s.mu.Lock()
 	st := s.ensureStore()
 	hadAny := len(st.List()) > 0
 	st.Reset()
+	s.mu.Unlock()
 	return hadAny
 }
 
@@ -309,8 +323,10 @@ func (s *Schedule) FollowUpMessages(ctx context.Context, _ *agentcore.AgentConte
 	if s == nil || (ctx != nil && ctx.Err() != nil) {
 		return nil
 	}
+	s.mu.Lock()
 	due := s.ensureStore().DrainDue(s.clock().UTC(), false)
 	if len(due) == 0 {
+		s.mu.Unlock()
 		return nil
 	}
 	msgs := make([]agentcore.AgentMessage, len(due))
@@ -321,6 +337,7 @@ func (s *Schedule) FollowUpMessages(ctx context.Context, _ *agentcore.AgentConte
 		}
 	}
 	next, count := s.pendingSummary()
+	s.mu.Unlock()
 	s.notifyChange(ScheduleChange{
 		Action:       "claimed",
 		PendingCount: count,
@@ -348,8 +365,10 @@ func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire tim
 	if now.IsZero() {
 		now = s.clock()
 	}
+	s.mu.Lock()
 	jobs := s.ensureStore().DrainDue(now.UTC(), false)
 	if len(jobs) == 0 {
+		s.mu.Unlock()
 		return nil, time.Time{}, 0
 	}
 	prompts = make([]string, len(jobs))
@@ -357,6 +376,7 @@ func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire tim
 		prompts[i] = j.Prompt
 	}
 	nextFire, pendingCount = s.pendingSummary()
+	s.mu.Unlock()
 	return prompts, nextFire, pendingCount
 }
 
