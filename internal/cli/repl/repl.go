@@ -86,6 +86,9 @@ type replDeps struct {
 	// #133). It is nil when no plugin subscribes; DrainStream's OnEvent stays
 	// unset in that case.
 	notifier *plugin.EventNotifier
+	// plugins is the loaded plugin manager. runREPL installs the terminal asker
+	// on it while a turn runs so plugin tools can ask the user via ui/ask.
+	plugins *plugin.Manager
 
 	// trust persists project-trust decisions (US-018, #134). It is nil when
 	// trust is disabled (e.g. the store could not be loaded); when nil the
@@ -106,6 +109,9 @@ type replDeps struct {
 	// stdin/stdout. It is a pointer so every value copy of replDeps (passed to
 	// streamRun per prompt) shares one mutex.
 	confirmMu *sync.Mutex
+	// runInputPause is set by watchRunInput while a run owns the terminal:
+	// it pauses the steer reader, runs fn exclusively on stdin, then resumes.
+	runInputPause *replInputPause
 
 	// curLeaf is the id of the entry the conversation currently descends from —
 	// the active leaf of the on-disk session tree (US-007, #123). A fresh session
@@ -222,6 +228,30 @@ const replScanBufInit = 64 * 1024
 // runs, or nil when no plugin subscribed. Returning nil (rather than a func that
 // dispatches to a nil notifier) keeps DrainStream's OnEvent unset in the common
 // no-plugin case, so the drain loop skips the per-event call entirely.
+
+type replInputPause struct {
+	mu sync.Mutex
+	f  func(func())
+}
+
+func (d *replDeps) setRunInputPause(f func(func())) {
+	if d.runInputPause == nil {
+		d.runInputPause = &replInputPause{}
+	}
+	d.runInputPause.mu.Lock()
+	d.runInputPause.f = f
+	d.runInputPause.mu.Unlock()
+}
+
+func (d *replDeps) getRunInputPause() func(func()) {
+	if d.runInputPause == nil {
+		return nil
+	}
+	d.runInputPause.mu.Lock()
+	defer d.runInputPause.mu.Unlock()
+	return d.runInputPause.f
+}
+
 func (deps *replDeps) notifierHandle() func(agentcore.AgentEvent) {
 	if deps.notifier == nil {
 		return nil
@@ -267,6 +297,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	// pass-through, so terminal output is byte-identical to before.
 	deps.tee = newTeeWriter(out)
 	out = deps.tee
+	if deps.confirmMu == nil {
+		deps.confirmMu = &sync.Mutex{}
+	}
+	if deps.runInputPause == nil {
+		deps.runInputPause = &replInputPause{}
+	}
 
 	// Stop a still-running remote-control server when the REPL exits (FR-16), so
 	// quitting sparrow tears down the LAN listener rather than leaking it. The
@@ -785,10 +821,16 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// handler can interrupt this run; it is cleared when the run settles.
 		runCtx, cancel := context.WithCancel(context.Background())
 		setCancel(cancel)
+		if deps.plugins != nil {
+			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause))
+		}
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
 		streamRunWithMode(runCtx, out, &deps, prompt, fromRemote, fromReminder)
+		if deps.plugins != nil {
+			deps.plugins.SetAsker(nil)
+		}
 		cancel()
 		setCancel(nil)
 

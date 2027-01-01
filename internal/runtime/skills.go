@@ -413,9 +413,11 @@ func splitFrontmatter(content []byte) (frontmatter, body []byte, err error) {
 }
 
 // LoadSkillsDir loads every "*.md" skill file in dir (non-recursively) plus any
-// "<name>/SKILL.md" nested layout (mirrors the SKILL.md convention). It returns
-// the parsed skills sorted by name. A missing directory yields no skills and no
-// error (skills are optional).
+// "<name>/SKILL.md" nested layout (mirrors the SKILL.md convention). Symlinked
+// directories and skill files are followed, so links installed by skill managers
+// load like real entries; a broken link is reported as a warning without hiding
+// other skills. It returns the parsed skills sorted by name. A missing directory
+// yields no skills and no error (skills are optional).
 //
 // This wrapper keeps the older error-shaped API by joining each warning as
 // "skill <path>: <reason>". Callers that want grouped diagnostics should use
@@ -434,7 +436,8 @@ func LoadSkillsDir(dir string) ([]*Skill, error) {
 
 // LoadSkillsDirWithWarnings loads skills like LoadSkillsDir and returns every
 // non-fatal diagnostic as structured SkillWarnings instead of one joined error:
-// malformed or unreadable files are skipped and reported, while spec violations
+// symlinked skill directories and files are followed, and malformed, unreadable
+// or broken-link files are skipped and reported, while spec violations
 // (invalid name, over-long description) are reported alongside the loaded skill.
 // A missing directory yields (nil, nil). Skills are sorted by name; warnings
 // are grouped per file by FormatSkillWarnings when displayed.
@@ -460,7 +463,7 @@ func LoadSkillsDirWithWarnings(dir string) ([]*Skill, []SkillWarning) {
 			link := filepath.Join(dir, e.Name())
 			info, err := os.Stat(link)
 			if err != nil {
-				warnings = append(warnings, SkillWarning{Path: link, Reason: err.Error()})
+				warnings = append(warnings, SkillWarning{Path: link, Reason: fmt.Sprintf("resolve symlink: %v", err)})
 				continue
 			}
 			isDir = info.IsDir()

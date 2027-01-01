@@ -69,6 +69,9 @@ type runSession struct {
 	schedule        *agenttool.Schedule
 	creds           *provider.CredentialStore
 	subagentTracker *subagentstatus.Tracker
+	// plugins is the loaded plugin manager; each run installs a ui/ask handler
+	// bound to that run's message channel so plugin tools can prompt the user.
+	plugins *plugin.Manager
 
 	// cwd is the directory sparrow was launched in, captured once at session
 	// assembly. It is the trust key and the /status environment display.
@@ -278,6 +281,7 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		overridePrompt:   opts.OverridePrompt,
 		startupWarnings:  slashWarnings,
 		toolPolicy:       opts.ToolPolicy,
+		plugins:          opts.Plugins,
 	}
 	// /trust is a per-session command (its closure captures mgr + cwd), so it is
 	// registered here rather than in newSlashRegistry. A nil mgr is a no-op.
@@ -851,7 +855,9 @@ func (s *runSession) startRunWithMode(prompt string, plainText bool) (chan tea.M
 	})
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
-	return startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
+	ch, cmd := startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
+	s.installPluginAsker(ctx, ch)
+	return ch, cmd
 }
 
 // ensureSwarmTool attaches the swarm coordinator tool on demand when /swarm

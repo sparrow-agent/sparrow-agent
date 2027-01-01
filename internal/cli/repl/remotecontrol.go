@@ -25,14 +25,17 @@ import (
 
 // teeWriter is an io.Writer that always forwards to a primary writer (the
 // terminal) and, when a secondary is set, mirrors the same bytes to it (the
-// remote browser). It is safe for concurrent Write/setSecondary because the
-// bridge output writer is fed from the REPL goroutine while the secondary is
-// toggled by the /remote-control command on the same goroutine, but writes to
-// the WebSocket happen on other goroutines; the mutex keeps the swap atomic.
+// remote browser). primaryMu serializes writes to both primary and mirror: the
+// stream renderer and the agent's hook/plugin goroutines write from different
+// goroutines, and a plain strings.Builder/bytes.Buffer is not safe for
+// concurrent writes. Holding primaryMu across both keeps mirror order aligned
+// with the terminal. mu guards only the secondary pointer, so setSecondary
+// never waits on a slow mirror write.
 type teeWriter struct {
-	primary io.Writer
-	mu      sync.Mutex
-	second  io.Writer
+	primary   io.Writer
+	primaryMu sync.Mutex
+	mu        sync.Mutex
+	second    io.Writer
 }
 
 func newTeeWriter(primary io.Writer) *teeWriter { return &teeWriter{primary: primary} }
@@ -46,8 +49,10 @@ func (t *teeWriter) setSecondary(w io.Writer) {
 func (t *teeWriter) Write(p []byte) (int, error) {
 	// The primary write is authoritative for the returned count/err so terminal
 	// behavior is unchanged; a mirror failure never breaks the local session.
-	t.mu.Lock()
+	t.primaryMu.Lock()
+	defer t.primaryMu.Unlock()
 	n, err := t.primary.Write(p)
+	t.mu.Lock()
 	second := t.second
 	t.mu.Unlock()
 	if second != nil {

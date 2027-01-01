@@ -109,6 +109,16 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 		}
 	}
 	start()
+	d.setRunInputPause(func(fn func()) {
+		inputMu.Lock()
+		defer inputMu.Unlock()
+		stop()
+		defer start()
+		if ctx.Err() != nil {
+			return
+		}
+		fn()
+	})
 	if gate := cfg.Batch.BeforeToolCall; gate != nil {
 		cfg.Batch.BeforeToolCall = func(c context.Context, call agentcore.AgentToolCall) *agentcore.BeforeToolCallDecision {
 			if trust.SideEffectTools[call.Name] && (d.trust == nil || !d.trust.IsTrusted(d.cwd)) {
@@ -134,6 +144,7 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 	return func() {
 		cancel()
 		inputMu.Lock()
+		d.setRunInputPause(nil)
 		stop()
 		inputMu.Unlock()
 		remoteDone.Wait()

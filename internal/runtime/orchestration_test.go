@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -537,6 +538,54 @@ func TestFormatSkillsForPromptStaysCompact(t *testing.T) {
 	// at this budget stays an order of magnitude under the old XML form.
 	if fixed := shortBase - shortMarginal; fixed > 600 {
 		t.Errorf("index preamble = %d bytes, want <= 600", fixed)
+	}
+}
+
+// TestLoadSkillsDirFollowsSymlinks verifies skills installed as symlinks (a
+// linked <name>/ directory and a linked flat *.md file) load like real entries,
+// while a broken symlink is reported as a non-fatal warning without hiding the
+// other skills.
+func TestLoadSkillsDirFollowsSymlinks(t *testing.T) {
+	src := t.TempDir()
+	realDir := filepath.Join(src, "linked-dir")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "SKILL.md"), []byte("---\nname: linked-dir\ndescription: linked directory skill\n---\nbody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(src, "flat.md")
+	if err := os.WriteFile(realFile, []byte("---\nname: flat\ndescription: flat skill\n---\nbody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	if err := os.Symlink(realDir, filepath.Join(dir, "linked-dir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(realFile, filepath.Join(dir, "flat.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(src, "missing.md"), filepath.Join(dir, "broken.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	skills, err := LoadSkillsDir(dir)
+	if err == nil || !strings.Contains(err.Error(), "broken.md") {
+		t.Errorf("broken symlink should be reported, got err = %v", err)
+	}
+	gotNames := make([]string, 0, len(skills))
+	for _, s := range skills {
+		gotNames = append(gotNames, s.Frontmatter.Name)
+	}
+	wantNames := []string{"flat", "linked-dir"}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("loaded skills = %v, want %v", gotNames, wantNames)
+	}
+
+	warnSkills, warns := LoadSkillsDirWithWarnings(dir)
+	if len(warnSkills) != len(skills) || len(warns) != 1 || !strings.Contains(warns[0].Reason, "resolve symlink") {
+		t.Errorf("LoadSkillsDirWithWarnings: skills=%d warns=%+v", len(warnSkills), warns)
 	}
 }
 

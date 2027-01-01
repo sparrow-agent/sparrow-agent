@@ -24,6 +24,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/clipboard"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -60,6 +61,8 @@ type Model struct {
 	// configPicker is the interactive /config boolean-settings modal.
 	configPicker configPicker
 	swarmBoard   swarmBoard
+	// ask is the modal a plugin tool opens through the host ui/ask request.
+	ask askDialog
 	// btw is the bottom /btw overlay panel, isolated from the main transcript.
 	btw       btwPanel
 	btwSeq    uint64
@@ -711,6 +714,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the whole clipboard payload as one message. A multi-line paste is
 		// collapsed to a compact placeholder (expanded at submit); a single-line
 		// paste is inserted verbatim. Allowed both idle and while running.
+		if m.ask.active {
+			m.ask.text = append(m.ask.text, []rune(msg.Content)...)
+			m.relayout()
+			return m, nil
+		}
 		if m.swarmBoard.active {
 			m.swarmBoard.pasteText(msg.Content)
 			m.relayout()
@@ -724,6 +732,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ClipboardMsg:
 		// OSC52 clipboard read reply (from tea.ReadClipboard on Ctrl+V / Cmd+V).
 		// Route through the same collapse-or-insert path as bracketed paste.
+		if m.ask.active {
+			m.ask.text = append(m.ask.text, []rune(msg.Content)...)
+			m.relayout()
+			return m, nil
+		}
 		if m.swarmBoard.active {
 			m.swarmBoard.pasteText(msg.Content)
 			m.relayout()
@@ -735,6 +748,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case clipboardImageMsg:
+		if m.ask.active {
+			return m, nil
+		}
 		// Reply to a Ctrl+V / Cmd+V image-read attempt. With an image, drop an
 		// "[Image #N]" placeholder (expanded to an @image reference at submit); with
 		// none, fall back to a normal OSC52 text read so plain-text paste still works.
@@ -1004,6 +1020,20 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		return withScheduleTimer(m, autoRecap)
 
+	case pluginAskMsg:
+		if m.ask.active {
+			// One dialog at a time: a concurrent request is cancelled rather
+			// than replacing the open question and stranding its waiter.
+			select {
+			case msg.reply <- plugin.AskResponse{Cancelled: true}:
+			default:
+			}
+			return m, m.pumpNext()
+		}
+		m.ask.open(msg.req, msg.reply)
+		m.relayout()
+		return m, m.pumpNext()
+
 	case runEndMsg:
 		runElapsed := time.Since(m.spinner.start)
 		wasRunning := m.spinner.running && !m.spinner.start.IsZero()
@@ -1012,6 +1042,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runInterrupted = false
 		m.running = false
 		m.runCh = nil
+		if m.ask.active {
+			m.ask.finish(plugin.AskResponse{Cancelled: true})
+		}
+		if m.session != nil && m.session.plugins != nil {
+			m.session.plugins.SetAsker(nil)
+		}
 		m.transcript.closeActivity()
 		m.fileIndexLoaded = false
 		m.absDirCache = nil
@@ -1156,6 +1192,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // newline) to the input editor while idle. Keys are matched via KeyPressMsg
 // .String() so the mapping is terminal-independent.
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.ask.active {
+		return m.handleAskKey(msg)
+	}
 	// Any key other than Ctrl+C immediately cancels an armed double-Ctrl+C
 	// quit window so resuming work never accidentally exits on a later Ctrl+C.
 	if msg.String() != "ctrl+c" && m.quitArmed {
@@ -2333,7 +2372,7 @@ func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) hasModalPicker() bool {
-	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active
+	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active || m.ask.active
 }
 
 func (m Model) bannerOptions() Options {
@@ -2972,6 +3011,9 @@ func (m Model) View() tea.View {
 // with applySelection for display, and selectedText reuses it to extract the
 // copied text from the exact rows the user sees.
 func (m Model) renderContent() string {
+	if m.ask.active {
+		return m.renderAskDialogContent()
+	}
 	if m.swarmBoard.active {
 		return m.renderSwarmBoardContent()
 	}

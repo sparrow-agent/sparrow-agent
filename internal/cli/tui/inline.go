@@ -18,7 +18,7 @@ const scrollbackDeferDelay = 35 * time.Millisecond
 type flushScrollbackMsg struct{}
 
 func (m Model) inlineModalActive() bool {
-	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active
+	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.ask.active
 }
 
 func batchInlineCmds(a, b tea.Cmd) tea.Cmd {
