@@ -98,7 +98,7 @@ func (m *Manager) createAt(ctx context.Context, label, dirOverride string) (*Can
 			return nil, fmt.Errorf("workspace: candidate path already exists: %s", dir)
 		}
 	}
-	if _, err := gitOutput(ctx, m.Baseline.RepoRoot, "worktree", "add", "--detach", dir, m.Baseline.BaseCommit); err != nil {
+	if _, err := gitOutput(ctx, m.Baseline.RepoRoot, "-c", "core.hooksPath="+os.DevNull, "worktree", "add", "--detach", dir, m.Baseline.BaseCommit); err != nil {
 		return nil, fmt.Errorf("workspace: create worktree: %w", err)
 	}
 	if err := applyBaselineOverlay(m.Baseline, dir); err != nil {

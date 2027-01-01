@@ -481,6 +481,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 - **本地 Shell 与 Shell 逃逸**：在 TUI 或 `--no-tui` REPL 输入行以 `!` 开头可在当前工作目录直接执行 shell 命令（不启动模型轮次）：`!<cmd>` 实时打印输出并把有界输出作为 `<bash-input>`/`<bash-output>` 上下文写入会话供后续模型轮次参考；`!!<cmd>` 为**纯本地 Shell 逃逸**（对标 Claude Code / Codex 的 `!` 与上游 pigo 的 `!`），实时输出只展示在终端/TUI 卡片中，**不进入对话上下文、不持久化到会话文件**。单独输入 `!` 或 `!!` 打印用法提示；`![alt](path)` 仍按 Markdown 图片处理。支持进程组取消（REPL Ctrl-C、TUI Esc/Ctrl+C）、只读计划模式禁用及远程输入拒绝。Unix 下优先使用 `$SHELL`（回退 `bash` / `sh`），Windows 优先 `bash`（回退 PowerShell / `cmd`）。
 - **只读计划**　TUI 和终端 REPL 空闲时按 Shift+Tab 或使用 `/plan [on|off]` 切换，`/plan 任务` 开始规划。只向模型展示并允许执行 `read`、`grep`、`find`（如有注册也允许 `ls`），拒绝写入、编辑、Shell、调度、子任务及未识别的扩展工具。用户配置的钩子仍会运行。`/plan off` 保留当前会话草案，`/plan status` 查看，`/plan proceed` 执行一次，`/plan goal` 转为自主任务。切换会话或重启后不保留模式状态。
 - **自主任务与侧线**　两端用 `/goal [--tokens N] 目标` 开始，`/goal` 查看，`/goal pause|resume|cancel|clear` 暂停、续跑、取消或清空。每次启动或恢复最多 25 轮，连续 3 轮无成功工具调用自动暂停。每轮后核算输出 token 软预算，续跑重置预算，可能产生额外请求。完成时须单独调用 `goal_complete`，并引用上一轮成功检查输出的至少 4 个字符。程序核对引文来源，任务是否达标仍需判断。`/btw [question]` 基于主上下文副本回答侧线问题，不写入主会话。
+- **验收**：`/verify [--deep [--agent CONNECTION] | --diff | --last]`（在隔离 worktree 中运行项目检查，不启动模型轮次，见「独立验收」一节）。
 - **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。
 - **帮助**：`/help`。
 
@@ -764,6 +765,40 @@ level = "standard" # minimal | standard | thorough（默认 standard）
   - headless 只有在**实际运行了验证且最终未通过**时才在 run 本身成功的情况下返回非零退出码（`1`）；只读无变更、未信任跳过不影响原退出码。
   - 同时开启 `--workspace=worktree` 与 `--review` 时，验证在候选 worktree 内执行；若同时指定 `--workspace-apply`，**验证未通过会拒绝自动应用**候选改动（保留未应用候选并返回非零），验证通过才按原规则自动应用。退出时先停止 Swarm worker 和后台任务，再核对最终补丁。Go 改动未验证（包括跳过验证）或最终补丁与验证版本不一致时，拒绝自动应用、保存恢复包并返回非零。
 - **成本**：启用 gate 本身不调用模型，但**每次验证会在本机执行真实的 `go build` / `go test`（thorough 还有 `-race`）消耗 CPU/时间**；若验证未通过触发回送，每次失败最多额外产生 **2 轮模型请求**（含失败摘要上下文）。子进程放在独立进程组，超时/取消时通过 `internal/procgroup` 杀死整棵进程树，避免遗留测试子进程。
+
+### 独立验收（`sparrow verify` 与 `/verify`）
+
+除自动交付门（`[review]`）外，还提供**不依赖模型会话**的独立验收入口，移植自上游 pigo v0.5.45 的证据化验收引擎：
+
+```bash
+# 在临时 git worktree 中跑项目检查（默认不调用模型、无需 API Key）
+sparrow verify
+sparrow verify --deep --timeout 5m
+sparrow verify --base origin/main --strict --json
+sparrow verify --regression --base HEAD --strict      # 要求基线失败、候选通过
+sparrow verify --require '重复退款只扣一次 => TestRefundOnce'
+```
+
+- **检查发现与配置**：默认按项目清单与测试文件自动识别 Go（受影响包 `go build`/`go test`，`--deep` 追加 `-race`）、Python（`unittest`/`pytest`/`compileall`）、Node/JS/TS（`node --test`/npm 脚本）、JVM（Maven/Gradle）、Rust（`cargo test --offline`）与 `make test`。也可在项目内放置 `.sparrow/verify.toml`（`version = 1`，`[[checks]]` 支持 `name`、`command`（argv 数组，不经 shell）、`dir`、`paths`（`*`/`**` glob）、`report`（`tap`/`junit`/`json`）、`deep`、`timeout_seconds`、`requirements`）接入其他语言或业务测试，未知字段会被拒绝。配置本身按「目录 + TOML 内容摘要」单独授权：首次或内容变更后在已受信目录执行 `sparrow verify --trust-config` 保存授权，`--approve` 仅单次信任项目与配置。授权只绑定目录与 TOML 文本，不包含被调用的脚本或依赖。
+- **证据与退出码**：报告按版本绑定基线/候选快照、补丁摘要、验收计划与环境；`--json` 输出单个 version 1 对象（`verdict`、`passed`、`base_commit`、`candidate`、`checks`、`gaps`，含契约时还有 `contract_id`/`requirements`/`coverage`/`baseline_checks`/`replayed_tests`）。退出码 `0` = 无阻断项，`1` = 验收失败，`2` = 参数/授权/配置/执行错误。**非严格模式下 `unknown` 也可能返回 0，CI 建议始终加 `--strict`。** 子进程环境经 `CheckEnvironment()` 白名单构造（只透传 `PATH`/`HOME`/Go 缓存等，不含任何 provider 凭据与 `GOFLAGS` 之类外部覆盖），测试日志可用 `t.Log("SPARROW_OBSERVE ...")` 或 `report = "json"` 输出有序观察值，`--diff`/`--regression` 会逐项比较。
+- **交互式 `/verify`（TUI 与 `--no-tui` REPL）**：`/verify` 按最近一次代码任务的改动文件就近查找项目运行检查（一个模块失败继续检查其它模块）；`/verify --deep` 追加竞态等更全面检查；`/verify --deep --agent reviewer` 通过用户配置里的 `reviewer` 连接（`[connections.reviewer]`）做无工具单轮独立提案，运行「仅使用请求中给出的函数、参数为 bool/int/短字符串」的临时测试，仅当基线可比较且候选违反时才算失败，其散文建议绝不拼进修复提示上下文中；`/verify --diff` 比较任务开始时冻结的基线与当前候选；`/verify --last` 只读查看本会话最近报告（文件或环境变化时标记 `STALE`，只读计划模式下仅允许此用法）。`/verify` 不启动模型轮次、不修改对话历史；工作区未受信或 bash 工具不可用时拒绝执行并返回 unknown。模型连接解析与验收对象绑定均在受信检查通过、输入冻结之后发生，`sensitiveReviewText` 命中的任务不会把源码片段发给模型。
+- **隔离边界**：验收始终在临时 detached worktree（`core.hooksPath=/dev/null`）中执行，只隔离文件写入，**不隔离主机与网络**（工作树仍可访问凭据文件、内网或被执行的测试副作用）。请仅对已审阅的可信项目运行，不要对外部 PR 直接使用 `--approve`。
+
+### 行为对比与契约（`sparrow behavior`）
+
+```bash
+sparrow behavior diff HEAD~1 HEAD
+sparrow behavior diff origin/main HEAD --strict --json
+sparrow behavior bisect v1.0 HEAD --contract cases.json --strict
+sparrow behavior shrink v1.0 HEAD --contract cases.json --out small.json
+sparrow verify --json > report.json && sparrow behavior capture report.json > cases.json
+sparrow behavior contract list|diff|evolve|deprecate|retire ...
+```
+
+- `diff` 把两个本地 Git 引用固定到具体提交，在临时 worktree 中用同一套检查运行（基线优先读基线的 `.sparrow/verify.toml`，否则按项目清单识别），输出 `deltas`（`regression` / `fixed` / `unchanged` / `contract_violation` / `accepted` / `unknown`）。新回归与违反显式契约退出 1；`fixed`/`unchanged`/`accepted` 退出 0；两版都失败、用例新增或缺失、观察值未获批准变化、测试定义或执行脚本被改动、缺少可比证据记为 `unknown`（`--strict` 下也退出 1）；参数/权限/引用/执行错误退出 2。
+- `bisect` 沿目标提交的第一父链定位首次回归提交（基线必须是该链上更早的提交）；`shrink` 基于函数 `cases` 契约做 delta-debugging 缩减 reproducer。
+- `capture` 从 `sparrow verify --json` 导出契约草案；`contract list|diff|evolve|deprecate|retire` 纯本地管理版本化契约（`contract diff OLD NEW` 检测破坏性变更并退出 1，不检查实现是否符合契约，实际回放仍用 `behavior diff`）。
+- 契约与 `behavior` 命令**不请求模型**；执行历史提交代码同样需要 `--approve` 或已受信项目。
 
 ## Hooks
 

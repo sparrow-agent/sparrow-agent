@@ -725,6 +725,12 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		Action:       thinkAction,
 	})
 	reg.AddBuiltin(runtime.SlashCommand{
+		Name:         "verify",
+		ArgumentHint: "[--deep [--agent CONNECTION] | --diff | --last]",
+		Description:  "verify task changes in isolated worktrees without a model turn (--deep --agent sends excerpts)",
+		Action:       func(string) string { return "" },
+	})
+	reg.AddBuiltin(runtime.SlashCommand{
 		Name:        "help",
 		Description: "list available slash commands",
 		Action: func(string) string {

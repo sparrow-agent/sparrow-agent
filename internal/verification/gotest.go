@@ -179,6 +179,15 @@ func parseGoTestJSON(stdout []byte, stderr string, expected []string, runErr, ct
 		}
 		key := ev.Package + "." + ev.Test
 		switch ev.Action {
+		case "output":
+			// Tests can opt into stable observations without comparing timing, paths
+			// or unrelated diagnostic logs. Preserve order for repeated side effects.
+			if _, value, ok := strings.Cut(ev.Output, "SPARROW_OBSERVE "); ok {
+				if ledger.Observations == nil {
+					ledger.Observations = make(map[string][]string)
+				}
+				ledger.Observations[key] = append(ledger.Observations[key], strings.TrimSpace(value))
+			}
 		case "run":
 			executed[key] = true
 		case "pass":
@@ -232,6 +241,8 @@ func parseGoTestJSON(stdout []byte, stderr string, expected []string, runErr, ct
 	switch {
 	case ctxErr != nil:
 		return ledger, StatusCancelled, clip(fmt.Sprintf("cancelled/timeout: %v", ctxErr))
+	case scanner.Err() != nil:
+		return ledger, StatusInfrastructureError, clip("incomplete test event stream: " + scanner.Err().Error())
 	case buildFailed:
 		return ledger, StatusFailed, clip("package build failed: " + strings.Join(buildLines, " | "))
 	case len(failed) > 0:

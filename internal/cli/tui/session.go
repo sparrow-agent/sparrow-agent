@@ -41,6 +41,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/predict"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
+	"github.com/sparrow-agent/sparrow-agent/internal/review"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/internal/session"
 	"github.com/sparrow-agent/sparrow-agent/internal/subagentstatus"
@@ -59,6 +60,7 @@ type runSession struct {
 	swarmMgr        *swarm.Manager
 	toolPolicy      run.ToolPolicy
 	reviewGate      *run.ReviewGateSession
+	acceptEngine    *review.AcceptanceEngine
 	work            goal.Mode
 	store           *session.Store
 	header          session.SessionHeader
@@ -312,6 +314,13 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		s.reviewGate = run.NewReviewGateSession(true, opts.Review.EffectiveLevel(), toolRoot, run.SnapshotRecorderFromTools(opts.Tools), func() bool {
 			return s.trust != nil && s.trust.IsTrusted(s.cwd)
 		})
+	}
+	if s.acceptEngine == nil {
+		toolRoot := s.cwd
+		if opts.Workspace != nil && opts.Workspace.ToolRoot() != "" {
+			toolRoot = opts.Workspace.ToolRoot()
+		}
+		s.acceptEngine = review.NewAcceptanceEngine(review.GateConfig{Cwd: toolRoot, ManualOnly: true})
 	}
 	trusted := mgr != nil && mgr.IsTrusted(cwd)
 	if n := plugin.NewEventNotifier(opts.Plugins, os.Stderr); n != nil {
@@ -855,6 +864,11 @@ func (s *runSession) startRunWithMode(prompt string, plainText bool) (chan tea.M
 	})
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
+	if s.acceptEngine != nil && !plainText {
+		// Reminder-driven runs are system prompts, not user coding tasks: they
+		// must not replace the task baseline that /verify compares against.
+		s.acceptEngine.Start(ctx, s.header.ID, "", prompt, cli.CanVerifyProject(s))
+	}
 	ch, cmd := startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
 	s.installPluginAsker(ctx, ch)
 	return ch, cmd
