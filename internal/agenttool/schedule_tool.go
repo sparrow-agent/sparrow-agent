@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -83,6 +84,17 @@ func (r ScheduleReminder) NextFire() time.Time {
 	return base.Add(r.Interval)
 }
 
+// ScheduleToolNames lists the built-in session-local reminder tool names.
+var ScheduleToolNames = []string{"schedule_create", "schedule_list", "schedule_delete"}
+
+// ScheduleChange describes a mutation to the session-local reminder store.
+type ScheduleChange struct {
+	Action       string // "created" | "deleted" | "claimed" | "cleared"
+	ReminderID   string // set for "created" and "deleted"
+	PendingCount int
+	NextFireAt   time.Time // UTC; zero when no reminder is pending
+}
+
 // Schedule is the in-memory store of session-local reminders backed by
 // schedule.MemoryStore. It is safe for concurrent use: the loop may check delivery
 // while tools are running. Schedule writes force sequential batch execution.
@@ -92,8 +104,83 @@ type Schedule struct {
 	// TokenSource.Now); nil falls back to the wall clock.
 	Now func() time.Time
 
-	storeOnce sync.Once
-	store     *schedule.MemoryStore
+	storeOnce  sync.Once
+	store      *schedule.MemoryStore
+	idleWakeup atomic.Bool
+
+	onChangeMu sync.RWMutex
+	onChange   func(ScheduleChange)
+}
+
+// SetIdleWakeup records whether the hosting front-end drives idle reminder
+// wakeup (affecting the description and result text shown to the model). A nil
+// receiver is a safe no-op.
+func (s *Schedule) SetIdleWakeup(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.idleWakeup.Store(enabled)
+}
+
+// IdleWakeup reports whether the hosting front-end drives idle reminder wakeup.
+// A nil receiver reports false.
+func (s *Schedule) IdleWakeup() bool {
+	if s == nil {
+		return false
+	}
+	return s.idleWakeup.Load()
+}
+
+// SetOnChange registers a callback invoked outside all internal locks whenever
+// reminders are created, deleted, claimed, or cleared. A nil receiver is a safe
+// no-op.
+func (s *Schedule) SetOnChange(fn func(ScheduleChange)) {
+	if s == nil {
+		return
+	}
+	s.onChangeMu.Lock()
+	s.onChange = fn
+	s.onChangeMu.Unlock()
+}
+
+// Clock returns the current instant from the injected or wall clock. A nil
+// receiver falls back to time.Now.
+func (s *Schedule) Clock() time.Time {
+	if s == nil {
+		return time.Now()
+	}
+	return s.clock()
+}
+
+func (s *Schedule) notifyChange(ch ScheduleChange) {
+	if s == nil {
+		return
+	}
+	s.onChangeMu.RLock()
+	fn := s.onChange
+	s.onChangeMu.RUnlock()
+	if fn != nil {
+		fn(ch)
+	}
+}
+
+func (s *Schedule) pendingSummary() (time.Time, int) {
+	if s == nil {
+		return time.Time{}, 0
+	}
+	jobs := s.ensureStore().List()
+	var next time.Time
+	count := 0
+	for _, j := range jobs {
+		if !j.Enabled || j.NextFireAt.IsZero() {
+			continue
+		}
+		count++
+		if next.IsZero() || j.NextFireAt.Before(next) {
+			next = j.NextFireAt
+		}
+	}
+	return next, count
 }
 
 // NewSchedule builds an empty scheduler using the wall clock. Tests inject a
@@ -151,21 +238,56 @@ func (s *Schedule) Create(prompt string, at *time.Time, interval time.Duration) 
 		return nil, err
 	}
 	r := reminderFromJob(*j)
+	next, count := s.pendingSummary()
+	s.notifyChange(ScheduleChange{
+		Action:       "created",
+		ReminderID:   r.ID,
+		PendingCount: count,
+		NextFireAt:   next,
+	})
 	return &r, nil
 }
 
 // Delete removes the reminder with the given id, reporting whether it existed.
 func (s *Schedule) Delete(id string) bool {
-	return s.ensureStore().Delete(id)
+	if s == nil {
+		return false
+	}
+	ok := s.ensureStore().Delete(id)
+	if ok {
+		next, count := s.pendingSummary()
+		s.notifyChange(ScheduleChange{
+			Action:       "deleted",
+			ReminderID:   id,
+			PendingCount: count,
+			NextFireAt:   next,
+		})
+	}
+	return ok
+}
+
+// ResetSilent drops all session-local reminders without invoking the OnChange
+// callback and reports whether any reminders existed. Job IDs remain monotonic
+// across resets. A nil schedule is a safe no-op returning false.
+func (s *Schedule) ResetSilent() bool {
+	if s == nil {
+		return false
+	}
+	st := s.ensureStore()
+	hadAny := len(st.List()) > 0
+	st.Reset()
+	return hadAny
 }
 
 // Reset drops all session-local reminders while keeping job IDs monotonic so
 // IDs are never reused across Reset. A nil schedule is a no-op.
 func (s *Schedule) Reset() {
-	if s == nil {
-		return
+	if s.ResetSilent() {
+		s.notifyChange(ScheduleChange{
+			Action:       "cleared",
+			PendingCount: 0,
+		})
 	}
-	s.ensureStore().Reset()
 }
 
 // List returns a snapshot of the reminders in creation order.
@@ -181,8 +303,12 @@ func (s *Schedule) List() []ScheduleReminder {
 // FollowUpMessages implements the RunConfig.GetFollowUpMessages delivery seam:
 // when the run is about to settle, every due reminder is returned as one normal
 // user turn (in creation order) and marked delivered. A nil result means
-// nothing is due, so the run ends as usual.
-func (s *Schedule) FollowUpMessages(_ context.Context, _ *agentcore.AgentContext) []agentcore.AgentMessage {
+// nothing is due (or the run context is already canceled), so reminders are
+// never swallowed on an aborted run.
+func (s *Schedule) FollowUpMessages(ctx context.Context, _ *agentcore.AgentContext) []agentcore.AgentMessage {
+	if s == nil || (ctx != nil && ctx.Err() != nil) {
+		return nil
+	}
 	due := s.ensureStore().DrainDue(s.clock().UTC(), false)
 	if len(due) == 0 {
 		return nil
@@ -194,6 +320,12 @@ func (s *Schedule) FollowUpMessages(_ context.Context, _ *agentcore.AgentContext
 			Content:   agentcore.ContentList{agentcore.NewTextContent(j.Prompt)},
 		}
 	}
+	next, count := s.pendingSummary()
+	s.notifyChange(ScheduleChange{
+		Action:       "claimed",
+		PendingCount: count,
+		NextFireAt:   next,
+	})
 	return msgs
 }
 
@@ -201,32 +333,46 @@ func (s *Schedule) FollowUpMessages(_ context.Context, _ *agentcore.AgentContext
 // or the zero time when no reminder is pending. It is read-only: it never
 // consumes or advances reminders.
 func (s *Schedule) NextFire() time.Time {
-	jobs := s.ensureStore().List()
-	var next time.Time
-	for _, j := range jobs {
-		if !j.Enabled || j.NextFireAt.IsZero() {
-			continue
-		}
-		if next.IsZero() || j.NextFireAt.Before(next) {
-			next = j.NextFireAt
-		}
-	}
+	next, _ := s.pendingSummary()
 	return next
+}
+
+// ClaimDueSilent atomically claims every reminder due at or before now (falling
+// back to s.Clock() when now is zero) without invoking the OnChange callback.
+// It returns the claimed prompts in creation order along with the updated next
+// fire instant and pending count. Returns nil prompts when nothing is due.
+func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire time.Time, pendingCount int) {
+	if s == nil {
+		return nil, time.Time{}, 0
+	}
+	if now.IsZero() {
+		now = s.clock()
+	}
+	jobs := s.ensureStore().DrainDue(now.UTC(), false)
+	if len(jobs) == 0 {
+		return nil, time.Time{}, 0
+	}
+	prompts = make([]string, len(jobs))
+	for i, j := range jobs {
+		prompts[i] = j.Prompt
+	}
+	nextFire, pendingCount = s.pendingSummary()
+	return prompts, nextFire, pendingCount
 }
 
 // ClaimDue atomically claims every reminder due at or before now (marking
 // one-shot reminders delivered and advancing interval reminders) and returns
 // their prompts in creation order. Returns nil when nothing is due.
 func (s *Schedule) ClaimDue(now time.Time) []string {
-	jobs := s.ensureStore().DrainDue(now.UTC(), false)
-	if len(jobs) == 0 {
-		return nil
+	prompts, next, count := s.ClaimDueSilent(now)
+	if len(prompts) > 0 {
+		s.notifyChange(ScheduleChange{
+			Action:       "claimed",
+			PendingCount: count,
+			NextFireAt:   next,
+		})
 	}
-	out := make([]string, len(jobs))
-	for i, j := range jobs {
-		out[i] = j.Prompt
-	}
-	return out
+	return prompts
 }
 
 // textResult builds a success AgentToolResult carrying a single text block.
@@ -265,7 +411,10 @@ func (t *scheduleCreateTool) ExecutionMode() agentcore.ToolExecutionMode {
 }
 
 func (t *scheduleCreateTool) Description() string {
-	return "Create a session-local reminder (not persisted) using `at`, `date`+`time`+`time_zone`, or `every_seconds` (>=300). Fires automatically when an interactive session (TUI/REPL) is idle at the due time; does not survive process exit and does not auto-fire in headless one-shot runs."
+	if t.sched.IdleWakeup() {
+		return "Create a session-local reminder (not persisted) using `at`, `date`+`time`+`time_zone`, or `every_seconds` (>=300). Fires automatically when the session is idle at the due time (or at turn settle if due during a run); does not survive session close or process exit."
+	}
+	return "Create a session-local reminder (not persisted) using `at`, `date`+`time`+`time_zone`, or `every_seconds` (>=300). NOTE: this host does not automatically wake up while idle; reminders only fire if due before the current active run finishes, and do not survive session close or process exit. Do not promise automatic follow-up after ending your turn."
 }
 
 func (t *scheduleCreateTool) Schema() json.RawMessage {
@@ -310,10 +459,14 @@ func (t *scheduleCreateTool) Execute(_ context.Context, _ string, args json.RawM
 		return agentcore.AgentToolResult{}, err
 	}
 	var body string
+	scope := "session-local"
+	if !t.sched.IdleWakeup() {
+		scope = "session-local, active-run only; no idle wakeup"
+	}
 	if r.OneShot {
-		body = fmt.Sprintf("scheduled %s (session-local): fires at %s", r.ID, r.At.Format(time.RFC3339))
+		body = fmt.Sprintf("scheduled %s (%s): fires at %s", r.ID, scope, r.At.Format(time.RFC3339))
 	} else {
-		body = fmt.Sprintf("scheduled %s (session-local): fires every %s starting %s", r.ID, r.Interval, r.NextFire().Format(time.RFC3339))
+		body = fmt.Sprintf("scheduled %s (%s): fires every %s starting %s", r.ID, scope, r.Interval, r.NextFire().Format(time.RFC3339))
 	}
 	return textResult(body), nil
 }

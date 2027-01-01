@@ -11,45 +11,46 @@ import (
 // directly — the exported surface stays limited to With* constructors and the
 // Session methods.
 type sessionConfig struct {
-	model              string
-	modelSet           bool
-	baseURL            string
-	baseURLSet         bool
-	protocol           string
-	protocolSet        bool
-	provider           string
-	providerSet        bool
-	apiKey             string
-	systemPrompt       string
-	systemPromptSet    bool
-	appendSystemPrompt []string
-	thinking           string
-	thinkingSet        bool
-	noTools            bool
-	toolProfile        string
-	toolProfileSet     bool
-	allowedTools       []string
-	disallowedTools    []string
-	customTools        []Tool
-	skills             bool
-	memory             bool
-	workingDir         string
-	workingDirSet      bool
-	contextWindow      int
-	contextWindowSet   bool
-	modelEntry         *config.ModelEntry
-	appCfg             *config.Config
-	catalog            *config.Catalog
-	sessionStore       session.Store
-	sessionID          string
-	leafID             string
-	missingCwdPolicy   session.MissingCwdPolicy
-	trustMgr           *trust.Manager
-	approvalHandler    ApprovalHandler
-	approvalTools      []string
-	approvalToolsSet   bool
-	hooks              []Hooks
-	extensions         []Extension
+	model               string
+	modelSet            bool
+	baseURL             string
+	baseURLSet          bool
+	protocol            string
+	protocolSet         bool
+	provider            string
+	providerSet         bool
+	apiKey              string
+	systemPrompt        string
+	systemPromptSet     bool
+	appendSystemPrompt  []string
+	thinking            string
+	thinkingSet         bool
+	noTools             bool
+	sessionReminderMode SessionReminderMode
+	toolProfile         string
+	toolProfileSet      bool
+	allowedTools        []string
+	disallowedTools     []string
+	customTools         []Tool
+	skills              bool
+	memory              bool
+	workingDir          string
+	workingDirSet       bool
+	contextWindow       int
+	contextWindowSet    bool
+	modelEntry          *config.ModelEntry
+	appCfg              *config.Config
+	catalog             *config.Catalog
+	sessionStore        session.Store
+	sessionID           string
+	leafID              string
+	missingCwdPolicy    session.MissingCwdPolicy
+	trustMgr            *trust.Manager
+	approvalHandler     ApprovalHandler
+	approvalTools       []string
+	approvalToolsSet    bool
+	hooks               []Hooks
+	extensions          []Extension
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -174,6 +175,16 @@ func WithDisallowedTools(names ...string) Option {
 // WithoutTools plus WithCustomTools is the custom-only embedding pattern.
 func WithoutTools() Option {
 	return func(c *sessionConfig) { c.noTools = true }
+}
+
+// WithSessionReminders configures how session-local reminders
+// (schedule_create / schedule_list / schedule_delete) behave on the Session.
+// The default is [SessionRemindersActiveRunOnly]: Session never makes hidden
+// background model calls while idle. Pass [SessionRemindersHostWakeup] when
+// your host wires [Session.NextReminderFire] and [Session.ClaimDueReminders],
+// or [SessionRemindersDisabled] to structurally remove all schedule_* tools.
+func WithSessionReminders(mode SessionReminderMode) Option {
+	return func(c *sessionConfig) { c.sessionReminderMode = mode }
 }
 
 // WithCustomTools explicitly registers caller-owned tools. Custom tools are

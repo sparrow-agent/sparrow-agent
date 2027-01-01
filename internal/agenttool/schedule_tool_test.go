@@ -337,3 +337,172 @@ func TestScheduleNextFireAndClaimDue(t *testing.T) {
 		t.Fatalf("NextFire after Reset = %v, want zero", got)
 	}
 }
+
+func TestScheduleNilSafe(t *testing.T) {
+	var s *Schedule
+	s.SetIdleWakeup(true)
+	if s.IdleWakeup() {
+		t.Fatal("nil Schedule.IdleWakeup() = true, want false")
+	}
+	s.SetOnChange(func(ScheduleChange) {})
+	if got := s.NextFire(); !got.IsZero() {
+		t.Fatalf("nil NextFire = %v, want zero", got)
+	}
+	if got := s.ClaimDue(time.Now()); got != nil {
+		t.Fatalf("nil ClaimDue = %v, want nil", got)
+	}
+	if prompts, next, count := s.ClaimDueSilent(time.Now()); prompts != nil || !next.IsZero() || count != 0 {
+		t.Fatalf("nil ClaimDueSilent = (%v, %v, %d), want (nil, zero, 0)", prompts, next, count)
+	}
+	if msgs := s.FollowUpMessages(context.Background(), nil); msgs != nil {
+		t.Fatalf("nil FollowUpMessages = %v, want nil", msgs)
+	}
+	if s.Delete("sched-1") {
+		t.Fatal("nil Delete = true, want false")
+	}
+	if s.ResetSilent() {
+		t.Fatal("nil ResetSilent = true, want false")
+	}
+	s.Reset()
+}
+
+func TestScheduleFollowUpMessagesRespectsCanceledContext(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := fixedSchedule(t0)
+	due := t0.Add(-time.Second)
+	if _, err := s.Create("do not swallow", &due, 0); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if msgs := s.FollowUpMessages(ctx, nil); msgs != nil {
+		t.Fatalf("FollowUpMessages with canceled ctx = %v, want nil", msgs)
+	}
+	if nf := s.NextFire(); !nf.Equal(due) {
+		t.Fatalf("reminder was consumed on canceled ctx: NextFire = %v, want %v", nf, due)
+	}
+	msgs := s.FollowUpMessages(context.Background(), nil)
+	if len(msgs) != 1 || agentcore.ContentToText(msgs[0].(agentcore.UserMessage).Content) != "do not swallow" {
+		t.Fatalf("expected reminder to remain deliverable after cancel, got %+v", msgs)
+	}
+}
+
+func TestScheduleIdleWakeupDescriptionAndOutput(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := fixedSchedule(t0)
+	tool := &scheduleCreateTool{sched: s}
+
+	if s.IdleWakeup() {
+		t.Fatal("default IdleWakeup() = true, want false")
+	}
+	descOff := tool.Description()
+	if !strings.Contains(descOff, "does not automatically wake up while idle") {
+		t.Fatalf("idleWakeup=false description should warn no idle wakeup, got %q", descOff)
+	}
+	outOff, err := execCreate(t, s, `{"prompt":"check","at":"2027-01-01T12:05:00Z"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outOff, "session-local") || !strings.Contains(outOff, "no idle wakeup") {
+		t.Fatalf("idleWakeup=false output = %q, want session-local and no idle wakeup", outOff)
+	}
+
+	s.SetIdleWakeup(true)
+	if !s.IdleWakeup() {
+		t.Fatal("expected IdleWakeup() = true after SetIdleWakeup(true)")
+	}
+	descOn := tool.Description()
+	if !strings.Contains(descOn, "Fires automatically when the session is idle") {
+		t.Fatalf("idleWakeup=true description should advertise idle wakeup, got %q", descOn)
+	}
+	outOn, err := execCreate(t, s, `{"prompt":"check","at":"2027-01-01T12:06:00Z"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outOn, "session-local") || strings.Contains(outOn, "no idle wakeup") {
+		t.Fatalf("idleWakeup=true output = %q, want session-local without warning", outOn)
+	}
+}
+
+func TestScheduleOnChangeNotificationsAndReentrancy(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s := fixedSchedule(t0)
+
+	var (
+		mu      sync.Mutex
+		changes []ScheduleChange
+	)
+	s.SetOnChange(func(ch ScheduleChange) {
+		// Re-entering read methods inside callback must never deadlock.
+		_ = s.NextFire()
+		_ = s.List()
+		mu.Lock()
+		changes = append(changes, ch)
+		mu.Unlock()
+	})
+
+	at1 := t0.Add(2 * time.Minute)
+	r1, err := s.Create("first", &at1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at2 := t0.Add(5 * time.Minute)
+	r2, err := s.Create("second", &at2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing delete must not notify.
+	if s.Delete("does-not-exist") {
+		t.Fatal("expected missing delete to return false")
+	}
+	if !s.Delete(r2.ID) {
+		t.Fatal("expected existing delete to return true")
+	}
+	// Empty claim / FollowUp must not notify.
+	if got := s.ClaimDue(t0); got != nil {
+		t.Fatalf("expected nil claim before due, got %v", got)
+	}
+	if got := s.FollowUpMessages(context.Background(), nil); got != nil {
+		t.Fatalf("expected nil follow-up before due, got %v", got)
+	}
+	// Due claim via FollowUpMessages notifies once.
+	s.Now = func() time.Time { return at1 }
+	if got := s.FollowUpMessages(context.Background(), nil); len(got) != 1 {
+		t.Fatalf("expected 1 follow-up message, got %d", len(got))
+	}
+	// ClaimDue with another reminder notifies once.
+	at3 := t0.Add(10 * time.Minute)
+	if _, err := s.Create("third", &at3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ClaimDue(at3); len(got) != 1 {
+		t.Fatalf("expected 1 claimed prompt, got %d", len(got))
+	}
+	// Reset with existing (delivered) reminders notifies cleared once; second Reset is silent.
+	s.Reset()
+	s.Reset()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []ScheduleChange{
+		{Action: "created", ReminderID: r1.ID, PendingCount: 1, NextFireAt: at1},
+		{Action: "created", ReminderID: r2.ID, PendingCount: 2, NextFireAt: at1},
+		{Action: "deleted", ReminderID: r2.ID, PendingCount: 1, NextFireAt: at1},
+		{Action: "claimed", PendingCount: 0},
+		{Action: "created", ReminderID: "sched-3", PendingCount: 1, NextFireAt: at3},
+		{Action: "claimed", PendingCount: 0},
+		{Action: "cleared", PendingCount: 0},
+	}
+	if len(changes) != len(want) {
+		t.Fatalf("changes len = %d, want %d:\ngot:  %+v\nwant: %+v", len(changes), len(want), changes, want)
+	}
+	for i := range want {
+		if changes[i].Action != want[i].Action ||
+			changes[i].ReminderID != want[i].ReminderID ||
+			changes[i].PendingCount != want[i].PendingCount ||
+			!changes[i].NextFireAt.Equal(want[i].NextFireAt) {
+			t.Fatalf("change[%d] = %+v, want %+v", i, changes[i], want[i])
+		}
+	}
+}
