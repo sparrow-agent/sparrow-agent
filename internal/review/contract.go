@@ -62,7 +62,7 @@ func (c *contract) add(r Requirement) {
 // A bare checklist line is a manual requirement. An explicit binding works
 // across languages, even for case names containing whitespace or punctuation.
 func (c *contract) addLine(line, source, check string, regression bool) {
-	if (source == "acceptance" || source == "checklist" || source == "task") && c.addExample(strings.TrimSuffix(line, "。")) {
+	if (source == "acceptance" || source == "checklist" || source == "task" || source == "cli") && c.addExample(strings.TrimSuffix(line, "。")) {
 		return
 	}
 	title, selector, bound := strings.Cut(line, "=>")

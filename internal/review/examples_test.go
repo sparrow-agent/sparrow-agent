@@ -60,3 +60,18 @@ func TestExampleParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestExamplesRequireLine(t *testing.T) {
+	needTools(t, "go")
+	dir := initGateTestRepo(t, map[string]string{
+		"go.mod":        "module example.org/shop\n\ngo 1.24\n",
+		"price.go":      "package shop\nfunc Price(n int) int { return n }\n",
+		"price_test.go": "package shop\nimport \"testing\"\nfunc TestZero(t *testing.T){if Price(0)!=0{t.Fail()}}\n",
+	})
+	writeProject(t, dir, "price.go", "package shop\nfunc Price(n int) int { return max(n,0) }\n")
+	r := VerifyWorkspace(t.Context(), VerifyOptions{Cwd: dir, Base: "HEAD", Regression: true, Requirements: []string{"Price(-2) 应该返回 0"}})
+	wantReport(t, r.Report, "fail → pass", "[satisfied]", "Price(-2)")
+	if !r.Passed || len(r.Examples) != 1 {
+		t.Fatal(r.Report)
+	}
+}
