@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
@@ -155,15 +156,6 @@ func (m Model) renderAskDialogContent() string {
 		height = 24
 	}
 	lines := m.ask.view(m.theme, width)
-	for i, line := range lines {
-		if ui.Width(line) > width {
-			out := ansi.Truncate(line, width, "…")
-			if strings.Contains(out, "\x1b") && !strings.HasSuffix(out, "\x1b[0m") {
-				out += "\x1b[0m"
-			}
-			lines[i] = out
-		}
-	}
 	if len(lines) > height {
 		lines = lines[:height]
 	}
@@ -177,6 +169,28 @@ func (d askDialog) view(theme Theme, width int) []string {
 	const base = "  "
 	subtitle := theme.ToolBody
 	accent := theme.Accent.Bold(true)
+	// appendWrapped splits embedded newlines first, then wraps each paragraph to
+	// the available column width (ANSI-aware) so multi-line questions and long
+	// option descriptions never push the answer prompt or hints off-screen.
+	appendWrapped := func(out []string, prefix, raw string, style lipgloss.Style) []string {
+		prefixW := ui.Width(prefix)
+		contentW := width - prefixW
+		if contentW < 1 {
+			contentW = 1
+		}
+		for _, para := range strings.Split(raw, "\n") {
+			wrapped := ansi.Wrap(style.Render(para), contentW, "")
+			for wi, wl := range strings.Split(wrapped, "\n") {
+				p := prefix
+				if wi > 0 {
+					p = strings.Repeat(" ", prefixW)
+				}
+				out = append(out, p+wl)
+			}
+		}
+		return out
+	}
+
 	sepWidth := width - 4
 	if sepWidth < 0 {
 		sepWidth = 0
@@ -184,15 +198,15 @@ func (d askDialog) view(theme Theme, width int) []string {
 	sep := theme.ToolBody.Render(strings.Repeat("─", sepWidth))
 	lines := []string{base + theme.User.Bold(true).Render("Question")}
 	if d.req.Header != "" {
-		lines = append(lines, base+subtitle.Render(d.req.Header))
+		lines = appendWrapped(lines, base, d.req.Header, subtitle)
 	}
-	lines = append(lines, "", base+theme.Assistant.Render(d.req.Question), "")
+	lines = append(lines, "")
+	lines = appendWrapped(lines, base, d.req.Question, theme.Assistant)
+	lines = append(lines, "")
 	for i, opt := range d.req.Options {
 		cursor := "  "
-		label := theme.Assistant.Render(opt.Label)
 		if i == d.selected {
 			cursor = accent.Render("❯ ")
-			label = accent.Render(opt.Label)
 		}
 		check := "  "
 		if d.req.MultiSelect && i < len(d.checked) {
@@ -202,22 +216,45 @@ func (d askDialog) view(theme Theme, width int) []string {
 				check = subtitle.Render("[ ] ")
 			}
 		}
-		line := base + cursor + check + label
-		if opt.Description != "" {
-			line += subtitle.Render(" - " + opt.Description)
+		prefixPlain := "      "
+		if !d.req.MultiSelect {
+			prefixPlain = "    "
 		}
-		lines = append(lines, line)
+		prefixStyled := base + cursor + check
+		labelStyle := theme.Assistant
+		if i == d.selected {
+			labelStyle = accent
+		}
+		labelLine := labelStyle.Render(opt.Label)
+		if opt.Description != "" {
+			labelLine += subtitle.Render(" - " + opt.Description)
+		}
+		// Keep the cursor/check prefix on the first wrapped line, continuation
+		// lines align under the option text.
+		prefixW := ui.Width(prefixStyled)
+		contentW := width - prefixW
+		if contentW < 1 {
+			contentW = 1
+		}
+		for j, wl := range strings.Split(ansi.Wrap(labelLine, contentW, ""), "\n") {
+			p := prefixPlain
+			if j == 0 {
+				p = prefixStyled
+			}
+			lines = append(lines, p+wl)
+		}
 	}
 	if len(d.req.Options) > 0 {
 		lines = append(lines, "")
 	}
 	answer := string(d.text)
-	lines = append(lines, base+subtitle.Render("Your answer: ")+theme.Assistant.Render(answer)+accent.Render("▏"))
+	lines = appendWrapped(lines, base+subtitle.Render("Your answer: "), answer, theme.Assistant)
+	lines[len(lines)-1] += accent.Render("▏")
 	lines = append(lines, "", base+sep, "")
 	hint := "↑/↓ select · Enter confirm · type an answer · Esc cancel"
 	if d.req.MultiSelect {
 		hint = "↑/↓ select · Space toggle · Enter confirm · type an answer · Esc cancel"
 	}
-	lines = append(lines, base+subtitle.Render(hint))
+	lines = appendWrapped(lines, base, hint, subtitle)
 	return lines
 }

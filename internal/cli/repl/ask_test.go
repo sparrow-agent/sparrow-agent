@@ -24,7 +24,7 @@ func TestReplAskerPicksByNumberAndText(t *testing.T) {
 	}
 	for _, tc := range cases {
 		var out strings.Builder
-		asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader(tc.input)), &out, &sync.Mutex{}, nil)
+		asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader(tc.input)), &out, &sync.Mutex{}, nil, nil, nil)
 		got, err := asker(context.Background(), plugin.AskRequest{Header: "Pick", Question: "Which one?", Options: opts})
 		if err != nil {
 			t.Fatalf("asker: %v", err)
@@ -41,7 +41,7 @@ func TestReplAskerPicksByNumberAndText(t *testing.T) {
 func TestReplAskerCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader("answer\n")), &strings.Builder{}, &sync.Mutex{}, nil)
+	asker := replAsker(context.Background(), bufio.NewReader(strings.NewReader("answer\n")), &strings.Builder{}, &sync.Mutex{}, nil, nil, nil)
 	got, err := asker(ctx, plugin.AskRequest{Question: "q"})
 	if err != nil || !got.Cancelled {
 		t.Fatalf("got %+v, %v; want cancelled", got, err)
@@ -69,5 +69,35 @@ func TestTeeWriterConcurrentWritesSerializePrimary(t *testing.T) {
 	}
 	if mirror.Len() != 1600 {
 		t.Fatalf("mirror wrote %d bytes, want 1600", mirror.Len())
+	}
+}
+
+func TestReplAskerRemoteAnswerAndNoReaderLeak(t *testing.T) {
+	// Remote path must never spawn a read on the local reader.
+	in := bufio.NewReader(strings.NewReader("local-answer\nsecond-line\n"))
+	remoteCh := make(chan string, 1)
+	remoteCh <- "2"
+	asker := replAsker(context.Background(), in, &strings.Builder{}, nil, nil, remoteCh, func() bool { return true })
+	got, err := asker(context.Background(), plugin.AskRequest{Question: "pick", Options: []plugin.AskOption{{Label: "a"}, {Label: "b"}}})
+	if err != nil || got.Answer != "b" || got.Cancelled {
+		t.Fatalf("remote answer = %+v, %v", got, err)
+	}
+	// The local reader is untouched for the next REPL prompt.
+	line, _ := in.ReadString('\n')
+	if strings.TrimSpace(line) != "local-answer" {
+		t.Fatalf("local reader consumed: %q", line)
+	}
+
+	// Remote path cancellation returns promptly without touching stdin.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	asker = replAsker(ctx, in, &strings.Builder{}, nil, nil, make(chan string), func() bool { return true })
+	got, err = asker(context.Background(), plugin.AskRequest{Question: "q"})
+	if err != nil || !got.Cancelled {
+		t.Fatalf("cancelled remote ask = %+v, %v", got, err)
+	}
+	line, _ = in.ReadString('\n')
+	if strings.TrimSpace(line) != "second-line" {
+		t.Fatalf("cancelled remote ask touched local reader: %q", line)
 	}
 }

@@ -33,6 +33,9 @@ func (d *replDeps) watchRunInput(parent context.Context, out io.Writer, cfg *run
 		if line == "" {
 			return
 		}
+		if remote && d.routeAskRemoteInput(line) {
+			return
+		}
 		if !remote && d.work.Interrupt(line) {
 			interrupt()
 			return

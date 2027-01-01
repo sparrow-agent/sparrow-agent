@@ -112,6 +112,7 @@ type replDeps struct {
 	// runInputPause is set by watchRunInput while a run owns the terminal:
 	// it pauses the steer reader, runs fn exclusively on stdin, then resumes.
 	runInputPause *replInputPause
+	askRemote     *askRemoteRoute
 
 	// curLeaf is the id of the entry the conversation currently descends from —
 	// the active leaf of the on-disk session tree (US-007, #123). A fresh session
@@ -302,6 +303,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 	}
 	if deps.runInputPause == nil {
 		deps.runInputPause = &replInputPause{}
+	}
+	if deps.askRemote == nil {
+		deps.askRemote = &askRemoteRoute{}
 	}
 
 	// Stop a still-running remote-control server when the REPL exits (FR-16), so
@@ -822,7 +826,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		runCtx, cancel := context.WithCancel(context.Background())
 		setCancel(cancel)
 		if deps.plugins != nil {
-			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause))
+			var remoteCh chan string
+			if deps.remote.hasClient() {
+				remoteCh = make(chan string, 4)
+				deps.setAskRemoteRoute(remoteCh)
+			}
+			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient))
 		}
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
@@ -831,6 +840,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		if deps.plugins != nil {
 			deps.plugins.SetAsker(nil)
 		}
+		deps.setAskRemoteRoute(nil)
 		cancel()
 		setCancel(nil)
 

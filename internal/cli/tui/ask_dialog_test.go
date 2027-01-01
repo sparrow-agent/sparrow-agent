@@ -109,3 +109,24 @@ func TestTUIAskerCancelsWhenContextDone(t *testing.T) {
 		t.Fatalf("got %+v, %v; want cancelled", got, err)
 	}
 }
+
+func TestAskDialogWrapsLongAndMultilineText(t *testing.T) {
+	long := strings.Repeat("界", 60)
+	req := plugin.AskRequest{
+		Question: "第一行问题\n" + long,
+		Options:  []plugin.AskOption{{Label: "alpha", Description: long}},
+	}
+	reply := make(chan plugin.AskResponse, 1)
+	m := NewModel(Options{Theme: "dark"})
+	m = apply(t, m, tea.WindowSizeMsg{Width: 40, Height: 60})
+	m.ask.open(req, reply)
+	view := stripANSI(m.renderContent())
+	if !strings.Contains(view, "Your answer:") || !strings.Contains(view, "Enter confirm") {
+		t.Fatalf("answer prompt or hint pushed off-screen:\n%s", view)
+	}
+	joined := strings.ReplaceAll(view, "\n", "")
+	joined = strings.ReplaceAll(joined, " ", "")
+	if !strings.Contains(joined, "第一行问题") || strings.Count(joined, long) != 2 {
+		t.Fatalf("wrapped view lost text content (long=%d):\n%s", strings.Count(joined, long), view)
+	}
+}

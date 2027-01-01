@@ -682,7 +682,7 @@ Review the PR at $1. Focus on:
 外部插件从 `$SPARROW_HOME/plugins`（默认 `~/.sparrow/plugins`）发现：
 
 - **形态与协议**：插件是位于该目录下的**可执行普通文件**（子目录与无执行位文件会被忽略），可用任意语言编写。sparrow 将其作为子进程启动，通过 stdin/stdout 走**按行 JSON-RPC 2.0**：`initialize` 握手返回 manifest（10s 超时），`tools/call` 调用工具，`event` 单向推送事件，`shutdown` 通知退出。
-- **插件反向请求（`ui/ask`）**：插件在执行 `tools/call` 期间可向宿主发送 JSON-RPC 请求 `ui/ask`（参数 `{question, header?, options?, multiSelect?}`），向用户提问并取回 `{answer, cancelled?}`：TUI 弹出模态问答框（支持 ↑/↓ 选择、Space 多选、自由输入、Enter 确认、Esc 取消），`--no-tui` REPL 在终端按编号或文本提示输入；`-p` 无头模式无交互界面，返回不可用错误由插件反馈给模型。
+- **插件反向请求（`ui/ask`）**：插件在执行 `tools/call` 期间可向宿主发送 JSON-RPC 请求 `ui/ask`（参数 `{question, header?, options?, multiSelect?}`），向用户提问并取回 `{answer, cancelled?}`：TUI 弹出模态问答框（支持 ↑/↓ 选择、Space 多选、自由输入、Enter 确认、Esc 取消），`--no-tui` REPL 在终端按编号或文本提示输入（若 REPL 回合由 `/remote-control` 远程设备触发且浏览器在线，问题同步到浏览器，回答由配对设备返回，也可在本地 Esc/Ctrl+C 取消）；`-p` 无头模式无交互界面，返回不可用错误由插件反馈给模型。
 - **可提供工具、斜杠命令与事件订阅**：manifest 中的 `tools[]` 注册额外工具（工具名不做命名空间隔离，与内置或其他插件重名时会被静默丢弃）；`commands[]` 注册 `/命令`（内建命令优先，重名会被压制并提示 shadowed）；`events[]` 声明订阅的生命周期事件（如 `agent_start`、`tool_execution_end` 等，单向 fire-and-forget，单次投递 2s 超时，不含凭证）。
 - **容错发现与禁用**：启动失败或崩溃的插件会被记录并跳过；对已退出插件的工具调用返回错误结果，不影响主进程。`--no-tools` 会整体跳过插件发现；也可在 `config.toml` 顶层配置 `disabled_plugins = ["plugin-name"]`（按文件名或完整路径匹配）按需禁用特定插件。
 
