@@ -540,9 +540,84 @@ func TestScheduleResetAndCreateAtomicity(t *testing.T) {
 		wg.Wait()
 
 		// Because Create and Reset are serialized by s.mu, if the reminder was
-		// wiped by Reset, a "cleared" notification must have been emitted.
-		if len(s.List()) == 0 && !cleared.Load() {
-			t.Fatalf("iteration %d: reminder was cleared without emitting cleared event", i)
+		// wiped by Reset, a "cleared" notification must be delivered.
+		if len(s.List()) == 0 {
+			deadline := time.Now().Add(2 * time.Second)
+			for !cleared.Load() {
+				if time.Now().After(deadline) {
+					t.Fatalf("iteration %d: reminder was cleared without emitting cleared event", i)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+}
+
+func TestScheduleNotificationOrderMatchesFinalState(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := t0.Add(time.Minute)
+
+	// (a) Re-entrant Reset inside a "created" callback must deliver "created"
+	// before "cleared" (never out of order).
+	s := fixedSchedule(t0)
+	var events []ScheduleChange
+	s.SetOnChange(func(ch ScheduleChange) {
+		events = append(events, ch)
+		if ch.Action == "created" {
+			s.Reset()
+		}
+	})
+	if _, err := s.Create("trigger reset", &at, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Action != "created" || events[1].Action != "cleared" {
+		t.Fatalf("re-entrant event order = %+v, want [created, cleared]", events)
+	}
+
+	// (b) Concurrent Create + Reset must always end with a notification whose
+	// PendingCount/NextFireAt matches the actual final store state.
+	for i := 0; i < 100; i++ {
+		s2 := fixedSchedule(t0)
+		var (
+			mu   sync.Mutex
+			last ScheduleChange
+			seen bool
+			wg   sync.WaitGroup
+		)
+		s2.SetOnChange(func(ch ScheduleChange) {
+			mu.Lock()
+			last = ch
+			seen = true
+			mu.Unlock()
+		})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := s2.Create("concurrent", &at, 0); err != nil {
+				t.Errorf("Create: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			s2.Reset()
+		}()
+		wg.Wait()
+
+		wantNext := s2.NextFire()
+		wantCount := len(s2.List())
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			mu.Lock()
+			gotLast, gotSeen := last, seen
+			mu.Unlock()
+			if gotSeen && gotLast.PendingCount == wantCount && gotLast.NextFireAt.Equal(wantNext) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("iteration %d: last event %+v (seen=%v) != final state (count=%d next=%v)",
+					i, gotLast, gotSeen, wantCount, wantNext)
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 }

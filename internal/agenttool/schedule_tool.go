@@ -104,10 +104,12 @@ type Schedule struct {
 	// TokenSource.Now); nil falls back to the wall clock.
 	Now func() time.Time
 
-	mu         sync.Mutex // serializes mutations with pendingSummary/hadAny snapshots
-	storeOnce  sync.Once
-	store      *schedule.MemoryStore
-	idleWakeup atomic.Bool
+	mu            sync.Mutex // serializes mutations with pendingSummary/hadAny/pendingNotify
+	storeOnce     sync.Once
+	store         *schedule.MemoryStore
+	idleWakeup    atomic.Bool
+	pendingNotify []ScheduleChange
+	notifyRunning bool
 
 	onChangeMu sync.RWMutex
 	onChange   func(ScheduleChange)
@@ -133,8 +135,9 @@ func (s *Schedule) IdleWakeup() bool {
 }
 
 // SetOnChange registers a callback invoked outside all internal locks whenever
-// reminders are created, deleted, claimed, or cleared. A nil receiver is a safe
-// no-op.
+// reminders are created, deleted, claimed, or cleared. Notifications are
+// delivered strictly in mutation order. Passing nil detaches the callback and
+// drops any buffered notifications. A nil receiver is a safe no-op.
 func (s *Schedule) SetOnChange(fn func(ScheduleChange)) {
 	if s == nil {
 		return
@@ -142,6 +145,11 @@ func (s *Schedule) SetOnChange(fn func(ScheduleChange)) {
 	s.onChangeMu.Lock()
 	s.onChange = fn
 	s.onChangeMu.Unlock()
+	if fn == nil {
+		s.mu.Lock()
+		s.pendingNotify = nil
+		s.mu.Unlock()
+	}
 }
 
 // Clock returns the current instant from the injected or wall clock. A nil
@@ -153,15 +161,55 @@ func (s *Schedule) Clock() time.Time {
 	return s.clock()
 }
 
-func (s *Schedule) notifyChange(ch ScheduleChange) {
+func (s *Schedule) hasOnChange() bool {
+	s.onChangeMu.RLock()
+	has := s.onChange != nil
+	s.onChangeMu.RUnlock()
+	return has
+}
+
+func (s *Schedule) enqueueChangeLocked(ch ScheduleChange) {
+	if !s.hasOnChange() {
+		return
+	}
+	s.pendingNotify = append(s.pendingNotify, ch)
+}
+
+// FlushNotifications delivers any buffered change notifications strictly in
+// mutation order, outside s.mu and MemoryStore locks. Re-entrant mutations
+// triggered by a callback are appended and drained by the active flusher so
+// callbacks never deadlock. A nil receiver is a safe no-op.
+func (s *Schedule) FlushNotifications() {
 	if s == nil {
 		return
 	}
-	s.onChangeMu.RLock()
-	fn := s.onChange
-	s.onChangeMu.RUnlock()
-	if fn != nil {
-		fn(ch)
+	for {
+		s.mu.Lock()
+		if s.notifyRunning || len(s.pendingNotify) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		batch := s.pendingNotify
+		s.pendingNotify = nil
+		s.notifyRunning = true
+		s.mu.Unlock()
+
+		s.onChangeMu.RLock()
+		fn := s.onChange
+		s.onChangeMu.RUnlock()
+		if fn != nil {
+			for _, ch := range batch {
+				fn(ch)
+			}
+		}
+
+		s.mu.Lock()
+		s.notifyRunning = false
+		more := len(s.pendingNotify) > 0
+		s.mu.Unlock()
+		if !more {
+			return
+		}
 	}
 }
 
@@ -242,13 +290,14 @@ func (s *Schedule) Create(prompt string, at *time.Time, interval time.Duration) 
 	}
 	r := reminderFromJob(*j)
 	next, count := s.pendingSummary()
-	s.mu.Unlock()
-	s.notifyChange(ScheduleChange{
+	s.enqueueChangeLocked(ScheduleChange{
 		Action:       "created",
 		ReminderID:   r.ID,
 		PendingCount: count,
 		NextFireAt:   next,
 	})
+	s.mu.Unlock()
+	s.FlushNotifications()
 	return &r, nil
 }
 
@@ -259,28 +308,27 @@ func (s *Schedule) Delete(id string) bool {
 	}
 	s.mu.Lock()
 	ok := s.ensureStore().Delete(id)
-	var (
-		next  time.Time
-		count int
-	)
 	if ok {
-		next, count = s.pendingSummary()
-	}
-	s.mu.Unlock()
-	if ok {
-		s.notifyChange(ScheduleChange{
+		next, count := s.pendingSummary()
+		s.enqueueChangeLocked(ScheduleChange{
 			Action:       "deleted",
 			ReminderID:   id,
 			PendingCount: count,
 			NextFireAt:   next,
 		})
 	}
+	s.mu.Unlock()
+	if ok {
+		s.FlushNotifications()
+	}
 	return ok
 }
 
-// ResetSilent drops all session-local reminders without invoking the OnChange
-// callback and reports whether any reminders existed. Job IDs remain monotonic
-// across resets. A nil schedule is a safe no-op returning false.
+// ResetSilent drops all session-local reminders and queues a "cleared"
+// notification (if any reminder existed) without flushing callbacks. Callers
+// that hold an outer lock should call FlushNotifications after releasing it.
+// Job IDs remain monotonic across resets. A nil schedule is a safe no-op
+// returning false.
 func (s *Schedule) ResetSilent() bool {
 	if s == nil {
 		return false
@@ -289,6 +337,12 @@ func (s *Schedule) ResetSilent() bool {
 	st := s.ensureStore()
 	hadAny := len(st.List()) > 0
 	st.Reset()
+	if hadAny {
+		s.enqueueChangeLocked(ScheduleChange{
+			Action:       "cleared",
+			PendingCount: 0,
+		})
+	}
 	s.mu.Unlock()
 	return hadAny
 }
@@ -297,10 +351,7 @@ func (s *Schedule) ResetSilent() bool {
 // IDs are never reused across Reset. A nil schedule is a no-op.
 func (s *Schedule) Reset() {
 	if s.ResetSilent() {
-		s.notifyChange(ScheduleChange{
-			Action:       "cleared",
-			PendingCount: 0,
-		})
+		s.FlushNotifications()
 	}
 }
 
@@ -337,12 +388,13 @@ func (s *Schedule) FollowUpMessages(ctx context.Context, _ *agentcore.AgentConte
 		}
 	}
 	next, count := s.pendingSummary()
-	s.mu.Unlock()
-	s.notifyChange(ScheduleChange{
+	s.enqueueChangeLocked(ScheduleChange{
 		Action:       "claimed",
 		PendingCount: count,
 		NextFireAt:   next,
 	})
+	s.mu.Unlock()
+	s.FlushNotifications()
 	return msgs
 }
 
@@ -355,9 +407,11 @@ func (s *Schedule) NextFire() time.Time {
 }
 
 // ClaimDueSilent atomically claims every reminder due at or before now (falling
-// back to s.Clock() when now is zero) without invoking the OnChange callback.
-// It returns the claimed prompts in creation order along with the updated next
-// fire instant and pending count. Returns nil prompts when nothing is due.
+// back to s.Clock() when now is zero) and queues a "claimed" notification
+// without flushing callbacks. Callers that hold an outer lock should call
+// FlushNotifications after releasing it. It returns the claimed prompts in
+// creation order along with the updated next fire instant and pending count.
+// Returns nil prompts when nothing is due.
 func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire time.Time, pendingCount int) {
 	if s == nil {
 		return nil, time.Time{}, 0
@@ -376,6 +430,11 @@ func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire tim
 		prompts[i] = j.Prompt
 	}
 	nextFire, pendingCount = s.pendingSummary()
+	s.enqueueChangeLocked(ScheduleChange{
+		Action:       "claimed",
+		PendingCount: pendingCount,
+		NextFireAt:   nextFire,
+	})
 	s.mu.Unlock()
 	return prompts, nextFire, pendingCount
 }
@@ -384,13 +443,9 @@ func (s *Schedule) ClaimDueSilent(now time.Time) (prompts []string, nextFire tim
 // one-shot reminders delivered and advancing interval reminders) and returns
 // their prompts in creation order. Returns nil when nothing is due.
 func (s *Schedule) ClaimDue(now time.Time) []string {
-	prompts, next, count := s.ClaimDueSilent(now)
+	prompts, _, _ := s.ClaimDueSilent(now)
 	if len(prompts) > 0 {
-		s.notifyChange(ScheduleChange{
-			Action:       "claimed",
-			PendingCount: count,
-			NextFireAt:   next,
-		})
+		s.FlushNotifications()
 	}
 	return prompts
 }

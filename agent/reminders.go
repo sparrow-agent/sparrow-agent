@@ -104,8 +104,16 @@ func (s *Session) NextReminderFire() time.Time {
 //
 // While a run or idle operation is active (or when closing/closed), it returns
 // nil without consuming reminders so active runs retain exclusive delivery via
-// GetFollowUpMessages with no TOCTOU loss. Emits [ReminderUpdateEvent] with
-// action "claimed" when one or more reminders are claimed.
+// GetFollowUpMessages. Emits [ReminderUpdateEvent] with action "claimed" when
+// one or more reminders are claimed.
+//
+// Because ClaimDueReminders releases Session's lock before returning, it does
+// not reserve the session for the subsequent [Session.Prompt], [Session.Stream],
+// or [Session.StreamEvents] call. Hosts that start runs from multiple
+// goroutines must serialize run initiation with ClaimDueReminders, or hold the
+// returned prompts in a host-owned pending reminder queue (separate from user
+// drafts/queues) and retry after [AgentSettledEvent] if starting the run
+// returns [ErrSessionBusy].
 //
 // Security: claimed strings come from model-supplied tool arguments, not user
 // input. Hosts should pass them directly to [Session.Prompt], [Session.Stream],
@@ -118,14 +126,11 @@ func (s *Session) ClaimDueReminders(now time.Time) []string {
 		s.stateMu.Unlock()
 		return nil
 	}
-	due, nextFire, pendingCount := s.env.Schedule.ClaimDueSilent(now)
+	sched := s.env.Schedule
+	due, _, _ := sched.ClaimDueSilent(now)
 	s.stateMu.Unlock()
 	if len(due) > 0 {
-		s.emitEvent(ReminderUpdateEvent{
-			Action:       "claimed",
-			PendingCount: pendingCount,
-			NextFireAt:   nextFire,
-		})
+		sched.FlushNotifications()
 	}
 	return due
 }
@@ -140,12 +145,10 @@ func (s *Session) ResetReminders() {
 		s.stateMu.Unlock()
 		return
 	}
-	cleared := s.env.Schedule.ResetSilent()
+	sched := s.env.Schedule
+	cleared := sched.ResetSilent()
 	s.stateMu.Unlock()
 	if cleared {
-		s.emitEvent(ReminderUpdateEvent{
-			Action:       "cleared",
-			PendingCount: 0,
-		})
+		sched.FlushNotifications()
 	}
 }

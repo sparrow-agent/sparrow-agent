@@ -1852,10 +1852,7 @@ func (s *Session) Reset() {
 	}
 	s.persistMu.Unlock()
 	if s.env.Schedule != nil && s.env.Schedule.ResetSilent() {
-		s.emitEvent(ReminderUpdateEvent{
-			Action:       "cleared",
-			PendingCount: 0,
-		})
+		s.env.Schedule.FlushNotifications()
 	}
 }
 

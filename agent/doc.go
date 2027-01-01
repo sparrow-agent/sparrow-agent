@@ -150,9 +150,14 @@
 // a one-shot timer and to protect sessions with pending reminders from idle
 // eviction), and claim due reminders with [Session.ClaimDueReminders]. While a
 // run is active, ClaimDueReminders returns nil without consuming reminders so
-// the active run keeps exclusive delivery via GetFollowUpMessages. Use
-// [Session.ResetReminders] to clear reminders without wiping conversation
-// history.
+// the active run keeps exclusive delivery via GetFollowUpMessages. Because
+// ClaimDueReminders does not reserve the session for the following run call,
+// hosts that initiate runs from multiple goroutines must serialize run starts
+// with ClaimDueReminders, or hold claimed prompts in a host-owned pending
+// queue and retry after [AgentSettledEvent] on [ErrSessionBusy]. When
+// rescheduling a timer from [ReminderUpdateEvent], consult
+// [Session.NextReminderFire] as authoritative. Use [Session.ResetReminders] to
+// clear reminders without wiping conversation history.
 //
 // Security boundary: claimed reminder prompts originate from model-supplied
 // tool arguments, not user input. Hosts MUST pass them straight to
