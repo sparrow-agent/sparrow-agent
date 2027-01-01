@@ -41,7 +41,10 @@ func reviewCompletion(ctx context.Context, llm swarm.ResolvedLLM, request string
 	if llm.MaxOutputTokens > 0 {
 		limit = min(limit, llm.MaxOutputTokens)
 	}
-	cfg := provider.StreamConfig{ThinkingLevel: agentcore.ThinkingOff, Extra: map[string]any{"max_tokens": limit}}
+	// MaxOutputTokens carries the cap so the swarm stream wrapper (which would
+	// otherwise overwrite Extra["max_tokens"] with the model's own cap) keeps
+	// the smaller reviewer budget.
+	cfg := provider.StreamConfig{ThinkingLevel: agentcore.ThinkingOff, MaxOutputTokens: limit, Extra: map[string]any{"max_tokens": limit}}
 	if llm.GetAPIKey != nil {
 		cfg.APIKey = llm.GetAPIKey(ctx, llm.ProviderName)
 	}

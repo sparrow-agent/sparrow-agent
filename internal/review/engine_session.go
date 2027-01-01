@@ -101,7 +101,8 @@ func (g *AcceptanceEngine) Start(ctx context.Context, session, goalID, title str
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if session != g.session {
+	sessionChanged := session != g.session
+	if sessionChanged {
 		g.recent = nil
 		g.lastReport = nil
 		g.goalTask = nil
@@ -109,7 +110,9 @@ func (g *AcceptanceEngine) Start(ctx context.Context, session, goalID, title str
 	// The previous active task's frozen baseline no longer matching the
 	// workspace means it changed files: keep it as the recent code task so that
 	// a pure question asked before the first /verify never hides that change.
-	if prev := g.active; prev != nil && prev.base != nil && t.base != nil && prev.base.ID != t.base.ID && (goalID == "" || prev.goalID != goalID) {
+	// Only within the same session: a new session (/clear, /resume) must not
+	// inherit the old task's baseline, contract or title.
+	if prev := g.active; !sessionChanged && prev != nil && prev.base != nil && t.base != nil && prev.base.ID != t.base.ID && (goalID == "" || prev.goalID != goalID) {
 		g.recent = prev
 	}
 	if goalID != "" {

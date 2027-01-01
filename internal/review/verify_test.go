@@ -190,3 +190,20 @@ func TestVerifyKeepsChangedTaskBeforeQuestionTurn(t *testing.T) {
 	g.BeginTask(ctx, "s", "another question", true)
 	wantReport(t, g.Verify(ctx, "s", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
 }
+
+func TestVerifySessionSwitchDropsPreviousTask(t *testing.T) {
+	dir := verifyRepo(t)
+	ctx := context.Background()
+	g := NewAcceptanceEngine(GateConfig{Cwd: dir, ManualOnly: true})
+	g.BeginTask(ctx, "s1", "fix add", true)
+	change(t, dir, "2")
+	wantReport(t, g.Verify(ctx, "s1", "/verify --diff", true, false), "[satisfied]", "TestAdd: fail → pass")
+	// A new session (/clear, /resume) must not inherit the previous task's
+	// baseline, contract or title.
+	g.BeginTask(ctx, "s2", "new session", true)
+	got := g.Verify(ctx, "s2", "/verify", true, false)
+	wantReport(t, got, "no applicable checks")
+	if strings.Contains(got, "fix add") {
+		t.Fatalf("new session inherited the previous task: %s", got)
+	}
+}
