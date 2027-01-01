@@ -16,34 +16,53 @@ import (
 // laid out beside it. It is seeded once by withSession so it scrolls up as the
 // conversation grows, like a shell's login banner.
 
-// logoLines is the sparrow ASCII-art logo, one string per row.
-var logoLines = []string{
+// logoRows is the sparrow startup mark: the sparrow bird drawn one glyph per
+// cell so its outline stays crisp in any terminal font and floats directly on
+// the terminal background instead of sitting inside a filled tile.
+var logoRows = []string{
 	"    __",
 	"   (o>",
 	"   / \\",
 }
 
-// logoColors is the top-to-bottom rainbow ramp painted across the logo rows
-// (ANSI 256-color cube): red → orange → yellow → green → cyan → blue.
-var logoColors = []string{
-	"196", "202", "208", "214", "220", "190", "118",
-	"46", "48", "50", "45", "39", "33",
+// logoRampDark and logoRampLight shade the mark from head to tail with a warm
+// sparrow feather gradient. The light variant uses deeper tones so the bird
+// keeps its contrast on a bright terminal background.
+var (
+	logoRampDark  = []string{"#fbbf24", "#f59e0b", "#ea580c"}
+	logoRampLight = []string{"#b45309", "#c2410c", "#9a3412"}
+)
+
+// renderLogo paints logoRows one glyph per cell, keeping each row's column
+// layout intact and shading it from the theme's ramp. Blank cells stay spaces,
+// so the mark floats on whatever background the terminal already has.
+func renderLogo(theme Theme) string {
+	ramp := logoRampDark
+	if !theme.Dark {
+		ramp = logoRampLight
+	}
+	var out strings.Builder
+	for y, row := range logoRows {
+		if y > 0 {
+			out.WriteByte('\n')
+		}
+		for _, r := range row {
+			if r == ' ' {
+				out.WriteByte(' ')
+				continue
+			}
+			c := ramp[y%len(ramp)]
+			out.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(c)).Render(string(r)))
+		}
+	}
+	return out.String()
 }
 
-// renderBanner paints the logo gradient and joins it with a config panel showing
+// renderBanner paints the startup mark and joins it with a config panel showing
 // the session basics. Its only I/O is a single cheap read of the local
 // update-check cache (no network — CachedLatest); it never panics, so it is safe
 // to build eagerly at startup.
 func renderBanner(theme Theme, opts Options, cwd string) string {
-	var logo strings.Builder
-	for i, line := range logoLines {
-		if i > 0 {
-			logo.WriteByte('\n')
-		}
-		c := logoColors[i%len(logoColors)]
-		logo.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render(line))
-	}
-
 	title := theme.Accent.Bold(true)
 	label := theme.ToolBody
 	value := theme.User
@@ -83,7 +102,7 @@ func renderBanner(theme Theme, opts Options, cwd string) string {
 		info.WriteString("\n" + upgradeHint)
 	}
 
-	return lipgloss.JoinHorizontal(lipgloss.Center, logo.String(), "   ", info.String())
+	return lipgloss.JoinHorizontal(lipgloss.Center, renderLogo(theme), "   ", info.String())
 }
 
 // firstNonEmpty returns s when it is non-empty, otherwise the fallback.

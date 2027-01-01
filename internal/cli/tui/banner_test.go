@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // writeUpdateCache seeds the selfupdate cache under a temp SPARROW_HOME so the
@@ -91,10 +94,41 @@ func TestRenderBannerProtocolLabel(t *testing.T) {
 
 func TestRenderBannerShowsSparrowLogo(t *testing.T) {
 	t.Setenv("SPARROW_HOME", t.TempDir())
-	out := renderBanner(DefaultTheme(), Options{Version: "v0.1.0"}, "/tmp/proj")
+	out := ansi.Strip(renderBanner(DefaultTheme(), Options{Version: "v0.1.0"}, "/tmp/proj"))
 	for _, want := range []string{"__", "(o>", `/ \`} {
 		if !strings.Contains(out, want) {
-			t.Errorf("banner missing sparrow ASCII art %q: %q", want, out)
+			t.Errorf("banner missing sparrow ASCII bird %q: %q", want, out)
+		}
+	}
+}
+
+func TestLogoRowsShape(t *testing.T) {
+	if len(logoRows) != len(logoRampDark) || len(logoRows) != len(logoRampLight) {
+		t.Fatalf("logoRows has %d rows, ramps have %d and %d", len(logoRows), len(logoRampDark), len(logoRampLight))
+	}
+	for y, row := range logoRows {
+		for _, r := range row {
+			if r == ' ' || strings.ContainsRune("_()o>/\\", r) {
+				continue
+			}
+			t.Fatalf("logoRows[%d] uses unexpected glyph %q", y, r)
+		}
+	}
+}
+
+func TestRenderLogoFollowsThemeAndCellWidth(t *testing.T) {
+	dark, light := DefaultTheme(), DefaultTheme()
+	dark.Dark, light.Dark = true, false
+	if renderLogo(dark) == renderLogo(light) {
+		t.Fatal("dark and light themes should render different ramps")
+	}
+	lines := strings.Split(ansi.Strip(renderLogo(dark)), "\n")
+	if len(lines) != len(logoRows) {
+		t.Fatalf("got %d lines, want %d", len(lines), len(logoRows))
+	}
+	for i, line := range lines {
+		if got, want := utf8.RuneCountInString(line), utf8.RuneCountInString(logoRows[i]); got != want {
+			t.Errorf("line %d width = %d, want %d", i, got, want)
 		}
 	}
 }
