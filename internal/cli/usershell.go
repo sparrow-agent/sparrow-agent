@@ -10,12 +10,15 @@ import (
 )
 
 // ShellCommandUsage is shown when the user submits a bare "!" or "!!".
-const ShellCommandUsage = "usage: !<command> (or !!<command> to exclude from context)"
+const ShellCommandUsage = "usage: !<command> (or !!<command> for local-only shell)"
 
 // ParseShellCommand parses a user-entered shell shortcut (!<cmd> or !!<cmd>).
-// Leading whitespace is ignored. Markdown image references (![alt](path)) are
-// not treated as shell commands. When ok is true and cmd is empty, the user
-// submitted a bare "!" or "!!".
+// A single "!" runs the command locally and adds its bounded output to the
+// conversation context; a double "!!" is a pure local shell escape (mirroring
+// Claude Code / Codex and upstream pigo's "!") whose output is never sent to
+// the model or persisted in the session. Leading whitespace is ignored.
+// Markdown image references (![alt](path)) are not treated as shell commands.
+// When ok is true and cmd is empty, the user submitted a bare "!" or "!!".
 func ParseShellCommand(input string) (cmd string, excludeFromContext bool, ok bool) {
 	trimmed := strings.TrimSpace(input)
 	if !strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "![") {

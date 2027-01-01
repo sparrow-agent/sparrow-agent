@@ -42,6 +42,12 @@ func TestParseShellCommand(t *testing.T) {
 	}
 }
 
+func TestShellCommandUsageMentionsLocalOnly(t *testing.T) {
+	if !strings.Contains(ShellCommandUsage, "local-only") {
+		t.Errorf("usage should describe !! as local-only shell: %q", ShellCommandUsage)
+	}
+}
+
 func TestFormatShellContextMessage(t *testing.T) {
 	t.Run("exit 0 with output", func(t *testing.T) {
 		got := FormatShellContextMessage(agenttool.ShellCommandResult{

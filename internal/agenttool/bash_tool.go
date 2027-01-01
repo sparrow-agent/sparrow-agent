@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -162,6 +164,17 @@ var shellLookPath = exec.LookPath
 // (Git Bash / WSL / MSYS), since commands are authored in bash syntax, and fall
 // back to PowerShell, then cmd, so a command still runs on a bare Windows box.
 func resolveShell(explicit, goos string, lookPath func(string) (string, error)) (shell, flag string) {
+	return resolveUnixOrWindowsShell(explicit, goos, lookPath, false)
+}
+
+// resolveShellForUser picks the interpreter for user-entered shell shortcuts
+// (`!` / `!!`). On Unix it honors $SHELL so the user's shell dialect applies,
+// falling back to bash and then sh; on Windows it matches the bash tool.
+func resolveShellForUser(explicit, goos string, lookPath func(string) (string, error)) (shell, flag string) {
+	return resolveUnixOrWindowsShell(explicit, goos, lookPath, true)
+}
+
+func resolveUnixOrWindowsShell(explicit, goos string, lookPath func(string) (string, error), userShell bool) (shell, flag string) {
 	if explicit != "" {
 		return explicit, "-c"
 	}
@@ -174,7 +187,16 @@ func resolveShell(explicit, goos string, lookPath func(string) (string, error)) 
 		}
 		return "cmd", "/C"
 	}
-	return "bash", "-c"
+	if !userShell {
+		return "bash", "-c"
+	}
+	if sh := strings.TrimSpace(os.Getenv("SHELL")); sh != "" {
+		return sh, "-c"
+	}
+	if p, err := lookPath("bash"); err == nil {
+		return p, "-c"
+	}
+	return "sh", "-c"
 }
 
 // streamUpdateInterval throttles live tool_execution_update callbacks so a
@@ -530,7 +552,7 @@ func RunShellCommand(ctx context.Context, dir, explicitShell, command string, ti
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shell, flag := resolveShell(explicitShell, runtime.GOOS, shellLookPath)
+	shell, flag := resolveShellForUser(explicitShell, runtime.GOOS, shellLookPath)
 	cmd := exec.CommandContext(runCtx, shell, flag, command)
 	procgroup.Configure(cmd)
 	if dir != "" {

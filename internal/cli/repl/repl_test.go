@@ -1019,3 +1019,83 @@ func TestPlanBlocksOnlySwarmLaunch(t *testing.T) {
 		t.Fatal(err, p.calls, out.String())
 	}
 }
+
+func TestREPLShellEscapes(t *testing.T) {
+	t.Run("double bang runs locally without context or persistence", func(t *testing.T) {
+		p := &replProvider{reply: "should-not-run"}
+		deps, store := newTestDeps(t, p)
+		var out bytes.Buffer
+		if err := runREPL(strings.NewReader("!!echo local-only-token\n!!exit 7\n!\n/exit\n"), &out, deps); err != nil {
+			t.Fatalf("runREPL returned error: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "local-only-token") {
+			t.Errorf("missing streamed shell output:\n%s", got)
+		}
+		if !strings.Contains(got, "[exit code 7]") {
+			t.Errorf("missing non-zero exit code:\n%s", got)
+		}
+		if !strings.Contains(got, cli.ShellCommandUsage) {
+			t.Errorf("missing bare ! usage:\n%s", got)
+		}
+		if p.calls != 0 {
+			t.Fatalf("shell escape must not launch an agent run, got %d calls", p.calls)
+		}
+		if len(deps.agentCtx.Messages) != 0 {
+			t.Fatalf("!! must not touch conversation context, got %d messages", len(deps.agentCtx.Messages))
+		}
+		_, persistedMsgs, loadErr := store.Load(deps.header.ID)
+		if loadErr == nil && len(persistedMsgs) != 0 {
+			t.Fatalf("!! must not persist shell output to session, got %d messages", len(persistedMsgs))
+		}
+	})
+
+	t.Run("single bang adds bounded context without model turn", func(t *testing.T) {
+		p := &replProvider{reply: "unused"}
+		deps, _ := newTestDeps(t, p)
+		var out bytes.Buffer
+		if err := runREPL(strings.NewReader("!printf ctx-marker\n/exit\n"), &out, deps); err != nil {
+			t.Fatalf("runREPL returned error: %v", err)
+		}
+		if p.calls != 0 {
+			t.Fatalf("! must not launch an agent run, got %d calls", p.calls)
+		}
+		if len(deps.agentCtx.Messages) != 1 {
+			t.Fatalf("single ! should append one context message, got %d", len(deps.agentCtx.Messages))
+		}
+		txt := agentcore.ContentToText(deps.agentCtx.Messages[0].(agentcore.UserMessage).Content)
+		if !strings.Contains(txt, "ctx-marker") || !strings.Contains(txt, "<bash-output") {
+			t.Errorf("unexpected context message: %q", txt)
+		}
+	})
+
+	t.Run("custom shellRunFn and plan mode guard", func(t *testing.T) {
+		p := &replProvider{reply: "unused"}
+		deps, _ := newTestDeps(t, p)
+		called := false
+		deps.shellRunFn = func(ctx context.Context, dir, explicitShell, command string, timeout time.Duration, onChunk func(chunk string)) agenttool.ShellCommandResult {
+			called = true
+			return agenttool.ShellCommandResult{Command: command, ExitCode: -1, Canceled: true, Err: context.Canceled}
+		}
+		deps.work.Plan = true
+		var out bytes.Buffer
+		if err := runREPL(strings.NewReader("!!whoami\n/exit\n"), &out, deps); err != nil {
+			t.Fatalf("runREPL returned error: %v", err)
+		}
+		if called {
+			t.Fatal("plan mode must block !! shell commands")
+		}
+		if !strings.Contains(out.String(), "disabled in read-only plan mode") {
+			t.Errorf("missing plan mode notice:\n%s", out.String())
+		}
+
+		deps.work.Plan = false
+		out.Reset()
+		if err := runREPL(strings.NewReader("!!sleep 5\n/exit\n"), &out, deps); err != nil {
+			t.Fatalf("runREPL returned error: %v", err)
+		}
+		if !called || !strings.Contains(out.String(), "[canceled]") {
+			t.Errorf("expected shellRunFn cancellation result, got called=%v:\n%s", called, out.String())
+		}
+	})
+}
