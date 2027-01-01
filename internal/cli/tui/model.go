@@ -117,6 +117,9 @@ type Model struct {
 	// conversation revision that was last recapped.
 	recap recapState
 
+	// scheduleTimer tracks the session-local reminder idle timer generation.
+	scheduleTimer scheduleTimerState
+
 	// session is the assembled run/persistence state (store, header, growing
 	// context, live config). It is nil for a session-less model; when set, the
 	// model persists the conversation to ~/.sparrow/sessions after each turn ends.
@@ -548,7 +551,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleShellChunk(msg)
 
 	case shellDoneMsg:
-		return m.handleShellDone(msg)
+		next, cmd := m.handleShellDone(msg)
+		return withScheduleTimer(next, cmd)
 
 	case tea.BackgroundColorMsg:
 		// Feed the terminal's real background to the Markdown renderer so glamour
@@ -584,6 +588,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case recapTimerMsg:
 		return m.handleRecapTimer(msg)
+
+	case scheduleTickMsg:
+		return m.handleScheduleTick(msg)
 
 	case recapDoneMsg:
 		return m.handleRecapDone(msg)
@@ -945,17 +952,18 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			autoRecap = m.scheduleAutoRecap()
 		}
 		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
-			return m.dispatchQueued()
+			return withScheduleTimer(m.dispatchQueued())
 		}
 		if len(m.queued) > 0 && !m.quitting {
 			m.restoreQueuedToComposer(m.queued)
 			m.queued = nil
 		}
 		m.relayout()
-		return m, tea.Batch(status, autoRecap)
+		return withScheduleTimer(m, tea.Batch(status, autoRecap))
 
 	case dreamDoneMsg:
-		return m.handleDreamDone(msg)
+		next, cmd := m.handleDreamDone(msg)
+		return withScheduleTimer(next, cmd)
 
 	case flushScrollbackMsg:
 		m.printDeferred = false
@@ -982,14 +990,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			autoRecap = m.scheduleAutoRecap()
 		}
 		if msg.err == nil && !m.quitting && !m.quitArmed && len(m.queued) > 0 {
-			return m.dispatchQueued()
+			return withScheduleTimer(m.dispatchQueued())
 		}
 		if len(m.queued) > 0 && !m.quitting {
 			m.restoreQueuedToComposer(m.queued)
 			m.queued = nil
 		}
 		m.relayout()
-		return m, autoRecap
+		return withScheduleTimer(m, autoRecap)
 
 	case runEndMsg:
 		runElapsed := time.Since(m.spinner.start)
@@ -1068,7 +1076,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if nm, ok := next.(Model); ok && !nm.running {
 				qCmd = tea.Batch(qCmd, endStatusCmd)
 			}
-			return next, tea.Batch(focus, fetchGitCmd(m.cwd), qCmd)
+			return withScheduleTimer(next, tea.Batch(focus, fetchGitCmd(m.cwd), qCmd))
 		}
 		if len(m.queued) > 0 && !m.quitting {
 			m.restoreQueuedToComposer(m.queued)
@@ -1080,7 +1088,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			recapCmd = m.scheduleAutoRecap()
 			predictionCmd = m.schedulePromptPrediction()
 		}
-		return m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd, endStatusCmd)
+		return withScheduleTimer(m, tea.Batch(focus, fetchGitCmd(m.cwd), recapCmd, predictionCmd, endStatusCmd))
 
 	case remoteInputMsg:
 		if msg.source != nil {
@@ -2344,6 +2352,7 @@ func (m *Model) resetTranscriptForSession() {
 	m.statusLine.resetSession()
 	m.invalidateRecap()
 	m.invalidatePrediction()
+	m.invalidateScheduleTimer()
 	m.prediction.prefill = ""
 	m.recap.lastAutoRev = -1
 	m.cancelBtwRun()
@@ -2511,6 +2520,7 @@ func (m Model) startPrompt(prompt string) (tea.Model, tea.Cmd) {
 	}
 	m.invalidateRecap()
 	m.invalidatePrediction()
+	m.invalidateScheduleTimer()
 	m.prediction.prefill = ""
 	ch, cmd := m.startRunFn(prompt)
 	m.runInterrupted = false

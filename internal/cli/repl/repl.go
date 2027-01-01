@@ -384,7 +384,48 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			deps.pendingInputs = deps.pendingInputs[1:]
 			raw, fromRemote = item.text, item.remote
 		} else {
-			raw, fromRemote, err = editor.nextPrompt(replPrompt, deps.source, deps.remote.inputChan())
+			// Drain reminders that are already due before blocking on input;
+			// this also covers non-cancellable (piped/scripted) input where a
+			// background timer cannot interrupt ReadLine safely.
+			if deps.schedule != nil {
+				if due := deps.schedule.ClaimDue(time.Now()); len(due) > 0 {
+					for _, p := range due {
+						deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, remote: false})
+					}
+					continue
+				}
+			}
+			var remindTimer *time.Timer
+			var remindC <-chan time.Time
+			if deps.schedule != nil {
+				if next := deps.schedule.NextFire(); !next.IsZero() {
+					d := next.Sub(time.Now())
+					if d < 0 {
+						d = 0
+					}
+					remindTimer = time.NewTimer(d)
+					remindC = remindTimer.C
+				}
+			}
+			var remindFired bool
+			raw, fromRemote, remindFired, err = editor.nextPromptRemind(replPrompt, deps.source, deps.remote.inputChan(), remindC)
+			if remindTimer != nil {
+				if !remindTimer.Stop() {
+					select {
+					case <-remindTimer.C:
+					default:
+					}
+				}
+			}
+			if remindFired {
+				// Claim due reminders atomically and run each as a normal local
+				// user prompt on subsequent loop iterations (hooks, trust,
+				// streamRun and PersistTurn all follow the standard path).
+				for _, p := range deps.schedule.ClaimDue(time.Now()) {
+					deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, remote: false})
+				}
+				continue
+			}
 		}
 		if fromRemote {
 			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
