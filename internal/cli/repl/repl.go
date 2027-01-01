@@ -379,10 +379,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		var raw string
 		var fromRemote bool
 		var err error
+		fromReminder := false
 		if len(deps.pendingInputs) > 0 {
 			item := deps.pendingInputs[0]
 			deps.pendingInputs = deps.pendingInputs[1:]
 			raw, fromRemote = item.text, item.remote
+			fromReminder = item.reminder
 		} else {
 			// Drain reminders that are already due before blocking on input;
 			// this also covers non-cancellable (piped/scripted) input where a
@@ -390,7 +392,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			if deps.schedule != nil {
 				if due := deps.schedule.ClaimDue(time.Now()); len(due) > 0 {
 					for _, p := range due {
-						deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, remote: false})
+						deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
 					}
 					continue
 				}
@@ -422,12 +424,12 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				// user prompt on subsequent loop iterations (hooks, trust,
 				// streamRun and PersistTurn all follow the standard path).
 				for _, p := range deps.schedule.ClaimDue(time.Now()) {
-					deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, remote: false})
+					deps.pendingInputs = append(deps.pendingInputs, pendingInput{text: p, reminder: true})
 				}
 				continue
 			}
 		}
-		if fromRemote {
+		if fromRemote || fromReminder {
 			fmt.Fprintf(out, "%s%s\n", replPrompt, raw)
 		}
 		if errors.Is(err, errLineInterrupted) {
@@ -442,7 +444,7 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			return err
 		}
 		line := strings.TrimSpace(raw)
-		if !fromRemote {
+		if !fromRemote && !fromReminder {
 			editor.remember(line)
 		}
 		if line == "" {

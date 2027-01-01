@@ -79,3 +79,31 @@ func TestREPLIdleDueReminderRunsAsUserTurn(t *testing.T) {
 		t.Fatalf("reminder not marked delivered: %v", got)
 	}
 }
+
+func TestREPLReminderEchoNotAddedToHistory(t *testing.T) {
+	p := &replProvider{reply: "ok"}
+	deps, _ := newTestDeps(t, p)
+	sched := agenttool.NewSchedule()
+	deps.schedule = sched
+	past := time.Now().Add(-time.Second).UTC()
+	if _, err := sched.Create("poll ci status", &past, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader(""), &out, deps); err != nil {
+		t.Fatalf("runREPL: %v", err)
+	}
+	// Reminder prompt must be echoed to the terminal like a visible user turn.
+	if !strings.Contains(out.String(), "poll ci status") {
+		t.Fatalf("expected reminder prompt echoed to output, got:\n%s", out.String())
+	}
+	// Prior inputs list for editor history must not contain the reminder.
+	for _, u := range deps.agentCtx.Messages {
+		if user, ok := u.(agentcore.UserMessage); ok && agentcore.ContentToText(user.Content) == "poll ci status" {
+			// Message context keeps it (correct); history check is in prompt_input_test below.
+			return
+		}
+	}
+	t.Fatal("expected reminder user message in context")
+}

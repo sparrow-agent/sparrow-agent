@@ -619,7 +619,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.btw.applyDone(msg)
 		m.relayout()
-		return m, nil
+		return withScheduleTimer(m, nil)
 
 	case tea.MouseWheelMsg:
 		if m.inlineMode {
@@ -2231,7 +2231,7 @@ func (m Model) handleBtwPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.btw.close()
 		focus := m.input.Focus()
 		m.relayout()
-		return m, focus
+		return withScheduleTimer(m, focus)
 	case "c":
 		if text := m.btw.copyableText(); text != "" {
 			m.btw.copied = true

@@ -131,3 +131,22 @@ func TestScheduleTimerResetClearsPending(t *testing.T) {
 	}
 	_ = started
 }
+
+func TestScheduleTimerRearmedAfterBtwDone(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	m, sched, _ := newScheduleTestModel(t, now)
+	m.btw.active = true
+	m.btw.loading = true
+	m.btwSeq = 7
+
+	// Side thread created a reminder before btwDoneMsg arrives.
+	at := now.Add(time.Minute)
+	if _, err := sched.Create("check later", &at, 0); err != nil {
+		t.Fatal(err)
+	}
+	next, cmd := m.Update(btwDoneMsg{seq: 7, question: "q", answer: "a"})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("expected schedule timer cmd after btwDoneMsg created a reminder")
+	}
+}
