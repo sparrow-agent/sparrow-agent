@@ -9,6 +9,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -124,6 +125,7 @@ func (s *Session) SetCollaborationMode(ctx context.Context, mode CollaborationMo
 	oldMode := normalizeCollaborationMode(s.planMode)
 	draft := s.planDraft
 	draftStale := s.planDraftStale
+	draftStructured := s.planDraftStructured
 	s.planMu.RUnlock()
 
 	if oldMode == mode {
@@ -133,9 +135,10 @@ func (s *Session) SetCollaborationMode(ctx context.Context, mode CollaborationMo
 
 	if s.store != nil {
 		if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
-			Mode:       internalplan.Mode(mode),
-			Draft:      draft,
-			DraftStale: draftStale,
+			Mode:            internalplan.Mode(mode),
+			Draft:           draft,
+			DraftStale:      draftStale,
+			DraftStructured: draftStructured,
 		}); pErr != nil {
 			s.persistMu.Unlock()
 			return pErr
@@ -187,14 +190,16 @@ func (s *Session) RequestPlan(ctx context.Context, taskOrRevision string) (strin
 	oldMode := normalizeCollaborationMode(s.planMode)
 	draft := s.planDraft
 	draftStale := s.planDraftStale
+	draftStructured := s.planDraftStructured
 	s.planMu.RUnlock()
 
 	if oldMode != ModePlan {
 		if s.store != nil {
 			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
-				Mode:       internalplan.ModePlan,
-				Draft:      draft,
-				DraftStale: draftStale,
+				Mode:            internalplan.ModePlan,
+				Draft:           draft,
+				DraftStale:      draftStale,
+				DraftStructured: draftStructured,
 			}); pErr != nil {
 				s.persistMu.Unlock()
 				return "", pErr
@@ -242,7 +247,7 @@ func (s *Session) RequestPlan(ctx context.Context, taskOrRevision string) (strin
 		prompt = "Revise the plan based on: " + trimmed
 	}
 	content := agentcore.ContentList{agentcore.NewTextContent(prompt)}
-	return s.runContentAcquired(ctx, runCtx, runCancel, content, runtime.StreamHandler{}, nil)
+	return s.runContentAcquired(ctx, runCtx, runCancel, content, runtime.StreamHandler{}, nil, false)
 }
 
 func (s *Session) persistPlanStateLocked(st internalplan.PersistedState) error {
@@ -278,6 +283,530 @@ func (s *Session) persistPlanStateLocked(st internalplan.PersistedState) error {
 	return nil
 }
 
+// PlanApprovalTarget selects how an approved plan transitions into execution.
+type PlanApprovalTarget string
+
+const (
+	// ApprovalKeepContext exits Plan mode in the current session, persists the
+	// approved plan as a UserMessage, and executes in the existing history.
+	ApprovalKeepContext PlanApprovalTarget = "keep_context"
+	// ApprovalFreshSession creates a new sibling session linked via
+	// Header.ParentSession containing only the approved plan message, keeping
+	// the planning session intact for later inspection/resume.
+	ApprovalFreshSession PlanApprovalTarget = "fresh_session"
+	// ApprovalGoal exits Plan mode, persists the approved plan, and activates
+	// an autonomous goal loop with verification-gated completion tools.
+	ApprovalGoal PlanApprovalTarget = "goal"
+)
+
+var (
+	// ErrNoPlanDraft is returned by [Session.ApprovePlan] when no plan draft exists.
+	ErrNoPlanDraft = errors.New("agent: no plan draft available")
+	// ErrStaleDraft is returned by [Session.ApprovePlan] when the last revision
+	// did not finish and [ApprovePlanOptions.AllowStaleDraft] is false.
+	ErrStaleDraft = errors.New("agent: plan draft is stale (last revision unfinished)")
+)
+
+// ModelProfile specifies optional model and thinking-level overrides for a
+// collaboration phase.
+type ModelProfile struct {
+	Model         string `json:"model,omitempty"`
+	ThinkingLevel string `json:"thinking_level,omitempty"`
+}
+
+// ApprovePlanOptions configures [Session.ApprovePlan].
+type ApprovePlanOptions struct {
+	Target          PlanApprovalTarget
+	AllowStaleDraft bool
+	ExecProfile     *ModelProfile
+	GoalTokenBudget int
+}
+
+// PlanSessionFactory creates a fresh sibling session for [ApprovalFreshSession].
+type PlanSessionFactory func(ctx context.Context, parent *Session) (*Session, error)
+
+// PlanHandoff describes the prepared execution session returned by
+// [Session.ApprovePlan]. ApprovePlan does not block executing the plan; call
+// [PlanHandoff.Run] to start streaming implementation.
+type PlanHandoff struct {
+	Session      *Session
+	OldSessionID string
+	Target       PlanApprovalTarget
+	Prompt       string
+
+	pendingPlanLeafID   string
+	pendingPlanMsgCount int
+}
+
+// Run streams execution of the approved plan on h.Session. When h.Session's
+// latest message is still the unexecuted approved-plan UserMessage persisted by
+// ApprovePlan, Run executes it directly without appending a duplicate user turn.
+func (h *PlanHandoff) Run(ctx context.Context, onEvent func(Event)) (string, error) {
+	if h == nil || h.Session == nil {
+		return "", errors.New("agent: PlanHandoff has no target session")
+	}
+	h.Session.persistMu.Lock()
+	canReuseTail := h.pendingPlanMsgCount > 0 &&
+		len(h.Session.agentCtx.Messages) == h.pendingPlanMsgCount &&
+		h.Session.leafID == h.pendingPlanLeafID
+	if canReuseTail {
+		h.pendingPlanMsgCount = 0
+		h.pendingPlanLeafID = ""
+	}
+	h.Session.persistMu.Unlock()
+	if canReuseTail {
+		return h.Session.runExistingTail(ctx, onEvent)
+	}
+	return h.Session.StreamEvents(ctx, h.Prompt, onEvent)
+}
+
+func validatePlanApprovalTarget(target PlanApprovalTarget) (PlanApprovalTarget, error) {
+	if target == "" {
+		return ApprovalKeepContext, nil
+	}
+	switch target {
+	case ApprovalKeepContext, ApprovalFreshSession, ApprovalGoal:
+		return target, nil
+	default:
+		return "", fmt.Errorf("agent: invalid plan approval target %q", target)
+	}
+}
+
+// ApprovePlan exits Plan mode and prepares execution for the current draft
+// without blocking to run the implementation loop. It returns [ErrNoPlanDraft]
+// if no draft exists, or [ErrStaleDraft] if the draft is stale and
+// AllowStaleDraft is false (leaving Plan mode and DraftStale unchanged).
+func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*PlanHandoff, error) {
+	target, err := validatePlanApprovalTarget(opts.Target)
+	if err != nil {
+		return nil, err
+	}
+	if opts.GoalTokenBudget < 0 {
+		return nil, errors.New("agent: goal token budget must be non-negative")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	release, err := s.acquireIdleOp()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	s.persistMu.Lock()
+	s.planMu.RLock()
+	oldMode := normalizeCollaborationMode(s.planMode)
+	draft := s.planDraft
+	draftStale := s.planDraftStale
+	draftStructured := s.planDraftStructured
+	s.planMu.RUnlock()
+	s.persistMu.Unlock()
+
+	if strings.TrimSpace(draft) == "" {
+		return nil, ErrNoPlanDraft
+	}
+	if draftStale && !opts.AllowStaleDraft {
+		return nil, ErrStaleDraft
+	}
+
+	switch target {
+	case ApprovalFreshSession:
+		var fresh *Session
+		if s.planSessionFactory != nil {
+			fresh, err = s.planSessionFactory(ctx, s)
+			if err != nil {
+				return nil, fmt.Errorf("agent: create fresh plan session: %w", err)
+			}
+			if fresh == nil {
+				return nil, errors.New("agent: plan session factory returned nil session")
+			}
+		} else {
+			childCfg, activeTools := s.freshSessionConfigLocked(opts.ExecProfile)
+			fresh, err = newWithConfig(childCfg)
+			if err != nil {
+				return nil, fmt.Errorf("agent: create fresh plan session: %w", err)
+			}
+			if err := fresh.narrowActiveToolsTo(activeTools); err != nil {
+				_ = fresh.Close()
+				return nil, fmt.Errorf("agent: sync fresh plan session tools: %w", err)
+			}
+		}
+		if s.planSessionFactory != nil && opts.ExecProfile != nil {
+			if err := applyModelProfile(fresh, *opts.ExecProfile); err != nil {
+				_ = fresh.Close()
+				return nil, err
+			}
+		}
+		planMsg := internalplan.FormatApprovedPlanMessage(draft, s.id)
+		leafID, msgCount, err := fresh.appendAndPersistUserMessage(planMsg)
+		if err != nil {
+			_ = fresh.Close()
+			return nil, err
+		}
+
+		// Exit Plan mode on the parent only after the fresh session is fully ready.
+		delta, pErr := s.exitPlanAfterApproval(draft, draftStructured)
+		if pErr != nil {
+			_ = fresh.Close()
+			return nil, pErr
+		}
+		s.emitPlanStateDelta(delta)
+		return &PlanHandoff{
+			Session:             fresh,
+			OldSessionID:        s.id,
+			Target:              ApprovalFreshSession,
+			Prompt:              "Execute the approved plan above.",
+			pendingPlanLeafID:   leafID,
+			pendingPlanMsgCount: msgCount,
+		}, nil
+
+	case ApprovalGoal:
+		// Validate and apply ExecProfile before exiting Plan mode or appending the
+		// approved plan message so failures leave Plan state/history untouched and
+		// pendingPlanLeafID stays equal to the final leafID.
+		if opts.ExecProfile != nil {
+			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
+				return nil, err
+			}
+		}
+		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
+		s.persistMu.Lock()
+		if s.store != nil {
+			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
+				Mode:            internalplan.ModeDefault,
+				Draft:           draft,
+				DraftStale:      false,
+				DraftStructured: draftStructured,
+			}); pErr != nil {
+				s.persistMu.Unlock()
+				return nil, pErr
+			}
+		}
+		leafID, msgCount, mErr := s.appendAndPersistUserMessageLocked(planMsg)
+		if mErr != nil {
+			if s.store != nil {
+				resyncDelta := s.resyncFromLeafLocked()
+				s.persistMu.Unlock()
+				s.emitPlanStateDelta(resyncDelta)
+				return nil, mErr
+			}
+			s.persistMu.Unlock()
+			return nil, mErr
+		}
+		delta := s.restorePlanStateLocked(internalplan.PersistedState{
+			Mode:            internalplan.ModeDefault,
+			Draft:           draft,
+			DraftStale:      false,
+			DraftStructured: draftStructured,
+		})
+		s.persistMu.Unlock()
+
+		if s.goalState == nil {
+			s.goalState = agenttool.NewGoalState()
+		}
+		s.goalState.Start(internalplan.NewGoalID(), "Execute this approved plan:\n"+draft, opts.GoalTokenBudget)
+		s.emitPlanStateDelta(delta)
+		s.emitEvent(GoalStateChangedEvent{State: s.GoalState()})
+		return &PlanHandoff{
+			Session:             s,
+			OldSessionID:        s.id,
+			Target:              ApprovalGoal,
+			Prompt:              "Work toward the approved goal.",
+			pendingPlanLeafID:   leafID,
+			pendingPlanMsgCount: msgCount,
+		}, nil
+
+	default: // ApprovalKeepContext
+		if opts.ExecProfile != nil {
+			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
+				return nil, err
+			}
+		}
+		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
+		s.persistMu.Lock()
+		if s.store != nil {
+			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
+				Mode:            internalplan.ModeDefault,
+				Draft:           draft,
+				DraftStale:      false,
+				DraftStructured: draftStructured,
+			}); pErr != nil {
+				s.persistMu.Unlock()
+				return nil, pErr
+			}
+		}
+		leafID, msgCount, mErr := s.appendAndPersistUserMessageLocked(planMsg)
+		if mErr != nil {
+			if s.store != nil {
+				resyncDelta := s.resyncFromLeafLocked()
+				s.persistMu.Unlock()
+				s.emitPlanStateDelta(resyncDelta)
+				return nil, mErr
+			}
+			s.persistMu.Unlock()
+			return nil, mErr
+		}
+		delta := s.restorePlanStateLocked(internalplan.PersistedState{
+			Mode:            internalplan.ModeDefault,
+			Draft:           draft,
+			DraftStale:      false,
+			DraftStructured: draftStructured,
+		})
+		s.persistMu.Unlock()
+
+		if oldMode != ModeDefault || delta.draftChanged {
+			s.emitPlanStateDelta(delta)
+		}
+		return &PlanHandoff{
+			Session:             s,
+			OldSessionID:        s.id,
+			Target:              ApprovalKeepContext,
+			Prompt:              "Execute the approved plan above.",
+			pendingPlanLeafID:   leafID,
+			pendingPlanMsgCount: msgCount,
+		}, nil
+	}
+}
+
+func (s *Session) exitPlanAfterApproval(draft string, draftStructured bool) (planStateDelta, error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if s.store != nil {
+		if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
+			Mode:            internalplan.ModeDefault,
+			Draft:           draft,
+			DraftStale:      false,
+			DraftStructured: draftStructured,
+		}); pErr != nil {
+			return planStateDelta{}, pErr
+		}
+	}
+	return s.restorePlanStateLocked(internalplan.PersistedState{
+		Mode:            internalplan.ModeDefault,
+		Draft:           draft,
+		DraftStale:      false,
+		DraftStructured: draftStructured,
+	}), nil
+}
+
+func (s *Session) narrowActiveToolsTo(allowed []string) error {
+	want := make(map[string]bool, len(allowed))
+	for _, n := range allowed {
+		want[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	s.persistMu.Lock()
+	var narrowed []agentcore.AgentTool
+	changed := false
+	for _, t := range s.env.Tools {
+		if want[strings.ToLower(strings.TrimSpace(t.Name()))] {
+			narrowed = append(narrowed, t)
+		} else {
+			changed = true
+		}
+	}
+	if !changed {
+		s.persistMu.Unlock()
+		return nil
+	}
+	s.applyActiveToolsLocked(narrowed)
+	names := s.toolNamesLocked()
+	store := s.store
+	id := s.id
+	s.persistMu.Unlock()
+
+	if store != nil && id != "" {
+		return store.UpdateHeader(id, func(h *session.Header) error {
+			h.ActiveTools = names
+			h.HasActiveTools = true
+			return nil
+		})
+	}
+	return nil
+}
+
+func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) (sessionConfig, []string) {
+	s.persistMu.Lock()
+	childCfg := cloneSessionConfig(s.initCfg)
+	if s.store != nil && childCfg.sessionStore == nil {
+		childCfg.sessionStore = s.store
+	}
+	activeTools := s.toolNamesLocked()
+	activeSet := make(map[string]bool, len(activeTools))
+	for _, n := range activeTools {
+		activeSet[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	customSet := make(map[string]bool, len(childCfg.customTools)+len(s.extToolNames))
+	filteredCustom := make([]Tool, 0, len(childCfg.customTools))
+	for _, ct := range childCfg.customTools {
+		key := strings.ToLower(strings.TrimSpace(ct.Name))
+		customSet[key] = true
+		if activeSet[key] {
+			filteredCustom = append(filteredCustom, ct)
+		}
+	}
+	for name := range s.extToolNames {
+		customSet[name] = true
+	}
+	childCfg.customTools = filteredCustom
+
+	activeBuiltins := make([]string, 0, len(activeTools))
+	for _, n := range activeTools {
+		if !customSet[strings.ToLower(strings.TrimSpace(n))] {
+			activeBuiltins = append(activeBuiltins, n)
+		}
+	}
+	// Preserve the parent session's effective active tool boundary (including
+	// tools narrowed via Resume or runtime SetTools) so fresh sessions never
+	// fail-open to the default full toolset.
+	childCfg.toolProfile = ""
+	childCfg.toolProfileSet = false
+	if len(activeBuiltins) == 0 {
+		childCfg.noTools = true
+		childCfg.allowedTools = nil
+	} else {
+		childCfg.noTools = false
+		childCfg.allowedTools = activeBuiltins
+	}
+
+	childCfg.parentSessionID = s.id
+	curModel := s.model
+	childCfg.model = s.model
+	childCfg.modelSet = s.model != ""
+	if s.providerExplicit {
+		childCfg.provider = s.env.ProviderName
+		childCfg.providerSet = s.env.ProviderName != ""
+	} else {
+		childCfg.provider = ""
+		childCfg.providerSet = false
+	}
+	childCfg.baseURL = s.baseURL
+	childCfg.baseURLSet = s.baseURL != ""
+	childCfg.protocol = s.protocol
+	childCfg.protocolSet = s.protocol != ""
+	childCfg.thinking = string(s.runCfg.ThinkingLevel)
+	childCfg.thinkingSet = s.runCfg.ThinkingLevel != ""
+	if s.env.Cwd != "" {
+		childCfg.workingDir = s.env.Cwd
+		childCfg.workingDirSet = true
+	}
+	// Always clear constructor-time appCfg routing/credential defaults so
+	// applyConfigDefaults never re-injects stale provider/baseURL/apiKey after
+	// runtime SetModel or SwitchLeaf.
+	if childCfg.appCfg != nil {
+		childCfg.appCfg.Provider = ""
+		childCfg.appCfg.BaseURL = ""
+		childCfg.appCfg.Protocol = ""
+		childCfg.appCfg.APIKey = ""
+	}
+	// Carry an explicit credential override strictly for the active provider
+	// (including keys supplied via SetModel + WithModelAPIKey). Never leak a
+	// different provider's key or fall back to a stale endpoint binding.
+	switch {
+	case s.creds != nil && s.env.ProviderName != "" && s.creds.OverrideKey(s.env.ProviderName) != "":
+		childCfg.apiKey = s.creds.OverrideKey(s.env.ProviderName)
+	case s.env.ProviderName != "" &&
+		s.env.ProviderName == s.baseProvName &&
+		s.baseURL == s.baseEndpointURL &&
+		s.protocol == s.baseEndpointProto &&
+		s.apiKey != "":
+		childCfg.apiKey = s.apiKey
+	default:
+		childCfg.apiKey = ""
+	}
+	if childCfg.modelEntry != nil {
+		entryID := strings.TrimSpace(childCfg.modelEntry.ID)
+		if entryID != "" && entryID != s.model && entryID != s.modelAlias {
+			childCfg.modelEntry = nil
+		}
+	}
+	s.persistMu.Unlock()
+
+	if execProfile != nil {
+		if m := strings.TrimSpace(execProfile.Model); m != "" {
+			childCfg.model = m
+			childCfg.modelSet = true
+			if m != curModel {
+				// Clear parent routing, explicit modelEntry, and API key so switching
+				// ExecProfile.Model across providers never leaks the parent credential
+				// or reuses the parent's custom baseURL/sampling entry.
+				childCfg.provider = ""
+				childCfg.providerSet = false
+				childCfg.baseURL = ""
+				childCfg.baseURLSet = false
+				childCfg.protocol = ""
+				childCfg.protocolSet = false
+				childCfg.apiKey = ""
+				childCfg.modelEntry = nil
+			}
+		}
+		if tl := strings.TrimSpace(execProfile.ThinkingLevel); tl != "" {
+			childCfg.thinking = tl
+			childCfg.thinkingSet = true
+		}
+	}
+	return childCfg, activeTools
+}
+
+func applyModelProfile(s *Session, profile ModelProfile) error {
+	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
+		if _, err := run.ResolveThinkingLevel(tl); err != nil {
+			return err
+		}
+	}
+	if m := strings.TrimSpace(profile.Model); m != "" {
+		if err := s.setModelOp(m); err != nil {
+			return err
+		}
+	}
+	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
+		if err := s.setThinkingLevelOp(tl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyModelProfileOp(s *Session, profile ModelProfile) error {
+	return applyModelProfile(s, profile)
+}
+
+func (s *Session) appendAndPersistUserMessage(text string) (leafID string, msgCount int, err error) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	return s.appendAndPersistUserMessageLocked(text)
+}
+
+func (s *Session) appendAndPersistUserMessageLocked(text string) (leafID string, msgCount int, err error) {
+	um := agentcore.UserMessage{
+		RoleField: agentcore.RoleUser,
+		Content:   agentcore.ContentList{agentcore.NewTextContent(text)},
+		Timestamp: time.Now().UnixMilli(),
+	}
+	s.agentCtx.Messages = append(s.agentCtx.Messages, um)
+	if s.store != nil {
+		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+			s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
+			return "", 0, err
+		}
+	}
+	return s.leafID, len(s.agentCtx.Messages), nil
+}
+
+func (s *Session) runExistingTail(ctx context.Context, onEvent func(Event)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, runCancel, err := s.acquireRun(ctx)
+	if err != nil {
+		return "", err
+	}
+	return s.runContentAcquired(ctx, runCtx, runCancel, nil, runtime.StreamHandler{}, onEvent, true)
+}
+
 type planStateDelta struct {
 	modeChanged  bool
 	oldMode      CollaborationMode
@@ -299,6 +828,7 @@ func (s *Session) restorePlanStateLocked(st internalplan.PersistedState) planSta
 	s.planMode = targetMode
 	s.planDraft = st.Draft
 	s.planDraftStale = st.DraftStale
+	s.planDraftStructured = st.DraftStructured
 	s.planMu.Unlock()
 	return planStateDelta{
 		modeChanged:  oldMode != targetMode,

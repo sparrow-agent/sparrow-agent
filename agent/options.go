@@ -53,6 +53,29 @@ type sessionConfig struct {
 	extensions          []Extension
 	planMode            CollaborationMode
 	planModeSet         bool
+	parentSessionID     string
+	planSessionFactory  PlanSessionFactory
+}
+
+func cloneSessionConfig(c sessionConfig) sessionConfig {
+	out := c
+	out.appendSystemPrompt = append([]string(nil), c.appendSystemPrompt...)
+	out.allowedTools = append([]string(nil), c.allowedTools...)
+	out.disallowedTools = append([]string(nil), c.disallowedTools...)
+	out.customTools = append([]Tool(nil), c.customTools...)
+	out.approvalTools = append([]string(nil), c.approvalTools...)
+	out.hooks = append([]Hooks(nil), c.hooks...)
+	out.extensions = append([]Extension(nil), c.extensions...)
+	out.modelEntry = cloneModelEntryPtr(c.modelEntry)
+	if c.appCfg != nil {
+		out.appCfg = cloneAppConfig(*c.appCfg)
+	}
+	out.sessionID = ""
+	out.leafID = ""
+	out.planMode = ModeDefault
+	out.planModeSet = false
+	out.parentSessionID = ""
+	return out
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -362,5 +385,14 @@ func WithPlan(opts ...PlanOption) Option {
 			c.planMode = cfg.mode
 			c.planModeSet = true
 		}
+	}
+}
+
+// WithPlanSessionFactory overrides how [Session.ApprovePlan] constructs a new
+// sibling session for [ApprovalFreshSession]. When unset, ApprovePlan clones
+// the parent session's construction configuration and links Header.ParentSession.
+func WithPlanSessionFactory(fn PlanSessionFactory) Option {
+	return func(c *sessionConfig) {
+		c.planSessionFactory = fn
 	}
 }

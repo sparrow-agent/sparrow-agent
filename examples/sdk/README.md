@@ -53,6 +53,7 @@ go run ./examples/sdk/01-minimal
 | 10 | [`10-interactive-runtime`](10-interactive-runtime) | `Subscribe` v2 events, `StreamContent`, concurrent `FollowUp`/`WaitForIdle`, and dynamic `SetTools`/`SetThinkingLevel`. · `Subscribe` v2 事件订阅、`StreamContent`、并发 `FollowUp`/`WaitForIdle` 与运行时热切换 `SetTools`/`SetThinkingLevel`。 |
 | 11 | [`11-config-and-model-catalog`](11-config-and-model-catalog) | Public `config` package (`Store`, `Catalog`, `CredentialManager`) with `agent.WithConfig` and `agent.WithModelConfig`. · 公开 `config` 包（`Store`、`Catalog`、`CredentialManager`）结合 `agent.WithConfig` 与 `agent.WithModelConfig`。 |
 | 12 | [`12-schedule-runner`](12-schedule-runner) | Pure-stdlib `schedule` SDK (`FileStore`, 5-field `ParseCron`, `Runner` with `RunRecord` history). · 纯标准库 `schedule` SDK（`FileStore`、5 段 `ParseCron`、`Runner` 与 `RunRecord` 历史）。 |
+| 13 | [`13-plan-mode`](13-plan-mode) | Plan mode (`WithPlan`, `RequestPlan`, `ApprovePlan` with `ApprovalFreshSession`) and `PlanHandoff.Run`. · Plan 模式（`WithPlan`、`RequestPlan`、`ApprovePlan` + `ApprovalFreshSession`）与 `PlanHandoff.Run`。 |
 
 ## Minimal usage · 最小用法
 

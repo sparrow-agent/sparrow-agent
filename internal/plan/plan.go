@@ -23,13 +23,30 @@ const (
 
 // ReadOnlyInstruction is the ephemeral system-reminder injected on Plan mode
 // turns. It is never persisted into conversation history.
-const ReadOnlyInstruction = "Read-only planning. Use only the available read-only inspection tools. Return a self-contained proposed plan for user approval. Do not implement it."
+const ReadOnlyInstruction = "Read-only planning. Use only the available read-only inspection tools. When your plan is ready, call submit_plan with a self-contained Markdown implementation plan for user approval. Do not implement it. You may answer clarifying questions in plain text without calling submit_plan."
 
 // PersistedState is the JSON payload stored under session.PlanStateCustomType.
 type PersistedState struct {
-	Mode       Mode   `json:"mode"`
-	Draft      string `json:"draft,omitempty"`
-	DraftStale bool   `json:"draftStale,omitempty"`
+	Mode            Mode   `json:"mode"`
+	Draft           string `json:"draft,omitempty"`
+	DraftStale      bool   `json:"draftStale,omitempty"`
+	DraftStructured bool   `json:"draftStructured,omitempty"`
+}
+
+// FormatApprovedPlanMessage builds the self-contained user message persisted
+// when a plan draft is approved for execution.
+func FormatApprovedPlanMessage(draft, oldSessionID string) string {
+	var b strings.Builder
+	b.WriteString("Implement the following approved plan.\n")
+	if id := strings.TrimSpace(oldSessionID); id != "" {
+		b.WriteString("Originating planning session: ")
+		b.WriteString(id)
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n<approved_plan>\n")
+	b.WriteString(strings.TrimSpace(draft))
+	b.WriteString("\n</approved_plan>")
+	return b.String()
 }
 
 // ValidMode reports whether m is a recognized collaboration mode.

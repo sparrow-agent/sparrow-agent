@@ -35,6 +35,7 @@ const (
 	EventReminderUpdate           EventType = "reminder_update"
 	EventCollaborationModeChanged EventType = "collaboration_mode_changed"
 	EventPlanDraftUpdated         EventType = "plan_draft_updated"
+	EventGoalStateChanged         EventType = "goal_state_changed"
 	EventError                    EventType = "error"
 )
 
@@ -226,6 +227,12 @@ type PlanDraftUpdatedEvent struct {
 	ToolCallID string `json:"toolCallId,omitempty"`
 }
 
+// GoalStateChangedEvent reports a transition or counter update in the
+// session's autonomous goal state.
+type GoalStateChangedEvent struct {
+	State GoalState `json:"state"`
+}
+
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
 type ErrorEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
@@ -253,6 +260,7 @@ func (SubagentUpdateEvent) isEvent()           {}
 func (ReminderUpdateEvent) isEvent()           {}
 func (CollaborationModeChangedEvent) isEvent() {}
 func (PlanDraftUpdatedEvent) isEvent()         {}
+func (GoalStateChangedEvent) isEvent()         {}
 func (ErrorEvent) isEvent()                    {}
 
 func (MessageDeltaEvent) EventType() EventType             { return EventMessageDelta }
@@ -274,6 +282,7 @@ func (SubagentUpdateEvent) EventType() EventType           { return EventSubagen
 func (ReminderUpdateEvent) EventType() EventType           { return EventReminderUpdate }
 func (CollaborationModeChangedEvent) EventType() EventType { return EventCollaborationModeChanged }
 func (PlanDraftUpdatedEvent) EventType() EventType         { return EventPlanDraftUpdated }
+func (GoalStateChangedEvent) EventType() EventType         { return EventGoalStateChanged }
 func (ErrorEvent) EventType() EventType                    { return EventError }
 
 type eventMapper struct {

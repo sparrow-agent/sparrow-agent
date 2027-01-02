@@ -106,7 +106,8 @@
 // [ToolExecutionEndEvent], [UsageEvent], [QueueUpdateEvent],
 // [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
 // [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent],
-// [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent], and [ErrorEvent]).
+// [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent],
+// [GoalStateChangedEvent], and [ErrorEvent]).
 //
 // # Concurrency, runtime queue, and dynamic controls
 //
@@ -147,8 +148,34 @@
 // to toggle modes while idle, [Session.RequestPlan] to draft or revise a plan
 // (retaining the previous draft marked stale if a revision fails or aborts), and
 // [Session.PlanState] to read the current snapshot concurrently. Subscribe to
-// [CollaborationModeChangedEvent] and [PlanDraftUpdatedEvent] to keep UI views
-// in sync.
+// [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent], and
+// [GoalStateChangedEvent] to keep UI views in sync.
+//
+// When read-only tools are available in Plan mode, the session registers the
+// built-in submit_plan tool (absent from [ModeDefault]) so the model submits a
+// finalized Markdown draft structurally. Once a structured draft exists, plain
+// text answers to clarifying questions never overwrite it or mark it stale;
+// plain-text fallback applies only when no structured draft exists (e.g. weak
+// models or [WithoutTools]).
+//
+// Call [Session.ApprovePlan] to exit Plan mode with one of three targets:
+//   - [ApprovalKeepContext]: persist the approved plan as a UserMessage in the
+//     current session (surviving compaction and [Resume]).
+//   - [ApprovalFreshSession]: create a new sibling session (linked via
+//     Header.ParentSession, customizable with [WithPlanSessionFactory]) seeded
+//     only with the approved plan message while keeping the planning session
+//     intact. Callers decide when to Close the old session (independent
+//     sessions may share local resources such as plugins or memory stores if
+//     kept open concurrently).
+//   - [ApprovalGoal]: persist the approved plan and start an autonomous goal
+//     loop with token budgets, turn/no-progress guards, and evidence-quoted
+//     goal_complete / goal_blocked tools.
+//
+// [ApprovePlan] returns a [PlanHandoff] without blocking to execute the plan;
+// call [PlanHandoff.Run] to stream execution without duplicating the approved
+// plan message. Standalone autonomous goal loops are also available via
+// [Session.StartGoal], [Session.PauseGoal], [Session.CancelGoal],
+// [Session.ResumeGoal], [Session.ClearGoal], and [Session.GoalState].
 //
 // # Session-local reminders
 //

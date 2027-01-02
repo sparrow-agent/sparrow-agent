@@ -248,6 +248,17 @@ func (c *CredentialStore) SetOverride(provider, key string) {
 	c.SetOverrideWithSource(provider, key, "override")
 }
 
+// OverrideKey returns the explicit per-provider API key override recorded for
+// providerName (if any), without consulting OAuth, env vars, or config files.
+func (c *CredentialStore) OverrideKey(providerName string) string {
+	if c == nil || providerName == "" {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.overrides[providerName]
+}
+
 // SetOverrideWithSource records an explicit API key for a provider together
 // with a non-secret source label (e.g. "cli --api-key", "config api_key"). An
 // empty key is ignored.
