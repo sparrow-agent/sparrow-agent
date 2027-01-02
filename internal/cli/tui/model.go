@@ -2233,10 +2233,12 @@ func (m *Model) syncLiveAfterSlash(prevWindow int) {
 func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 	prevWindow := 0
 	var prevModel, prevProv string
+	var prevThinking agentcore.ThinkingLevel
 	if m.live != nil {
 		prevWindow = m.live.ContextWindow
 		prevModel = m.live.Model
 		prevProv = m.live.ProviderName
+		prevThinking = m.live.ThinkingLevel
 	}
 	m.transcript.addUser("/model " + id)
 	m.relayout()
@@ -2245,13 +2247,18 @@ func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 		m.transcript.addSystem(msg)
 	}
 	if ok && m.live != nil && m.session != nil && m.session.work.Plan {
-		if m.live.Model != prevModel || m.live.ProviderName != prevProv {
-			if m.live.PrePlanHeader != nil {
+		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv
+		thinkingChanged := m.live.ThinkingLevel != prevThinking
+		if m.live.PrePlanHeader != nil {
+			if modelChanged {
 				m.live.PrePlanHeader.OverrideModel = true
 			}
-			if m.session.work.MarkUserOverride(true, false) {
-				_ = m.session.persistPlanState()
+			if thinkingChanged {
+				m.live.PrePlanHeader.OverrideThink = true
 			}
+		}
+		if m.session.work.MarkUserOverride(modelChanged, thinkingChanged) {
+			_ = m.session.persistPlanState()
 		}
 	}
 	m.relayout()
@@ -2517,6 +2524,7 @@ func (m Model) approvePlanWithProfile(line string, action goal.CommandAction, al
 		m.relayout()
 		return m, nil
 	}
+	rollback := m.session.planProfile.CaptureRollback(m.live, m.creds)
 	// Apply and validate exec profile BEFORE mutating Plan/Goal/draftStale state
 	// so failures stay completely atomic.
 	if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
@@ -2540,6 +2548,8 @@ func (m Model) approvePlanWithProfile(line string, action goal.CommandAction, al
 		newID, err := m.session.startFreshPlanSession(oldID)
 		if err != nil {
 			m.session.work.RestorePersistedState(prevState)
+			m.session.planProfile.RestoreRollback(m.live, m.creds, rollback)
+			m.syncLiveAfterSlash(prevWindow)
 			m.transcript.addSystem("Fresh session failed: " + err.Error())
 			m.relayout()
 			return m, nil

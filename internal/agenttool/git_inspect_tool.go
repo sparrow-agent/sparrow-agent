@@ -264,7 +264,11 @@ func buildGitInspectArgs(a gitInspectArgs) ([]string, error) {
 		"-c", "pager.show=cat",
 		"-c", "pager.branch=cat",
 		"-c", "pager.status=cat",
+		"-c", "protocol.allow=never",
 		"-c", "protocol.ext.allow=never",
+		"-c", "core.sshCommand=false",
+		"-c", "core.gitProxy=false",
+		"-c", "core.alternateRefsCommand=",
 		"-c", "credential.helper=",
 		"-c", "log.showSignature=false",
 		"-c", "gpg.program=true",
@@ -412,19 +416,25 @@ func validateGitPath(raw string) (string, error) {
 // dynamicGitConfigOverrides inspects effective git config (including
 // include.path files) via the pure-read `git config -z` subcommand and returns
 // `-c` overrides neutralizing filter.<name>.{clean,smudge,process,required},
-// diff.<name>.{command,textconv}, and gpg.{,*.}program. Output overflow or any
-// hazardous key that cannot be safely expressed via `-c` fails closed.
+// diff.<name>.{command,textconv}, gpg.{,*.}program, and
+// remote.<name>.{uploadpack,receivepack,proxy,promisor}. It also fails closed
+// when core.worktree is set (preventing diffs from reading outside the repo),
+// when output overflows, or when a hazardous key cannot be safely expressed
+// via `-c`.
 func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "git",
 		"--no-pager",
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=",
+		"-c", "protocol.allow=never",
+		"-c", "core.sshCommand=false",
+		"-c", "core.gitProxy=false",
 		"config",
 		"--includes",
 		"-z",
 		"--name-only",
-		"--get-regexp", `^(filter|diff|gpg)\.`,
+		"--get-regexp", `^(filter|diff|gpg|remote)\.|^core\.worktree$`,
 	)
 	if dir != "" {
 		cmd.Dir = dir
@@ -457,7 +467,7 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 		return nil, fmt.Errorf("failed to inspect git config safely: %s", truncateToBudget(msg, 1024))
 	}
 	if stdoutBuf.overflow {
-		return nil, errors.New("git config output exceeded safety limit; refusing to run without neutralizing all filter/diff/gpg keys")
+		return nil, errors.New("git config output exceeded safety limit; refusing to run without neutralizing all filter/diff/gpg/remote keys")
 	}
 
 	seen := make(map[string]struct{})
@@ -474,6 +484,8 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 		lower := strings.ToLower(key)
 		var overrideVal string
 		switch {
+		case lower == "core.worktree":
+			return nil, errors.New("core.worktree is disallowed in git_inspect")
 		case strings.HasPrefix(lower, "filter.") && (strings.HasSuffix(lower, ".clean") || strings.HasSuffix(lower, ".smudge") || strings.HasSuffix(lower, ".process")):
 			overrideVal = ""
 		case strings.HasPrefix(lower, "filter.") && strings.HasSuffix(lower, ".required"):
@@ -482,6 +494,12 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 			overrideVal = ""
 		case lower == "gpg.program" || (strings.HasPrefix(lower, "gpg.") && strings.HasSuffix(lower, ".program")):
 			overrideVal = "true"
+		case strings.HasPrefix(lower, "remote.") && (strings.HasSuffix(lower, ".uploadpack") || strings.HasSuffix(lower, ".receivepack")):
+			overrideVal = "false"
+		case strings.HasPrefix(lower, "remote.") && strings.HasSuffix(lower, ".proxy"):
+			overrideVal = ""
+		case strings.HasPrefix(lower, "remote.") && strings.HasSuffix(lower, ".promisor"):
+			overrideVal = "false"
 		default:
 			continue
 		}
@@ -510,6 +528,9 @@ var strippedGitEnvKeys = map[string]struct{}{
 	"GIT_OPTIONAL_LOCKS":    {},
 	"GIT_SSH":               {},
 	"GIT_SSH_COMMAND":       {},
+	"GIT_PROXY_COMMAND":     {},
+	"GIT_NO_LAZY_FETCH":     {},
+	"GIT_WORK_TREE":         {},
 	"GIT_CONFIG":            {},
 	"GIT_CONFIG_PARAMETERS": {},
 	"GIT_CONFIG_COUNT":      {},
@@ -539,6 +560,9 @@ func scrubbedGitEnv(parent []string) []string {
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_EXTERNAL_DIFF=",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_SSH_COMMAND=false",
+		"GIT_PROXY_COMMAND=false",
 	)
 	return out
 }

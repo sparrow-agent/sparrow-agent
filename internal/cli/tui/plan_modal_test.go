@@ -295,3 +295,92 @@ func TestResumeWithResumeConfigDoesNotOverwriteTargetModel(t *testing.T) {
 		t.Fatal("resume into default session must clear old PrePlanHeader")
 	}
 }
+
+func TestPlanFreshFailureRollsBackLiveAndSnapshot(t *testing.T) {
+	m, _, home := newPlanModalTestModel(t, pubconfig.PlanSettings{
+		Model:             "claude-opus-4-8",
+		ThinkingLevel:     "high",
+		ExecModel:         "gpt-4o",
+		ExecThinkingLevel: "medium",
+	})
+	next, _ := m.execSlash("/plan on", false)
+	m = next.(Model)
+	if m.live.Model != "claude-opus-4-8" || m.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("expected plan profile, got %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+	if m.live.PrePlanHeader == nil {
+		t.Fatal("expected PrePlanHeader while in Plan mode")
+	}
+
+	// Make s.persist() fail deterministically by placing a directory at the session file path.
+	m.session.agentCtx.Messages = agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("msg")}},
+	}
+	blocker := filepath.Join(home, "sessions", m.session.header.ID+".jsonl")
+	if err := os.MkdirAll(blocker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m = simulatePlanDraftRunEnd(t, m, "## Fresh Rollback Plan")
+	next, _ = m.execSlash("/plan proceed fresh", false)
+	m = next.(Model)
+
+	if !m.session.work.Plan {
+		t.Fatal("failed fresh session must keep Plan mode active")
+	}
+	if m.live.Model != "claude-opus-4-8" || m.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("failed fresh session did not roll back live config: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+	if m.statusBar.model != "claude-opus-4-8" || m.statusBar.thinking != "high" {
+		t.Fatalf("failed fresh session did not roll back status bar: %s/%s", m.statusBar.model, m.statusBar.thinking)
+	}
+	if m.live.PrePlanHeader == nil {
+		t.Fatal("failed fresh session lost PrePlanHeader")
+	}
+
+	// Plan exit must still restore the original pre-plan baseline snapshot.
+	next, _ = m.execSlash("/plan off", false)
+	m = next.(Model)
+	if m.live.Model != "gpt-4o-mini" || m.live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Fatalf("plan exit after failed fresh did not restore baseline: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+}
+
+func TestPlanModelPickerTracksThinkingOverride(t *testing.T) {
+	m, _, _ := newPlanModalTestModel(t, pubconfig.PlanSettings{
+		Model:         "claude-opus-4-8",
+		ThinkingLevel: "high",
+	})
+	m.live.ConfiguredModels = []pubconfig.ModelEntry{
+		{
+			ID:            "picked-model",
+			Provider:      "openai",
+			ThinkingLevel: "max",
+		},
+	}
+
+	next, _ := m.execSlash("/plan on", false)
+	m = next.(Model)
+	if m.live.Model != "claude-opus-4-8" || m.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("expected plan profile, got %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+
+	m, _, ok := m.applyModelChoice("picked-model")
+	if !ok {
+		t.Fatal("applyModelChoice failed")
+	}
+	if !m.session.work.UserOverrodeModel() || !m.session.work.UserOverrodeThinking() {
+		t.Fatalf("expected both model and thinking overrides marked, got model=%v think=%v",
+			m.session.work.UserOverrodeModel(), m.session.work.UserOverrodeThinking())
+	}
+	if m.live.PrePlanHeader == nil || !m.live.PrePlanHeader.OverrideModel || !m.live.PrePlanHeader.OverrideThink {
+		t.Fatalf("expected PrePlanHeader overrides set, got %+v", m.live.PrePlanHeader)
+	}
+
+	// Exiting Plan mode must preserve the user-selected model AND thinking level.
+	next, _ = m.execSlash("/plan off", false)
+	m = next.(Model)
+	if m.live.Model != "picked-model" || m.live.ThinkingLevel != agentcore.ThinkingMax {
+		t.Fatalf("plan exit overwrote picker-selected model/thinking: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+}

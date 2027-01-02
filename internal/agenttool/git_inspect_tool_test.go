@@ -431,3 +431,60 @@ func TestGitInspectConfigOverridesFailClosedOnEqualsAndOverflow(t *testing.T) {
 		t.Fatal("filter.evil.clean executed after config buffer overflow")
 	}
 }
+
+func TestGitInspectBlocksWorktreeAndPromisorFetch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script git fixtures require POSIX sh")
+	}
+	dir := initGitInspectTestRepo(t)
+	markerDir := t.TempDir()
+	sshMarker := filepath.Join(markerDir, "ssh")
+	uploadMarker := filepath.Join(markerDir, "uploadpack")
+
+	writeScript := func(name, marker string) string {
+		p := filepath.Join(markerDir, name)
+		script := "#!/bin/sh\necho pwned > '" + marker + "'\nexit 1\n"
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	sshScript := writeScript("ssh.sh", sshMarker)
+	uploadScript := writeScript("uploadpack.sh", uploadMarker)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("config", "core.sshCommand", sshScript)
+	runGit("config", "remote.origin.url", "ssh://example.invalid/repo.git")
+	runGit("config", "remote.origin.promisor", "true")
+	runGit("config", "remote.origin.uploadpack", uploadScript)
+
+	tool := &GitInspectTool{Dir: dir}
+	if out, isErr := runGitInspect(t, tool, map[string]any{"op": "status"}); isErr {
+		t.Fatalf("status with neutralized remote/promisor config failed: %q", out)
+	}
+	if out, isErr := runGitInspect(t, tool, map[string]any{"op": "diff"}); isErr {
+		t.Fatalf("diff with neutralized remote/promisor config failed: %q", out)
+	}
+	for name, marker := range map[string]string{
+		"core.sshCommand":          sshMarker,
+		"remote.origin.uploadpack": uploadMarker,
+	} {
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("malicious %s was executed", name)
+		}
+	}
+
+	// core.worktree must fail closed so diffs cannot read outside the repo.
+	runGit("config", "core.worktree", t.TempDir())
+	out, isErr := runGitInspect(t, tool, map[string]any{"op": "diff"})
+	if !isErr || !strings.Contains(out, "core.worktree is disallowed") {
+		t.Fatalf("expected fail-closed error for core.worktree, got isErr=%v out=%q", isErr, out)
+	}
+}

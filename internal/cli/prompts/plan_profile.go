@@ -290,6 +290,51 @@ func (p *PlanProfileSwitcher) ApplyPlanApprove(live *cli.LiveConfig, creds *prov
 	return changed, nil
 }
 
+// PlanProfileRollback stores the pre-approval switcher snapshot, live config
+// fields, and PrePlanHeader so callers can roll back ApplyPlanApprove if a
+// follow-up step (such as creating a fresh session) fails.
+type PlanProfileRollback struct {
+	snap       prePlanSnapshot
+	liveBefore prePlanSnapshot
+	header     *cli.PrePlanBaseline
+}
+
+// CaptureRollback captures the current PlanProfileSwitcher state, live config
+// fields, and PrePlanHeader before ApplyPlanApprove runs.
+func (p *PlanProfileSwitcher) CaptureRollback(live *cli.LiveConfig, creds *provider.CredentialStore) PlanProfileRollback {
+	var rb PlanProfileRollback
+	if p != nil {
+		rb.snap = p.snap
+	}
+	rb.liveBefore = capturePrePlanSnapshot(live, creds)
+	if live != nil && live.PrePlanHeader != nil {
+		h := *live.PrePlanHeader
+		rb.header = &h
+	}
+	return rb
+}
+
+// RestoreRollback reverts the switcher snapshot, live config fields, and
+// PrePlanHeader captured by CaptureRollback.
+func (p *PlanProfileSwitcher) RestoreRollback(live *cli.LiveConfig, creds *provider.CredentialStore, rb PlanProfileRollback) {
+	if p != nil {
+		p.snap = rb.snap
+	}
+	if live == nil {
+		return
+	}
+	if rb.header != nil {
+		h := *rb.header
+		live.PrePlanHeader = &h
+	} else {
+		live.PrePlanHeader = nil
+	}
+	restoreSnapshotFields(live, creds, rb.liveBefore, true, true)
+	if live.OnModelSwitch != nil {
+		live.OnModelSwitch(live, creds)
+	}
+}
+
 // EffectivePlanExecSummary returns a concise display label describing the
 // configured [plan].exec_* settings for the TUI approval modal.
 func EffectivePlanExecSummary(live *cli.LiveConfig) string {
