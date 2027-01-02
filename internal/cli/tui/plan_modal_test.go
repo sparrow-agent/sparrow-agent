@@ -161,6 +161,9 @@ func TestPlanApprovalModalOptionsAndFreshSession(t *testing.T) {
 
 	t.Run("fresh session links parent and keeps old session resumable", func(t *testing.T) {
 		m, store, _ := newPlanModalTestModel(t, pubconfig.PlanSettings{})
+		m.session.work.State = agenttool.NewGoalState()
+		m.session.work.State.Start("old-goal", "old paused objective", 0)
+		m.session.work.State.SetStatus(agenttool.GoalPaused)
 		// Give old planning session persisted messages so it exists in store.
 		m.session.agentCtx.Messages = agentcore.MessageList{
 			agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("planning chatter")}},
@@ -181,6 +184,9 @@ func TestPlanApprovalModalOptionsAndFreshSession(t *testing.T) {
 
 		if m.session.header.ID == oldID || m.session.header.ParentSession != oldID {
 			t.Fatalf("fresh session header mismatch: id=%q parent=%q want parent=%q", m.session.header.ID, m.session.header.ParentSession, oldID)
+		}
+		if got := m.session.work.State.Snapshot(); got.Status != agenttool.GoalIdle || got.Objective != "" {
+			t.Fatalf("fresh session leaked old goal state: %+v", got)
 		}
 		if !strings.Contains(gotPrompt, "Fresh Plan Body") || !strings.Contains(gotPrompt, oldID) {
 			t.Fatalf("fresh prompt missing approved plan or oldID: %q", gotPrompt)

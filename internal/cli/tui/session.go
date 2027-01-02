@@ -456,6 +456,9 @@ func (s *runSession) startFreshPlanSession(oldID string) (string, error) {
 	s.steering.Close()
 	s.steering = nil
 	s.work.RestorePersistedState(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	if s.work.State != nil {
+		s.work.State.Clear()
+	}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {
