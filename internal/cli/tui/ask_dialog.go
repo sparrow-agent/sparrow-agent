@@ -23,11 +23,16 @@ import (
 // into the Bubble Tea update loop. reply receives the user's answer (buffered,
 // so the sender never blocks after the modal is dismissed or the run ends).
 type pluginAskMsg struct {
+	ctx           context.Context
 	req           plugin.AskRequest
 	allowFreeText bool
 	title         string
 	reply         chan<- plugin.AskResponse
 	structured    chan<- askUserQuestionReply
+}
+
+type pluginAskCancelMsg struct {
+	structured chan<- askUserQuestionReply
 }
 
 type askUserQuestionReply struct {
@@ -235,6 +240,7 @@ func tuiAskUserHandler(runCtx context.Context, ch chan tea.Msg) agenttool.UserIn
 			}
 			reply := make(chan askUserQuestionReply, 1)
 			msg := pluginAskMsg{
+				ctx: ctx,
 				req: plugin.AskRequest{
 					Question: q.Question,
 					Options:  opts,
@@ -259,6 +265,10 @@ func tuiAskUserHandler(runCtx context.Context, ch chan tea.Msg) agenttool.UserIn
 					OtherText: r.otherText,
 				})
 			case <-ctx.Done():
+				select {
+				case ch <- pluginAskCancelMsg{structured: reply}:
+				default:
+				}
 				return agenttool.UserInputResponse{Cancelled: true, Reason: "cancelled"}, ctx.Err()
 			}
 		}

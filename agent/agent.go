@@ -1958,7 +1958,7 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 			}
 			return append(msgs, agentcore.UserMessage{
 				RoleField: agentcore.RoleUser,
-				Content:   agentcore.ContentList{agentcore.NewTextContent(runtime.WrapSystemReminder(internalplan.ReadOnlyInstruction))},
+				Content:   agentcore.ContentList{agentcore.NewTextContent(runtime.WrapSystemReminder(internalplan.ReadOnlyInstructionForTools(planTools)))},
 			})
 		}
 		prevOnTurnEnd := runCfg.OnTurnEnd

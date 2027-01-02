@@ -1058,6 +1058,21 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return withScheduleTimer(m, autoRecap)
 
 	case pluginAskMsg:
+		if msg.ctx != nil && msg.ctx.Err() != nil {
+			if msg.reply != nil {
+				select {
+				case msg.reply <- plugin.AskResponse{Cancelled: true}:
+				default:
+				}
+			}
+			if msg.structured != nil {
+				select {
+				case msg.structured <- askUserQuestionReply{cancelled: true}:
+				default:
+				}
+			}
+			return m, m.pumpNext()
+		}
 		if m.ask.active {
 			// One dialog at a time: a concurrent request is cancelled rather
 			// than replacing the open question and stranding its waiter.
@@ -1077,6 +1092,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.ask.openMsg(msg)
 		m.relayout()
+		return m, m.pumpNext()
+
+	case pluginAskCancelMsg:
+		if m.ask.active && msg.structured != nil && m.ask.structured == msg.structured {
+			m.ask.finish(plugin.AskResponse{Cancelled: true})
+			focusCmd := m.input.Focus()
+			m.relayout()
+			return m, tea.Batch(focusCmd, m.pumpNext())
+		}
 		return m, m.pumpNext()
 
 	case runEndMsg:

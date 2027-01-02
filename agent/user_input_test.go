@@ -460,6 +460,23 @@ func TestUserInputCustomSpoofBlockedInPlanAndDisallowedAndFresh(t *testing.T) {
 	if slices.Contains(deniedPlanTools, "ask_user") {
 		t.Fatalf("disallowed ask_user leaked into Plan fallback tools: %v", deniedPlanTools)
 	}
+	var deniedSawAskGuidance bool
+	denied.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		for _, m := range llmCtx.Messages {
+			if strings.Contains(planTestMsgText(m), "call ask_user") {
+				deniedSawAskGuidance = true
+			}
+		}
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("ok")},
+		})
+	}
+	if _, err := denied.RequestPlan(context.Background(), "check reminder omits ask_user"); err != nil {
+		t.Fatalf("RequestPlan(denied reminder): %v", err)
+	}
+	if deniedSawAskGuidance {
+		t.Fatal("Plan reminder must omit ask_user guidance when ask_user is disallowed")
+	}
 
 	// 3. ApprovalFreshSession preserves WithUserInputHandler and WithUserInputTimeout.
 	var freshCalled atomic.Bool

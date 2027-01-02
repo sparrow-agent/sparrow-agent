@@ -248,3 +248,73 @@ func TestAskUserSequentialMultiQuestionAndAllowOtherAndMouseAndCancel(t *testing
 		t.Fatal("runEndMsg must clear AskUserTool handler")
 	}
 }
+
+func TestAskUserTimeoutClosesModalAndAllowsNextPrompt(t *testing.T) {
+	ch := make(chan tea.Msg, 4)
+	handler := tuiAskUserHandler(context.Background(), ch)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan agenttool.UserInputResponse, 1)
+	go func() {
+		r, _ := handler(ctx, agenttool.UserInputRequest{
+			RequestID:  "uiq-timeout",
+			ToolCallID: "tc-timeout",
+			Questions: []agenttool.UserInputQuestion{
+				{ID: "q1", Question: "Will timeout?", Options: []agenttool.UserInputOption{{Label: "yes"}, {Label: "no"}}},
+			},
+		})
+		done <- r
+	}()
+
+	m := NewModel(Options{Theme: "dark"})
+	m = apply(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.input.Blur()
+
+	openMsg := (<-ch).(pluginAskMsg)
+	next, _ := m.Update(openMsg)
+	m = next.(Model)
+	if !m.ask.active {
+		t.Fatal("expected ask modal open")
+	}
+
+	// Timeout/cancel while modal is open must emit pluginAskCancelMsg and close the dialog.
+	cancel()
+	res := <-done
+	if !res.Cancelled {
+		t.Fatalf("expected cancelled response, got %+v", res)
+	}
+	cancelMsg := (<-ch).(pluginAskCancelMsg)
+	next, _ = m.Update(cancelMsg)
+	m = next.(Model)
+	if m.ask.active || !m.input.Focused() {
+		t.Fatalf("pluginAskCancelMsg must close modal and restore composer focus: active=%v focused=%v", m.ask.active, m.input.Focused())
+	}
+
+	// Subsequent ask_user prompt opens cleanly without being rejected as concurrent.
+	reply2 := make(chan askUserQuestionReply, 1)
+	next, _ = m.Update(pluginAskMsg{
+		req:        plugin.AskRequest{Question: "Second question", Options: []plugin.AskOption{{Label: "a"}, {Label: "b"}}},
+		structured: reply2,
+	})
+	m = next.(Model)
+	if !m.ask.active {
+		t.Fatal("next ask_user modal should open cleanly after timeout cancel")
+	}
+
+	// Already-cancelled pluginAskMsg must not open the modal.
+	staleReply := make(chan askUserQuestionReply, 1)
+	next, _ = m.Update(keyPress("esc"))
+	m = next.(Model)
+	next, _ = m.Update(pluginAskMsg{
+		ctx:        ctx,
+		req:        plugin.AskRequest{Question: "Stale question", Options: []plugin.AskOption{{Label: "a"}, {Label: "b"}}},
+		structured: staleReply,
+	})
+	m = next.(Model)
+	if m.ask.active {
+		t.Fatal("already-cancelled pluginAskMsg must not open modal")
+	}
+	if got := <-staleReply; !got.cancelled {
+		t.Fatalf("stale pluginAskMsg should reply cancelled, got %+v", got)
+	}
+}
