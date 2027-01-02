@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -523,5 +524,81 @@ func TestApprovePlanExecProfileAtomicAndPreservesTailReuse(t *testing.T) {
 	}
 	if _, err := handoff.Run(context.Background(), nil); err != nil {
 		t.Fatalf("handoff.Run: %v", err)
+	}
+}
+
+func TestFreshSessionInheritsNarrowedToolSetAndIsolatesExecCredentials(t *testing.T) {
+	store := session.NewMemoryStore()
+
+	// 1. Runtime SetTools("-bash", "-write") must carry over to fresh session.
+	s := newReminderTestSession(t, WithSessionStore(store), WithPlan())
+	if err := s.SetTools("-bash", "-write"); err != nil {
+		t.Fatalf("SetTools: %v", err)
+	}
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("narrow plan")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "draft"); err != nil {
+		t.Fatal(err)
+	}
+	parentID := s.ID()
+	handoff, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{Target: ApprovalFreshSession})
+	if err != nil {
+		t.Fatalf("ApprovePlan(FreshSession): %v", err)
+	}
+	fresh := handoff.Session
+	defer func() { _ = fresh.Close() }()
+	for _, banned := range []string{"bash", "write"} {
+		if slices.Contains(fresh.ToolNames(), banned) {
+			t.Fatalf("fresh session re-enabled disabled tool %q: %v", banned, fresh.ToolNames())
+		}
+	}
+
+	// 2. Resumed session with persisted narrow tool set must not fail-open on fresh approval.
+	resumed, err := Resume(context.Background(), store, parentID,
+		WithBaseURL("http://127.0.0.1:1/v1"),
+		WithProtocol("openai"),
+		WithAPIKey("parent-secret"),
+		WithModelConfig(config.ModelEntry{ID: "test-model", ContextWindow: config.IntVal(64000)}),
+		WithConfig(config.Config{
+			Provider: "openai",
+			BaseURL:  "http://127.0.0.1:1/v1",
+			Protocol: "openai",
+			APIKey:   "parent-app-secret",
+		}, nil),
+	)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	defer func() { _ = resumed.Close() }()
+	resumed.runCfg.Stream = s.runCfg.Stream
+	if _, err := resumed.RequestPlan(context.Background(), "resumed draft"); err != nil {
+		t.Fatal(err)
+	}
+	rh, err := resumed.ApprovePlan(context.Background(), ApprovePlanOptions{Target: ApprovalFreshSession})
+	if err != nil {
+		t.Fatalf("resumed ApprovePlan(FreshSession): %v", err)
+	}
+	defer func() { _ = rh.Session.Close() }()
+	for _, banned := range []string{"bash", "write"} {
+		if slices.Contains(rh.Session.ToolNames(), banned) {
+			t.Fatalf("fresh session from resumed parent re-enabled %q: %v", banned, rh.Session.ToolNames())
+		}
+	}
+
+	// 3. ExecProfile.Model switching to a different model clears parent API key,
+	// custom baseURL/provider/protocol, explicit modelEntry, and appCfg overrides.
+	childCfg := resumed.freshSessionConfigLocked(&ModelProfile{Model: "claude-opus-4-8", ThinkingLevel: "high"})
+	if childCfg.apiKey != "" || childCfg.baseURL != "" || childCfg.provider != "" || childCfg.protocol != "" || childCfg.modelEntry != nil {
+		t.Fatalf("ExecProfile.Model leaked parent credentials/routing: apiKey=%q baseURL=%q provider=%q protocol=%q modelEntry=%v",
+			childCfg.apiKey, childCfg.baseURL, childCfg.provider, childCfg.protocol, childCfg.modelEntry)
+	}
+	if childCfg.appCfg != nil && (childCfg.appCfg.APIKey != "" || childCfg.appCfg.BaseURL != "" || childCfg.appCfg.Provider != "" || childCfg.appCfg.Protocol != "") {
+		t.Fatalf("ExecProfile.Model leaked parent appCfg credentials/routing: %+v", childCfg.appCfg)
+	}
+	if childCfg.model != "claude-opus-4-8" || childCfg.thinking != "high" {
+		t.Fatalf("unexpected child model/thinking: %q / %q", childCfg.model, childCfg.thinking)
 	}
 }

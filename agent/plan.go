@@ -595,7 +595,48 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 	if s.store != nil && childCfg.sessionStore == nil {
 		childCfg.sessionStore = s.store
 	}
+	activeTools := s.toolNamesLocked()
+	activeSet := make(map[string]bool, len(activeTools))
+	for _, n := range activeTools {
+		activeSet[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	customSet := make(map[string]bool, len(childCfg.customTools))
+	filteredCustom := make([]Tool, 0, len(childCfg.customTools))
+	for _, ct := range childCfg.customTools {
+		key := strings.ToLower(strings.TrimSpace(ct.Name))
+		customSet[key] = true
+		if activeSet[key] {
+			filteredCustom = append(filteredCustom, ct)
+		}
+	}
+	if _, extTools, err := resolveExtensions(childCfg.extensions); err == nil {
+		for _, et := range extTools {
+			customSet[strings.ToLower(strings.TrimSpace(et.Name))] = true
+		}
+	}
+	childCfg.customTools = filteredCustom
+
+	activeBuiltins := make([]string, 0, len(activeTools))
+	for _, n := range activeTools {
+		if !customSet[strings.ToLower(strings.TrimSpace(n))] {
+			activeBuiltins = append(activeBuiltins, n)
+		}
+	}
+	// Preserve the parent session's effective active tool boundary (including
+	// tools narrowed via Resume or runtime SetTools) so fresh sessions never
+	// fail-open to the default full toolset.
+	childCfg.toolProfile = ""
+	childCfg.toolProfileSet = false
+	if len(activeBuiltins) == 0 {
+		childCfg.noTools = true
+		childCfg.allowedTools = nil
+	} else {
+		childCfg.noTools = false
+		childCfg.allowedTools = activeBuiltins
+	}
+
 	childCfg.parentSessionID = s.id
+	curModel := s.model
 	childCfg.model = s.model
 	childCfg.modelSet = s.model != ""
 	if s.providerExplicit {
@@ -618,12 +659,25 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 		if m := strings.TrimSpace(execProfile.Model); m != "" {
 			childCfg.model = m
 			childCfg.modelSet = true
-			childCfg.provider = ""
-			childCfg.providerSet = false
-			childCfg.baseURL = ""
-			childCfg.baseURLSet = false
-			childCfg.protocol = ""
-			childCfg.protocolSet = false
+			if m != curModel {
+				// Clear parent routing, explicit modelEntry, and API key so switching
+				// ExecProfile.Model across providers never leaks the parent credential
+				// or reuses the parent's custom baseURL/sampling entry.
+				childCfg.provider = ""
+				childCfg.providerSet = false
+				childCfg.baseURL = ""
+				childCfg.baseURLSet = false
+				childCfg.protocol = ""
+				childCfg.protocolSet = false
+				childCfg.apiKey = ""
+				childCfg.modelEntry = nil
+				if childCfg.appCfg != nil {
+					childCfg.appCfg.Provider = ""
+					childCfg.appCfg.BaseURL = ""
+					childCfg.appCfg.Protocol = ""
+					childCfg.appCfg.APIKey = ""
+				}
+			}
 		}
 		if tl := strings.TrimSpace(execProfile.ThinkingLevel); tl != "" {
 			childCfg.thinking = tl
