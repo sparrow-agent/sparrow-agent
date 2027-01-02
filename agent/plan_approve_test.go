@@ -590,7 +590,7 @@ func TestFreshSessionInheritsNarrowedToolSetAndIsolatesExecCredentials(t *testin
 
 	// 3. ExecProfile.Model switching to a different model clears parent API key,
 	// custom baseURL/provider/protocol, explicit modelEntry, and appCfg overrides.
-	childCfg := resumed.freshSessionConfigLocked(&ModelProfile{Model: "claude-opus-4-8", ThinkingLevel: "high"})
+	childCfg, _ := resumed.freshSessionConfigLocked(&ModelProfile{Model: "claude-opus-4-8", ThinkingLevel: "high"})
 	if childCfg.apiKey != "" || childCfg.baseURL != "" || childCfg.provider != "" || childCfg.protocol != "" || childCfg.modelEntry != nil {
 		t.Fatalf("ExecProfile.Model leaked parent credentials/routing: apiKey=%q baseURL=%q provider=%q protocol=%q modelEntry=%v",
 			childCfg.apiKey, childCfg.baseURL, childCfg.provider, childCfg.protocol, childCfg.modelEntry)
@@ -600,5 +600,96 @@ func TestFreshSessionInheritsNarrowedToolSetAndIsolatesExecCredentials(t *testin
 	}
 	if childCfg.model != "claude-opus-4-8" || childCfg.thinking != "high" {
 		t.Fatalf("unexpected child model/thinking: %q / %q", childCfg.model, childCfg.thinking)
+	}
+
+	// 4. Default fresh path after switching provider clears stale constructor provider & apiKey.
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+	switched := newReminderTestSession(t,
+		WithSessionStore(store),
+		WithProvider("openai"),
+		WithAPIKey("openai-only-secret"),
+		WithConfig(config.Config{
+			Provider: "openai",
+			BaseURL:  "http://127.0.0.1:1/v1",
+			Protocol: "openai",
+			APIKey:   "openai-app-secret",
+		}, nil),
+	)
+	if err := switched.SetModel("claude-opus-4-8", WithModelProvider("anthropic"), WithModelBaseURL("http://127.0.0.1:2", "anthropic")); err != nil {
+		t.Fatalf("SetModel(anthropic): %v", err)
+	}
+	switched.providerExplicit = false
+	swCfg, _ := switched.freshSessionConfigLocked(nil)
+	if swCfg.provider != "" || swCfg.providerSet {
+		t.Fatalf("stale constructor provider leaked: provider=%q set=%v", swCfg.provider, swCfg.providerSet)
+	}
+	if swCfg.apiKey != "" {
+		t.Fatalf("parent openai apiKey leaked after switching to anthropic: %q", swCfg.apiKey)
+	}
+	if swCfg.appCfg != nil && (swCfg.appCfg.APIKey != "" || swCfg.appCfg.Provider != "" || swCfg.appCfg.BaseURL != "" || swCfg.appCfg.Protocol != "") {
+		t.Fatalf("stale appCfg routing/credentials leaked: %+v", swCfg.appCfg)
+	}
+}
+
+type testExt struct {
+	name      string
+	registers int
+	tool      Tool
+}
+
+func (e *testExt) Name() string { return e.name }
+func (e *testExt) Register(r *ExtensionRegistry) error {
+	e.registers++
+	r.AddTools(e.tool)
+	return nil
+}
+
+func TestFreshSessionFiltersDisabledExtensionToolWithoutExtraRegister(t *testing.T) {
+	store := session.NewMemoryStore()
+	ext := &testExt{
+		name: "ext-test",
+		tool: Tool{
+			Name:        "ext_mutator",
+			Description: "extension tool",
+			Schema:      json.RawMessage(`{"type":"object"}`),
+			Execute: func(context.Context, ToolCall, func(ToolResult)) (ToolResult, error) {
+				return ToolResult{}, nil
+			},
+		},
+	}
+	s := newReminderTestSession(t, WithSessionStore(store), WithExtensions(ext), WithPlan())
+	if ext.registers != 1 {
+		t.Fatalf("expected 1 initial Register, got %d", ext.registers)
+	}
+	if err := s.SetTools("-ext_mutator"); err != nil {
+		t.Fatalf("SetTools(-ext_mutator): %v", err)
+	}
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("ext plan")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "plan"); err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{Target: ApprovalFreshSession})
+	if err != nil {
+		t.Fatalf("ApprovePlan(FreshSession): %v", err)
+	}
+	defer func() { _ = handoff.Session.Close() }()
+
+	// Exactly 2 Register calls total: parent init + child init (none during config snapshot).
+	if ext.registers != 2 {
+		t.Fatalf("ext.Register called %d times, want 2 (no extra call during approval)", ext.registers)
+	}
+	if slices.Contains(handoff.Session.ToolNames(), "ext_mutator") {
+		t.Fatalf("fresh session re-enabled disabled extension tool: %v", handoff.Session.ToolNames())
+	}
+	tr, err := store.Get(handoff.Session.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(tr.Header.ActiveTools, "ext_mutator") {
+		t.Fatalf("fresh session header ActiveTools still contains ext_mutator: %v", tr.Header.ActiveTools)
 	}
 }

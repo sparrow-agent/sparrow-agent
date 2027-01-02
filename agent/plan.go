@@ -425,10 +425,14 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 				return nil, errors.New("agent: plan session factory returned nil session")
 			}
 		} else {
-			childCfg := s.freshSessionConfigLocked(opts.ExecProfile)
+			childCfg, activeTools := s.freshSessionConfigLocked(opts.ExecProfile)
 			fresh, err = newWithConfig(childCfg)
 			if err != nil {
 				return nil, fmt.Errorf("agent: create fresh plan session: %w", err)
+			}
+			if err := fresh.narrowActiveToolsTo(activeTools); err != nil {
+				_ = fresh.Close()
+				return nil, fmt.Errorf("agent: sync fresh plan session tools: %w", err)
 			}
 		}
 		if s.planSessionFactory != nil && opts.ExecProfile != nil {
@@ -589,7 +593,42 @@ func (s *Session) exitPlanAfterApproval(draft string, draftStructured bool) (pla
 	}), nil
 }
 
-func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionConfig {
+func (s *Session) narrowActiveToolsTo(allowed []string) error {
+	want := make(map[string]bool, len(allowed))
+	for _, n := range allowed {
+		want[strings.ToLower(strings.TrimSpace(n))] = true
+	}
+	s.persistMu.Lock()
+	var narrowed []agentcore.AgentTool
+	changed := false
+	for _, t := range s.env.Tools {
+		if want[strings.ToLower(strings.TrimSpace(t.Name()))] {
+			narrowed = append(narrowed, t)
+		} else {
+			changed = true
+		}
+	}
+	if !changed {
+		s.persistMu.Unlock()
+		return nil
+	}
+	s.applyActiveToolsLocked(narrowed)
+	names := s.toolNamesLocked()
+	store := s.store
+	id := s.id
+	s.persistMu.Unlock()
+
+	if store != nil && id != "" {
+		return store.UpdateHeader(id, func(h *session.Header) error {
+			h.ActiveTools = names
+			h.HasActiveTools = true
+			return nil
+		})
+	}
+	return nil
+}
+
+func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) (sessionConfig, []string) {
 	s.persistMu.Lock()
 	childCfg := cloneSessionConfig(s.initCfg)
 	if s.store != nil && childCfg.sessionStore == nil {
@@ -600,7 +639,7 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 	for _, n := range activeTools {
 		activeSet[strings.ToLower(strings.TrimSpace(n))] = true
 	}
-	customSet := make(map[string]bool, len(childCfg.customTools))
+	customSet := make(map[string]bool, len(childCfg.customTools)+len(s.extToolNames))
 	filteredCustom := make([]Tool, 0, len(childCfg.customTools))
 	for _, ct := range childCfg.customTools {
 		key := strings.ToLower(strings.TrimSpace(ct.Name))
@@ -609,10 +648,8 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 			filteredCustom = append(filteredCustom, ct)
 		}
 	}
-	if _, extTools, err := resolveExtensions(childCfg.extensions); err == nil {
-		for _, et := range extTools {
-			customSet[strings.ToLower(strings.TrimSpace(et.Name))] = true
-		}
+	for name := range s.extToolNames {
+		customSet[name] = true
 	}
 	childCfg.customTools = filteredCustom
 
@@ -642,6 +679,9 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 	if s.providerExplicit {
 		childCfg.provider = s.env.ProviderName
 		childCfg.providerSet = s.env.ProviderName != ""
+	} else {
+		childCfg.provider = ""
+		childCfg.providerSet = false
 	}
 	childCfg.baseURL = s.baseURL
 	childCfg.baseURLSet = s.baseURL != ""
@@ -652,6 +692,33 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 	if s.env.Cwd != "" {
 		childCfg.workingDir = s.env.Cwd
 		childCfg.workingDirSet = true
+	}
+	// Always clear constructor-time appCfg routing/credential defaults so
+	// applyConfigDefaults never re-injects stale provider/baseURL/apiKey after
+	// runtime SetModel or SwitchLeaf.
+	if childCfg.appCfg != nil {
+		childCfg.appCfg.Provider = ""
+		childCfg.appCfg.BaseURL = ""
+		childCfg.appCfg.Protocol = ""
+		childCfg.appCfg.APIKey = ""
+	}
+	// Carry s.apiKey only when the active provider and endpoint match the
+	// parent's original construction binding; otherwise resolve strictly for the
+	// active provider without leaking cross-provider credentials.
+	if s.env.ProviderName != "" &&
+		s.env.ProviderName == s.baseProvName &&
+		s.baseURL == s.baseEndpointURL &&
+		s.protocol == s.baseEndpointProto &&
+		s.apiKey != "" {
+		childCfg.apiKey = s.apiKey
+	} else {
+		childCfg.apiKey = ""
+	}
+	if childCfg.modelEntry != nil {
+		entryID := strings.TrimSpace(childCfg.modelEntry.ID)
+		if entryID != "" && entryID != s.model && entryID != s.modelAlias {
+			childCfg.modelEntry = nil
+		}
 	}
 	s.persistMu.Unlock()
 
@@ -671,12 +738,6 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 				childCfg.protocolSet = false
 				childCfg.apiKey = ""
 				childCfg.modelEntry = nil
-				if childCfg.appCfg != nil {
-					childCfg.appCfg.Provider = ""
-					childCfg.appCfg.BaseURL = ""
-					childCfg.appCfg.Protocol = ""
-					childCfg.appCfg.APIKey = ""
-				}
 			}
 		}
 		if tl := strings.TrimSpace(execProfile.ThinkingLevel); tl != "" {
@@ -684,7 +745,7 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 			childCfg.thinkingSet = true
 		}
 	}
-	return childCfg
+	return childCfg, activeTools
 }
 
 func applyModelProfile(s *Session, profile ModelProfile) error {

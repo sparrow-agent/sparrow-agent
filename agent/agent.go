@@ -117,6 +117,7 @@ type Session struct {
 	resumeToolUpperBound map[string]bool
 	hasResumeUpperBound  bool
 	resumeCustomTools    map[string]bool
+	extToolNames         map[string]bool
 
 	// Lock ordering: stateMu -> persistMu -> planMu (planMu is a leaf lock).
 	planMu              sync.RWMutex
@@ -298,6 +299,10 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	extToolNames := make(map[string]bool, len(extTools))
+	for _, et := range extTools {
+		extToolNames[strings.ToLower(strings.TrimSpace(et.Name))] = true
+	}
 	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
 	combinedCustomTools = append(combinedCustomTools, extTools...)
 	combinedCustomTools = append(combinedCustomTools, c.customTools...)
@@ -390,6 +395,7 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 		planSessionFactory: c.planSessionFactory,
 		goalState:          agenttool.NewGoalState(),
 		initCfg:            initCfg,
+		extToolNames:       extToolNames,
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -671,6 +677,10 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if err != nil {
 		return nil, err
 	}
+	extToolNames := make(map[string]bool, len(extTools))
+	for _, et := range extTools {
+		extToolNames[strings.ToLower(strings.TrimSpace(et.Name))] = true
+	}
 	combinedCustomTools := make([]Tool, 0, len(extTools)+len(c.customTools))
 	combinedCustomTools = append(combinedCustomTools, extTools...)
 	combinedCustomTools = append(combinedCustomTools, c.customTools...)
@@ -821,6 +831,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		planSessionFactory: c.planSessionFactory,
 		goalState:          agenttool.NewGoalState(),
 		initCfg:            initCfg,
+		extToolNames:       extToolNames,
 	}
 	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
 		s.restorePlanStateLocked(resolvedPlan)
