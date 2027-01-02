@@ -33,6 +33,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/memstatus"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/status"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
@@ -41,6 +42,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/dream"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/recap"
@@ -139,8 +141,9 @@ type replDeps struct {
 	// state); the interactive mode and the goal tools share this handle so
 	// the objective is injected each turn and goal_complete/goal_blocked can end
 	// the run.
-	goal *agenttool.GoalState
-	work goal.Mode
+	goal        *agenttool.GoalState
+	work        goal.Mode
+	planProfile prompts.PlanProfileSwitcher
 
 	// shellRunFn overrides execution of user-entered `!` / `!!` commands in
 	// tests; nil uses agenttool.RunShellCommand.
@@ -710,12 +713,54 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 					fmt.Fprintln(out, strings.Fields(line)[0]+" requires local terminal input")
 					continue
 				}
-				notice, next := deps.work.Command(line)
-				fmt.Fprintln(out, notice)
-				if next == "" {
-					continue
+				prevPlan := deps.work.Plan
+				prevState := deps.work.PersistedState()
+				oldID := deps.header.ID
+				res := deps.work.ExecuteCommand(line)
+				switch res.Action {
+				case goal.ActionApproveKeep, goal.ActionApproveGoal:
+					if _, err := deps.planProfile.ApplyPlanApprove(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+						deps.work.RestorePersistedState(prevState)
+						fmt.Fprintf(out, "sparrow: plan approve failed: %v\n", err)
+						continue
+					}
+					deps.work.ClearUserOverrides()
+					persistREPLPlanState(out, &deps)
+					fmt.Fprintln(out, res.Notice)
+					line = res.Prompt
+				case goal.ActionApproveFresh:
+					if _, err := deps.planProfile.ApplyPlanApprove(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+						deps.work.RestorePersistedState(prevState)
+						fmt.Fprintf(out, "sparrow: plan approve failed: %v\n", err)
+						continue
+					}
+					deps.work.ClearUserOverrides()
+					planMsg := internalplan.FormatApprovedPlanMessage(prevState.Draft, oldID)
+					newID := startFreshREPLPlanSession(out, &deps, oldID)
+					fmt.Fprintf(out, "started fresh session %s from plan (%s)\n", newID, oldID)
+					line = planMsg
+				default:
+					if res.ModeChanged && deps.work.Plan && !prevPlan {
+						if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+							deps.work.RestorePersistedState(prevState)
+							fmt.Fprintf(out, "sparrow: plan mode switch failed: %v\n", err)
+							continue
+						}
+					} else if res.ModeChanged && !deps.work.Plan && prevPlan {
+						deps.planProfile.ApplyPlanExit(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking)
+						deps.work.ClearUserOverrides()
+					}
+					if res.StateChanged {
+						persistREPLPlanState(out, &deps)
+					}
+					if res.Notice != "" {
+						fmt.Fprintln(out, res.Notice)
+					}
+					if res.Prompt == "" {
+						continue
+					}
+					line = res.Prompt
 				}
-				line = next
 			}
 			if line == "/btw" || strings.HasPrefix(line, "/btw ") {
 				if fromRemote {
@@ -807,10 +852,24 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 					continue
 				}
 			}
+			var prevModel, prevProv string
+			var prevThinking agentcore.ThinkingLevel
+			if deps.live != nil {
+				prevModel = deps.live.Model
+				prevProv = deps.live.ProviderName
+				prevThinking = deps.live.ThinkingLevel
+			}
 			outcome, err := deps.slash.ResolveOutcome(line)
 			if err != nil {
 				fmt.Fprintf(out, "%v\n", err)
 				continue
+			}
+			if deps.live != nil && deps.work.Plan {
+				modelChanged := deps.live.Model != prevModel || deps.live.ProviderName != prevProv
+				thinkingChanged := deps.live.ThinkingLevel != prevThinking
+				if deps.work.MarkUserOverride(modelChanged, thinkingChanged) {
+					persistREPLPlanState(out, &deps)
+				}
 			}
 			if outcome.Kind == runtime.SlashAction {
 				if outcome.Message != "" {
@@ -874,6 +933,9 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// than a truncated linear rewrite.
 		cli.SyncSession(&deps.header, deps.live, deps.agentCtx.SystemPrompt)
 		cli.PersistTurn(out, &deps)
+		if deps.work.WasPlanRun() {
+			persistREPLPlanState(out, &deps)
+		}
 		// Group this turn's file mutations (if any) into a rewind restore point.
 		deps.snap.Commit(preTurnLeaf, rewindLabel(label))
 	}
@@ -1315,6 +1377,7 @@ func runTree(out io.Writer, deps *replDeps, line string) {
 	deps.msgEntryIDs = entryIDs
 	deps.curLeaf = resolvedLeaf
 	deps.persisted = len(msgs)
+	restoreREPLPlanState(deps, deps.header.ID, resolvedLeaf)
 	fmt.Fprintf(out, "switched to branch at node %d (%d messages) — next prompt continues from here\n", n, len(msgs))
 }
 
@@ -1366,6 +1429,7 @@ func runClear(out io.Writer, deps *replDeps) {
 	}
 	if deps.goal != nil {
 		deps.goal.Clear()
+		deps.planProfile.ApplyPlanExit(deps.live, deps.creds, deps.work.UserOverrodeModel(), deps.work.UserOverrodeThinking())
 		deps.work = goal.Mode{State: deps.goal}
 	}
 	if deps.schedule != nil {
@@ -1849,6 +1913,7 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 		deps.goal.Clear()
 		deps.work = goal.Mode{State: deps.goal}
 	}
+	restoreREPLPlanState(deps, h.ID, leaf)
 	if deps.schedule != nil {
 		deps.schedule.Reset()
 	}
@@ -1869,4 +1934,103 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "resume")
 		deps.reminders = ssCfg.Reminders
 	}
+}
+
+func persistREPLPlanState(out io.Writer, deps *replDeps) {
+	if deps == nil || deps.store == nil || deps.store.Public() == nil || deps.header.ID == "" {
+		return
+	}
+	if deps.curLeaf == "" && deps.persisted == 0 {
+		return
+	}
+	newLeaf, err := cli.PersistPlanState(deps.store, deps.header.ID, deps.curLeaf, deps.work.PersistedState())
+	if err != nil {
+		fmt.Fprintf(out, "sparrow: plan state save failed: %v\n", err)
+		return
+	}
+	deps.curLeaf = newLeaf
+}
+
+func restoreREPLPlanState(deps *replDeps, sessionID, leafID string) {
+	if deps == nil || deps.store == nil || deps.store.Public() == nil || sessionID == "" {
+		return
+	}
+	st, found := cli.LoadPlanState(deps.store, sessionID, leafID)
+	if !found {
+		return
+	}
+	deps.work.RestorePersistedState(st)
+	deps.planProfile.Reset()
+	if deps.work.Plan {
+		if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, deps.work.UserOverrodeModel(), deps.work.UserOverrodeThinking()); err != nil {
+			deps.work.Plan = false
+		}
+	}
+}
+
+func startFreshREPLPlanSession(out io.Writer, deps *replDeps, oldID string) string {
+	cli.PersistTurn(out, deps)
+	if deps.store != nil && deps.store.Public() != nil && deps.header.ID != "" && (deps.curLeaf != "" || deps.persisted > 0) {
+		exited := deps.work.PersistedState()
+		exited.Mode = internalplan.ModeDefault
+		_, _ = cli.PersistPlanState(deps.store, deps.header.ID, deps.curLeaf, exited)
+	}
+	now := time.Now().UTC()
+	newID := cli.NextUniqueSessionID(deps.store, oldID, now)
+	model := deps.header.Model
+	providerName := deps.header.Provider
+	if deps.live != nil {
+		model = deps.live.Model
+		providerName = deps.live.ProviderName
+	}
+	deps.header = session.SessionHeader{
+		ID:            newID,
+		ParentSession: oldID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Model:         model,
+		Provider:      providerName,
+		SystemPrompt:  deps.baseSysPrompt,
+		Cwd:           deps.cwd,
+	}
+	if deps.agentCtx != nil {
+		deps.agentCtx.SystemPrompt = deps.baseSysPrompt
+		deps.agentCtx.Messages = nil
+	}
+	deps.curLeaf = ""
+	deps.persisted = 0
+	deps.msgEntryIDs = nil
+	deps.lastBtw = nil
+	deps.lastBtwBase = 0
+	if deps.telemetry != nil {
+		deps.telemetry.Reset()
+	}
+	if deps.snap != nil {
+		deps.snap.Reset()
+	}
+	if deps.goal != nil {
+		deps.goal.Clear()
+	}
+	deps.work.RestorePersistedState(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	if deps.schedule != nil {
+		deps.schedule.Reset()
+	}
+	if deps.reminders != nil {
+		deps.reminders.DropOneShots()
+	}
+	deps.lastResumeIDs = nil
+	if deps.swarmMgr != nil {
+		deps.swarmMgr.Reset()
+	}
+	deps.hookDeps.SessionID = newID
+	deps.subagentTracker = subagentstatus.Rebind(deps.subagentTracker, newID, deps.cwd)
+	if deps.dispatcher != nil {
+		if deps.reminders == nil {
+			deps.reminders = runtime.NewReminderRegistry()
+		}
+		ssCfg := runtime.RunConfig{Reminders: deps.reminders}
+		run.DispatchSessionStart(context.Background(), deps.dispatcher, &ssCfg, deps.hookDeps, "clear")
+		deps.reminders = ssCfg.Reminders
+	}
+	return newID
 }

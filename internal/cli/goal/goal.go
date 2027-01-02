@@ -12,20 +12,16 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 )
 
-// goalMaxAutomaticTurns caps how many autonomous continuations a single /goal
-// run will issue before pausing, a runaway guard (mirrors pi-goal's automaticTurns).
-const goalMaxAutomaticTurns = 25
+const (
+	goalMaxAutomaticTurns = internalplan.GoalMaxAutomaticTurns
+	goalMaxNoProgress     = internalplan.GoalMaxNoProgress
+)
 
-// goalMaxNoProgress pauses the run after this many consecutive tool-free
-// continuations, so a model looping without acting cannot spin forever (mirrors
-// pi-goal's noProgressTurns).
-const goalMaxNoProgress = 3
-
-// newGoalID returns a short unique id for a goal (used to key goal_complete's
-// exact-id contract in a future extension; here it just labels the goal).
-func newGoalID() string { return "goal-" + strconv.FormatInt(time.Now().UnixNano(), 36) }
+// newGoalID delegates to the shared plan/goal engine.
+func newGoalID() string { return internalplan.NewGoalID() }
 
 // parseGoalObjective splits an optional leading "--tokens N" flag from the
 // objective text. N accepts a bare integer or a k/m suffix (100k, 1m). The flag
@@ -35,7 +31,6 @@ func parseGoalObjective(args string) (objective string, budget int, err error) {
 	rest := args
 	if strings.HasPrefix(rest, "--tokens") {
 		rest = strings.TrimSpace(strings.TrimPrefix(rest, "--tokens"))
-		// The value is the next whitespace-delimited token.
 		var valTok string
 		if i := strings.IndexAny(rest, " \t"); i >= 0 {
 			valTok = rest[:i]
@@ -75,55 +70,14 @@ func parseTokenBudget(s string) (int, error) {
 	return n * mult, nil
 }
 
-// goalContinuationPrompt is the follow-up injected each autonomous turn to keep
-// the model working toward the goal. The objective itself is re-stated every
-// turn by the GoalReminderProvider, so this only nudges continuation.
-const goalContinuationPrompt = "Continue working toward the goal. When every requirement is " +
-	"verifiably met, call goal_complete alone with a summary and evidence. If you hit a true impasse you cannot work " +
-	"around, call goal_blocked with concrete evidence. Otherwise keep going — do not stop or ask " +
-	"the user whether to continue."
-
-// goalFollowUpDecision decides, from a goal snapshot, whether the autonomous
-// loop should issue another continuation turn. It is pure so the branch logic
-// (complete/blocked terminal states, token budget, turn cap, no-progress guard)
-// can be unit-tested without running a real agent stream. The returned status is
-// the terminal status to record when cont is false (GoalIdle means "leave the
-// status as-is" — used for the already-terminal complete/blocked cases).
+// goalFollowUpDecision delegates to the shared plan/goal engine.
 func goalFollowUpDecision(snap agenttool.GoalSnapshot) (cont bool, terminal agenttool.GoalStatus) {
-	if snap.Status != agenttool.GoalActive {
-		// A goal tool already ended the run; nothing to continue.
-		return false, agenttool.GoalIdle
-	}
-	if snap.TokenBudget > 0 && snap.TokensUsed >= snap.TokenBudget {
-		return false, agenttool.GoalBudgetLimited
-	}
-	if snap.Iterations >= goalMaxAutomaticTurns {
-		return false, agenttool.GoalPaused
-	}
-	if snap.NoProgress >= goalMaxNoProgress {
-		return false, agenttool.GoalPaused
-	}
-	return true, agenttool.GoalIdle
+	return internalplan.GoalFollowUpDecision(snap)
 }
 
-// goalTurnActivity sums the output tokens across the assistant messages in tail
-// and reports whether any tool ran in that window (an assistant tool call or a
-// tool result). It feeds RecordIteration's token-budget and no-progress inputs.
+// goalTurnActivity delegates to the shared plan/goal engine.
 func goalTurnActivity(tail []agentcore.AgentMessage) (outputTokens int, hadTool bool) {
-	for _, m := range tail {
-		switch msg := m.(type) {
-		case agentcore.AssistantMessage:
-			if msg.Usage != nil {
-				outputTokens += msg.Usage.OutputTokens
-			}
-			if len(msg.ToolCalls()) > 0 {
-				hadTool = true
-			}
-		case agentcore.ToolResultMessage:
-			hadTool = true
-		}
-	}
-	return outputTokens, hadTool
+	return internalplan.GoalTurnActivity(tail)
 }
 
 // printGoalOutcome prints a one-line result banner after a goal run settles,

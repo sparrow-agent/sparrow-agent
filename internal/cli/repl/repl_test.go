@@ -946,6 +946,38 @@ func TestPlanAndGoalInREPL(t *testing.T) {
 	}
 }
 
+func TestPlanProceedFreshInREPL(t *testing.T) {
+	p := &replProvider{reply: "fresh repl plan"}
+	d, _ := newTestDeps(t, p)
+	d.goal = agenttool.NewGoalState()
+	d.work.State = d.goal
+	oldID := d.header.ID
+	var out bytes.Buffer
+	if err := runREPL(strings.NewReader("/plan design it\n/plan proceed fresh\n/exit\n"), &out, d); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "/plan proceed fresh") {
+		t.Fatalf("expected next-step hint including /plan proceed fresh:\n%s", got)
+	}
+	if !strings.Contains(got, "started fresh session") {
+		t.Fatalf("missing fresh session notice:\n%s", got)
+	}
+	list, err := d.store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundChild := false
+	for _, h := range list {
+		if h.ParentSession == oldID && h.ID != oldID {
+			foundChild = true
+		}
+	}
+	if !foundChild {
+		t.Fatalf("expected fresh linked child session with ParentSession=%q, got %+v", oldID, list)
+	}
+}
+
 func TestGoalOwnsSnapshot(t *testing.T) {
 	p := &goalSnapshotProvider{}
 	p.reply = "no changes"

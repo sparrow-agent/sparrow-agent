@@ -82,6 +82,9 @@ type LiveConfig struct {
 	// model ID canonicalization.
 	ActiveModelEntry *config.ModelConfig
 
+	// Plan holds optional dual-stage Plan/Exec model profile settings from [plan].
+	Plan pubconfig.PlanSettings
+
 	// FetchedModels is the online model catalog pulled from the live provider's
 	// endpoint by an explicit "/models fetch" (issue #566), sorted and
 	// deduplicated. It is session-lifetime state: /model prefers it over the
@@ -133,6 +136,7 @@ type LiveConfigParams struct {
 	MaxContext            config.MaxContext
 	CheckpointReserved    config.IntOrString
 	ActiveModelEntry      *config.ModelConfig
+	Plan                  pubconfig.PlanSettings
 	OnModelSwitch         func(*LiveConfig, *provider.CredentialStore)
 }
 
@@ -186,6 +190,7 @@ func NewLiveConfig(p LiveConfigParams) *LiveConfig {
 		MaxContext:            p.MaxContext,
 		CheckpointReserved:    p.CheckpointReserved,
 		ActiveModelEntry:      activeEntry,
+		Plan:                  p.Plan,
 		OnModelSwitch:         p.OnModelSwitch,
 	}
 }

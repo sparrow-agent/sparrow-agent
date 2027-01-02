@@ -24,6 +24,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/clipboard"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/programstatus"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -63,6 +64,8 @@ type Model struct {
 	swarmBoard   swarmBoard
 	// ask is the modal a plugin tool opens through the host ui/ask request.
 	ask askDialog
+	// planModal is the post-draft approval menu rendered when a Plan run finishes.
+	planModal planApprovalModal
 	// btw is the bottom /btw overlay panel, isolated from the main transcript.
 	btw       btwPanel
 	btwSeq    uint64
@@ -1123,6 +1126,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if err := m.session.persist(); err != nil {
 				m.transcript.addSystem("Session save failed: " + err.Error())
 			}
+			if m.session.work.WasPlanRun() {
+				if err := m.session.persistPlanState(); err != nil {
+					m.transcript.addSystem("Plan state save failed: " + err.Error())
+				}
+			}
 		}
 		focus := m.input.Focus()
 		if len(m.queued) > 0 && !m.quitting && !m.quitArmed && (wasRedirect || msg.err == nil) {
@@ -1138,6 +1146,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.queued) > 0 && !m.quitting {
 			m.restoreQueuedToComposer(m.queued)
 			m.queued = nil
+		}
+		if succeeded && m.session != nil && !m.running && !m.hasModalPicker() &&
+			m.session.work.WasPlanRun() && m.session.work.Plan &&
+			m.session.work.LastRunDrafted() && !m.session.work.DraftStale() &&
+			strings.TrimSpace(m.session.work.Draft()) != "" {
+			m.planModal.open(prompts.EffectivePlanExecSummary(m.live))
 		}
 		m.relayout()
 		var recapCmd, predictionCmd tea.Cmd
@@ -1210,6 +1224,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.ask.active {
 		return m.handleAskKey(msg)
+	}
+	if !m.running && m.planModal.active {
+		return m.handlePlanModalKey(msg)
 	}
 	// Any key other than Ctrl+C immediately cancels an armed double-Ctrl+C
 	// quit window so resuming work never accidentally exits on a later Ctrl+C.
@@ -1781,14 +1798,7 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	}
 	if goal.IsCommand(line) && m.session != nil {
 		clearIfInteractive()
-		notice, prompt := m.session.work.Command(line)
-		m.transcript.addSystem(notice)
-		m.relayout()
-		if prompt != "" {
-			m.transcript.addUser(line)
-			return m.startPrompt(prompt)
-		}
-		return m, nil
+		return m.runGoalOrPlanCommand(line)
 	}
 	if cli.IsSteer(line) {
 		clearIfInteractive()
@@ -2150,8 +2160,13 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	prevWindow := 0
+	var prevModel, prevProv string
+	var prevThinking agentcore.ThinkingLevel
 	if m.live != nil {
 		prevWindow = m.live.ContextWindow
+		prevModel = m.live.Model
+		prevProv = m.live.ProviderName
+		prevThinking = m.live.ThinkingLevel
 	}
 	outcome, err := m.slash.ResolveOutcome(line)
 	if err != nil {
@@ -2160,6 +2175,13 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	}
 	if outcome.Message != "" {
 		m.transcript.addSystem(outcome.Message)
+	}
+	if m.live != nil && m.session != nil && m.session.work.Plan {
+		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv
+		thinkingChanged := m.live.ThinkingLevel != prevThinking
+		if m.session.work.MarkUserOverride(modelChanged, thinkingChanged) {
+			_ = m.session.persistPlanState()
+		}
 	}
 	// A live-state command (/model, /think) may have mutated m.live; sync the
 	// status bar so the model/thinking/context segments reflect the switch immediately.
@@ -2197,14 +2219,24 @@ func (m *Model) syncLiveAfterSlash(prevWindow int) {
 // the status bar) and reports whether the switch succeeded.
 func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 	prevWindow := 0
+	var prevModel, prevProv string
 	if m.live != nil {
 		prevWindow = m.live.ContextWindow
+		prevModel = m.live.Model
+		prevProv = m.live.ProviderName
 	}
 	m.transcript.addUser("/model " + id)
 	m.relayout()
 	msg, ok := prompts.SwitchModel(m.live, m.creds, id)
 	if msg != "" {
 		m.transcript.addSystem(msg)
+	}
+	if ok && m.live != nil && m.session != nil && m.session.work.Plan {
+		if m.live.Model != prevModel || m.live.ProviderName != prevProv {
+			if m.session.work.MarkUserOverride(true, false) {
+				_ = m.session.persistPlanState()
+			}
+		}
 	}
 	m.relayout()
 	m.syncLiveAfterSlash(prevWindow)
@@ -2412,7 +2444,118 @@ func (m Model) finishPickerChoice(setDefault bool) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) hasModalPicker() bool {
-	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active || m.ask.active
+	return m.swarmBoard.active || m.themePicker.active || m.configPicker.active || m.picker.active || m.sessionPicker.active || m.ask.active || m.planModal.active
+}
+
+func (m Model) runGoalOrPlanCommand(line string) (tea.Model, tea.Cmd) {
+	prevPlan := m.session.work.Plan
+	prevState := m.session.work.PersistedState()
+	prevWindow := 0
+	if m.live != nil {
+		prevWindow = m.live.ContextWindow
+	}
+	oldID := m.session.header.ID
+	res := m.session.work.ExecuteCommand(line)
+	return m.applyGoalCommandResult(line, prevPlan, prevState, prevWindow, oldID, res)
+}
+
+func (m Model) confirmPlanModalChoice(choice int) (tea.Model, tea.Cmd) {
+	if m.session == nil {
+		return m, nil
+	}
+	prevPlan := m.session.work.Plan
+	prevState := m.session.work.PersistedState()
+	prevWindow := 0
+	if m.live != nil {
+		prevWindow = m.live.ContextWindow
+	}
+	oldID := m.session.header.ID
+	switch choice {
+	case 0:
+		return m.applyGoalCommandResult("/plan proceed", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveKeepContext(true))
+	case 1:
+		return m.applyGoalCommandResult("/plan proceed fresh", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveFreshSession(oldID, true))
+	case 2:
+		return m.applyGoalCommandResult("/plan goal", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveGoal(true))
+	default:
+		// Keep planning: stay in Plan mode and preserve unsent composer draft.
+		m.relayout()
+		return m, nil
+	}
+}
+
+func (m Model) applyGoalCommandResult(line string, prevPlan bool, prevState internalplan.PersistedState, prevWindow int, oldID string, res goal.CommandResult) (tea.Model, tea.Cmd) {
+	switch res.Action {
+	case goal.ActionApproveKeep, goal.ActionApproveGoal:
+		if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+			m.session.work.RestorePersistedState(prevState)
+			m.transcript.addSystem("Plan approve failed: " + err.Error())
+			m.relayout()
+			return m, nil
+		}
+		m.session.work.ClearUserOverrides()
+		m.syncLiveAfterSlash(prevWindow)
+		if err := m.session.persistPlanState(); err != nil {
+			m.transcript.addSystem("Plan state save failed: " + err.Error())
+		}
+		m.transcript.addSystem(res.Notice)
+		m.transcript.addUser(line)
+		m.relayout()
+		return m.startPrompt(res.Prompt)
+
+	case goal.ActionApproveFresh:
+		if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+			m.session.work.RestorePersistedState(prevState)
+			m.transcript.addSystem("Plan approve failed: " + err.Error())
+			m.relayout()
+			return m, nil
+		}
+		m.session.work.ClearUserOverrides()
+		planMsg := internalplan.FormatApprovedPlanMessage(prevState.Draft, oldID)
+		newID, err := m.session.startFreshPlanSession(oldID)
+		if err != nil {
+			m.session.work.RestorePersistedState(prevState)
+			m.transcript.addSystem("Fresh session failed: " + err.Error())
+			m.relayout()
+			return m, nil
+		}
+		m.resetTranscriptForSession()
+		m.statusBar.ResetContext()
+		m.syncLiveAfterSlash(prevWindow)
+		m.transcript.addSystem(fmt.Sprintf("Started fresh session %s from plan (%s)", newID, oldID))
+		m.transcript.addUser(planMsg)
+		m.relayout()
+		return m.startPrompt(planMsg)
+
+	default:
+		if res.ModeChanged && m.session.work.Plan && !prevPlan {
+			if _, err := m.session.planProfile.ApplyPlanEnter(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+				m.session.work.RestorePersistedState(prevState)
+				m.transcript.addSystem("Plan mode switch failed: " + err.Error())
+				m.relayout()
+				return m, nil
+			}
+			m.syncLiveAfterSlash(prevWindow)
+		} else if res.ModeChanged && !m.session.work.Plan && prevPlan {
+			m.session.planProfile.ApplyPlanExit(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking)
+			m.session.work.ClearUserOverrides()
+			m.syncLiveAfterSlash(prevWindow)
+		}
+		if res.StateChanged {
+			if err := m.session.persistPlanState(); err != nil {
+				m.transcript.addSystem("Plan state save failed: " + err.Error())
+			}
+		}
+		if res.Notice != "" {
+			m.transcript.addSystem(res.Notice)
+		}
+		m.relayout()
+		if res.Prompt != "" {
+			m.transcript.addUser(line)
+			return m.startPrompt(res.Prompt)
+		}
+		return m, nil
+	}
 }
 
 func (m Model) bannerOptions() Options {
@@ -3064,6 +3207,9 @@ func (m Model) View() tea.View {
 func (m Model) renderContent() string {
 	if m.ask.active {
 		return m.renderAskDialogContent()
+	}
+	if m.planModal.active {
+		return m.renderPlanModalContent()
 	}
 	if m.swarmBoard.active {
 		return m.renderSwarmBoardContent()
