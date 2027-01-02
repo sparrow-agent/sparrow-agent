@@ -14,6 +14,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
@@ -388,5 +389,41 @@ func TestPlanModelPickerTracksThinkingOverride(t *testing.T) {
 	m = next.(Model)
 	if m.live.Model != "picked-model" || m.live.ThinkingLevel != agentcore.ThinkingMax {
 		t.Fatalf("plan exit overwrote picker-selected model/thinking: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+}
+
+func TestPlanSameValueExplicitOverridesPreservedOnExit(t *testing.T) {
+	m, _, _ := newPlanModalTestModel(t, pubconfig.PlanSettings{
+		Model:         "claude-opus-4-8",
+		ThinkingLevel: "high",
+	})
+	slash, err := prompts.BuildSlashRegistry(m.live, m.creds, nil, nil, prompts.PromptTemplateSources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.slash = slash
+
+	next, _ := m.execSlash("/plan on", false)
+	m = next.(Model)
+	if m.live.Model != "claude-opus-4-8" || m.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("expected plan profile, got %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+
+	// Explicitly run /think high and /model claude-opus-4-8 matching current Plan values.
+	next, _ = m.execSlash("/think high", false)
+	m = next.(Model)
+	next, _ = m.execSlash("/model claude-opus-4-8", false)
+	m = next.(Model)
+
+	if !m.session.work.UserOverrodeModel() || !m.session.work.UserOverrodeThinking() {
+		t.Fatalf("expected explicit same-value /model and /think to mark overrides, got model=%v think=%v",
+			m.session.work.UserOverrodeModel(), m.session.work.UserOverrodeThinking())
+	}
+
+	// Exiting Plan must keep the explicitly selected model and thinking level.
+	next, _ = m.execSlash("/plan off", false)
+	m = next.(Model)
+	if m.live.Model != "claude-opus-4-8" || m.live.ThinkingLevel != agentcore.ThinkingHigh {
+		t.Fatalf("plan exit reverted explicit same-value overrides: %s/%s", m.live.Model, m.live.ThinkingLevel)
 	}
 }

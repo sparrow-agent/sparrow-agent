@@ -2167,11 +2167,16 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	prevWindow := 0
 	var prevModel, prevProv string
 	var prevThinking agentcore.ThinkingLevel
+	var prevOverrideModel, prevOverrideThink bool
 	if m.live != nil {
 		prevWindow = m.live.ContextWindow
 		prevModel = m.live.Model
 		prevProv = m.live.ProviderName
 		prevThinking = m.live.ThinkingLevel
+		if m.live.PrePlanHeader != nil {
+			prevOverrideModel = m.live.PrePlanHeader.OverrideModel
+			prevOverrideThink = m.live.PrePlanHeader.OverrideThink
+		}
 	}
 	outcome, err := m.slash.ResolveOutcome(line)
 	if err != nil {
@@ -2182,8 +2187,10 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 		m.transcript.addSystem(outcome.Message)
 	}
 	if m.live != nil && m.session != nil && m.session.work.Plan {
-		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv
-		thinkingChanged := m.live.ThinkingLevel != prevThinking
+		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv ||
+			(!prevOverrideModel && m.live.PrePlanHeader != nil && m.live.PrePlanHeader.OverrideModel)
+		thinkingChanged := m.live.ThinkingLevel != prevThinking ||
+			(!prevOverrideThink && m.live.PrePlanHeader != nil && m.live.PrePlanHeader.OverrideThink)
 		if m.live.PrePlanHeader != nil {
 			if modelChanged {
 				m.live.PrePlanHeader.OverrideModel = true
@@ -2232,12 +2239,9 @@ func (m *Model) syncLiveAfterSlash(prevWindow int) {
 // the status bar) and reports whether the switch succeeded.
 func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 	prevWindow := 0
-	var prevModel, prevProv string
 	var prevThinking agentcore.ThinkingLevel
 	if m.live != nil {
 		prevWindow = m.live.ContextWindow
-		prevModel = m.live.Model
-		prevProv = m.live.ProviderName
 		prevThinking = m.live.ThinkingLevel
 	}
 	m.transcript.addUser("/model " + id)
@@ -2247,12 +2251,10 @@ func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 		m.transcript.addSystem(msg)
 	}
 	if ok && m.live != nil && m.session != nil && m.session.work.Plan {
-		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv
+		modelChanged := true
 		thinkingChanged := m.live.ThinkingLevel != prevThinking
 		if m.live.PrePlanHeader != nil {
-			if modelChanged {
-				m.live.PrePlanHeader.OverrideModel = true
-			}
+			m.live.PrePlanHeader.OverrideModel = true
 			if thinkingChanged {
 				m.live.PrePlanHeader.OverrideThink = true
 			}

@@ -28,6 +28,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -1016,6 +1017,44 @@ func TestREPLTreeSwitchOutOfPlanRestoresBaseline(t *testing.T) {
 	}
 	if deps.live.Model != "gpt-4o-mini" || deps.live.ThinkingLevel != agentcore.ThinkingLow {
 		t.Fatalf("switching out of Plan branch did not restore baseline: %s/%s", deps.live.Model, deps.live.ThinkingLevel)
+	}
+}
+
+func TestREPLActivateSessionExitsPlanBeforeReset(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+
+	deps, _ := newTestDeps(t, &replProvider{reply: "ok"})
+	deps.live = cli.NewLiveConfig(cli.LiveConfigParams{
+		Model:                "gpt-4o-mini",
+		ProviderName:         "openai",
+		ThinkingLevel:        agentcore.ThinkingLow,
+		DefaultThinkingLevel: agentcore.ThinkingLow,
+		Plan: pubconfig.PlanSettings{
+			Model:         "claude-opus-4-8",
+			ThinkingLevel: "high",
+		},
+	})
+	deps.creds = provider.NewCredentialStore(nil)
+	deps.goal = agenttool.NewGoalState()
+	deps.work = goal.Mode{State: deps.goal, Plan: true}
+	if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if deps.live.Model != "claude-opus-4-8" {
+		t.Fatalf("expected plan model, got %q", deps.live.Model)
+	}
+
+	// Simulate /fork or /import activating a non-Plan session (no plan_state).
+	activateSession(&deps, session.SessionHeader{ID: "forked-default"}, nil, nil, "")
+	if deps.work.Plan {
+		t.Fatal("activateSession must exit Plan mode for non-Plan target session")
+	}
+	if deps.live.Model != "gpt-4o-mini" || deps.live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Fatalf("activateSession did not restore baseline before resetting work: %s/%s", deps.live.Model, deps.live.ThinkingLevel)
+	}
+	if deps.live.PrePlanHeader != nil {
+		t.Fatal("activateSession must clear PrePlanHeader")
 	}
 }
 

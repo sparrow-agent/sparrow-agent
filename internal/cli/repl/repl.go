@@ -867,10 +867,15 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			}
 			var prevModel, prevProv string
 			var prevThinking agentcore.ThinkingLevel
+			var prevOverrideModel, prevOverrideThink bool
 			if deps.live != nil {
 				prevModel = deps.live.Model
 				prevProv = deps.live.ProviderName
 				prevThinking = deps.live.ThinkingLevel
+				if deps.live.PrePlanHeader != nil {
+					prevOverrideModel = deps.live.PrePlanHeader.OverrideModel
+					prevOverrideThink = deps.live.PrePlanHeader.OverrideThink
+				}
 			}
 			outcome, err := deps.slash.ResolveOutcome(line)
 			if err != nil {
@@ -878,8 +883,10 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				continue
 			}
 			if deps.live != nil && deps.work.Plan {
-				modelChanged := deps.live.Model != prevModel || deps.live.ProviderName != prevProv
-				thinkingChanged := deps.live.ThinkingLevel != prevThinking
+				modelChanged := deps.live.Model != prevModel || deps.live.ProviderName != prevProv ||
+					(!prevOverrideModel && deps.live.PrePlanHeader != nil && deps.live.PrePlanHeader.OverrideModel)
+				thinkingChanged := deps.live.ThinkingLevel != prevThinking ||
+					(!prevOverrideThink && deps.live.PrePlanHeader != nil && deps.live.PrePlanHeader.OverrideThink)
 				if deps.live.PrePlanHeader != nil {
 					if modelChanged {
 						deps.live.PrePlanHeader.OverrideModel = true
@@ -1938,10 +1945,20 @@ func activateSession(deps *replDeps, h session.SessionHeader, msgs agentcore.Mes
 	if deps.snap != nil {
 		deps.snap.Reset()
 	}
+	// Exit any active Plan profile BEFORE resetting deps.work so /fork,
+	// /import, and /resume (without resumeConfig) restore the baseline cleanly.
+	if deps.work.Plan {
+		deps.planProfile.ApplyPlanExit(deps.live, deps.creds, deps.work.UserOverrodeModel(), deps.work.UserOverrodeThinking())
+	} else {
+		deps.planProfile.Reset()
+		if deps.live != nil {
+			deps.live.PrePlanHeader = nil
+		}
+	}
 	if deps.goal != nil {
 		deps.goal.Clear()
-		deps.work = goal.Mode{State: deps.goal}
 	}
+	deps.work = goal.Mode{State: deps.goal}
 	restoreREPLPlanState(deps, h.ID, leaf)
 	if deps.schedule != nil {
 		deps.schedule.Reset()
