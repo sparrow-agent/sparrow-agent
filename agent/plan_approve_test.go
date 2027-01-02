@@ -409,3 +409,119 @@ func TestApprovePlanGoalLifecycleAndEvidence(t *testing.T) {
 		t.Fatalf("expected GoalStateChangedEvents for start/complete/budget/blocked, got %d", gotGoalEvs)
 	}
 }
+
+func TestGoalFollowUpAndSteerStayOpenAcrossContinuations(t *testing.T) {
+	s := newReminderTestSession(t)
+	if err := s.StartGoal(context.Background(), "queue stays open", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		turn        int
+		sawSteer    bool
+		sawFollowUp bool
+		steerErr    error
+		followErr   error
+	)
+	s.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		turn++
+		for _, m := range llmCtx.Messages {
+			txt := planTestMsgText(m)
+			if strings.Contains(txt, "goal-steer-note") {
+				sawSteer = true
+			}
+			if strings.Contains(txt, "goal-followup-note") {
+				sawFollowUp = true
+			}
+		}
+		if turn == 2 {
+			// After synthetic GoalContinuationPrompt ran on turn 2, queueOpen must still be true.
+			steerErr = s.Steer(context.Background(), "goal-steer-note")
+			followErr = s.FollowUp(context.Background(), "goal-followup-note")
+			return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+				Content: agentcore.ContentList{agentcore.NewTextContent("turn 2 continuing")},
+			})
+		}
+		if turn >= 4 {
+			return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+				Content: agentcore.ContentList{
+					agentcore.ToolCallContent{ID: "gb-q", Name: "goal_blocked", Arguments: json.RawMessage(`{"reason":"done","evidence":"checked"}`)},
+				},
+				StopReason: agentcore.StopReasonToolUse,
+			})
+		}
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("working")},
+		})
+	}
+
+	if _, err := s.Prompt(context.Background(), "start"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if steerErr != nil || followErr != nil {
+		t.Fatalf("Steer/FollowUp must succeed during active goal continuation: steer=%v follow=%v", steerErr, followErr)
+	}
+	if !sawSteer && !sawFollowUp {
+		t.Fatalf("expected queued messages to remain open and delivered: steer=%v follow=%v", sawSteer, sawFollowUp)
+	}
+}
+
+func TestApprovePlanExecProfileAtomicAndPreservesTailReuse(t *testing.T) {
+	store := session.NewMemoryStore()
+	s := newReminderTestSession(t, WithSessionStore(store), WithPlan())
+
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("Atomic Exec Plan")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "draft"); err != nil {
+		t.Fatal(err)
+	}
+	msgsBefore := len(s.agentCtx.Messages)
+
+	// Invalid ExecProfile must fail without exiting Plan mode or appending approved-plan message.
+	if _, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{
+		Target:      ApprovalKeepContext,
+		ExecProfile: &ModelProfile{ThinkingLevel: "bogus"},
+	}); err == nil {
+		t.Fatal("expected error for invalid ExecProfile thinking level")
+	}
+	if s.PlanState().Mode != ModePlan {
+		t.Fatal("session must remain in ModePlan after invalid ExecProfile")
+	}
+	if len(s.agentCtx.Messages) != msgsBefore {
+		t.Fatalf("failed ApprovePlan must not append message: got %d want %d", len(s.agentCtx.Messages), msgsBefore)
+	}
+
+	// Valid ExecProfile applies before exiting Plan and persisting approved-plan message,
+	// so handoff.Run reuses the approved-plan tail without duplicating a user turn.
+	handoff, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{
+		Target:      ApprovalKeepContext,
+		ExecProfile: &ModelProfile{ThinkingLevel: "high"},
+	})
+	if err != nil {
+		t.Fatalf("ApprovePlan(valid ExecProfile): %v", err)
+	}
+	if s.ThinkingLevel() != "high" {
+		t.Fatalf("ThinkingLevel = %q, want high", s.ThinkingLevel())
+	}
+	expectedMsgs := len(s.agentCtx.Messages)
+	s.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		nonReminder := 0
+		for _, m := range llmCtx.Messages {
+			if !strings.HasPrefix(planTestMsgText(m), "<system-reminder>") {
+				nonReminder++
+			}
+		}
+		if nonReminder != expectedMsgs {
+			t.Errorf("handoff.Run duplicated user message after ExecProfile change: got %d want %d", nonReminder, expectedMsgs)
+		}
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("done")},
+		})
+	}
+	if _, err := handoff.Run(context.Background(), nil); err != nil {
+		t.Fatalf("handoff.Run: %v", err)
+	}
+}

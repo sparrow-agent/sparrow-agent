@@ -9,6 +9,7 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -394,14 +395,7 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	released := false
-	releaseOnce := func() {
-		if !released {
-			released = true
-			release()
-		}
-	}
-	defer releaseOnce()
+	defer release()
 
 	s.persistMu.Lock()
 	s.planMu.RLock()
@@ -453,6 +447,7 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		// Exit Plan mode on the parent only after the fresh session is fully ready.
 		delta, pErr := s.exitPlanAfterApproval(draft, draftStructured)
 		if pErr != nil {
+			_ = fresh.Close()
 			return nil, pErr
 		}
 		s.emitPlanStateDelta(delta)
@@ -466,6 +461,14 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}, nil
 
 	case ApprovalGoal:
+		// Validate and apply ExecProfile before exiting Plan mode or appending the
+		// approved plan message so failures leave Plan state/history untouched and
+		// pendingPlanLeafID stays equal to the final leafID.
+		if opts.ExecProfile != nil {
+			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
+				return nil, err
+			}
+		}
 		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
 		s.persistMu.Lock()
 		if s.store != nil {
@@ -498,13 +501,6 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		})
 		s.persistMu.Unlock()
 
-		// Release opBusy before optional ExecProfile switches so SetModel/SetThinkingLevel cannot self-deadlock.
-		releaseOnce()
-		if opts.ExecProfile != nil {
-			if err := applyModelProfile(s, *opts.ExecProfile); err != nil {
-				return nil, err
-			}
-		}
 		if s.goalState == nil {
 			s.goalState = agenttool.NewGoalState()
 		}
@@ -521,6 +517,11 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}, nil
 
 	default: // ApprovalKeepContext
+		if opts.ExecProfile != nil {
+			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
+				return nil, err
+			}
+		}
 		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
 		s.persistMu.Lock()
 		if s.store != nil {
@@ -553,12 +554,6 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		})
 		s.persistMu.Unlock()
 
-		releaseOnce()
-		if opts.ExecProfile != nil {
-			if err := applyModelProfile(s, *opts.ExecProfile); err != nil {
-				return nil, err
-			}
-		}
 		if oldMode != ModeDefault || delta.draftChanged {
 			s.emitPlanStateDelta(delta)
 		}
@@ -639,17 +634,26 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) sessionCon
 }
 
 func applyModelProfile(s *Session, profile ModelProfile) error {
+	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
+		if _, err := run.ResolveThinkingLevel(tl); err != nil {
+			return err
+		}
+	}
 	if m := strings.TrimSpace(profile.Model); m != "" {
-		if err := s.SetModel(m); err != nil {
+		if err := s.setModelOp(m); err != nil {
 			return err
 		}
 	}
 	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
-		if err := s.SetThinkingLevel(tl); err != nil {
+		if err := s.setThinkingLevelOp(tl); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func applyModelProfileOp(s *Session, profile ModelProfile) error {
+	return applyModelProfile(s, profile)
 }
 
 func (s *Session) appendAndPersistUserMessage(text string) (leafID string, msgCount int, err error) {

@@ -67,7 +67,10 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		return err
 	}
 	defer release()
+	return s.setModelOp(model, opts...)
+}
 
+func (s *Session) setModelOp(model string, opts ...SetModelOption) error {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return errors.New("agent: SetModel requires a non-empty model id")
@@ -256,7 +259,10 @@ func (s *Session) SetThinkingLevel(level string) error {
 		return err
 	}
 	defer release()
+	return s.setThinkingLevelOp(level)
+}
 
+func (s *Session) setThinkingLevelOp(level string) error {
 	resolved, err := run.ResolveThinkingLevel(level)
 	if err != nil {
 		return err

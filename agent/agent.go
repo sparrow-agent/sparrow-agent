@@ -1895,9 +1895,8 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 					return msgs
 				}
 			}
-			if msgs := s.drainFollowUpMessages(c, agentCtx, true); len(msgs) > 0 {
-				return msgs
-			}
+			// Keep queueOpen=true across synthetic goal continuations so Steer/FollowUp
+			// remain usable until the run actually settles.
 			return []agentcore.AgentMessage{agentcore.UserMessage{
 				RoleField: agentcore.RoleUser,
 				Content:   agentcore.ContentList{agentcore.NewTextContent(internalplan.GoalContinuationPrompt)},
