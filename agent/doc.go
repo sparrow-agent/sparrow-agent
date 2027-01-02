@@ -107,7 +107,7 @@
 // [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
 // [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent],
 // [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent],
-// [GoalStateChangedEvent], and [ErrorEvent]).
+// [GoalStateChangedEvent], [ModelConfigChangedEvent], and [ErrorEvent]).
 //
 // # Concurrency, runtime queue, and dynamic controls
 //
@@ -176,6 +176,15 @@
 // plan message. Standalone autonomous goal loops are also available via
 // [Session.StartGoal], [Session.PauseGoal], [Session.CancelGoal],
 // [Session.ResumeGoal], [Session.ClearGoal], and [Session.GoalState].
+//
+// Configure automatic dual-phase model/thinking switching with
+// [WithPlanProfiles] (or `[plan]` in [config.Config]) and per-call
+// [WithPlanProfileOverride]. Plan/Exec transitions apply purely in memory
+// without modifying config.toml, defaultThinking, or persisting model_change /
+// thinking_level_change entries, respect manual [Session.SetModel] /
+// [Session.SetThinkingLevel] overrides made during planning, restore the
+// pre-plan snapshot for unspecified dimensions on exit, and emit
+// [ModelConfigChangedEvent].
 //
 // # Session-local reminders
 //

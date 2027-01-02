@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"strings"
+
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
 	"github.com/sparrow-agent/sparrow-agent/trust"
@@ -53,6 +55,8 @@ type sessionConfig struct {
 	extensions          []Extension
 	planMode            CollaborationMode
 	planModeSet         bool
+	planProfileOverride ModelProfile
+	planProfiles        PlanProfileOptions
 	parentSessionID     string
 	planSessionFactory  PlanSessionFactory
 }
@@ -74,6 +78,7 @@ func cloneSessionConfig(c sessionConfig) sessionConfig {
 	out.leafID = ""
 	out.planMode = ModeDefault
 	out.planModeSet = false
+	out.planProfileOverride = ModelProfile{}
 	out.parentSessionID = ""
 	return out
 }
@@ -385,6 +390,21 @@ func WithPlan(opts ...PlanOption) Option {
 			c.planMode = cfg.mode
 			c.planModeSet = true
 		}
+		if strings.TrimSpace(cfg.profileOverride.Model) != "" {
+			c.planProfileOverride.Model = strings.TrimSpace(cfg.profileOverride.Model)
+		}
+		if strings.TrimSpace(cfg.profileOverride.ThinkingLevel) != "" {
+			c.planProfileOverride.ThinkingLevel = strings.TrimSpace(cfg.profileOverride.ThinkingLevel)
+		}
+	}
+}
+
+// WithPlanProfiles configures dual-phase model and thinking-level profiles
+// applied automatically when entering Plan mode and when approving a plan.
+// Non-empty fields override [config.Config.Plan] from [WithConfig].
+func WithPlanProfiles(opts PlanProfileOptions) Option {
+	return func(c *sessionConfig) {
+		c.planProfiles = opts
 	}
 }
 

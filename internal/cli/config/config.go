@@ -33,6 +33,10 @@ type DreamConfig = pubconfig.DreamSettings
 // aliased to the public config.ReviewConfig type.
 type ReviewConfig = pubconfig.ReviewConfig
 
+// PlanSettings is the [plan] TOML table for dual-phase Plan/Exec model and
+// reasoning-effort overrides, aliased to the public config.PlanSettings type.
+type PlanSettings = pubconfig.PlanSettings
+
 // RecapConfig is the [recap] TOML table for automatic session recaps,
 // aliased to the public config.RecapSettings type.
 type RecapConfig = pubconfig.RecapSettings

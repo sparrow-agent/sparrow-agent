@@ -120,15 +120,19 @@ type Session struct {
 	extToolNames         map[string]bool
 
 	// Lock ordering: stateMu -> persistMu -> planMu (planMu is a leaf lock).
-	planMu              sync.RWMutex
-	planMode            CollaborationMode
-	planDraft           string
-	planDraftStale      bool
-	planDraftStructured bool
-	planRunning         bool
-	planSessionFactory  PlanSessionFactory
-	goalState           *agenttool.GoalState
-	initCfg             sessionConfig
+	planMu                     sync.RWMutex
+	planMode                   CollaborationMode
+	planDraft                  string
+	planDraftStale             bool
+	planDraftStructured        bool
+	planRunning                bool
+	planProfiles               PlanProfileOptions
+	prePlanSnap                prePlanSnapshot
+	userOverrodeModelInPlan    bool
+	userOverrodeThinkingInPlan bool
+	planSessionFactory         PlanSessionFactory
+	goalState                  *agenttool.GoalState
+	initCfg                    sessionConfig
 
 	subMu      sync.RWMutex
 	nextSubID  uint64
@@ -392,10 +396,23 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
 		planMode:           initialPlanMode,
+		planProfiles:       resolveEffectivePlanProfiles(c.appCfg, c.planProfiles),
 		planSessionFactory: c.planSessionFactory,
 		goalState:          agenttool.NewGoalState(),
 		initCfg:            initCfg,
 		extToolNames:       extToolNames,
+	}
+	if initialPlanMode == ModePlan {
+		effPlan := mergeModelProfile(s.planProfiles.PlanProfile, c.planProfileOverride)
+		s.persistMu.Lock()
+		profPlan, pErr := s.prepareRuntimeProfileLocked(effPlan.Model, effPlan.ThinkingLevel)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return nil, pErr
+		}
+		s.prePlanSnap = s.capturePrePlanSnapshotLocked()
+		s.applyRuntimeProfileLocked(profPlan)
+		s.persistMu.Unlock()
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -828,6 +845,7 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
 		planMode:           ModeDefault,
+		planProfiles:       resolveEffectivePlanProfiles(c.appCfg, c.planProfiles),
 		planSessionFactory: c.planSessionFactory,
 		goalState:          agenttool.NewGoalState(),
 		initCfg:            initCfg,
@@ -835,6 +853,33 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
 		s.restorePlanStateLocked(resolvedPlan)
+	}
+	effectiveResumeMode := s.planMode
+	if c.planModeSet {
+		effectiveResumeMode = c.planMode
+	}
+	if effectiveResumeMode == ModePlan {
+		effPlan := mergeModelProfile(s.planProfiles.PlanProfile, c.planProfileOverride)
+		s.planMu.RLock()
+		overModel := s.userOverrodeModelInPlan
+		overThink := s.userOverrodeThinkingInPlan
+		s.planMu.RUnlock()
+		targetM, targetT := effPlan.Model, effPlan.ThinkingLevel
+		if overModel {
+			targetM = ""
+		}
+		if overThink {
+			targetT = ""
+		}
+		s.persistMu.Lock()
+		profPlan, pErr := s.prepareRuntimeProfileLocked(targetM, targetT)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return nil, pErr
+		}
+		s.prePlanSnap = s.capturePrePlanSnapshotLocked()
+		s.applyRuntimeProfileLocked(profPlan)
+		s.persistMu.Unlock()
 	}
 	if len(combinedCustomTools) > 0 {
 		customNames := make(map[string]bool, len(combinedCustomTools))
@@ -1439,8 +1484,34 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.leafID = newLeafID
 	s.pendingRootTools = false
 	planDelta := s.restorePlanStateLocked(targetPlan)
+	s.prePlanSnap = prePlanSnapshot{}
+	var (
+		branchModelChanged bool
+		branchModelEv      ModelConfigChangedEvent
+	)
+	if planDelta.newMode == ModePlan {
+		s.planMu.RLock()
+		overModel := s.userOverrodeModelInPlan
+		overThink := s.userOverrodeThinkingInPlan
+		s.planMu.RUnlock()
+		targetM, targetT := s.planProfiles.PlanProfile.Model, s.planProfiles.PlanProfile.ThinkingLevel
+		if overModel {
+			targetM = ""
+		}
+		if overThink {
+			targetT = ""
+		}
+		if profPlan, pErr := s.prepareRuntimeProfileLocked(targetM, targetT); pErr == nil {
+			s.prePlanSnap = s.capturePrePlanSnapshotLocked()
+			branchModelChanged, branchModelEv = s.applyRuntimeProfileLocked(profPlan)
+			branchModelEv.Reason = "branch_switch"
+		}
+	}
 	s.persistMu.Unlock()
 	s.emitPlanStateDelta(planDelta)
+	if branchModelChanged {
+		s.emitEvent(branchModelEv)
+	}
 	return nil
 }
 
@@ -2264,6 +2335,7 @@ func (s *Session) Reset() {
 		})
 	}
 	planDelta := s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	s.prePlanSnap = prePlanSnapshot{}
 	var goalCleared bool
 	if s.goalState != nil && s.goalState.Snapshot().Status != agenttool.GoalIdle {
 		s.goalState.Clear()

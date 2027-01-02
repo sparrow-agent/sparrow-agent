@@ -323,3 +323,66 @@ func TestToolProfileValidation(t *testing.T) {
 		t.Fatalf("expected tool_profile error diagnostic, got %+v", diags)
 	}
 }
+
+func TestPlanSettingsValidationAndSerialization(t *testing.T) {
+	valid := Config{
+		Plan: PlanSettings{
+			Model:             "claude-opus-4-8",
+			ThinkingLevel:     "high",
+			ExecModel:         "gpt-4o",
+			ExecThinkingLevel: "medium",
+		},
+	}
+	if diags := Validate(valid); len(diags) != 0 {
+		t.Fatalf("expected no diagnostics for valid [plan], got %+v", diags)
+	}
+	data, err := json.Marshal(valid.Plan)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded PlanSettings
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded != valid.Plan {
+		t.Fatalf("json round-trip = %+v, want %+v", decoded, valid.Plan)
+	}
+	var tomlCfg Config
+	if _, err := toml.Decode("[plan]\nmodel = \"claude-opus-4-8\"\nthinking_level = \"high\"\nexec_model = \"gpt-4o\"\nexec_thinking_level = \"medium\"\n", &tomlCfg); err != nil {
+		t.Fatalf("toml.Decode: %v", err)
+	}
+	if tomlCfg.Plan != valid.Plan {
+		t.Fatalf("toml decode = %+v, want %+v", tomlCfg.Plan, valid.Plan)
+	}
+
+	cases := []struct {
+		name      string
+		plan      PlanSettings
+		wantField string
+	}{
+		{
+			name:      "invalid plan thinking_level",
+			plan:      PlanSettings{ThinkingLevel: "turbo"},
+			wantField: "plan.thinking_level",
+		},
+		{
+			name:      "invalid plan exec_thinking_level",
+			plan:      PlanSettings{ExecThinkingLevel: "extreme"},
+			wantField: "plan.exec_thinking_level",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := Validate(Config{Plan: tc.plan})
+			found := false
+			for _, d := range diags {
+				if d.Field == tc.wantField && d.Severity == SeverityError {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected error diagnostic on %s, got %+v", tc.wantField, diags)
+			}
+		})
+	}
+}

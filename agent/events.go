@@ -36,6 +36,7 @@ const (
 	EventCollaborationModeChanged EventType = "collaboration_mode_changed"
 	EventPlanDraftUpdated         EventType = "plan_draft_updated"
 	EventGoalStateChanged         EventType = "goal_state_changed"
+	EventModelConfigChanged       EventType = "model_config_changed"
 	EventError                    EventType = "error"
 )
 
@@ -233,6 +234,15 @@ type GoalStateChangedEvent struct {
 	State GoalState `json:"state"`
 }
 
+// ModelConfigChangedEvent reports an effective runtime model or thinking-level
+// change (such as automatic Plan/Exec profile transitions).
+type ModelConfigChangedEvent struct {
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model"`
+	ThinkingLevel string `json:"thinkingLevel"`
+	Reason        string `json:"reason,omitempty"`
+}
+
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
 type ErrorEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
@@ -261,6 +271,7 @@ func (ReminderUpdateEvent) isEvent()           {}
 func (CollaborationModeChangedEvent) isEvent() {}
 func (PlanDraftUpdatedEvent) isEvent()         {}
 func (GoalStateChangedEvent) isEvent()         {}
+func (ModelConfigChangedEvent) isEvent()       {}
 func (ErrorEvent) isEvent()                    {}
 
 func (MessageDeltaEvent) EventType() EventType             { return EventMessageDelta }
@@ -283,6 +294,7 @@ func (ReminderUpdateEvent) EventType() EventType           { return EventReminde
 func (CollaborationModeChangedEvent) EventType() EventType { return EventCollaborationModeChanged }
 func (PlanDraftUpdatedEvent) EventType() EventType         { return EventPlanDraftUpdated }
 func (GoalStateChangedEvent) EventType() EventType         { return EventGoalStateChanged }
+func (ModelConfigChangedEvent) EventType() EventType       { return EventModelConfigChanged }
 func (ErrorEvent) EventType() EventType                    { return EventError }
 
 type eventMapper struct {

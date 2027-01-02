@@ -27,10 +27,12 @@ const ReadOnlyInstruction = "Read-only planning. Use only the available read-onl
 
 // PersistedState is the JSON payload stored under session.PlanStateCustomType.
 type PersistedState struct {
-	Mode            Mode   `json:"mode"`
-	Draft           string `json:"draft,omitempty"`
-	DraftStale      bool   `json:"draftStale,omitempty"`
-	DraftStructured bool   `json:"draftStructured,omitempty"`
+	Mode                 Mode   `json:"mode"`
+	Draft                string `json:"draft,omitempty"`
+	DraftStale           bool   `json:"draftStale,omitempty"`
+	DraftStructured      bool   `json:"draftStructured,omitempty"`
+	UserOverrodeModel    bool   `json:"userOverrodeModel,omitempty"`
+	UserOverrodeThinking bool   `json:"userOverrodeThinking,omitempty"`
 }
 
 // FormatApprovedPlanMessage builds the self-contained user message persisted

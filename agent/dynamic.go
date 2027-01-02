@@ -67,7 +67,19 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 		return err
 	}
 	defer release()
-	return s.setModelOp(model, opts...)
+	s.persistMu.Lock()
+	prevModel, prevProv := s.model, s.env.ProviderName
+	s.persistMu.Unlock()
+	if err := s.setModelOp(model, opts...); err != nil {
+		return err
+	}
+	s.persistMu.Lock()
+	changed := s.model != prevModel || s.env.ProviderName != prevProv
+	s.persistMu.Unlock()
+	if changed {
+		s.markUserPlanOverride(true, false)
+	}
+	return nil
 }
 
 func (s *Session) setModelOp(model string, opts ...SetModelOption) error {
@@ -259,7 +271,19 @@ func (s *Session) SetThinkingLevel(level string) error {
 		return err
 	}
 	defer release()
-	return s.setThinkingLevelOp(level)
+	s.persistMu.Lock()
+	prevThinking := s.runCfg.ThinkingLevel
+	s.persistMu.Unlock()
+	if err := s.setThinkingLevelOp(level); err != nil {
+		return err
+	}
+	s.persistMu.Lock()
+	changed := s.runCfg.ThinkingLevel != prevThinking
+	s.persistMu.Unlock()
+	if changed {
+		s.markUserPlanOverride(false, true)
+	}
+	return nil
 }
 
 func (s *Session) setThinkingLevelOp(level string) error {

@@ -36,8 +36,9 @@ type PlanState struct {
 }
 
 type planModeConfig struct {
-	mode    CollaborationMode
-	modeSet bool
+	mode            CollaborationMode
+	modeSet         bool
+	profileOverride ModelProfile
 }
 
 // PlanOption configures [WithPlan] and [Session.SetCollaborationMode].
@@ -107,10 +108,10 @@ func (s *Session) SetCollaborationMode(ctx context.Context, mode CollaborationMo
 			return err
 		}
 	}
+	var modeCfg planModeConfig
 	for _, o := range opts {
 		if o != nil {
-			var cfg planModeConfig
-			o(&cfg)
+			o(&modeCfg)
 		}
 	}
 
@@ -133,27 +134,68 @@ func (s *Session) SetCollaborationMode(ctx context.Context, mode CollaborationMo
 		return nil
 	}
 
-	if s.store != nil {
-		if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
-			Mode:            internalplan.Mode(mode),
-			Draft:           draft,
-			DraftStale:      draftStale,
-			DraftStructured: draftStructured,
-		}); pErr != nil {
+	var (
+		modelChanged bool
+		modelEv      ModelConfigChangedEvent
+	)
+	if mode == ModePlan {
+		effectiveProfile := mergeModelProfile(s.planProfiles.PlanProfile, modeCfg.profileOverride)
+		profPlan, pErr := s.prepareRuntimeProfileLocked(effectiveProfile.Model, effectiveProfile.ThinkingLevel)
+		if pErr != nil {
 			s.persistMu.Unlock()
 			return pErr
 		}
+		snap := s.capturePrePlanSnapshotLocked()
+		if s.store != nil {
+			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
+				Mode:            internalplan.ModePlan,
+				Draft:           draft,
+				DraftStale:      draftStale,
+				DraftStructured: draftStructured,
+			}); pErr != nil {
+				s.persistMu.Unlock()
+				return pErr
+			}
+		}
+		s.prePlanSnap = snap
+		s.planMu.Lock()
+		s.planMode = ModePlan
+		s.userOverrodeModelInPlan = false
+		s.userOverrodeThinkingInPlan = false
+		s.planMu.Unlock()
+		modelChanged, modelEv = s.applyRuntimeProfileLocked(profPlan)
+		modelEv.Reason = "plan_enter"
+	} else {
+		_, restoreModel, _, restoreThinking := s.resolvePlanExitProfileDecisionLocked(ModelProfile{})
+		if s.store != nil {
+			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
+				Mode:            internalplan.ModeDefault,
+				Draft:           draft,
+				DraftStale:      draftStale,
+				DraftStructured: draftStructured,
+			}); pErr != nil {
+				s.persistMu.Unlock()
+				return pErr
+			}
+		}
+		modelChanged, modelEv = s.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+		modelEv.Reason = "plan_exit"
+		s.prePlanSnap = prePlanSnapshot{}
+		s.planMu.Lock()
+		s.planMode = ModeDefault
+		s.userOverrodeModelInPlan = false
+		s.userOverrodeThinkingInPlan = false
+		s.planMu.Unlock()
 	}
-
-	s.planMu.Lock()
-	s.planMode = mode
-	s.planMu.Unlock()
 	s.persistMu.Unlock()
 
 	s.emitEvent(CollaborationModeChangedEvent{
 		Old: oldMode,
 		New: mode,
 	})
+	if modelChanged {
+		s.emitEvent(modelEv)
+	}
 	return nil
 }
 
@@ -193,7 +235,18 @@ func (s *Session) RequestPlan(ctx context.Context, taskOrRevision string) (strin
 	draftStructured := s.planDraftStructured
 	s.planMu.RUnlock()
 
+	var (
+		modelChanged bool
+		modelEv      ModelConfigChangedEvent
+	)
 	if oldMode != ModePlan {
+		effectiveProfile := s.planProfiles.PlanProfile
+		profPlan, pErr := s.prepareRuntimeProfileLocked(effectiveProfile.Model, effectiveProfile.ThinkingLevel)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return "", pErr
+		}
+		snap := s.capturePrePlanSnapshotLocked()
 		if s.store != nil {
 			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
 				Mode:            internalplan.ModePlan,
@@ -205,9 +258,14 @@ func (s *Session) RequestPlan(ctx context.Context, taskOrRevision string) (strin
 				return "", pErr
 			}
 		}
+		s.prePlanSnap = snap
 		s.planMu.Lock()
 		s.planMode = ModePlan
+		s.userOverrodeModelInPlan = false
+		s.userOverrodeThinkingInPlan = false
 		s.planMu.Unlock()
+		modelChanged, modelEv = s.applyRuntimeProfileLocked(profPlan)
+		modelEv.Reason = "plan_enter"
 	}
 	hasDraft := draft != ""
 	s.persistMu.Unlock()
@@ -217,6 +275,9 @@ func (s *Session) RequestPlan(ctx context.Context, taskOrRevision string) (strin
 			Old: oldMode,
 			New: ModePlan,
 		})
+		if modelChanged {
+			s.emitEvent(modelEv)
+		}
 	}
 
 	// Atomically hand off from opBusy to stateRunning under stateMu so no
@@ -413,6 +474,11 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		return nil, ErrStaleDraft
 	}
 
+	effectiveExec := s.planProfiles.ExecProfile
+	if opts.ExecProfile != nil {
+		effectiveExec = mergeModelProfile(effectiveExec, *opts.ExecProfile)
+	}
+
 	switch target {
 	case ApprovalFreshSession:
 		var fresh *Session
@@ -424,8 +490,14 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 			if fresh == nil {
 				return nil, errors.New("agent: plan session factory returned nil session")
 			}
+			if effectiveExec.Model != "" || effectiveExec.ThinkingLevel != "" {
+				if err := applyModelProfile(fresh, effectiveExec); err != nil {
+					_ = fresh.Close()
+					return nil, err
+				}
+			}
 		} else {
-			childCfg, activeTools := s.freshSessionConfigLocked(opts.ExecProfile)
+			childCfg, activeTools := s.freshSessionConfigLocked(&effectiveExec)
 			fresh, err = newWithConfig(childCfg)
 			if err != nil {
 				return nil, fmt.Errorf("agent: create fresh plan session: %w", err)
@@ -433,12 +505,6 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 			if err := fresh.narrowActiveToolsTo(activeTools); err != nil {
 				_ = fresh.Close()
 				return nil, fmt.Errorf("agent: sync fresh plan session tools: %w", err)
-			}
-		}
-		if s.planSessionFactory != nil && opts.ExecProfile != nil {
-			if err := applyModelProfile(fresh, *opts.ExecProfile); err != nil {
-				_ = fresh.Close()
-				return nil, err
 			}
 		}
 		planMsg := internalplan.FormatApprovedPlanMessage(draft, s.id)
@@ -449,12 +515,15 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}
 
 		// Exit Plan mode on the parent only after the fresh session is fully ready.
-		delta, pErr := s.exitPlanAfterApproval(draft, draftStructured)
+		delta, modelChanged, modelEv, pErr := s.exitPlanAfterApproval(draft, draftStructured)
 		if pErr != nil {
 			_ = fresh.Close()
 			return nil, pErr
 		}
 		s.emitPlanStateDelta(delta)
+		if modelChanged {
+			s.emitEvent(modelEv)
+		}
 		return &PlanHandoff{
 			Session:             fresh,
 			OldSessionID:        s.id,
@@ -465,16 +534,14 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}, nil
 
 	case ApprovalGoal:
-		// Validate and apply ExecProfile before exiting Plan mode or appending the
-		// approved plan message so failures leave Plan state/history untouched and
-		// pendingPlanLeafID stays equal to the final leafID.
-		if opts.ExecProfile != nil {
-			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
-				return nil, err
-			}
-		}
 		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
 		s.persistMu.Lock()
+		targetModel, restoreModel, targetThinking, restoreThinking := s.resolvePlanExitProfileDecisionLocked(effectiveExec)
+		profPlan, pErr := s.prepareRuntimeProfileLocked(targetModel, targetThinking)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return nil, pErr
+		}
 		if s.store != nil {
 			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
 				Mode:            internalplan.ModeDefault,
@@ -497,6 +564,15 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 			s.persistMu.Unlock()
 			return nil, mErr
 		}
+		restoredChanged, restoredEv := s.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+		appliedChanged, appliedEv := s.applyRuntimeProfileLocked(profPlan)
+		modelChanged := restoredChanged || appliedChanged
+		modelEv := restoredEv
+		if appliedChanged {
+			modelEv = appliedEv
+		}
+		modelEv.Reason = "plan_approve"
+		s.prePlanSnap = prePlanSnapshot{}
 		delta := s.restorePlanStateLocked(internalplan.PersistedState{
 			Mode:            internalplan.ModeDefault,
 			Draft:           draft,
@@ -510,6 +586,9 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}
 		s.goalState.Start(internalplan.NewGoalID(), "Execute this approved plan:\n"+draft, opts.GoalTokenBudget)
 		s.emitPlanStateDelta(delta)
+		if modelChanged {
+			s.emitEvent(modelEv)
+		}
 		s.emitEvent(GoalStateChangedEvent{State: s.GoalState()})
 		return &PlanHandoff{
 			Session:             s,
@@ -521,13 +600,14 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 		}, nil
 
 	default: // ApprovalKeepContext
-		if opts.ExecProfile != nil {
-			if err := applyModelProfileOp(s, *opts.ExecProfile); err != nil {
-				return nil, err
-			}
-		}
 		planMsg := internalplan.FormatApprovedPlanMessage(draft, "")
 		s.persistMu.Lock()
+		targetModel, restoreModel, targetThinking, restoreThinking := s.resolvePlanExitProfileDecisionLocked(effectiveExec)
+		profPlan, pErr := s.prepareRuntimeProfileLocked(targetModel, targetThinking)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return nil, pErr
+		}
 		if s.store != nil {
 			if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
 				Mode:            internalplan.ModeDefault,
@@ -550,6 +630,15 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 			s.persistMu.Unlock()
 			return nil, mErr
 		}
+		restoredChanged, restoredEv := s.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+		appliedChanged, appliedEv := s.applyRuntimeProfileLocked(profPlan)
+		modelChanged := restoredChanged || appliedChanged
+		modelEv := restoredEv
+		if appliedChanged {
+			modelEv = appliedEv
+		}
+		modelEv.Reason = "plan_approve"
+		s.prePlanSnap = prePlanSnapshot{}
 		delta := s.restorePlanStateLocked(internalplan.PersistedState{
 			Mode:            internalplan.ModeDefault,
 			Draft:           draft,
@@ -560,6 +649,9 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 
 		if oldMode != ModeDefault || delta.draftChanged {
 			s.emitPlanStateDelta(delta)
+		}
+		if modelChanged {
+			s.emitEvent(modelEv)
 		}
 		return &PlanHandoff{
 			Session:             s,
@@ -572,9 +664,10 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 	}
 }
 
-func (s *Session) exitPlanAfterApproval(draft string, draftStructured bool) (planStateDelta, error) {
+func (s *Session) exitPlanAfterApproval(draft string, draftStructured bool) (planStateDelta, bool, ModelConfigChangedEvent, error) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	_, restoreModel, _, restoreThinking := s.resolvePlanExitProfileDecisionLocked(ModelProfile{})
 	if s.store != nil {
 		if pErr := s.persistPlanStateLocked(internalplan.PersistedState{
 			Mode:            internalplan.ModeDefault,
@@ -582,15 +675,19 @@ func (s *Session) exitPlanAfterApproval(draft string, draftStructured bool) (pla
 			DraftStale:      false,
 			DraftStructured: draftStructured,
 		}); pErr != nil {
-			return planStateDelta{}, pErr
+			return planStateDelta{}, false, ModelConfigChangedEvent{}, pErr
 		}
 	}
-	return s.restorePlanStateLocked(internalplan.PersistedState{
+	modelChanged, modelEv := s.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+	modelEv.Reason = "plan_exit"
+	s.prePlanSnap = prePlanSnapshot{}
+	delta := s.restorePlanStateLocked(internalplan.PersistedState{
 		Mode:            internalplan.ModeDefault,
 		Draft:           draft,
 		DraftStale:      false,
 		DraftStructured: draftStructured,
-	}), nil
+	})
+	return delta, modelChanged, modelEv, nil
 }
 
 func (s *Session) narrowActiveToolsTo(allowed []string) error {
@@ -672,81 +769,132 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) (sessionCo
 		childCfg.allowedTools = activeBuiltins
 	}
 
+	var effExec ModelProfile
+	if execProfile != nil {
+		effExec = *execProfile
+	}
+	targetModel, restoreModel, targetThinking, restoreThinking := s.resolvePlanExitProfileDecisionLocked(effExec)
+
 	childCfg.parentSessionID = s.id
 	curModel := s.model
-	childCfg.model = s.model
-	childCfg.modelSet = s.model != ""
-	if s.providerExplicit {
-		childCfg.provider = s.env.ProviderName
-		childCfg.providerSet = s.env.ProviderName != ""
+	if restoreModel && s.prePlanSnap.valid {
+		snap := s.prePlanSnap
+		childCfg.model = snap.model
+		childCfg.modelSet = snap.model != ""
+		if snap.providerExplicit {
+			childCfg.provider = snap.providerName
+			childCfg.providerSet = snap.providerName != ""
+		} else {
+			childCfg.provider = ""
+			childCfg.providerSet = false
+		}
+		childCfg.baseURL = snap.baseURL
+		childCfg.baseURLSet = snap.baseURL != ""
+		childCfg.protocol = snap.protocol
+		childCfg.protocolSet = snap.protocol != ""
+		if childCfg.appCfg != nil {
+			childCfg.appCfg.Provider = ""
+			childCfg.appCfg.BaseURL = ""
+			childCfg.appCfg.Protocol = ""
+			childCfg.appCfg.APIKey = ""
+		}
+		switch {
+		case s.creds != nil && snap.providerName != "" && s.creds.OverrideKey(snap.providerName) != "":
+			childCfg.apiKey = s.creds.OverrideKey(snap.providerName)
+		case snap.providerName != "" &&
+			snap.providerName == s.baseProvName &&
+			snap.baseURL == s.baseEndpointURL &&
+			snap.protocol == s.baseEndpointProto &&
+			s.apiKey != "":
+			childCfg.apiKey = s.apiKey
+		default:
+			childCfg.apiKey = ""
+		}
+		if childCfg.modelEntry != nil {
+			entryID := strings.TrimSpace(childCfg.modelEntry.ID)
+			if entryID != "" && entryID != snap.model && entryID != snap.modelAlias {
+				childCfg.modelEntry = nil
+			}
+		}
+		curModel = snap.model
 	} else {
-		childCfg.provider = ""
-		childCfg.providerSet = false
+		childCfg.model = s.model
+		childCfg.modelSet = s.model != ""
+		if s.providerExplicit {
+			childCfg.provider = s.env.ProviderName
+			childCfg.providerSet = s.env.ProviderName != ""
+		} else {
+			childCfg.provider = ""
+			childCfg.providerSet = false
+		}
+		childCfg.baseURL = s.baseURL
+		childCfg.baseURLSet = s.baseURL != ""
+		childCfg.protocol = s.protocol
+		childCfg.protocolSet = s.protocol != ""
+		// Always clear constructor-time appCfg routing/credential defaults so
+		// applyConfigDefaults never re-injects stale provider/baseURL/apiKey after
+		// runtime SetModel or SwitchLeaf.
+		if childCfg.appCfg != nil {
+			childCfg.appCfg.Provider = ""
+			childCfg.appCfg.BaseURL = ""
+			childCfg.appCfg.Protocol = ""
+			childCfg.appCfg.APIKey = ""
+		}
+		// Carry an explicit credential override strictly for the active provider
+		// (including keys supplied via SetModel + WithModelAPIKey). Never leak a
+		// different provider's key or fall back to a stale endpoint binding.
+		switch {
+		case s.creds != nil && s.env.ProviderName != "" && s.creds.OverrideKey(s.env.ProviderName) != "":
+			childCfg.apiKey = s.creds.OverrideKey(s.env.ProviderName)
+		case s.env.ProviderName != "" &&
+			s.env.ProviderName == s.baseProvName &&
+			s.baseURL == s.baseEndpointURL &&
+			s.protocol == s.baseEndpointProto &&
+			s.apiKey != "":
+			childCfg.apiKey = s.apiKey
+		default:
+			childCfg.apiKey = ""
+		}
+		if childCfg.modelEntry != nil {
+			entryID := strings.TrimSpace(childCfg.modelEntry.ID)
+			if entryID != "" && entryID != s.model && entryID != s.modelAlias {
+				childCfg.modelEntry = nil
+			}
+		}
 	}
-	childCfg.baseURL = s.baseURL
-	childCfg.baseURLSet = s.baseURL != ""
-	childCfg.protocol = s.protocol
-	childCfg.protocolSet = s.protocol != ""
-	childCfg.thinking = string(s.runCfg.ThinkingLevel)
-	childCfg.thinkingSet = s.runCfg.ThinkingLevel != ""
+	if restoreThinking && s.prePlanSnap.valid {
+		childCfg.thinking = string(s.prePlanSnap.thinking)
+		childCfg.thinkingSet = s.prePlanSnap.thinking != ""
+	} else {
+		childCfg.thinking = string(s.runCfg.ThinkingLevel)
+		childCfg.thinkingSet = s.runCfg.ThinkingLevel != ""
+	}
 	if s.env.Cwd != "" {
 		childCfg.workingDir = s.env.Cwd
 		childCfg.workingDirSet = true
 	}
-	// Always clear constructor-time appCfg routing/credential defaults so
-	// applyConfigDefaults never re-injects stale provider/baseURL/apiKey after
-	// runtime SetModel or SwitchLeaf.
-	if childCfg.appCfg != nil {
-		childCfg.appCfg.Provider = ""
-		childCfg.appCfg.BaseURL = ""
-		childCfg.appCfg.Protocol = ""
-		childCfg.appCfg.APIKey = ""
-	}
-	// Carry an explicit credential override strictly for the active provider
-	// (including keys supplied via SetModel + WithModelAPIKey). Never leak a
-	// different provider's key or fall back to a stale endpoint binding.
-	switch {
-	case s.creds != nil && s.env.ProviderName != "" && s.creds.OverrideKey(s.env.ProviderName) != "":
-		childCfg.apiKey = s.creds.OverrideKey(s.env.ProviderName)
-	case s.env.ProviderName != "" &&
-		s.env.ProviderName == s.baseProvName &&
-		s.baseURL == s.baseEndpointURL &&
-		s.protocol == s.baseEndpointProto &&
-		s.apiKey != "":
-		childCfg.apiKey = s.apiKey
-	default:
-		childCfg.apiKey = ""
-	}
-	if childCfg.modelEntry != nil {
-		entryID := strings.TrimSpace(childCfg.modelEntry.ID)
-		if entryID != "" && entryID != s.model && entryID != s.modelAlias {
+	s.persistMu.Unlock()
+
+	if targetModel != "" {
+		childCfg.model = targetModel
+		childCfg.modelSet = true
+		if targetModel != curModel {
+			// Clear parent routing, explicit modelEntry, and API key so switching
+			// ExecProfile.Model across providers never leaks the parent credential
+			// or reuses the parent's custom baseURL/sampling entry.
+			childCfg.provider = ""
+			childCfg.providerSet = false
+			childCfg.baseURL = ""
+			childCfg.baseURLSet = false
+			childCfg.protocol = ""
+			childCfg.protocolSet = false
+			childCfg.apiKey = ""
 			childCfg.modelEntry = nil
 		}
 	}
-	s.persistMu.Unlock()
-
-	if execProfile != nil {
-		if m := strings.TrimSpace(execProfile.Model); m != "" {
-			childCfg.model = m
-			childCfg.modelSet = true
-			if m != curModel {
-				// Clear parent routing, explicit modelEntry, and API key so switching
-				// ExecProfile.Model across providers never leaks the parent credential
-				// or reuses the parent's custom baseURL/sampling entry.
-				childCfg.provider = ""
-				childCfg.providerSet = false
-				childCfg.baseURL = ""
-				childCfg.baseURLSet = false
-				childCfg.protocol = ""
-				childCfg.protocolSet = false
-				childCfg.apiKey = ""
-				childCfg.modelEntry = nil
-			}
-		}
-		if tl := strings.TrimSpace(execProfile.ThinkingLevel); tl != "" {
-			childCfg.thinking = tl
-			childCfg.thinkingSet = true
-		}
+	if targetThinking != "" {
+		childCfg.thinking = targetThinking
+		childCfg.thinkingSet = true
 	}
 	return childCfg, activeTools
 }
@@ -829,6 +977,8 @@ func (s *Session) restorePlanStateLocked(st internalplan.PersistedState) planSta
 	s.planDraft = st.Draft
 	s.planDraftStale = st.DraftStale
 	s.planDraftStructured = st.DraftStructured
+	s.userOverrodeModelInPlan = st.UserOverrodeModel
+	s.userOverrodeThinkingInPlan = st.UserOverrodeThinking
 	s.planMu.Unlock()
 	return planStateDelta{
 		modeChanged:  oldMode != targetMode,
