@@ -44,7 +44,7 @@ var gitInspectSchema = json.RawMessage(`{
 		},
 		"path": {
 			"type": "string",
-			"description": "Optional file or directory path relative to repo root"
+			"description": "Optional file or directory path relative to the current working directory"
 		},
 		"base_ref": {
 			"type": "string",
@@ -130,11 +130,32 @@ func (t *GitInspectTool) Execute(ctx context.Context, _ string, args json.RawMes
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	env := scrubbedGitEnv(os.Environ())
+	dynamicOverrides, cfgErr := dynamicGitConfigOverrides(runCtx, t.Dir, env)
+	if cfgErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return errorResult(fmt.Sprintf("git_inspect: timed out after %s", timeout)), nil
+		}
+		if ctx.Err() != nil {
+			return errorResult(fmt.Sprintf("git_inspect: canceled: %v", ctx.Err())), nil
+		}
+		return errorResult("git_inspect: " + cfgErr.Error()), nil
+	}
+	if len(dynamicOverrides) > 0 {
+		// Insert dynamic -c overrides immediately before the subcommand so
+		// local/global/included filter, diff driver, and gpg keys are neutralized.
+		fullArgs := make([]string, 0, len(dynamicOverrides)+len(gitArgs))
+		fullArgs = append(fullArgs, gitArgs[:2]...)
+		fullArgs = append(fullArgs, dynamicOverrides...)
+		fullArgs = append(fullArgs, gitArgs[2:]...)
+		gitArgs = fullArgs
+	}
+
 	cmd := exec.CommandContext(runCtx, "git", gitArgs...)
 	if t.Dir != "" {
 		cmd.Dir = t.Dir
 	}
-	cmd.Env = scrubbedGitEnv(os.Environ())
+	cmd.Env = env
 	procgroup.Configure(cmd)
 
 	capBuf := &cappedBuffer{limit: gitInspectHardCaptureCap}
@@ -234,6 +255,8 @@ func buildGitInspectArgs(a gitInspectArgs) ([]string, error) {
 		"-c", "core.editor=true",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=",
+		"-c", "core.askPass=true",
+		"-c", "core.attributesFile=",
 		"-c", "diff.external=",
 		"-c", "interactive.diffFilter=",
 		"-c", "pager.diff=cat",
@@ -243,6 +266,11 @@ func buildGitInspectArgs(a gitInspectArgs) ([]string, error) {
 		"-c", "pager.status=cat",
 		"-c", "protocol.ext.allow=never",
 		"-c", "credential.helper=",
+		"-c", "log.showSignature=false",
+		"-c", "gpg.program=true",
+		"-c", "gpg.openpgp.program=true",
+		"-c", "gpg.x509.program=true",
+		"-c", "gpg.ssh.program=true",
 	}
 
 	switch op {
@@ -281,7 +309,7 @@ func buildGitInspectArgs(a gitInspectArgs) ([]string, error) {
 		if a.MaxCount != nil {
 			count = *a.MaxCount
 		}
-		args = append(args, "log", "--oneline", "--decorate", "--no-color", "--no-ext-diff", "--no-textconv", "-n", strconv.Itoa(count))
+		args = append(args, "log", "--oneline", "--decorate", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature", "-n", strconv.Itoa(count))
 		args = appendGitRefRange(args, baseRef, headRef)
 		if relPath != "" {
 			args = append(args, "--", relPath)
@@ -296,7 +324,7 @@ func buildGitInspectArgs(a gitInspectArgs) ([]string, error) {
 		} else if baseRef != "" {
 			ref = baseRef
 		}
-		args = append(args, "show", "--stat", "--patch", "--format=medium", "--no-color", "--no-ext-diff", "--no-textconv", ref)
+		args = append(args, "show", "--stat", "--patch", "--format=medium", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature", ref)
 		if relPath != "" {
 			args = append(args, "--", relPath)
 		}
@@ -365,7 +393,7 @@ func validateGitPath(raw string) (string, error) {
 		return "", errors.New("must not be whitespace-only")
 	}
 	if filepath.IsAbs(raw) || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) {
-		return "", errors.New("must be relative to the repository root")
+		return "", errors.New("must be relative to the current working directory")
 	}
 	if len(raw) >= 2 && raw[1] == ':' {
 		return "", errors.New("must not include a drive prefix")
@@ -376,9 +404,81 @@ func validateGitPath(raw string) (string, error) {
 	slashPath := strings.ReplaceAll(raw, `\`, "/")
 	cleaned := path.Clean(slashPath)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", errors.New("must not traverse outside the repository root")
+		return "", errors.New("must not traverse outside the current working directory")
 	}
 	return raw, nil
+}
+
+// dynamicGitConfigOverrides inspects effective git config (including
+// include.path files) via the pure-read `git config` subcommand and returns
+// `-c` overrides neutralizing filter.<name>.{clean,smudge,process,required},
+// diff.<name>.{command,textconv}, and gpg.{,*.}program.
+func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git",
+		"--no-pager",
+		"--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=",
+		"config",
+		"--includes",
+		"--name-only",
+		"--get-regexp", `^(filter|diff|gpg)\.`,
+	)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = env
+	procgroup.Configure(cmd)
+
+	capBuf := &cappedBuffer{limit: 256 << 10}
+	cmd.Stdout = capBuf
+	cmd.Stderr = capBuf
+	err := cmd.Run()
+	out := capBuf.buf.String()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			// Exit code 1 means no keys matched the regexp.
+			return nil, nil
+		}
+		if strings.Contains(strings.ToLower(out), "not a git repository") {
+			// Defer to main command for the consistent friendly error.
+			return nil, nil
+		}
+		// Any other failure reading config fails closed so a malicious
+		// filter/diff/gpg key can never slip past unneutralized.
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("failed to inspect git config safely: %s", truncateToBudget(msg, 1024))
+	}
+
+	seen := make(map[string]struct{})
+	var overrides []string
+	for _, line := range strings.Split(out, "\n") {
+		key := strings.TrimSpace(line)
+		if key == "" || strings.Contains(key, "=") {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		lower := strings.ToLower(key)
+		switch {
+		case strings.HasPrefix(lower, "filter.") && (strings.HasSuffix(lower, ".clean") || strings.HasSuffix(lower, ".smudge") || strings.HasSuffix(lower, ".process")):
+			overrides = append(overrides, "-c", key+"=")
+		case strings.HasPrefix(lower, "filter.") && strings.HasSuffix(lower, ".required"):
+			overrides = append(overrides, "-c", key+"=false")
+		case strings.HasPrefix(lower, "diff.") && (strings.HasSuffix(lower, ".command") || strings.HasSuffix(lower, ".textconv")):
+			overrides = append(overrides, "-c", key+"=")
+		case lower == "gpg.program" || (strings.HasPrefix(lower, "gpg.") && strings.HasSuffix(lower, ".program")):
+			overrides = append(overrides, "-c", key+"=true")
+		}
+	}
+	return overrides, nil
 }
 
 var strippedGitEnvKeys = map[string]struct{}{
