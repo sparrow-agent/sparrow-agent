@@ -596,6 +596,16 @@ type Config struct {
 	Workspace  WorkspaceConfig    `toml:"workspace,omitempty" json:"workspace,omitempty"`
 	Semantic   SemanticConfig     `toml:"semantic,omitempty" json:"semantic,omitempty"`
 	Review     ReviewConfig       `toml:"review,omitempty" json:"review,omitempty"`
+	Plan       PlanSettings       `toml:"plan,omitempty" json:"plan,omitempty"`
+}
+
+// PlanSettings is the [plan] TOML table for dual-phase Plan/Exec model and
+// reasoning-effort overrides.
+type PlanSettings struct {
+	Model             string `toml:"model,omitempty" json:"model,omitempty"`
+	ThinkingLevel     string `toml:"thinking_level,omitempty" json:"thinkingLevel,omitempty"`
+	ExecModel         string `toml:"exec_model,omitempty" json:"execModel,omitempty"`
+	ExecThinkingLevel string `toml:"exec_thinking_level,omitempty" json:"execThinkingLevel,omitempty"`
 }
 
 // ReviewConfig is the [review] TOML table for automatic delivery verification
@@ -861,6 +871,12 @@ func Validate(cfg Config) []Diagnostic {
 	}
 	if rl := cfg.Review.EffectiveLevel(); rl != "minimal" && rl != "standard" && rl != "thorough" {
 		addErr("review.level", fmt.Sprintf("invalid review.level %q (want minimal|standard|thorough)", cfg.Review.Level))
+	}
+	if _, err := ParseThinkingLevel(cfg.Plan.ThinkingLevel); err != nil {
+		addErr("plan.thinking_level", err.Error())
+	}
+	if _, err := ParseThinkingLevel(cfg.Plan.ExecThinkingLevel); err != nil {
+		addErr("plan.exec_thinking_level", err.Error())
 	}
 	for _, ev := range slices.Sorted(maps.Keys(cfg.Hooks)) {
 		for _, m := range cfg.Hooks[ev] {

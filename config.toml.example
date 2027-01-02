@@ -334,3 +334,13 @@ no_skills = false
 # [review]
 # enabled = false
 # level = "standard" # minimal | standard | thorough
+
+# Dual-phase model and reasoning-effort profiles for Plan mode (SDK & future CLI).
+# Changes apply in memory per session only and never overwrite config.toml.
+# Empty fields keep/restore the pre-plan snapshot (respecting manual overrides
+# made while in Plan mode).
+# [plan]
+# model = "claude-opus-4-8"
+# thinking_level = "high"     # off | minimal | low | medium | high | xhigh | max
+# exec_model = ""
+# exec_thinking_level = "medium"
