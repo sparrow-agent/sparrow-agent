@@ -47,7 +47,7 @@ CLI 同时支持**无头（headless）脚本模式**与**交互式界面（默�
 
 - **两种模式**：无头 `-p` 一次性执行（适合脚本 / CI），或进入交互式界面（终端默认全屏 TUI，`--no-tui` 为行式 REPL）。
 - **多 Provider**：内置 38 个 Provider（OpenRouter 默认、Anthropic、OpenAI、DeepSeek、智谱、Moonshot、MiniMax、本地 Ollama 等），也支持任意 OpenAI / Anthropic 兼容端点。
-- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash`）/ `webfetch` / `websearch` / `memory_search` / `task` / `schedule_*`（完整清单见[内置工具](#内置工具)）。
+- **内置工具集**：`read` / `write` / `edit` / `grep` / `find` / `git_inspect` / `bash`（支持 `run_in_background` 后台执行，配套 `bash_output` / `kill_bash`）/ `webfetch` / `websearch` / `memory_search` / `task` / `schedule_*`（完整清单见[内置工具](#内置工具)）。
 - **会话续跑与导出**：`--list-sessions` / `--resume` / `--continue`，以及 `sparrow session export` 导出 Markdown / JSONL / HTML。
 - **stream-json 输出**：逐行 JSON 事件，首个 `agent_start` 事件携带 `sessionId`，便于调用方关联。
 - **系统提示词分层组装**：base 指令 + 环境块 + `AGENTS.md`（general→specific）+ `--append-system-prompt`。
@@ -348,6 +348,7 @@ sparrow -P anthropic -m claude-sonnet-5-5 -p "..."
 | `edit` | 精确字符串替换（`old_string` 需唯一，除非 `replace_all`），返回 diff |
 | `grep` | 正则检索文件内容，支持 glob 过滤，跳过 `.gitignore` 路径。有固定前缀时优先调用 PATH 中的 `rg` 筛选已授权文件，Go 复核匹配。缺失、失败或不兼容时使用 Go，最多返回 1000 条 |
 | `find` | 按文件名 glob 查找文件，跳过 `.gitignore` 路径 |
+| `git_inspect` | 只读 Git 检查（`status` / `diff` / `log` / `show` / `branches`，支持 `diff` 的 `staged`、`path`、`base_ref`/`head_ref`、`max_count`）。不经 shell，禁用外部 diff/textconv/fsmonitor/hooks 与可选索引写锁（`GIT_OPTIONAL_LOCKS=0`），Plan 模式默认放行，可通过 `--disallowed-tools git_inspect` 移除 |
 | `bash` | 执行 shell 命令，流式 stdout/stderr，支持超时与取消；`run_in_background` 可转入后台 |
 | `bash_output` | 读取后台 bash 任务的增量输出 |
 | `kill_bash` | 终止后台 bash 任务 |
@@ -479,7 +480,7 @@ sparrow session export <session-id> [--format md|json|html] [--output path] \
 - **会话管理**：`/session`、`/status`、`/export`、`/import`、`/copy`、`/fork`、`/clone`、`/tree`、`/rewind`、`/exit`（别名 `/quit`）。
 - **上下文与记忆**：`/compact`、`/memory`（持久化记忆、无限上下文与 dream 状态报告，已列入 `/help` 与补全）、`/rebuild`（从 checkpoint 重建上下文，已列入 `/help` 与补全）、`/dream [status|--dry-run]`（TUI 与 REPL 均支持：手动整理、`--dry-run` 预演、`status` 查看状态与 `[dream].model`；TUI 运行中按 Esc/Ctrl+C 取消，启动时按 `[dream].enabled` 与到期时间自动后台整理）。整理会调用模型产生额外 token 消耗；`[dream].model` 指定整理模型（支持 `[[models]]` 条目与连接），留空继承当前会话实时模型（含会话内 `/model` 切换与启动 `--model`/`--base-url`/`--thinking-level` 覆盖，API Key 经环境变量而非命令行参数传给子进程）；预演不新建 `index.db`、不写状态文件。索引记录真实检索的召回次数与最近召回时间（`recall_count` / `last_recalled_at`）并作为整理保守度参考，预演、诊断和内部预测检索不增加召回次数。
 - **本地 Shell 与 Shell 逃逸**：在 TUI 或 `--no-tui` REPL 输入行以 `!` 开头可在当前工作目录直接执行 shell 命令（不启动模型轮次）：`!<cmd>` 实时打印输出并把有界输出作为 `<bash-input>`/`<bash-output>` 上下文写入会话供后续模型轮次参考；`!!<cmd>` 为**纯本地 Shell 逃逸**（对标 Claude Code / Codex 的 `!` 与上游 pigo 的 `!`），实时输出只展示在终端/TUI 卡片中，**不进入对话上下文、不持久化到会话文件**。单独输入 `!` 或 `!!` 打印用法提示；`![alt](path)` 仍按 Markdown 图片处理。支持进程组取消（REPL Ctrl-C、TUI Esc/Ctrl+C）、只读计划模式禁用及远程输入拒绝。Unix 下优先使用 `$SHELL`（回退 `bash` / `sh`），Windows 优先 `bash`（回退 PowerShell / `cmd`）。
-- **只读计划**　TUI 和终端 REPL 空闲时按 Shift+Tab 或使用 `/plan [on|off]` 切换，`/plan 任务` 开始规划。只向模型展示并允许执行 `read`、`grep`、`find`（如有注册也允许 `ls`），拒绝写入、编辑、Shell、调度、子任务及未识别的扩展工具。用户配置的钩子仍会运行。`/plan off` 保留当前会话草案，`/plan status` 查看，`/plan proceed` 执行一次，`/plan goal` 转为自主任务。切换会话或重启后不保留模式状态。SDK 层（`agent.Session`）额外支持 `[plan]` 双阶段模型与思考力度配置（`model` / `thinking_level` / `exec_model` / `exec_thinking_level`），切换仅作用于会话内存态且不写回 `config.toml`。
+- **只读计划**　TUI 和终端 REPL 空闲时按 Shift+Tab 或使用 `/plan [on|off]` 切换，`/plan 任务` 开始规划。只向模型展示并允许执行 `read`、`grep`、`find`、`git_inspect`（如有注册也允许 `ls`），仍拒绝裸 `bash`、写入、编辑、调度、子任务及未识别的扩展工具。用户配置的钩子仍会运行。`/plan off` 保留当前会话草案，`/plan status` 查看，`/plan proceed` 执行一次，`/plan goal` 转为自主任务。切换会话或重启后不保留模式状态。SDK 层（`agent.Session`）额外支持 `[plan]` 双阶段模型与思考力度配置（`model` / `thinking_level` / `exec_model` / `exec_thinking_level`），切换仅作用于会话内存态且不写回 `config.toml`。
 - **自主任务与侧线**　两端用 `/goal [--tokens N] 目标` 开始，`/goal` 查看，`/goal pause|resume|cancel|clear` 暂停、续跑、取消或清空。每次启动或恢复最多 25 轮，连续 3 轮无成功工具调用自动暂停。每轮后核算输出 token 软预算，续跑重置预算，可能产生额外请求。完成时须单独调用 `goal_complete`，并引用上一轮成功检查输出的至少 4 个字符。程序核对引文来源，任务是否达标仍需判断。`/btw [question]` 基于主上下文副本回答侧线问题，不写入主会话。
 - **验收**：`/verify [--deep [--agent CONNECTION] | --diff | --last | --status]`、`/behavior diff|bisect|shrink BASE TARGET`（在隔离 worktree 中运行项目检查，不启动模型轮次；也接受“验收刚才的改动”等中文独立指令，见「独立验收」一节）。
 - **信任与远程**：`/trust`、`/remote-control [stop|status]`（启动局域网 HTTP+WebSocket 镜像，手机/浏览器可配对查看输出、提交 prompt 与处理工具确认）。

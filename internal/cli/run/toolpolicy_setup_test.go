@@ -493,16 +493,24 @@ func TestPlanModeToolsFallbackForBashOnly(t *testing.T) {
 		t.Fatal("expected temporary read-only registry for bash-only Plan Mode")
 	}
 	got := names(tools)
-	if strings.Join(got, ",") != "read,grep,find" {
-		t.Fatalf("bash-only Plan Mode tools = %v, want [read grep find]", got)
+	if strings.Join(got, ",") != "read,grep,find,git_inspect" {
+		t.Fatalf("bash-only Plan Mode tools = %v, want [read grep find git_inspect]", got)
 	}
 
 	// tool_profile=bash-only with explicit --disallowed-tools read omits read.
 	denyReadPol := NewToolPolicy([]string{"bash"}, []string{"read"})
 	denyReadPol.FromProfile = true
 	denyTools, denyReg := PlanModeTools(dir, bashOnly, denyReadPol)
-	if denyReg == nil || strings.Join(names(denyTools), ",") != "grep,find" {
-		t.Fatalf("bash-only + deny read Plan Mode tools = %v, want [grep find]", names(denyTools))
+	if denyReg == nil || strings.Join(names(denyTools), ",") != "grep,find,git_inspect" {
+		t.Fatalf("bash-only + deny read Plan Mode tools = %v, want [grep find git_inspect]", names(denyTools))
+	}
+
+	// tool_profile=bash-only with explicit --disallowed-tools git_inspect omits git_inspect.
+	denyGitPol := NewToolPolicy([]string{"bash"}, []string{"git_inspect"})
+	denyGitPol.FromProfile = true
+	denyGitTools, denyGitReg := PlanModeTools(dir, bashOnly, denyGitPol)
+	if denyGitReg == nil || strings.Join(names(denyGitTools), ",") != "read,grep,find" {
+		t.Fatalf("bash-only + deny git_inspect Plan Mode tools = %v, want [read grep find]", names(denyGitTools))
 	}
 
 	// Explicit --allowed-tools bash (FromProfile=false) must NOT widen in Plan Mode.

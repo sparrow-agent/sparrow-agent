@@ -661,3 +661,67 @@ func TestPlanDraftUpdatedEventOnSwitchLeafAndReset(t *testing.T) {
 		t.Fatalf("modeEvs = %+v, want single plan->default transition", modeEvs)
 	}
 }
+
+func TestPlanModeAllowsGitInspectAndRespectsDisallowedPolicy(t *testing.T) {
+	dir := t.TempDir()
+	s := newReminderTestSession(t, WithWorkingDir(dir), WithPlan())
+
+	var sawTools []string
+	var sawGitInspectResult string
+	step := 0
+	s.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		step++
+		if step == 1 {
+			for _, tl := range llmCtx.Tools {
+				sawTools = append(sawTools, tl.Name())
+			}
+			return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+				Content: agentcore.ContentList{
+					agentcore.ToolCallContent{ID: "gi-1", Name: "git_inspect", Arguments: mustRawJSON(t, map[string]any{"op": "status"})},
+				},
+				StopReason: agentcore.StopReasonToolUse,
+			})
+		}
+		for _, m := range llmCtx.Messages {
+			if tr, ok := m.(agentcore.ToolResultMessage); ok && tr.ToolCallID == "gi-1" {
+				sawGitInspectResult = planTestMsgText(tr)
+			}
+		}
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("done")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "check git status"); err != nil {
+		t.Fatalf("RequestPlan: %v", err)
+	}
+	if !slices.Contains(sawTools, "git_inspect") {
+		t.Fatalf("Plan mode must expose git_inspect, got %v", sawTools)
+	}
+	if slices.Contains(sawTools, "bash") {
+		t.Fatalf("Plan mode must still exclude bare bash, got %v", sawTools)
+	}
+	if !strings.Contains(strings.ToLower(sawGitInspectResult), "not a git repository") {
+		t.Fatalf("unexpected git_inspect result on non-git dir: %q", sawGitInspectResult)
+	}
+
+	// WithDisallowedTools("git_inspect") must remove it in both default and Plan mode.
+	restricted := newReminderTestSession(t, WithWorkingDir(dir), WithDisallowedTools("git_inspect"), WithPlan())
+	if slices.Contains(restricted.ToolNames(), "git_inspect") {
+		t.Fatalf("disallowed git_inspect leaked into default tools: %v", restricted.ToolNames())
+	}
+	var restrictedPlanTools []string
+	restricted.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		for _, tl := range llmCtx.Tools {
+			restrictedPlanTools = append(restrictedPlanTools, tl.Name())
+		}
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("ok")},
+		})
+	}
+	if _, err := restricted.RequestPlan(context.Background(), "plan without git_inspect"); err != nil {
+		t.Fatalf("RequestPlan(restricted): %v", err)
+	}
+	if slices.Contains(restrictedPlanTools, "git_inspect") {
+		t.Fatalf("disallowed git_inspect leaked into Plan mode tools: %v", restrictedPlanTools)
+	}
+}
