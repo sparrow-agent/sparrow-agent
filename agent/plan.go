@@ -702,16 +702,19 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) (sessionCo
 		childCfg.appCfg.Protocol = ""
 		childCfg.appCfg.APIKey = ""
 	}
-	// Carry s.apiKey only when the active provider and endpoint match the
-	// parent's original construction binding; otherwise resolve strictly for the
-	// active provider without leaking cross-provider credentials.
-	if s.env.ProviderName != "" &&
+	// Carry an explicit credential override strictly for the active provider
+	// (including keys supplied via SetModel + WithModelAPIKey). Never leak a
+	// different provider's key or fall back to a stale endpoint binding.
+	switch {
+	case s.creds != nil && s.env.ProviderName != "" && s.creds.OverrideKey(s.env.ProviderName) != "":
+		childCfg.apiKey = s.creds.OverrideKey(s.env.ProviderName)
+	case s.env.ProviderName != "" &&
 		s.env.ProviderName == s.baseProvName &&
 		s.baseURL == s.baseEndpointURL &&
 		s.protocol == s.baseEndpointProto &&
-		s.apiKey != "" {
+		s.apiKey != "":
 		childCfg.apiKey = s.apiKey
-	} else {
+	default:
 		childCfg.apiKey = ""
 	}
 	if childCfg.modelEntry != nil {

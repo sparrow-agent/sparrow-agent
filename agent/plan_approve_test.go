@@ -629,6 +629,21 @@ func TestFreshSessionInheritsNarrowedToolSetAndIsolatesExecCredentials(t *testin
 	if swCfg.appCfg != nil && (swCfg.appCfg.APIKey != "" || swCfg.appCfg.Provider != "" || swCfg.appCfg.BaseURL != "" || swCfg.appCfg.Protocol != "") {
 		t.Fatalf("stale appCfg routing/credentials leaked: %+v", swCfg.appCfg)
 	}
+
+	// 5. SetModel with explicit WithModelAPIKey on a non-base provider is inherited
+	// strictly for that active provider.
+	if err := switched.SetModel("claude-opus-4-8", WithModelProvider("anthropic"), WithModelBaseURL("http://127.0.0.1:2", "anthropic"), WithModelAPIKey("anthropic-explicit-secret")); err != nil {
+		t.Fatalf("SetModel(anthropic explicit key): %v", err)
+	}
+	swExplicitCfg, _ := switched.freshSessionConfigLocked(nil)
+	if swExplicitCfg.apiKey != "anthropic-explicit-secret" {
+		t.Fatalf("expected explicit anthropic key to be inherited, got %q", swExplicitCfg.apiKey)
+	}
+	// Switching ExecProfile.Model away clears that override again.
+	swOtherCfg, _ := switched.freshSessionConfigLocked(&ModelProfile{Model: "gpt-4o"})
+	if swOtherCfg.apiKey != "" {
+		t.Fatalf("explicit anthropic key leaked to ExecProfile.Model=gpt-4o: %q", swOtherCfg.apiKey)
+	}
 }
 
 type testExt struct {
