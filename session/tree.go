@@ -12,6 +12,10 @@ import (
 // dynamic active tool-set updates along a session branch.
 const ToolSetCustomType = "sparrow.tool_set"
 
+// PlanStateCustomType is the EntryTypeCustom discriminator used to persist
+// collaboration mode and plan draft state along a session branch.
+const PlanStateCustomType = "sparrow.plan_state"
+
 type toolSetPayload struct {
 	Tools []string `json:"tools"`
 }

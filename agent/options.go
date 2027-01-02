@@ -51,6 +51,8 @@ type sessionConfig struct {
 	approvalToolsSet    bool
 	hooks               []Hooks
 	extensions          []Extension
+	planMode            CollaborationMode
+	planModeSet         bool
 }
 
 // Option configures a Session at construction time. Options are applied in the
@@ -339,5 +341,26 @@ func WithHooks(h Hooks) Option {
 func WithExtensions(exts ...Extension) Option {
 	return func(c *sessionConfig) {
 		c.extensions = append(c.extensions, exts...)
+	}
+}
+
+// WithPlan configures the session's collaboration mode at construction or
+// resume time. Called with no options it enables [ModePlan]. Pass
+// [WithInitialMode] to select a specific initial collaboration mode.
+func WithPlan(opts ...PlanOption) Option {
+	return func(c *sessionConfig) {
+		cfg := planModeConfig{
+			mode:    ModePlan,
+			modeSet: true,
+		}
+		for _, o := range opts {
+			if o != nil {
+				o(&cfg)
+			}
+		}
+		if cfg.modeSet {
+			c.planMode = cfg.mode
+			c.planModeSet = true
+		}
 	}
 }

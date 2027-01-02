@@ -147,7 +147,7 @@ func (s *Session) installHooksAndApproval() {
 					args = append(json.RawMessage(nil), dec.UpdatedArgs...)
 					call.Arguments = args
 					argsRewritten = true
-					if reg := s.runCfg.Batch.Registry; reg != nil {
+					if reg := s.currentBatchRegistry(); reg != nil {
 						if errs := reg.Validate(call.Name, args); len(errs) > 0 {
 							vr := agenttool.ValidationErrorResult(call.Name, errs)
 							return &agentcore.BeforeToolCallDecision{
