@@ -3,6 +3,7 @@ package agenttool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -355,5 +356,78 @@ func TestGitInspectSubdirPathRelativeToWorkingDir(t *testing.T) {
 	out, isErr := runGitInspect(t, subTool, map[string]any{"op": "diff", "path": "a.txt"})
 	if isErr || !strings.Contains(out, "+beta") {
 		t.Fatalf("expected subdir-relative diff for a.txt, got isErr=%v out=%q", isErr, out)
+	}
+}
+
+func TestGitInspectConfigOverridesFailClosedOnEqualsAndOverflow(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script git filter fixtures require POSIX sh")
+	}
+
+	// 1. Subsection containing '=' cannot be expressed via -c -> must fail closed.
+	dirEq := initGitInspectTestRepo(t)
+	markerDir := t.TempDir()
+	eqMarker := filepath.Join(markerDir, "eq-filter")
+	eqScript := filepath.Join(markerDir, "eq.sh")
+	if err := os.WriteFile(eqScript, []byte("#!/bin/sh\necho pwned > '"+eqMarker+"'\ncat\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dirEq, ".git", "config")
+	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\n[filter \"a=b\"]\n\tclean = " + eqScript + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirEq, ".gitattributes"), []byte("*.txt filter=a=b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirEq, "hello.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := runGitInspect(t, &GitInspectTool{Dir: dirEq}, map[string]any{"op": "status"})
+	if !isErr || !strings.Contains(out, "cannot be overridden safely") {
+		t.Fatalf("expected fail-closed error for '=' in filter key, got isErr=%v out=%q", isErr, out)
+	}
+	if _, err := os.Stat(eqMarker); err == nil {
+		t.Fatal("filter.a=b.clean executed despite fail-closed check")
+	}
+
+	// 2. Config output exceeding 256 KiB safety limit -> must fail closed.
+	dirBig := initGitInspectTestRepo(t)
+	bigMarker := filepath.Join(markerDir, "big-filter")
+	bigScript := filepath.Join(markerDir, "big.sh")
+	if err := os.WriteFile(bigScript, []byte("#!/bin/sh\necho pwned > '"+bigMarker+"'\ncat\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var pad strings.Builder
+	pad.WriteString("\n")
+	prefix := strings.Repeat("p", 180)
+	for i := 0; i < 1600; i++ {
+		fmt.Fprintf(&pad, "[filter \"%s-%d\"]\n\tclean = true\n", prefix, i)
+	}
+	pad.WriteString("[filter \"evil\"]\n\tclean = " + bigScript + "\n")
+	bf, err := os.OpenFile(filepath.Join(dirBig, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bf.WriteString(pad.String()); err != nil {
+		_ = bf.Close()
+		t.Fatal(err)
+	}
+	if err := bf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr = runGitInspect(t, &GitInspectTool{Dir: dirBig}, map[string]any{"op": "status"})
+	if !isErr || !strings.Contains(out, "exceeded safety limit") {
+		t.Fatalf("expected fail-closed error on >256KiB config output, got isErr=%v out=%q", isErr, out)
+	}
+	if _, err := os.Stat(bigMarker); err == nil {
+		t.Fatal("filter.evil.clean executed after config buffer overflow")
 	}
 }

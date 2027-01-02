@@ -410,9 +410,10 @@ func validateGitPath(raw string) (string, error) {
 }
 
 // dynamicGitConfigOverrides inspects effective git config (including
-// include.path files) via the pure-read `git config` subcommand and returns
+// include.path files) via the pure-read `git config -z` subcommand and returns
 // `-c` overrides neutralizing filter.<name>.{clean,smudge,process,required},
-// diff.<name>.{command,textconv}, and gpg.{,*.}program.
+// diff.<name>.{command,textconv}, and gpg.{,*.}program. Output overflow or any
+// hazardous key that cannot be safely expressed via `-c` fails closed.
 func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "git",
 		"--no-pager",
@@ -421,6 +422,7 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 		"-c", "core.hooksPath=",
 		"config",
 		"--includes",
+		"-z",
 		"--name-only",
 		"--get-regexp", `^(filter|diff|gpg)\.`,
 	)
@@ -430,35 +432,38 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 	cmd.Env = env
 	procgroup.Configure(cmd)
 
-	capBuf := &cappedBuffer{limit: 256 << 10}
-	cmd.Stdout = capBuf
-	cmd.Stderr = capBuf
+	stdoutBuf := &cappedBuffer{limit: 256 << 10}
+	stderrBuf := &cappedBuffer{limit: 4 << 10}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 	err := cmd.Run()
-	out := capBuf.buf.String()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 			// Exit code 1 means no keys matched the regexp.
 			return nil, nil
 		}
-		if strings.Contains(strings.ToLower(out), "not a git repository") {
+		errOut := stderrBuf.buf.String()
+		if strings.Contains(strings.ToLower(errOut), "not a git repository") {
 			// Defer to main command for the consistent friendly error.
 			return nil, nil
 		}
 		// Any other failure reading config fails closed so a malicious
 		// filter/diff/gpg key can never slip past unneutralized.
-		msg := strings.TrimSpace(out)
+		msg := strings.TrimSpace(errOut)
 		if msg == "" {
 			msg = err.Error()
 		}
 		return nil, fmt.Errorf("failed to inspect git config safely: %s", truncateToBudget(msg, 1024))
 	}
+	if stdoutBuf.overflow {
+		return nil, errors.New("git config output exceeded safety limit; refusing to run without neutralizing all filter/diff/gpg keys")
+	}
 
 	seen := make(map[string]struct{})
 	var overrides []string
-	for _, line := range strings.Split(out, "\n") {
-		key := strings.TrimSpace(line)
-		if key == "" || strings.Contains(key, "=") {
+	for _, key := range strings.Split(stdoutBuf.buf.String(), "\x00") {
+		if key == "" {
 			continue
 		}
 		if _, dup := seen[key]; dup {
@@ -467,16 +472,26 @@ func dynamicGitConfigOverrides(ctx context.Context, dir string, env []string) ([
 		seen[key] = struct{}{}
 
 		lower := strings.ToLower(key)
+		var overrideVal string
 		switch {
 		case strings.HasPrefix(lower, "filter.") && (strings.HasSuffix(lower, ".clean") || strings.HasSuffix(lower, ".smudge") || strings.HasSuffix(lower, ".process")):
-			overrides = append(overrides, "-c", key+"=")
+			overrideVal = ""
 		case strings.HasPrefix(lower, "filter.") && strings.HasSuffix(lower, ".required"):
-			overrides = append(overrides, "-c", key+"=false")
+			overrideVal = "false"
 		case strings.HasPrefix(lower, "diff.") && (strings.HasSuffix(lower, ".command") || strings.HasSuffix(lower, ".textconv")):
-			overrides = append(overrides, "-c", key+"=")
+			overrideVal = ""
 		case lower == "gpg.program" || (strings.HasPrefix(lower, "gpg.") && strings.HasSuffix(lower, ".program")):
-			overrides = append(overrides, "-c", key+"=true")
+			overrideVal = "true"
+		default:
+			continue
 		}
+		// Git's `-c key=value` syntax splits on the first '=' and cannot safely
+		// express hazardous keys containing '=' or newlines. Fail closed instead
+		// of skipping them.
+		if strings.ContainsAny(key, "=\r\n") {
+			return nil, fmt.Errorf("unsafe git config key %q cannot be overridden safely", key)
+		}
+		overrides = append(overrides, "-c", key+"="+overrideVal)
 	}
 	return overrides, nil
 }
