@@ -90,6 +90,8 @@ func toolRoot(t *testing.T, env Env, name string) string {
 			return tt.Root
 		case *agenttool.FindTool:
 			return tt.Root
+		case *agenttool.GitInspectTool:
+			return tt.Dir
 		case *agenttool.BashTool:
 			return tt.Dir
 		default:

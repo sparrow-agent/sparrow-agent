@@ -36,6 +36,8 @@ func rootedTools(t *testing.T, sess *Session) map[string]string {
 			roots["grep"] = tt.Root
 		case *agenttool.FindTool:
 			roots["find"] = tt.Root
+		case *agenttool.GitInspectTool:
+			roots["git_inspect"] = tt.Dir
 		case *agenttool.BashTool:
 			roots["bash"] = tt.Dir
 		}

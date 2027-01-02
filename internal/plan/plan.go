@@ -128,7 +128,7 @@ func IsReadOnlyTool(t agentcore.AgentTool) bool {
 		return false
 	}
 	switch t.(type) {
-	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool:
+	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool:
 		return true
 	default:
 		ro, ok := t.(interface{ ReadOnlySemantic() bool })

@@ -805,6 +805,7 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 		&agenttool.EditTool{Root: cwd, ExtraRoots: roots, Snap: snap},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
+		&agenttool.GitInspectTool{Dir: cwd},
 		&agenttool.BashTool{Dir: cwd, Jobs: jobs, Snap: snap},
 		&agenttool.BashOutputTool{Jobs: jobs},
 		&agenttool.BashKillTool{Jobs: jobs},
@@ -864,6 +865,7 @@ func PlanModeFallbackTools(cwd string) []agentcore.AgentTool {
 		&agenttool.ReadTool{Root: cwd, ExtraRoots: roots},
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
+		&agenttool.GitInspectTool{Dir: cwd},
 	}
 }
 
@@ -888,7 +890,7 @@ func PlanModeFallbackToolsForPolicy(cwd string, policy ToolPolicy) []agentcore.A
 
 func isPlanModeReadOnlyTool(t agentcore.AgentTool) bool {
 	switch t.(type) {
-	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool:
+	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool:
 		return true
 	default:
 		ro, ok := t.(interface{ ReadOnlySemantic() bool })
