@@ -61,6 +61,9 @@ func minimizeReview(base, target, out, contract string) reviewRequest {
 	return reviewRequest{command: "/cause", hint: minimizeHint}
 }
 
+// benchReview answers every recognized replay request. An out-of-range count
+// is intercepted with a range notice rather than falling through to the model,
+// so the user learns the accepted range before spending a turn on it.
 func benchReview(count string) reviewRequest {
 	n, err := strconv.Atoi(count)
 	if err != nil || n < 1 || n > 100 {
