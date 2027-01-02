@@ -666,7 +666,10 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 				}
 				return fmt.Sprintf("model: %s (provider: %s)\nrun /models to see presets, or /model <id> to switch", live.Model, live.ProviderName)
 			}
-			msg, _ := SwitchModel(live, creds, id)
+			msg, ok := SwitchModel(live, creds, id)
+			if ok && live != nil && live.PrePlanHeader != nil {
+				live.PrePlanHeader.OverrideModel = true
+			}
 			return msg
 		},
 	})
@@ -699,6 +702,9 @@ func RegisterLiveCommands(reg *runtime.SlashRegistry, live *cli.LiveConfig, cred
 		live.ThinkingLevel = v
 		live.DefaultThinkingLevel = v
 		live.ThinkingLevelOverride = ""
+		if live.PrePlanHeader != nil {
+			live.PrePlanHeader.OverrideThink = true
+		}
 		if live.OnModelSwitch != nil {
 			live.OnModelSwitch(live, creds)
 		}

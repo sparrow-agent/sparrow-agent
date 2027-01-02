@@ -50,6 +50,7 @@ type Options struct {
 	MaxContext            config.MaxContext
 	CheckpointReserved    config.IntOrString
 	ActiveModelEntry      *config.ModelConfig
+	Plan                  config.PlanSettings
 	OnModelSwitch         func(*cli.LiveConfig, *provider.CredentialStore)
 	// Version is the running build version (main.version), shown in the startup
 	// banner. Empty or "dev"/"unknown" renders as-is with no update hint.
@@ -171,6 +172,7 @@ func (o Options) liveConfigParams() cli.LiveConfigParams {
 		MaxContext:            o.MaxContext,
 		CheckpointReserved:    o.CheckpointReserved,
 		ActiveModelEntry:      o.ActiveModelEntry,
+		Plan:                  o.Plan,
 		OnModelSwitch:         o.OnModelSwitch,
 	}
 }

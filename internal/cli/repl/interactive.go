@@ -20,6 +20,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/dreamcmd"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
@@ -68,6 +69,7 @@ type Options struct {
 	MaxContext            config.MaxContext
 	CheckpointReserved    config.IntOrString
 	ActiveModelEntry      *config.ModelConfig
+	Plan                  config.PlanSettings
 	OnModelSwitch         func(*cli.LiveConfig, *provider.CredentialStore)
 	// ThinkingLevel is the resolved reasoning-effort level (US-023): it seeds the
 	// live run config so every REPL turn requests it, until a control command
@@ -212,6 +214,7 @@ func Run(opts Options) error {
 		MaxContext:            opts.MaxContext,
 		CheckpointReserved:    opts.CheckpointReserved,
 		ActiveModelEntry:      opts.ActiveModelEntry,
+		Plan:                  opts.Plan,
 		OnModelSwitch:         opts.OnModelSwitch,
 	})
 	live.ConfigPath = config.FileConfigPath()
@@ -272,6 +275,19 @@ func Run(opts Options) error {
 	}
 	sched := agenttool.ScheduleFromTools(opts.Tools)
 	sched.SetIdleWakeup(true)
+	goalState := agenttool.NewGoalState()
+	initialWork := goal.Mode{State: goalState}
+	var initialPlanProfile prompts.PlanProfileSwitcher
+	if opts.ResumeID != "" {
+		if st, found := cli.LoadPlanState(store, header.ID, curLeaf); found {
+			initialWork.RestorePersistedState(st)
+			if initialWork.Plan {
+				if _, pErr := initialPlanProfile.ApplyPlanEnter(live, creds, initialWork.UserOverrodeModel(), initialWork.UserOverrodeThinking()); pErr != nil {
+					initialWork.Plan = false
+				}
+			}
+		}
+	}
 	return runREPL(os.Stdin, os.Stdout, replDeps{
 		store:            store,
 		header:           header,
@@ -307,7 +323,9 @@ func Run(opts Options) error {
 		jobs:             run.BashJobStoreFromTools(opts.Tools),
 		notifier:         plugin.NewEventNotifier(opts.Plugins, os.Stderr),
 		plugins:          opts.Plugins,
-		goal:             agenttool.NewGoalState(),
+		goal:             goalState,
+		work:             initialWork,
+		planProfile:      initialPlanProfile,
 		telemetry:        cli.NewTelemetryHolder(),
 	})
 }

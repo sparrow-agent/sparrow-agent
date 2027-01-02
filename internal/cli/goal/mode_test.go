@@ -2,7 +2,6 @@ package goal
 
 import (
 	"context"
-	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
+	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 )
 
@@ -39,8 +40,12 @@ func TestPlanBoundariesAndApproval(t *testing.T) {
 		t.Fatal("goal escaped plan")
 	}
 	m.Configure(&cfg, ac)
-	if len(ac.Tools) != 1 || ac.Tools[0].Name() != "read" {
-		t.Fatal(ac.Tools)
+	gotTools := map[string]bool{}
+	for _, tl := range ac.Tools {
+		gotTools[tl.Name()] = true
+	}
+	if len(gotTools) != 2 || !gotTools["read"] || !gotTools["submit_plan"] {
+		t.Fatalf("unexpected Plan tools: %v", ac.Tools)
 	}
 	for _, tool := range base.List() {
 		if tool.Name() == "read" {
@@ -207,7 +212,7 @@ func TestPlanStaleDraftRequiresConfirmationAfterFailedRevision(t *testing.T) {
 				Content:    agentcore.ContentList{agentcore.NewTextContent("draft A step 1")},
 				StopReason: agentcore.StopReasonEndTurn,
 			}})
-			if notice := m.Finish(); !strings.Contains(notice, "draft retained") || m.draftStale {
+			if notice := m.Finish(); !strings.Contains(notice, "draft updated") || m.draftStale {
 				t.Fatalf("first draft Finish = %q stale=%v", notice, m.draftStale)
 			}
 
@@ -270,12 +275,53 @@ func TestPlanStaleDraftRequiresConfirmationAfterFailedRevision(t *testing.T) {
 				Content:    agentcore.ContentList{agentcore.NewTextContent("fresh draft B")},
 				StopReason: agentcore.StopReasonEndTurn,
 			}})
-			if notice := m.Finish(); !strings.Contains(notice, "draft retained") || m.draftStale {
+			if notice := m.Finish(); !strings.Contains(notice, "draft updated") || m.draftStale {
 				t.Fatalf("successful revision should clear stale state: %q", notice)
 			}
-			if _, prompt := m.Command("/plan proceed"); prompt == "" || m.approved != "fresh draft B" {
+			if _, prompt := m.Command("/plan proceed"); prompt == "" || !strings.Contains(m.approved, "fresh draft B") {
 				t.Fatalf("fresh draft should approve without double confirmation: prompt=%q approved=%q", prompt, m.approved)
 			}
 		})
+	}
+}
+
+func TestPlanSubmitPlanPreservesStructuredDraftAcrossPlainTextQA(t *testing.T) {
+	var m Mode
+	var cfg runtime.RunConfig
+	base := agenttool.NewToolRegistry()
+	_ = base.Register(&agenttool.ReadTool{Root: t.TempDir()})
+	cfg.Batch.Registry = base
+	ac := &agentcore.AgentContext{Tools: base.List()}
+
+	m.Command("/plan on")
+	m.Configure(&cfg, ac)
+	res, stop := agenttool.ExecuteToolCalls(t.Context(), cfg.Batch, []agentcore.AgentToolCall{{
+		ID:        "sp-1",
+		Name:      internalplan.SubmitPlanToolName,
+		Arguments: []byte(`{"plan":"## Structured Plan\n- keep me"}`),
+	}}, func(context.Context, agentcore.AgentEvent) error { return nil })
+	if !stop || res[0].IsError {
+		t.Fatalf("submit_plan failed: stop=%v res=%+v", stop, res)
+	}
+	if notice := m.Finish(); !strings.Contains(notice, "/plan proceed fresh") || !m.DraftStructured() || m.DraftStale() {
+		t.Fatalf("unexpected submit_plan Finish: notice=%q struct=%v stale=%v", notice, m.DraftStructured(), m.DraftStale())
+	}
+
+	// Subsequent plain-text Q&A reply must NOT overwrite or mark the structured draft stale.
+	m.Configure(&cfg, ac)
+	cfg.OnTurnEnd(agentcore.TurnEndEvent{Message: agentcore.AssistantMessage{
+		Content:    agentcore.ContentList{agentcore.NewTextContent("Here is a clarifying answer.")},
+		StopReason: agentcore.StopReasonEndTurn,
+	}})
+	m.Finish()
+	if !strings.Contains(m.Draft(), "Structured Plan") || m.DraftStale() || !m.DraftStructured() {
+		t.Fatalf("plain-text Q&A clobbered structured draft: draft=%q stale=%v struct=%v", m.Draft(), m.DraftStale(), m.DraftStructured())
+	}
+
+	// Interrupting before OnTurnEnd fires (lastStop == "") must mark structured draft stale.
+	m.Configure(&cfg, ac)
+	m.Finish()
+	if !m.DraftStale() || !strings.Contains(m.Draft(), "Structured Plan") {
+		t.Fatalf("early abort without OnTurnEnd must mark structured draft stale: draft=%q stale=%v", m.Draft(), m.DraftStale())
 	}
 }

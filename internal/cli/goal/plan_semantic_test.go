@@ -46,8 +46,8 @@ func TestPlanModeAllowsOnlyMarkedSemanticReadOnlyTools(t *testing.T) {
 	for _, tl := range ac.Tools {
 		got[tl.Name()] = true
 	}
-	if !got["repo_map"] || got["semantic_edit"] || got["write"] {
-		t.Fatalf("Plan Configure tool set = %v, want only marked read-only semantic + builtin reads", got)
+	if !got["repo_map"] || !got["submit_plan"] || got["semantic_edit"] || got["write"] {
+		t.Fatalf("Plan Configure tool set = %v, want only marked read-only semantic + submit_plan", got)
 	}
 }
 

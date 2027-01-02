@@ -32,11 +32,13 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/btw"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/goal"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/headless"
+	"github.com/sparrow-agent/sparrow-agent/internal/cli/prompts"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/ui"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
 	"github.com/sparrow-agent/sparrow-agent/internal/hooks"
 	"github.com/sparrow-agent/sparrow-agent/internal/memory"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 	"github.com/sparrow-agent/sparrow-agent/internal/predict"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
@@ -62,6 +64,7 @@ type runSession struct {
 	reviewGate      *run.ReviewGateSession
 	acceptEngine    *review.AcceptanceEngine
 	work            goal.Mode
+	planProfile     prompts.PlanProfileSwitcher
 	store           *session.Store
 	header          session.SessionHeader
 	agentCtx        *agentcore.AgentContext
@@ -334,6 +337,16 @@ func newRunSessionWithStore(store *session.Store, opts Options) (*runSession, []
 		s.dispatcher = d
 		s.rebindSessionHooks(sessionStartSource(opts))
 	}
+	if opts.ResumeID != "" {
+		if st, found := cli.LoadPlanState(store, header.ID, curLeaf); found {
+			s.work.RestorePersistedState(st)
+			if s.work.Plan {
+				if _, pErr := s.planProfile.ApplyPlanEnter(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking()); pErr != nil {
+					s.work.Plan = false
+				}
+			}
+		}
+	}
 	return s, history, nil
 }
 
@@ -361,6 +374,101 @@ func (s *runSession) rebindSessionHooks(source string) {
 		run.DispatchSessionStart(context.Background(), s.dispatcher, &ssCfg, s.hookDeps, source)
 		s.reminders = ssCfg.Reminders
 	}
+}
+
+// persistPlanState appends the current sparrow.plan_state entry when the
+// session is already persisted on disk.
+func (s *runSession) persistPlanState() error {
+	if s == nil || s.store == nil || s.store.Public() == nil || s.header.ID == "" {
+		return nil
+	}
+	s.persistMu.Lock()
+	saved := s.saved
+	id := s.header.ID
+	leaf := s.curLeaf
+	s.persistMu.Unlock()
+	if !saved {
+		return nil
+	}
+	newLeaf, err := cli.PersistPlanState(s.store, id, leaf, s.work.PersistedState())
+	if err != nil {
+		return err
+	}
+	s.persistMu.Lock()
+	s.curLeaf = newLeaf
+	s.persistMu.Unlock()
+	return nil
+}
+
+// startFreshPlanSession flushes and exits Plan mode on the current planning
+// session (so it remains resumable in /resume), then initializes a fresh linked
+// session with Header.ParentSession set to the originating session ID.
+func (s *runSession) startFreshPlanSession(oldID string) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	if err := s.persist(); err != nil {
+		return "", err
+	}
+	if s.saved && s.store != nil && s.store.Public() != nil && s.header.ID != "" {
+		exited := s.work.PersistedState()
+		exited.Mode = internalplan.ModeDefault
+		s.persistMu.Lock()
+		leaf := s.curLeaf
+		id := s.header.ID
+		s.persistMu.Unlock()
+		if _, err := cli.PersistPlanState(s.store, id, leaf, exited); err != nil {
+			return "", err
+		}
+	}
+	now := time.Now().UTC()
+	newID := cli.NextUniqueSessionID(s.store, oldID, now)
+	model := s.header.Model
+	providerName := s.header.Provider
+	if s.live != nil {
+		model = s.live.Model
+		providerName = s.live.ProviderName
+	}
+	s.persistMu.Lock()
+	s.header = session.SessionHeader{
+		ID:            newID,
+		ParentSession: oldID,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Model:         model,
+		Provider:      providerName,
+		SystemPrompt:  s.baseSysPrompt,
+		Cwd:           s.cwd,
+	}
+	if s.agentCtx != nil {
+		s.agentCtx.SystemPrompt = s.baseSysPrompt
+		s.agentCtx.Messages = nil
+	}
+	s.curLeaf = ""
+	s.persisted = 0
+	s.msgEntryIDs = nil
+	s.saved = false
+	s.compacted = false
+	s.persistMu.Unlock()
+	if s.agentCtx != nil {
+		run.SnapshotRecorderFromTools(s.agentCtx.Tools).Reset()
+	}
+	s.steering.Close()
+	s.steering = nil
+	s.work.RestorePersistedState(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	if s.work.State != nil {
+		s.work.State.Clear()
+	}
+	s.lastBtw = nil
+	s.lastBtwBase = 0
+	if s.telemetry != nil {
+		s.telemetry.Reset()
+	}
+	if s.schedule != nil {
+		s.schedule.Reset()
+	}
+	s.rebindSessionHooks("clear")
+	return newID, nil
 }
 
 func (s *runSession) runObserver(ctx context.Context) func(agentcore.AgentEvent) {
@@ -414,6 +522,7 @@ func (s *runSession) clear() (string, error) {
 	}
 	s.steering.Close()
 	s.steering = nil
+	s.planProfile.ApplyPlanExit(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking())
 	s.work = goal.Mode{}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
@@ -435,10 +544,12 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if err != nil {
 		return session.SessionHeader{}, nil, err
 	}
+	configReloaded := false
 	if s.resumeConfig != nil {
 		if err := s.resumeConfig(h, s.live, s.creds); err != nil {
 			return session.SessionHeader{}, nil, err
 		}
+		configReloaded = true
 	}
 	s.persistMu.Lock()
 	s.header = h
@@ -460,7 +571,30 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	}
 	s.steering.Close()
 	s.steering = nil
+	if configReloaded {
+		// resumeConfig already loaded the target session's model/provider/thinking;
+		// discard the old session's Plan snapshot instead of reverting live back to it.
+		s.planProfile.Reset()
+		if s.live != nil {
+			s.live.PrePlanHeader = nil
+		}
+	} else if s.work.Plan {
+		s.planProfile.ApplyPlanExit(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking())
+	} else {
+		s.planProfile.Reset()
+		if s.live != nil {
+			s.live.PrePlanHeader = nil
+		}
+	}
 	s.work = goal.Mode{}
+	if st, found := cli.LoadPlanState(s.store, h.ID, leaf); found {
+		s.work.RestorePersistedState(st)
+		if s.work.Plan {
+			if _, pErr := s.planProfile.ApplyPlanEnter(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking()); pErr != nil {
+				s.work.Plan = false
+			}
+		}
+	}
 	s.lastBtw = nil
 	s.lastBtwBase = 0
 	if s.telemetry != nil {

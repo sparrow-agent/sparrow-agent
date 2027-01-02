@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Plan 模式对齐 Codex 并下沉至 SDK / 共享引擎（#290–#295）**：
+  - 将 Plan/Goal 状态机、`sparrow.plan_state` 分支持久化、`submit_plan` 结构化草案、`ApprovePlan`（`KeepContext` / `FreshSession` / `Goal`）与双阶段 `[plan]` 模型配置自动切换下沉至 `internal/plan` 与 `agent.Session`（纯内存切换、不写回 `config.toml`、逐维度保留手动覆盖）。
+  - 新增受控只读内置工具 `git_inspect`（`status` / `diff` / `log` / `show` / `branches`，无 shell、禁 hooks/ext-diff/textconv/fsmonitor/filter/gpg、plumbing diff 不改写 `.git/index`）并纳入 Plan 模式白名单。
+  - `internal/cli/goal` 迁移至共享 `internal/plan` 引擎；TUI 新增 4 选项批准菜单与状态栏实时同步；REPL 与 TUI 支持 `/plan proceed fresh`（`/plan fresh`）、`[plan]` 自动切换及分支持久化恢复，保留远程 `/plan`/`/goal` fail-closed 与 Plan 期禁用操作。
+
 ## v0.5.2 - 2027-01-02
 
 - **评审独立验收引擎与 pigo v0.5.45–v0.5.47 验收能力移植（#283、#284、#285、#306、#308、#309）**：移植独立验收引擎与行为契约对比；新增整数示例检查、失败基线竞态证据与交互式验收命令；识别 pigo v0.5.47 中文验收指令（补丁精简、历史回放、检查点保存/恢复）并提示未移植命令及替代方案。
