@@ -995,9 +995,14 @@ func (s *runSession) startRunWithMode(prompt string, plainText bool) (chan tea.M
 	if toolRoot == "" {
 		toolRoot = s.cwd
 	}
+	ch := newEventChan()
+	askHandler := tuiAskUserHandler(ctx, ch)
 	s.work.ConfigureWithPlanFallback(&cfg, s.agentCtx, func() []agentcore.AgentTool {
-		return run.PlanModeFallbackToolsForPolicy(toolRoot, s.toolPolicy)
+		fb := run.PlanModeFallbackToolsForPolicy(toolRoot, s.toolPolicy)
+		agenttool.SetAskUserHandler(fb, askHandler, agenttool.DefaultUserInputTimeout)
+		return fb
 	})
+	s.installAskUserHandler(askHandler)
 	s.steering.Install(&cfg)
 	s.reviewGate.BeginRun(ctx)
 	if s.acceptEngine != nil && !plainText {
@@ -1005,9 +1010,9 @@ func (s *runSession) startRunWithMode(prompt string, plainText bool) (chan tea.M
 		// must not replace the task baseline that /verify compares against.
 		s.acceptEngine.Start(ctx, s.header.ID, "", prompt, cli.CanVerifyProject(s))
 	}
-	ch, cmd := startRun(ctx, s.agentCtx, cfg, s.runObserver(ctx))
+	go pump(ctx, ch, s.agentCtx, cfg, s.runObserver(ctx))
 	s.installPluginAsker(ctx, ch)
-	return ch, cmd
+	return ch, waitForEvent(ch)
 }
 
 // ensureSwarmTool attaches the swarm coordinator tool on demand when /swarm

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"strings"
+	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -59,6 +60,9 @@ type sessionConfig struct {
 	planProfiles        PlanProfileOptions
 	parentSessionID     string
 	planSessionFactory  PlanSessionFactory
+	userInputHandler    UserInputHandler
+	userInputTimeout    time.Duration
+	userInputTimeoutSet bool
 }
 
 func cloneSessionConfig(c sessionConfig) sessionConfig {
@@ -414,5 +418,27 @@ func WithPlanProfiles(opts PlanProfileOptions) Option {
 func WithPlanSessionFactory(fn PlanSessionFactory) Option {
 	return func(c *sessionConfig) {
 		c.planSessionFactory = fn
+	}
+}
+
+// WithUserInputHandler registers a synchronous callback invoked when the model
+// calls ask_user (similar to Codex request_user_input). When set, requests go
+// straight to fn without emitting [UserInputRequestEvent]. When nil, sessions
+// with an active event listener emit [UserInputRequestEvent] and wait for
+// [Session.RespondUserInput] or [Session.CancelUserInput]; unattended sessions
+// without any listener fast-fail as unavailable.
+func WithUserInputHandler(fn UserInputHandler) Option {
+	return func(c *sessionConfig) {
+		c.userInputHandler = fn
+	}
+}
+
+// WithUserInputTimeout sets the maximum duration an ask_user call waits for a
+// response before returning a cancelled/timeout status to the model. Zero
+// keeps the 5-minute default; negative values fail Session construction.
+func WithUserInputTimeout(d time.Duration) Option {
+	return func(c *sessionConfig) {
+		c.userInputTimeout = d
+		c.userInputTimeoutSet = true
 	}
 }

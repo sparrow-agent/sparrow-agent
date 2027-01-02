@@ -407,7 +407,7 @@ func (m *Mode) ConfigureWithPlanFallback(cfg *runtime.RunConfig, ac *agentcore.A
 				}
 				_ = reg.Register(submitTool)
 			}
-			instruction = internalplan.ReadOnlyInstruction
+			instruction = internalplan.ReadOnlyInstructionForTools(filtered)
 			cfg.GetFollowUpMessages = nil
 			cfg.Reminders = cfg.Reminders.WithoutToolReminders()
 			prevStop := cfg.ShouldStopAfterTurn

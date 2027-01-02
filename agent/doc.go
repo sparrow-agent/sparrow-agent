@@ -53,6 +53,19 @@
 // into the trust manager, compatible with ~/.sparrow/trust.json). Approval
 // gating and tool hooks are also propagated to task sub-agents.
 //
+// # Interactive clarifying questions (ask_user)
+//
+// The built-in ask_user tool (comparable to Codex request_user_input) lets the
+// model ask 1 to 3 structured clarifying questions in both default and Plan
+// modes (never delegated to sub-agents, and removable via
+// [WithDisallowedTools]("ask_user")). Pass [WithUserInputHandler] for direct
+// callback handling without emitting [UserInputRequestEvent]. When no handler
+// is set, sessions with an active event listener emit [UserInputRequestEvent]
+// and wait for [Session.RespondUserInput] or [Session.CancelUserInput]
+// (emitting [UserInputResolvedEvent] when settled); unattended sessions with
+// neither a handler nor a listener fast-fail as unavailable. Use
+// [WithUserInputTimeout] to customize the default 5-minute timeout.
+//
 // # In-process Hooks and Extensions
 //
 // Embedders can observe or intercept the agent lifecycle in-process via
@@ -107,7 +120,8 @@
 // [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
 // [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent],
 // [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent],
-// [GoalStateChangedEvent], [ModelConfigChangedEvent], and [ErrorEvent]).
+// [GoalStateChangedEvent], [ModelConfigChangedEvent], [UserInputRequestEvent],
+// [UserInputResolvedEvent], and [ErrorEvent]).
 //
 // # Concurrency, runtime queue, and dynamic controls
 //

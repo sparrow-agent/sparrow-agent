@@ -101,6 +101,13 @@ func (s *Session) emitEvent(ev Event) {
 	}
 }
 
+func (s *Session) hasEventConsumer() bool {
+	s.subMu.RLock()
+	has := s.runOnEvent != nil || len(s.subs) > 0
+	s.subMu.RUnlock()
+	return has
+}
+
 func (s *Session) isClosed() bool {
 	s.stateMu.Lock()
 	closed := s.state == stateClosed

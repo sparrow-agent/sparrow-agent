@@ -930,21 +930,34 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 		// handler can interrupt this run; it is cleared when the run settles.
 		runCtx, cancel := context.WithCancel(context.Background())
 		setCancel(cancel)
+		var remoteCh chan string
+		if fromRemote && deps.remote.hasClient() {
+			remoteCh = make(chan string, 4)
+		}
 		if deps.plugins != nil {
 			// Only a remote-triggered turn routes ui/ask prompts to the paired
 			// browser; locally-started turns always ask on the local terminal.
 			// The route channel is NOT registered here: askRemote registers and
 			// clears it only while an individual question awaits an answer.
-			var remoteCh chan string
-			if fromRemote && deps.remote.hasClient() {
-				remoteCh = make(chan string, 4)
-			}
 			deps.plugins.SetAsker(replAsker(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient, deps.setAskRemoteRoute))
+		}
+		askUserFn := replAskUserHandler(runCtx, deps.in, deps.tee, deps.confirmMu, deps.getRunInputPause, remoteCh, deps.remote.hasClient, deps.setAskRemoteRoute)
+		if deps.agentCtx != nil {
+			agenttool.SetAskUserHandler(deps.agentCtx.Tools, askUserFn, agenttool.DefaultUserInputTimeout)
+		}
+		if deps.reg != nil {
+			agenttool.SetAskUserHandler(deps.reg.List(), askUserFn, agenttool.DefaultUserInputTimeout)
 		}
 		// Capture the leaf the turn descends from before it advances, so a rewind
 		// to this turn can move the conversation back to exactly here.
 		preTurnLeaf := deps.curLeaf
 		streamRunWithMode(runCtx, out, &deps, prompt, fromRemote, fromReminder)
+		if deps.agentCtx != nil {
+			agenttool.SetAskUserHandler(deps.agentCtx.Tools, nil, 0)
+		}
+		if deps.reg != nil {
+			agenttool.SetAskUserHandler(deps.reg.List(), nil, 0)
+		}
 		if deps.plugins != nil {
 			deps.plugins.SetAsker(nil)
 		}
@@ -1076,8 +1089,21 @@ func streamRunWithMode(ctx context.Context, out io.Writer, deps *replDeps, promp
 	if deps.workspace != nil && deps.workspace.ToolRoot() != "" {
 		toolRoot = deps.workspace.ToolRoot()
 	}
+	var activeAskUserFn agenttool.UserInputAskFunc
+	if deps.agentCtx != nil {
+		if at := agenttool.AskUserToolFromTools(deps.agentCtx.Tools); at != nil {
+			activeAskUserFn = at.Handler()
+		}
+	}
+	if activeAskUserFn == nil && deps.reg != nil {
+		if at := agenttool.AskUserToolFromTools(deps.reg.List()); at != nil {
+			activeAskUserFn = at.Handler()
+		}
+	}
 	deps.work.ConfigureWithPlanFallback(&cfg, deps.agentCtx, func() []agentcore.AgentTool {
-		return run.PlanModeFallbackToolsForPolicy(toolRoot, deps.toolPolicy)
+		fb := run.PlanModeFallbackToolsForPolicy(toolRoot, deps.toolPolicy)
+		agenttool.SetAskUserHandler(fb, activeAskUserFn, agenttool.DefaultUserInputTimeout)
+		return fb
 	})
 	defer deps.watchRunInput(ctx, out, &cfg, cancel)()
 	// Must run AFTER watchRunInput (its outer call wraps cfg.Batch.BeforeToolCall

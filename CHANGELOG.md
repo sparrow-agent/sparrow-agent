@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- **Plan 模式对齐 Codex 并下沉至 SDK / 共享引擎（#290–#295）**：
+- **Plan 模式对齐 Codex 并下沉至 SDK / 共享引擎（#290–#296）**：
   - 将 Plan/Goal 状态机、`sparrow.plan_state` 分支持久化、`submit_plan` 结构化草案、`ApprovePlan`（`KeepContext` / `FreshSession` / `Goal`）与双阶段 `[plan]` 模型配置自动切换下沉至 `internal/plan` 与 `agent.Session`（纯内存切换、不写回 `config.toml`、逐维度保留手动覆盖）。
   - 新增受控只读内置工具 `git_inspect`（`status` / `diff` / `log` / `show` / `branches`，无 shell、禁 hooks/ext-diff/textconv/fsmonitor/filter/gpg、plumbing diff 不改写 `.git/index`）并纳入 Plan 模式白名单。
+  - 新增通用交互式澄清工具 `ask_user`（对标 Codex `request_user_input`，串行执行、严格 schema、按具体 `*agenttool.AskUserTool` 类型在 Plan 白名单放行、不向子 Agent/swarm worker 下放、可通过 `--disallowed-tools ask_user` 移除）；SDK 新增 `WithUserInputHandler`、`WithUserInputTimeout`、`UserInputRequestEvent` / `UserInputResolvedEvent` 及 `RespondUserInput` / `CancelUserInput`（无人值守快速返回 `unavailable`）；TUI 弹窗支持多题顺序作答、`allow_other` 自由输入、数字键/鼠标点击与 `Esc`/Ctrl+C 取消并恢复焦点；REPL 复用 `pauseFn`/`cancelreader`/`askRemote` 同步机制支持多题、校验重问与远端路由。
   - `internal/cli/goal` 迁移至共享 `internal/plan` 引擎；TUI 新增 4 选项批准菜单与状态栏实时同步；REPL 与 TUI 支持 `/plan proceed fresh`（`/plan fresh`）、`[plan]` 自动切换及分支持久化恢复，保留远程 `/plan`/`/goal` fail-closed 与 Plan 期禁用操作。
 
 ## v0.5.2 - 2027-01-02

@@ -103,7 +103,7 @@ func (c *subagentRuntimeConfig) buildRunConfig(fallbackCwd string, policy ToolPo
 	if hasOverride {
 		childTools = make([]agentcore.AgentTool, 0, len(overrideTools))
 		for _, t := range overrideTools {
-			if n := normalizeToolName(t.Name()); n == "task" || n == "swarm" || n == "swarm_board" {
+			if n := normalizeToolName(t.Name()); n == "task" || n == "swarm" || n == "swarm_board" || n == "ask_user" {
 				continue
 			}
 			childTools = append(childTools, t)
@@ -806,6 +806,7 @@ func BuiltinTools(cwd string, disabled bool) []agentcore.AgentTool {
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
 		&agenttool.GitInspectTool{Dir: cwd},
+		&agenttool.AskUserTool{},
 		&agenttool.BashTool{Dir: cwd, Jobs: jobs, Snap: snap},
 		&agenttool.BashOutputTool{Jobs: jobs},
 		&agenttool.BashKillTool{Jobs: jobs},
@@ -866,6 +867,7 @@ func PlanModeFallbackTools(cwd string) []agentcore.AgentTool {
 		&agenttool.GrepTool{Root: cwd},
 		&agenttool.FindTool{Root: cwd},
 		&agenttool.GitInspectTool{Dir: cwd},
+		&agenttool.AskUserTool{},
 	}
 }
 
@@ -890,7 +892,7 @@ func PlanModeFallbackToolsForPolicy(cwd string, policy ToolPolicy) []agentcore.A
 
 func isPlanModeReadOnlyTool(t agentcore.AgentTool) bool {
 	switch t.(type) {
-	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool:
+	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool, *agenttool.AskUserTool:
 		return true
 	default:
 		ro, ok := t.(interface{ ReadOnlySemantic() bool })

@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/muesli/cancelreader"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 )
 
@@ -216,4 +217,187 @@ func resolveAskAnswer(answer string, options []plugin.AskOption) string {
 		labels = append(labels, options[n-1].Label)
 	}
 	return strings.Join(labels, ", ")
+}
+
+// replAskUserHandler builds an agenttool.UserInputAskFunc for a REPL turn. It
+// reuses the exact pauseFn / cancelreader / askRemote synchronization as
+// replAsker so prompts never race with watchRunInput or steer readers.
+func replAskUserHandler(
+	runCtx context.Context,
+	in *bufio.Reader,
+	out io.Writer,
+	mu *sync.Mutex,
+	pauseFn func() func(func(bool, cancelreader.CancelReader)),
+	remoteCh chan string,
+	remoteActive func() bool,
+	setRemoteRoute func(chan string),
+) agenttool.UserInputAskFunc {
+	return func(callCtx context.Context, req agenttool.UserInputRequest) (agenttool.UserInputResponse, error) {
+		ctx := callCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if runCtx != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			stop := context.AfterFunc(runCtx, cancel)
+			defer func() { stop(); cancel() }()
+		}
+		if remoteCh != nil && remoteActive != nil && remoteActive() {
+			return askUserRemote(ctx, out, remoteCh, setRemoteRoute, req)
+		}
+		var pause func(func(bool, cancelreader.CancelReader))
+		if pauseFn != nil {
+			pause = pauseFn()
+		}
+		if pause != nil {
+			res := agenttool.UserInputResponse{Cancelled: true, Reason: "cancelled"}
+			pause(func(interruptible bool, cr cancelreader.CancelReader) {
+				res = askUserQuestionsLocal(ctx, in, out, mu, req, interruptible, cr)
+			})
+			return res, nil
+		}
+		return askUserQuestionsLocal(ctx, in, out, mu, req, false, nil), nil
+	}
+}
+
+func writeAskUserQuestion(out io.Writer, idx, total int, q agenttool.UserInputQuestion) {
+	if total > 1 {
+		fmt.Fprintf(out, "\n[Question %d/%d]\n", idx+1, total)
+	}
+	fmt.Fprintf(out, "%s\n", q.Question)
+	for i, opt := range q.Options {
+		line := fmt.Sprintf("  %d. %s", i+1, opt.Label)
+		if opt.Description != "" {
+			line += " - " + opt.Description
+		}
+		fmt.Fprintln(out, line)
+	}
+}
+
+func parseAskUserLine(line string, q agenttool.UserInputQuestion) (ans agenttool.UserInputAnswer, cancelled, invalid bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.EqualFold(trimmed, "c") {
+		return agenttool.UserInputAnswer{}, true, false
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(q.Options) {
+		return agenttool.UserInputAnswer{ID: q.ID, Selected: q.Options[n-1].Label}, false, false
+	}
+	if q.AllowOther {
+		return agenttool.UserInputAnswer{ID: q.ID, OtherText: trimmed}, false, false
+	}
+	return agenttool.UserInputAnswer{}, false, true
+}
+
+func readOneLine(ctx context.Context, in *bufio.Reader, interruptible bool, cr cancelreader.CancelReader) (line string, eof, canceled bool) {
+	if err := ctx.Err(); err != nil {
+		return "", false, true
+	}
+	if !interruptible || cr == nil {
+		s, err := in.ReadString('\n')
+		if ctx.Err() != nil {
+			return "", false, true
+		}
+		return s, err != nil && s == "", false
+	}
+	type readResult struct {
+		line string
+		err  error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		s, err := in.ReadString('\n')
+		done <- readResult{line: s, err: err}
+	}()
+	select {
+	case rr := <-done:
+		if ctx.Err() != nil {
+			return "", false, true
+		}
+		return rr.line, rr.err != nil && rr.line == "", false
+	case <-ctx.Done():
+		cr.Cancel()
+		<-done
+		return "", false, true
+	}
+}
+
+func askUserQuestionsLocal(ctx context.Context, in *bufio.Reader, out io.Writer, mu *sync.Mutex, req agenttool.UserInputRequest, interruptible bool, cr cancelreader.CancelReader) agenttool.UserInputResponse {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	answers := make([]agenttool.UserInputAnswer, 0, len(req.Questions))
+	total := len(req.Questions)
+	for i, q := range req.Questions {
+		if ctx.Err() != nil {
+			return agenttool.UserInputResponse{Cancelled: true, Reason: "cancelled"}
+		}
+		writeAskUserQuestion(out, i, total, q)
+		for {
+			if q.AllowOther {
+				fmt.Fprintf(out, "Answer with 1-%d, custom text, or 'c'/empty to cancel: ", len(q.Options))
+			} else {
+				fmt.Fprintf(out, "Answer with 1-%d, or 'c'/empty to cancel: ", len(q.Options))
+			}
+			line, eof, canceled := readOneLine(ctx, in, interruptible, cr)
+			if canceled {
+				return agenttool.UserInputResponse{Cancelled: true, Reason: "cancelled"}
+			}
+			if eof {
+				return agenttool.UserInputResponse{Cancelled: true, Reason: "eof"}
+			}
+			ans, isCancel, invalid := parseAskUserLine(line, q)
+			if isCancel {
+				return agenttool.UserInputResponse{Cancelled: true, Reason: "user_cancelled"}
+			}
+			if invalid {
+				fmt.Fprintf(out, "Please enter a number between 1 and %d, or 'c'/empty to cancel.\n", len(q.Options))
+				continue
+			}
+			answers = append(answers, ans)
+			break
+		}
+	}
+	return agenttool.UserInputResponse{Answers: answers}
+}
+
+func askUserRemote(ctx context.Context, out io.Writer, remoteCh chan string, setRemoteRoute func(chan string), req agenttool.UserInputRequest) (agenttool.UserInputResponse, error) {
+	if setRemoteRoute != nil {
+		for {
+			select {
+			case <-remoteCh:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		setRemoteRoute(remoteCh)
+		defer setRemoteRoute(nil)
+	}
+	answers := make([]agenttool.UserInputAnswer, 0, len(req.Questions))
+	total := len(req.Questions)
+	for i, q := range req.Questions {
+		writeAskUserQuestion(out, i, total, q)
+		fmt.Fprint(out, "(Answer from the paired browser with 1-N, 'c'/empty to cancel, or press Ctrl+C here)\n")
+		for {
+			select {
+			case <-ctx.Done():
+				return agenttool.UserInputResponse{Cancelled: true, Reason: "cancelled"}, ctx.Err()
+			case raw := <-remoteCh:
+				ans, isCancel, invalid := parseAskUserLine(raw, q)
+				if isCancel {
+					return agenttool.UserInputResponse{Cancelled: true, Reason: "user_cancelled"}, nil
+				}
+				if invalid {
+					fmt.Fprintf(out, "Please enter a number between 1 and %d, or 'c'/empty to cancel.\n", len(q.Options))
+					continue
+				}
+				answers = append(answers, ans)
+				goto nextQuestion
+			}
+		}
+	nextQuestion:
+	}
+	return agenttool.UserInputResponse{Answers: answers}, nil
 }
