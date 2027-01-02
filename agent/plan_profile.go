@@ -215,6 +215,7 @@ func (s *Session) applyRuntimeProfileLocked(plan *runtimeProfilePlan) (changed b
 	if plan == nil {
 		return false, ModelConfigChangedEvent{}
 	}
+	didSwitchModel := false
 	if plan.hasModel {
 		modelChanged := plan.model != s.model ||
 			plan.modelAlias != s.modelAlias ||
@@ -224,6 +225,7 @@ func (s *Session) applyRuntimeProfileLocked(plan *runtimeProfilePlan) (changed b
 			plan.providerExplicit != s.providerExplicit
 		if modelChanged {
 			changed = true
+			didSwitchModel = true
 			s.baseURL = plan.baseURL
 			s.protocol = plan.protocol
 			s.providerExplicit = plan.providerExplicit
@@ -247,7 +249,7 @@ func (s *Session) applyRuntimeProfileLocked(plan *runtimeProfilePlan) (changed b
 			changed = true
 		}
 		s.runCfg.ThinkingLevel = plan.thinking
-		if !plan.hasModel && s.activeModelEntry != nil {
+		if !didSwitchModel && s.activeModelEntry != nil {
 			s.runCfg.Temperature, s.runCfg.TopP = cli.ResolveEntrySamplingParams(s.activeModelEntry, plan.thinking)
 		}
 	}
@@ -268,6 +270,7 @@ func (s *Session) restorePrePlanSnapshotLocked(restoreModel, restoreThinking boo
 		return false, ModelConfigChangedEvent{}
 	}
 	snap := s.prePlanSnap
+	didSwitchModel := false
 	if restoreModel {
 		modelChanged := snap.model != s.model ||
 			snap.modelAlias != s.modelAlias ||
@@ -277,6 +280,7 @@ func (s *Session) restorePrePlanSnapshotLocked(restoreModel, restoreThinking boo
 			snap.providerExplicit != s.providerExplicit
 		if modelChanged {
 			changed = true
+			didSwitchModel = true
 			s.baseURL = snap.baseURL
 			s.protocol = snap.protocol
 			s.providerExplicit = snap.providerExplicit
@@ -300,7 +304,7 @@ func (s *Session) restorePrePlanSnapshotLocked(restoreModel, restoreThinking boo
 			changed = true
 		}
 		s.runCfg.ThinkingLevel = snap.thinking
-		if !restoreModel && s.activeModelEntry != nil {
+		if !didSwitchModel && s.activeModelEntry != nil {
 			s.runCfg.Temperature, s.runCfg.TopP = cli.ResolveEntrySamplingParams(s.activeModelEntry, snap.thinking)
 		}
 	}

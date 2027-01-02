@@ -418,6 +418,10 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 	s.wireSubagentHooks()
 	s.wireSchedule(c.sessionReminderMode)
 	if s.store != nil {
+		// Session header intentionally records the pre-plan baseline so that
+		// automatic Plan model switches never leak into persisted history.
+		// s.env is a value copy of env, so env.ProviderName stays aligned with
+		// the pre-plan model, modelAlias, and thinking values.
 		now := time.Now().UTC()
 		created, err := s.store.Create(session.Header{
 			Version:        session.SchemaVersion,
@@ -851,6 +855,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		initCfg:            initCfg,
 		extToolNames:       extToolNames,
 	}
+	modelOverridden := (c.modelSet && c.model != "" && (model != res.ActiveModel || modelAlias != res.ActiveModelAlias)) ||
+		(c.providerSet && c.provider != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias)) ||
+		(strings.TrimSpace(c.protocol) != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias))
+	thinkingOverridden := c.thinkingSet && string(thinking) != res.ActiveThinkingLevel
+
 	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
 		s.restorePlanStateLocked(resolvedPlan)
 	}
@@ -861,9 +870,15 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	if effectiveResumeMode == ModePlan {
 		effPlan := mergeModelProfile(s.planProfiles.PlanProfile, c.planProfileOverride)
 		s.planMu.RLock()
-		overModel := s.userOverrodeModelInPlan
-		overThink := s.userOverrodeThinkingInPlan
+		overModel := s.planMode == ModePlan && s.userOverrodeModelInPlan
+		overThink := s.planMode == ModePlan && s.userOverrodeThinkingInPlan
 		s.planMu.RUnlock()
+		if modelOverridden {
+			overModel = true
+		}
+		if thinkingOverridden {
+			overThink = true
+		}
 		targetM, targetT := effPlan.Model, effPlan.ThinkingLevel
 		if overModel {
 			targetM = ""
@@ -903,10 +918,6 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	s.wireSchedule(c.sessionReminderMode)
 	s.runCfg.OnCompacted = s.handleCompacted
 
-	modelOverridden := (c.modelSet && c.model != "" && (model != res.ActiveModel || modelAlias != res.ActiveModelAlias)) ||
-		(c.providerSet && c.provider != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias)) ||
-		(strings.TrimSpace(c.protocol) != "" && (env.ProviderName != res.ActiveProvider || modelAlias != res.ActiveModelAlias))
-	thinkingOverridden := c.thinkingSet && string(thinking) != res.ActiveThinkingLevel
 	if modelOverridden || thinkingOverridden {
 		now := time.Now().UTC()
 		parent := s.leafID
@@ -944,25 +955,49 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		}
 		s.leafID = appended[len(appended)-1].ID
 	}
-	if c.planModeSet {
+	if c.planModeSet || (s.planMode == ModePlan && (modelOverridden || thinkingOverridden)) {
 		s.persistMu.Lock()
 		s.planMu.RLock()
 		curMode := normalizeCollaborationMode(s.planMode)
 		curDraft := s.planDraft
 		curStale := s.planDraftStale
 		curStructured := s.planDraftStructured
+		curOverModel := s.userOverrodeModelInPlan
+		curOverThink := s.userOverrodeThinkingInPlan
 		s.planMu.RUnlock()
+		targetMode := curMode
+		if c.planModeSet {
+			targetMode = c.planMode
+		}
+		nextOverModel := curOverModel
+		nextOverThink := curOverThink
+		if targetMode == ModePlan {
+			if curMode != ModePlan {
+				nextOverModel = modelOverridden
+				nextOverThink = thinkingOverridden
+			} else {
+				nextOverModel = curOverModel || modelOverridden
+				nextOverThink = curOverThink || thinkingOverridden
+			}
+		} else {
+			nextOverModel = false
+			nextOverThink = false
+		}
 		var pErr error
-		if curMode != c.planMode {
+		if curMode != targetMode || nextOverModel != curOverModel || nextOverThink != curOverThink {
 			pErr = s.persistPlanStateLocked(internalplan.PersistedState{
-				Mode:            internalplan.Mode(c.planMode),
-				Draft:           curDraft,
-				DraftStale:      curStale,
-				DraftStructured: curStructured,
+				Mode:                 internalplan.Mode(targetMode),
+				Draft:                curDraft,
+				DraftStale:           curStale,
+				DraftStructured:      curStructured,
+				UserOverrodeModel:    nextOverModel,
+				UserOverrodeThinking: nextOverThink,
 			})
 			if pErr == nil {
 				s.planMu.Lock()
-				s.planMode = c.planMode
+				s.planMode = targetMode
+				s.userOverrodeModelInPlan = nextOverModel
+				s.userOverrodeThinkingInPlan = nextOverThink
 				s.planMu.Unlock()
 			}
 		}
@@ -2051,15 +2086,22 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 			lastStop == agentcore.StopReasonLength
 		keepExistingStructured := submitPlanEnabled && prevDraftStructured && prevDraft != "" && !abnormal
 
+		s.planMu.RLock()
+		curOverModel := s.userOverrodeModelInPlan
+		curOverThink := s.userOverrodeThinkingInPlan
+		s.planMu.RUnlock()
+
 		switch {
 		case runDrafted:
 			changed := draftVal != prevDraft || prevDraftStale || draftStruct != prevDraftStructured
 			if changed && s.store != nil {
 				if err := s.persistPlanStateLocked(internalplan.PersistedState{
-					Mode:            internalplan.ModePlan,
-					Draft:           draftVal,
-					DraftStale:      false,
-					DraftStructured: draftStruct,
+					Mode:                 internalplan.ModePlan,
+					Draft:                draftVal,
+					DraftStale:           false,
+					DraftStructured:      draftStruct,
+					UserOverrodeModel:    curOverModel,
+					UserOverrodeThinking: curOverThink,
 				}); err != nil {
 					s.persistErr = err
 				}
@@ -2079,10 +2121,12 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 		case prevDraft != "" && !prevDraftStale && !keepExistingStructured:
 			if s.store != nil {
 				if err := s.persistPlanStateLocked(internalplan.PersistedState{
-					Mode:            internalplan.ModePlan,
-					Draft:           prevDraft,
-					DraftStale:      true,
-					DraftStructured: prevDraftStructured,
+					Mode:                 internalplan.ModePlan,
+					Draft:                prevDraft,
+					DraftStale:           true,
+					DraftStructured:      prevDraftStructured,
+					UserOverrodeModel:    curOverModel,
+					UserOverrodeThinking: curOverThink,
 				}); err != nil {
 					s.persistErr = err
 				}
