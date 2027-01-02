@@ -201,6 +201,20 @@ func (p *PlanProfileSwitcher) ApplyPlanEnter(live *cli.LiveConfig, creds *provid
 	if p != nil {
 		p.snap = snap
 	}
+	conn := ""
+	if snap.activeModelEntry != nil {
+		conn = snap.activeModelEntry.ID
+	}
+	live.PrePlanHeader = &cli.PrePlanBaseline{
+		Model:         snap.model,
+		ProviderName:  snap.providerName,
+		ThinkingLevel: snap.thinkingLevel,
+		Protocol:      snap.protocol,
+		BaseURL:       snap.baseURL,
+		Connection:    conn,
+		OverrideModel: overrodeModel,
+		OverrideThink: overrodeThinking,
+	}
 	return changed, nil
 }
 
@@ -210,10 +224,14 @@ func (p *PlanProfileSwitcher) ApplyPlanExit(live *cli.LiveConfig, creds *provide
 		if p != nil {
 			p.snap = prePlanSnapshot{}
 		}
+		if live != nil {
+			live.PrePlanHeader = nil
+		}
 		return false
 	}
 	changed := restoreSnapshotFields(live, creds, p.snap, !overrodeModel, !overrodeThinking)
 	p.snap = prePlanSnapshot{}
+	live.PrePlanHeader = nil
 	if changed && live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}
@@ -265,6 +283,7 @@ func (p *PlanProfileSwitcher) ApplyPlanApprove(live *cli.LiveConfig, creds *prov
 	if p != nil {
 		p.snap = prePlanSnapshot{}
 	}
+	live.PrePlanHeader = nil
 	if changed && live.OnModelSwitch != nil {
 		live.OnModelSwitch(live, creds)
 	}

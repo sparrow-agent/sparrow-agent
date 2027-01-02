@@ -259,6 +259,22 @@ func (m *Mode) planStatusNotice(includeDraft bool) string {
 	return status
 }
 
+// CanApprove checks whether a draft exists and is ready for approval without
+// mutating Plan mode, draftStale, or Goal state (except arming confirmStale
+// when warning once about an unfinished revision).
+func (m *Mode) CanApprove(cmdHint string, allowStale bool) (string, bool) {
+	confirmed := m.confirmStale || allowStale
+	m.confirmStale = false
+	if strings.TrimSpace(m.draft) == "" {
+		return "no draft available; use /plan <task> first", false
+	}
+	if m.draftStale && !confirmed {
+		m.confirmStale = true
+		return "last plan revision did not finish (interrupted, error or truncated); draft is still the previous version - review with /plan status, or run " + cmdHint + " again to confirm executing this version", false
+	}
+	return "", true
+}
+
 func (m *Mode) checkApprovalReady(cmdHint string, allowStale bool) (string, bool) {
 	if strings.TrimSpace(m.draft) == "" {
 		return "no draft available; use /plan <task> first", false

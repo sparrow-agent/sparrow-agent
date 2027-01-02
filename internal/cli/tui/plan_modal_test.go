@@ -226,3 +226,34 @@ func TestPlanApprovalModalOptionsAndFreshSession(t *testing.T) {
 		_ = context.Background()
 	})
 }
+
+func TestPlanClearSyncsStatusBarAndInvalidApproveStaysAtomic(t *testing.T) {
+	m, _, _ := newPlanModalTestModel(t, pubconfig.PlanSettings{
+		Model:             "claude-opus-4-8",
+		ThinkingLevel:     "high",
+		ExecThinkingLevel: "invalid-effort",
+	})
+	next, _ := m.execSlash("/plan on", false)
+	m = next.(Model)
+	if m.statusBar.model != "claude-opus-4-8" || m.statusBar.thinking != "high" {
+		t.Fatalf("status bar mismatch on plan enter: %s/%s", m.statusBar.model, m.statusBar.thinking)
+	}
+
+	// Failed /plan goal with invalid exec_thinking_level must not exit Plan or start Goal.
+	m = simulatePlanDraftRunEnd(t, m, "## Plan Atomic")
+	next, _ = m.execSlash("/plan goal", false)
+	m = next.(Model)
+	if !m.session.work.Plan || m.session.work.State.Snapshot().Status == agenttool.GoalActive {
+		t.Fatalf("invalid exec_thinking_level leaked state: plan=%v goal=%v", m.session.work.Plan, m.session.work.State.Snapshot().Status)
+	}
+
+	// /clear exits Plan, restores live config, and syncs status bar back to baseline.
+	next, _ = m.execSlash("/clear", false)
+	m = next.(Model)
+	if m.live.Model != "gpt-4o-mini" || m.live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Fatalf("/clear did not restore baseline live config: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+	if m.statusBar.model != "gpt-4o-mini" || m.statusBar.thinking != "low" {
+		t.Fatalf("/clear did not sync status bar: %s/%s", m.statusBar.model, m.statusBar.thinking)
+	}
+}

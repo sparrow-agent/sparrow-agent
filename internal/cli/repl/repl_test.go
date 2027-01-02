@@ -978,6 +978,47 @@ func TestPlanProceedFreshInREPL(t *testing.T) {
 	}
 }
 
+func TestREPLTreeSwitchOutOfPlanRestoresBaseline(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+
+	deps, _ := newTestDeps(t, &replProvider{reply: "ok"})
+	deps.live = cli.NewLiveConfig(cli.LiveConfigParams{
+		Model:                "gpt-4o-mini",
+		ProviderName:         "openai",
+		ThinkingLevel:        agentcore.ThinkingLow,
+		DefaultThinkingLevel: agentcore.ThinkingLow,
+		Plan: pubconfig.PlanSettings{
+			Model:         "claude-opus-4-8",
+			ThinkingLevel: "high",
+		},
+	})
+	deps.creds = provider.NewCredentialStore(nil)
+	deps.agentCtx.Messages = agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("root msg")}},
+	}
+	var out bytes.Buffer
+	cli.PersistTurn(&out, &deps)
+
+	// Enter Plan mode -> switches to claude-opus-4-8/high while keeping header on baseline.
+	deps.work.Plan = true
+	if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if deps.live.Model != "claude-opus-4-8" {
+		t.Fatalf("expected plan model claude-opus-4-8, got %q", deps.live.Model)
+	}
+
+	// Switch back to node 1 which has no sparrow.plan_state entry.
+	runTree(&out, &deps, "/tree 1")
+	if deps.work.Plan {
+		t.Fatal("switching to branch without plan_state must exit Plan mode")
+	}
+	if deps.live.Model != "gpt-4o-mini" || deps.live.ThinkingLevel != agentcore.ThinkingLow {
+		t.Fatalf("switching out of Plan branch did not restore baseline: %s/%s", deps.live.Model, deps.live.ThinkingLevel)
+	}
+}
+
 func TestGoalOwnsSnapshot(t *testing.T) {
 	p := &goalSnapshotProvider{}
 	p.reply = "no changes"

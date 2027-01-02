@@ -20,6 +20,20 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 )
 
+// PrePlanBaseline captures the route identity active immediately before
+// entering Plan mode so SyncSession keeps persisted headers on the baseline
+// for any dimension the user did not manually override.
+type PrePlanBaseline struct {
+	Model         string
+	ProviderName  string
+	ThinkingLevel agentcore.ThinkingLevel
+	Protocol      string
+	BaseURL       string
+	Connection    string
+	OverrideModel bool
+	OverrideThink bool
+}
+
 // LiveConfig is the mutable run configuration a control command may change
 // mid-session.
 type LiveConfig struct {
@@ -84,6 +98,10 @@ type LiveConfig struct {
 
 	// Plan holds optional dual-stage Plan/Exec model profile settings from [plan].
 	Plan pubconfig.PlanSettings
+
+	// PrePlanHeader records the pre-Plan baseline route so SyncSession never
+	// leaks automatic Plan-mode model/thinking switches into persisted headers.
+	PrePlanHeader *PrePlanBaseline
 
 	// FetchedModels is the online model catalog pulled from the live provider's
 	// endpoint by an explicit "/models fetch" (issue #566), sorted and

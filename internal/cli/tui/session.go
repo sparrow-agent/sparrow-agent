@@ -566,8 +566,15 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	}
 	s.steering.Close()
 	s.steering = nil
+	if s.work.Plan {
+		s.planProfile.ApplyPlanExit(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking())
+	} else {
+		s.planProfile.Reset()
+		if s.live != nil {
+			s.live.PrePlanHeader = nil
+		}
+	}
 	s.work = goal.Mode{}
-	s.planProfile.Reset()
 	if st, found := cli.LoadPlanState(s.store, h.ID, leaf); found {
 		s.work.RestorePersistedState(st)
 		if s.work.Plan {

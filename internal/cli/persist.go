@@ -149,16 +149,34 @@ func SyncSession(h *session.SessionHeader, live *LiveConfig, prompt string) {
 	if live == nil {
 		return
 	}
-	SyncHeaderModel(h, live.Model, live.ProviderName)
-	h.ThinkingLevel = string(live.ThinkingLevel)
-	h.SystemPrompt = prompt
-	h.Connection = ""
+	model := live.Model
+	prov := live.ProviderName
+	thinking := live.ThinkingLevel
+	proto := live.Protocol
+	baseURL := live.BaseURL
+	conn := ""
 	if live.ActiveModelEntry != nil {
-		h.Connection = live.ActiveModelEntry.ID
+		conn = live.ActiveModelEntry.ID
 	}
-	h.Protocol = live.Protocol
+	if base := live.PrePlanHeader; base != nil {
+		if !base.OverrideModel {
+			model = base.Model
+			prov = base.ProviderName
+			proto = base.Protocol
+			baseURL = base.BaseURL
+			conn = base.Connection
+		}
+		if !base.OverrideThink {
+			thinking = base.ThinkingLevel
+		}
+	}
+	SyncHeaderModel(h, model, prov)
+	h.ThinkingLevel = string(thinking)
+	h.SystemPrompt = prompt
+	h.Connection = conn
+	h.Protocol = proto
 	h.BaseURL = ""
-	if u, err := url.Parse(live.BaseURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" {
-		h.BaseURL = live.BaseURL
+	if u, err := url.Parse(baseURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		h.BaseURL = baseURL
 	}
 }

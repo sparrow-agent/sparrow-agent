@@ -1856,7 +1856,12 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 			}
 		}
 		oldID := m.session.header.ID
+		prevWindow := 0
+		if m.live != nil {
+			prevWindow = m.live.ContextWindow
+		}
 		newID, persistErr := m.session.clear()
+		m.syncLiveAfterSlash(prevWindow)
 		m.statusLine.foldMetrics(nil)
 		m.cleanupStaleStatusLineMirror(oldID)
 		m.resetTranscriptForSession()
@@ -2179,6 +2184,14 @@ func (m Model) execSlash(line string, clearComposer bool) (tea.Model, tea.Cmd) {
 	if m.live != nil && m.session != nil && m.session.work.Plan {
 		modelChanged := m.live.Model != prevModel || m.live.ProviderName != prevProv
 		thinkingChanged := m.live.ThinkingLevel != prevThinking
+		if m.live.PrePlanHeader != nil {
+			if modelChanged {
+				m.live.PrePlanHeader.OverrideModel = true
+			}
+			if thinkingChanged {
+				m.live.PrePlanHeader.OverrideThink = true
+			}
+		}
 		if m.session.work.MarkUserOverride(modelChanged, thinkingChanged) {
 			_ = m.session.persistPlanState()
 		}
@@ -2233,6 +2246,9 @@ func (m Model) applyModelChoice(id string) (Model, tea.Cmd, bool) {
 	}
 	if ok && m.live != nil && m.session != nil && m.session.work.Plan {
 		if m.live.Model != prevModel || m.live.ProviderName != prevProv {
+			if m.live.PrePlanHeader != nil {
+				m.live.PrePlanHeader.OverrideModel = true
+			}
 			if m.session.work.MarkUserOverride(true, false) {
 				_ = m.session.persistPlanState()
 			}
@@ -2455,6 +2471,18 @@ func (m Model) runGoalOrPlanCommand(line string) (tea.Model, tea.Cmd) {
 		prevWindow = m.live.ContextWindow
 	}
 	oldID := m.session.header.ID
+	cmd, args, _ := strings.Cut(line, " ")
+	args = strings.TrimSpace(args)
+	if cmd == "/plan" {
+		switch args {
+		case "proceed":
+			return m.approvePlanWithProfile(line, goal.ActionApproveKeep, false, prevState, prevWindow, oldID)
+		case "proceed fresh", "fresh":
+			return m.approvePlanWithProfile(line, goal.ActionApproveFresh, false, prevState, prevWindow, oldID)
+		case "goal":
+			return m.approvePlanWithProfile(line, goal.ActionApproveGoal, false, prevState, prevWindow, oldID)
+		}
+	}
 	res := m.session.work.ExecuteCommand(line)
 	return m.applyGoalCommandResult(line, prevPlan, prevState, prevWindow, oldID, res)
 }
@@ -2463,7 +2491,6 @@ func (m Model) confirmPlanModalChoice(choice int) (tea.Model, tea.Cmd) {
 	if m.session == nil {
 		return m, nil
 	}
-	prevPlan := m.session.work.Plan
 	prevState := m.session.work.PersistedState()
 	prevWindow := 0
 	if m.live != nil {
@@ -2472,11 +2499,11 @@ func (m Model) confirmPlanModalChoice(choice int) (tea.Model, tea.Cmd) {
 	oldID := m.session.header.ID
 	switch choice {
 	case 0:
-		return m.applyGoalCommandResult("/plan proceed", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveKeepContext(true))
+		return m.approvePlanWithProfile("/plan proceed", goal.ActionApproveKeep, true, prevState, prevWindow, oldID)
 	case 1:
-		return m.applyGoalCommandResult("/plan proceed fresh", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveFreshSession(oldID, true))
+		return m.approvePlanWithProfile("/plan proceed fresh", goal.ActionApproveFresh, true, prevState, prevWindow, oldID)
 	case 2:
-		return m.applyGoalCommandResult("/plan goal", prevPlan, prevState, prevWindow, oldID, m.session.work.ApproveGoal(true))
+		return m.approvePlanWithProfile("/plan goal", goal.ActionApproveGoal, true, prevState, prevWindow, oldID)
 	default:
 		// Keep planning: stay in Plan mode and preserve unsent composer draft.
 		m.relayout()
@@ -2484,33 +2511,31 @@ func (m Model) confirmPlanModalChoice(choice int) (tea.Model, tea.Cmd) {
 	}
 }
 
-func (m Model) applyGoalCommandResult(line string, prevPlan bool, prevState internalplan.PersistedState, prevWindow int, oldID string, res goal.CommandResult) (tea.Model, tea.Cmd) {
-	switch res.Action {
-	case goal.ActionApproveKeep, goal.ActionApproveGoal:
-		if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
-			m.session.work.RestorePersistedState(prevState)
-			m.transcript.addSystem("Plan approve failed: " + err.Error())
-			m.relayout()
-			return m, nil
-		}
-		m.session.work.ClearUserOverrides()
-		m.syncLiveAfterSlash(prevWindow)
-		if err := m.session.persistPlanState(); err != nil {
-			m.transcript.addSystem("Plan state save failed: " + err.Error())
-		}
-		m.transcript.addSystem(res.Notice)
-		m.transcript.addUser(line)
+func (m Model) approvePlanWithProfile(line string, action goal.CommandAction, allowStale bool, prevState internalplan.PersistedState, prevWindow int, oldID string) (tea.Model, tea.Cmd) {
+	if msg, ok := m.session.work.CanApprove(line, allowStale); !ok {
+		m.transcript.addSystem(msg)
 		m.relayout()
-		return m.startPrompt(res.Prompt)
-
+		return m, nil
+	}
+	// Apply and validate exec profile BEFORE mutating Plan/Goal/draftStale state
+	// so failures stay completely atomic.
+	if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+		m.transcript.addSystem("Plan approve failed: " + err.Error())
+		m.relayout()
+		return m, nil
+	}
+	var res goal.CommandResult
+	switch action {
 	case goal.ActionApproveFresh:
-		if _, err := m.session.planProfile.ApplyPlanApprove(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
-			m.session.work.RestorePersistedState(prevState)
-			m.transcript.addSystem("Plan approve failed: " + err.Error())
-			m.relayout()
-			return m, nil
-		}
-		m.session.work.ClearUserOverrides()
+		res = m.session.work.ApproveFreshSession(oldID, true)
+	case goal.ActionApproveGoal:
+		res = m.session.work.ApproveGoal(true)
+	default:
+		res = m.session.work.ApproveKeepContext(true)
+	}
+	m.session.work.ClearUserOverrides()
+
+	if action == goal.ActionApproveFresh {
 		planMsg := internalplan.FormatApprovedPlanMessage(prevState.Draft, oldID)
 		newID, err := m.session.startFreshPlanSession(oldID)
 		if err != nil {
@@ -2526,36 +2551,46 @@ func (m Model) applyGoalCommandResult(line string, prevPlan bool, prevState inte
 		m.transcript.addUser(planMsg)
 		m.relayout()
 		return m.startPrompt(planMsg)
-
-	default:
-		if res.ModeChanged && m.session.work.Plan && !prevPlan {
-			if _, err := m.session.planProfile.ApplyPlanEnter(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
-				m.session.work.RestorePersistedState(prevState)
-				m.transcript.addSystem("Plan mode switch failed: " + err.Error())
-				m.relayout()
-				return m, nil
-			}
-			m.syncLiveAfterSlash(prevWindow)
-		} else if res.ModeChanged && !m.session.work.Plan && prevPlan {
-			m.session.planProfile.ApplyPlanExit(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking)
-			m.session.work.ClearUserOverrides()
-			m.syncLiveAfterSlash(prevWindow)
-		}
-		if res.StateChanged {
-			if err := m.session.persistPlanState(); err != nil {
-				m.transcript.addSystem("Plan state save failed: " + err.Error())
-			}
-		}
-		if res.Notice != "" {
-			m.transcript.addSystem(res.Notice)
-		}
-		m.relayout()
-		if res.Prompt != "" {
-			m.transcript.addUser(line)
-			return m.startPrompt(res.Prompt)
-		}
-		return m, nil
 	}
+
+	m.syncLiveAfterSlash(prevWindow)
+	if err := m.session.persistPlanState(); err != nil {
+		m.transcript.addSystem("Plan state save failed: " + err.Error())
+	}
+	m.transcript.addSystem(res.Notice)
+	m.transcript.addUser(line)
+	m.relayout()
+	return m.startPrompt(res.Prompt)
+}
+
+func (m Model) applyGoalCommandResult(line string, prevPlan bool, prevState internalplan.PersistedState, prevWindow int, oldID string, res goal.CommandResult) (tea.Model, tea.Cmd) {
+	if res.ModeChanged && m.session.work.Plan && !prevPlan {
+		if _, err := m.session.planProfile.ApplyPlanEnter(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
+			m.session.work.RestorePersistedState(prevState)
+			m.transcript.addSystem("Plan mode switch failed: " + err.Error())
+			m.relayout()
+			return m, nil
+		}
+		m.syncLiveAfterSlash(prevWindow)
+	} else if res.ModeChanged && !m.session.work.Plan && prevPlan {
+		m.session.planProfile.ApplyPlanExit(m.live, m.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking)
+		m.session.work.ClearUserOverrides()
+		m.syncLiveAfterSlash(prevWindow)
+	}
+	if res.StateChanged {
+		if err := m.session.persistPlanState(); err != nil {
+			m.transcript.addSystem("Plan state save failed: " + err.Error())
+		}
+	}
+	if res.Notice != "" {
+		m.transcript.addSystem(res.Notice)
+	}
+	m.relayout()
+	if res.Prompt != "" {
+		m.transcript.addUser(line)
+		return m.startPrompt(res.Prompt)
+	}
+	return m, nil
 }
 
 func (m Model) bannerOptions() Options {

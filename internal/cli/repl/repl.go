@@ -716,30 +716,43 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 				prevPlan := deps.work.Plan
 				prevState := deps.work.PersistedState()
 				oldID := deps.header.ID
-				res := deps.work.ExecuteCommand(line)
-				switch res.Action {
-				case goal.ActionApproveKeep, goal.ActionApproveGoal:
+				gCmd, gArgs, _ := strings.Cut(line, " ")
+				gArgs = strings.TrimSpace(gArgs)
+				if gCmd == "/plan" && (gArgs == "proceed" || gArgs == "proceed fresh" || gArgs == "fresh" || gArgs == "goal") {
+					hint := "/plan " + gArgs
+					if gArgs == "fresh" {
+						hint = "/plan proceed fresh"
+					}
+					if msg, ok := deps.work.CanApprove(hint, false); !ok {
+						fmt.Fprintln(out, msg)
+						continue
+					}
 					if _, err := deps.planProfile.ApplyPlanApprove(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
-						deps.work.RestorePersistedState(prevState)
 						fmt.Fprintf(out, "sparrow: plan approve failed: %v\n", err)
 						continue
 					}
-					deps.work.ClearUserOverrides()
-					persistREPLPlanState(out, &deps)
-					fmt.Fprintln(out, res.Notice)
-					line = res.Prompt
-				case goal.ActionApproveFresh:
-					if _, err := deps.planProfile.ApplyPlanApprove(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
-						deps.work.RestorePersistedState(prevState)
-						fmt.Fprintf(out, "sparrow: plan approve failed: %v\n", err)
-						continue
+					var res goal.CommandResult
+					switch gArgs {
+					case "proceed fresh", "fresh":
+						res = deps.work.ApproveFreshSession(oldID, true)
+					case "goal":
+						res = deps.work.ApproveGoal(true)
+					default:
+						res = deps.work.ApproveKeepContext(true)
 					}
 					deps.work.ClearUserOverrides()
-					planMsg := internalplan.FormatApprovedPlanMessage(prevState.Draft, oldID)
-					newID := startFreshREPLPlanSession(out, &deps, oldID)
-					fmt.Fprintf(out, "started fresh session %s from plan (%s)\n", newID, oldID)
-					line = planMsg
-				default:
+					if res.Action == goal.ActionApproveFresh {
+						planMsg := internalplan.FormatApprovedPlanMessage(prevState.Draft, oldID)
+						newID := startFreshREPLPlanSession(out, &deps, oldID)
+						fmt.Fprintf(out, "started fresh session %s from plan (%s)\n", newID, oldID)
+						line = planMsg
+					} else {
+						persistREPLPlanState(out, &deps)
+						fmt.Fprintln(out, res.Notice)
+						line = res.Prompt
+					}
+				} else {
+					res := deps.work.ExecuteCommand(line)
 					if res.ModeChanged && deps.work.Plan && !prevPlan {
 						if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, prevState.UserOverrodeModel, prevState.UserOverrodeThinking); err != nil {
 							deps.work.RestorePersistedState(prevState)
@@ -867,6 +880,14 @@ func runREPL(in io.Reader, out io.Writer, deps replDeps) error {
 			if deps.live != nil && deps.work.Plan {
 				modelChanged := deps.live.Model != prevModel || deps.live.ProviderName != prevProv
 				thinkingChanged := deps.live.ThinkingLevel != prevThinking
+				if deps.live.PrePlanHeader != nil {
+					if modelChanged {
+						deps.live.PrePlanHeader.OverrideModel = true
+					}
+					if thinkingChanged {
+						deps.live.PrePlanHeader.OverrideThink = true
+					}
+				}
 				if deps.work.MarkUserOverride(modelChanged, thinkingChanged) {
 					persistREPLPlanState(out, &deps)
 				}
@@ -1955,16 +1976,30 @@ func restoreREPLPlanState(deps *replDeps, sessionID, leafID string) {
 	if deps == nil || deps.store == nil || deps.store.Public() == nil || sessionID == "" {
 		return
 	}
+	// Exit the current branch's Plan state first so switching branches never
+	// leaks the previous branch's Plan mode or snapshots its Plan model as the
+	// new branch's pre-plan baseline.
+	if deps.work.Plan {
+		deps.planProfile.ApplyPlanExit(deps.live, deps.creds, deps.work.UserOverrodeModel(), deps.work.UserOverrodeThinking())
+	} else {
+		deps.planProfile.Reset()
+		if deps.live != nil {
+			deps.live.PrePlanHeader = nil
+		}
+	}
 	st, found := cli.LoadPlanState(deps.store, sessionID, leafID)
-	if !found {
+	if !found || internalplan.NormalizeMode(st.Mode) != internalplan.ModePlan {
+		if found {
+			deps.work.RestorePersistedState(st)
+		} else {
+			deps.work.RestorePersistedState(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+		}
+		deps.work.ClearUserOverrides()
 		return
 	}
 	deps.work.RestorePersistedState(st)
-	deps.planProfile.Reset()
-	if deps.work.Plan {
-		if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, deps.work.UserOverrodeModel(), deps.work.UserOverrodeThinking()); err != nil {
-			deps.work.Plan = false
-		}
+	if _, err := deps.planProfile.ApplyPlanEnter(deps.live, deps.creds, st.UserOverrodeModel, st.UserOverrodeThinking); err != nil {
+		deps.work.Plan = false
 	}
 }
 
