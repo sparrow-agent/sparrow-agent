@@ -1598,6 +1598,14 @@ func runResume(out io.Writer, deps *replDeps, line string) {
 			fmt.Fprintf(out, "sparrow: resume failed: %v\n", err)
 			return
 		}
+		// resumeConfig already loaded the target session's route into deps.live;
+		// drop the old session's Plan snapshot so restoreREPLPlanState does not
+		// revert deps.live back to the previous session's baseline.
+		deps.planProfile.Reset()
+		deps.work.Plan = false
+		if deps.live != nil {
+			deps.live.PrePlanHeader = nil
+		}
 	}
 	activateSession(deps, h, msgs, ids, leaf)
 	fmt.Fprintf(out, "resumed session %s (%d messages)\n", h.ID, len(msgs))

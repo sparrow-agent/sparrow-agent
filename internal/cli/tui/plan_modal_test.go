@@ -257,3 +257,41 @@ func TestPlanClearSyncsStatusBarAndInvalidApproveStaysAtomic(t *testing.T) {
 		t.Fatalf("/clear did not sync status bar: %s/%s", m.statusBar.model, m.statusBar.thinking)
 	}
 }
+
+func TestResumeWithResumeConfigDoesNotOverwriteTargetModel(t *testing.T) {
+	m, store, _ := newPlanModalTestModel(t, pubconfig.PlanSettings{
+		Model:         "claude-opus-4-8",
+		ThinkingLevel: "high",
+	})
+	// Save a target session to resume into.
+	targetHeader := session.SessionHeader{ID: "target-session-1", Model: "target-model", Provider: "openai"}
+	if err := store.Save(targetHeader, agentcore.MessageList{
+		agentcore.UserMessage{RoleField: agentcore.RoleUser, Content: agentcore.ContentList{agentcore.NewTextContent("hello target")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enter Plan mode on the current session (captures gpt-4o-mini as old snapshot).
+	next, _ := m.execSlash("/plan on", false)
+	m = next.(Model)
+	if m.live.Model != "claude-opus-4-8" {
+		t.Fatalf("expected plan model, got %q", m.live.Model)
+	}
+
+	// Resume target session whose resumeConfig sets live.Model = "target-model".
+	m.session.resumeConfig = func(_ session.SessionHeader, live *cli.LiveConfig, _ *provider.CredentialStore) error {
+		live.Model = "target-model"
+		live.ProviderName = "openai"
+		live.ThinkingLevel = agentcore.ThinkingMedium
+		return nil
+	}
+	if _, _, err := m.session.resume("target-session-1"); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if m.live.Model != "target-model" || m.live.ThinkingLevel != agentcore.ThinkingMedium {
+		t.Fatalf("resume overwrote target session model with old Plan snapshot: %s/%s", m.live.Model, m.live.ThinkingLevel)
+	}
+	if m.live.PrePlanHeader != nil {
+		t.Fatal("resume into default session must clear old PrePlanHeader")
+	}
+}

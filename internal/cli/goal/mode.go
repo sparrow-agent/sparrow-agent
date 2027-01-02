@@ -535,7 +535,8 @@ func (m *Mode) Finish() string {
 		m.planRun = nil
 		structured := m.draftStructured
 
-		abnormal := lastStop == agentcore.StopReasonAborted ||
+		abnormal := lastStop == "" ||
+			lastStop == agentcore.StopReasonAborted ||
 			lastStop == agentcore.StopReasonError ||
 			lastStop == agentcore.StopReasonLength
 		keepExistingStructured := submitEnabled && structured && !abnormal

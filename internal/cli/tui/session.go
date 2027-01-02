@@ -541,10 +541,12 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	if err != nil {
 		return session.SessionHeader{}, nil, err
 	}
+	configReloaded := false
 	if s.resumeConfig != nil {
 		if err := s.resumeConfig(h, s.live, s.creds); err != nil {
 			return session.SessionHeader{}, nil, err
 		}
+		configReloaded = true
 	}
 	s.persistMu.Lock()
 	s.header = h
@@ -566,7 +568,14 @@ func (s *runSession) resume(targetID string) (session.SessionHeader, agentcore.M
 	}
 	s.steering.Close()
 	s.steering = nil
-	if s.work.Plan {
+	if configReloaded {
+		// resumeConfig already loaded the target session's model/provider/thinking;
+		// discard the old session's Plan snapshot instead of reverting live back to it.
+		s.planProfile.Reset()
+		if s.live != nil {
+			s.live.PrePlanHeader = nil
+		}
+	} else if s.work.Plan {
 		s.planProfile.ApplyPlanExit(s.live, s.creds, s.work.UserOverrodeModel(), s.work.UserOverrodeThinking())
 	} else {
 		s.planProfile.Reset()

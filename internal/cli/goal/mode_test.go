@@ -317,4 +317,11 @@ func TestPlanSubmitPlanPreservesStructuredDraftAcrossPlainTextQA(t *testing.T) {
 	if !strings.Contains(m.Draft(), "Structured Plan") || m.DraftStale() || !m.DraftStructured() {
 		t.Fatalf("plain-text Q&A clobbered structured draft: draft=%q stale=%v struct=%v", m.Draft(), m.DraftStale(), m.DraftStructured())
 	}
+
+	// Interrupting before OnTurnEnd fires (lastStop == "") must mark structured draft stale.
+	m.Configure(&cfg, ac)
+	m.Finish()
+	if !m.DraftStale() || !strings.Contains(m.Draft(), "Structured Plan") {
+		t.Fatalf("early abort without OnTurnEnd must mark structured draft stale: draft=%q stale=%v", m.Draft(), m.DraftStale())
+	}
 }
