@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
@@ -118,11 +119,15 @@ type Session struct {
 	resumeCustomTools    map[string]bool
 
 	// Lock ordering: stateMu -> persistMu -> planMu (planMu is a leaf lock).
-	planMu         sync.RWMutex
-	planMode       CollaborationMode
-	planDraft      string
-	planDraftStale bool
-	planRunning    bool
+	planMu              sync.RWMutex
+	planMode            CollaborationMode
+	planDraft           string
+	planDraftStale      bool
+	planDraftStructured bool
+	planRunning         bool
+	planSessionFactory  PlanSessionFactory
+	goalState           *agenttool.GoalState
+	initCfg             sessionConfig
 
 	subMu      sync.RWMutex
 	nextSubID  uint64
@@ -186,6 +191,11 @@ func New(opts ...Option) (*Session, error) {
 	for _, o := range opts {
 		o(&c)
 	}
+	return newWithConfig(c)
+}
+
+func newWithConfig(c sessionConfig) (*Session, error) {
+	initCfg := cloneSessionConfig(c)
 	defaultBaseURL := strings.TrimSpace(c.baseURL)
 	defaultProtocol := strings.TrimSpace(c.protocol)
 	if c.appCfg != nil {
@@ -377,6 +387,9 @@ func New(opts ...Option) (*Session, error) {
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
 		planMode:           initialPlanMode,
+		planSessionFactory: c.planSessionFactory,
+		goalState:          agenttool.NewGoalState(),
+		initCfg:            initCfg,
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -396,6 +409,7 @@ func New(opts ...Option) (*Session, error) {
 			SystemPrompt:   env.SysPrompt,
 			ActiveTools:    s.ToolNames(),
 			HasActiveTools: true,
+			ParentSession:  c.parentSessionID,
 		})
 		if err != nil {
 			return nil, err
@@ -447,6 +461,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	for _, o := range opts {
 		o(&c)
 	}
+	initCfg := cloneSessionConfig(c)
+	initCfg.sessionStore = store
 	if c.contextWindowSet && c.contextWindow < 0 {
 		return nil, fmt.Errorf("context window must be non-negative (%d)", c.contextWindow)
 	}
@@ -802,6 +818,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
 		planMode:           ModeDefault,
+		planSessionFactory: c.planSessionFactory,
+		goalState:          agenttool.NewGoalState(),
+		initCfg:            initCfg,
 	}
 	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
 		s.restorePlanStateLocked(resolvedPlan)
@@ -875,13 +894,15 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		curMode := normalizeCollaborationMode(s.planMode)
 		curDraft := s.planDraft
 		curStale := s.planDraftStale
+		curStructured := s.planDraftStructured
 		s.planMu.RUnlock()
 		var pErr error
 		if curMode != c.planMode {
 			pErr = s.persistPlanStateLocked(internalplan.PersistedState{
-				Mode:       internalplan.Mode(c.planMode),
-				Draft:      curDraft,
-				DraftStale: curStale,
+				Mode:            internalplan.Mode(c.planMode),
+				Draft:           curDraft,
+				DraftStale:      curStale,
+				DraftStructured: curStructured,
 			})
 			if pErr == nil {
 				s.planMu.Lock()
@@ -1536,24 +1557,35 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	if err != nil {
 		return "", err
 	}
-	return s.runContentAcquired(ctx, runCtx, runCancel, content, handler, onEvent)
+	return s.runContentAcquired(ctx, runCtx, runCancel, content, handler, onEvent, false)
 }
 
-func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel context.CancelFunc, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event)) (string, error) {
-
+func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel context.CancelFunc, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event), skipAppendUser bool) (string, error) {
 	s.setRunEventListener(onEvent)
 	s.setCurrentTurnID("")
 
 	isPlanRun := s.isPlanMode()
+	isGoalRun := !isPlanRun && s.goalState != nil && s.goalState.Snapshot().Status == agenttool.GoalActive
 	var (
-		planCleaned    bool
-		origCtxTools   []agentcore.AgentTool
-		planTools      []agentcore.AgentTool
-		planReg        *agenttool.ToolRegistry
-		prevDraft      string
-		prevDraftStale bool
-		planRunDrafted bool
-		capturedDraft  string
+		runToolsCleaned       bool
+		origCtxTools          []agentcore.AgentTool
+		planTools             []agentcore.AgentTool
+		planReg               *agenttool.ToolRegistry
+		goalReg               *agenttool.ToolRegistry
+		submitPlanEnabled     bool
+		prevDraft             string
+		prevDraftStale        bool
+		prevDraftStructured   bool
+		planStateMu           sync.Mutex
+		planSubmittedViaTool  bool
+		planRunDrafted        bool
+		capturedDraft         string
+		capturedToolCallID    string
+		capturedStructured    bool
+		lastTurnStopReason    string
+		goalEvidence          []string
+		goalEvidenceMu        sync.Mutex
+		goalTerminalEventNeed bool
 	)
 	if isPlanRun {
 		s.persistMu.Lock()
@@ -1563,26 +1595,87 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 		s.planMu.Lock()
 		prevDraft = s.planDraft
 		prevDraftStale = s.planDraftStale
+		prevDraftStructured = s.planDraftStructured
 		s.planRunning = true
 		s.planMu.Unlock()
 
 		planTools, planReg = internalplan.FilterReadOnlyTools(baseTools, func() []agentcore.AgentTool {
 			return run.PlanModeFallbackToolsForPolicy(s.env.Cwd, s.toolPolicy)
 		})
+		if len(planTools) > 0 {
+			submitPlanEnabled = true
+			submitTool := &internalplan.SubmitPlanTool{
+				OnSubmit: func(toolCallID, planText, _ string) error {
+					planStateMu.Lock()
+					planSubmittedViaTool = true
+					planRunDrafted = true
+					capturedDraft = planText
+					capturedToolCallID = toolCallID
+					capturedStructured = true
+					planStateMu.Unlock()
+					return nil
+				},
+			}
+			planTools = append(planTools, submitTool)
+			_ = planReg.Register(submitTool)
+		}
 		origCtxTools = s.agentCtx.Tools
 		s.agentCtx.Tools = planTools
 		s.activeBatchReg.Store(planReg)
+	} else if isGoalRun {
+		s.persistMu.Lock()
+		baseTools := append([]agentcore.AgentTool(nil), s.env.Tools...)
+		s.persistMu.Unlock()
+
+		goalReg = agenttool.NewToolRegistry()
+		goalTools := make([]agentcore.AgentTool, 0, len(baseTools)+2)
+		for _, t := range baseTools {
+			if t.Name() == "goal_complete" || t.Name() == "goal_blocked" {
+				continue
+			}
+			goalTools = append(goalTools, t)
+			_ = goalReg.Register(t)
+		}
+		verify := func(quote string) bool {
+			if utf8.RuneCountInString(quote) < 4 || len(s.agentCtx.Messages) == 0 {
+				return false
+			}
+			current, ok := s.agentCtx.Messages[len(s.agentCtx.Messages)-1].(agentcore.AssistantMessage)
+			if !ok || len(current.ToolCalls()) != 1 {
+				return false
+			}
+			goalEvidenceMu.Lock()
+			evCopy := append([]string(nil), goalEvidence...)
+			goalEvidenceMu.Unlock()
+			for _, result := range evCopy {
+				if strings.Contains(result, quote) {
+					return true
+				}
+			}
+			return false
+		}
+		completeTool := &agenttool.GoalCompleteTool{State: s.goalState, Verify: verify}
+		blockedTool := &agenttool.GoalBlockedTool{State: s.goalState}
+		goalTools = append(goalTools, completeTool, blockedTool)
+		_ = goalReg.Register(completeTool)
+		_ = goalReg.Register(blockedTool)
+
+		origCtxTools = s.agentCtx.Tools
+		s.agentCtx.Tools = goalTools
+		s.activeBatchReg.Store(goalReg)
 	}
 	cleanupPlanRun := func() {
-		if !isPlanRun || planCleaned {
+		if (!isPlanRun && !isGoalRun) || runToolsCleaned {
 			return
 		}
-		planCleaned = true
+		runToolsCleaned = true
 		s.agentCtx.Tools = origCtxTools
 		s.activeBatchReg.Store(nil)
-		s.planMu.Lock()
-		s.planRunning = false
-		s.planMu.Unlock()
+		if isPlanRun {
+			s.planMu.Lock()
+			s.planRunning = false
+			s.planMu.Unlock()
+		}
 	}
 
 	mapper := &eventMapper{
@@ -1666,20 +1759,22 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 
 	s.persistMu.Lock()
 	s.persistErr = nil
-	// The loop expects the initiating user message already appended; it then
-	// mutates agentCtx.Messages in place (assistant + tool results), which is
-	// what carries the conversation forward across calls.
-	s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.UserMessage{
-		RoleField: agentcore.RoleUser,
-		Content:   content,
-		Timestamp: time.Now().UnixMilli(),
-	})
-	if s.store != nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
-		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
-			s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
-			s.persistMu.Unlock()
-			settle("error", err.Error(), "")
-			return "", err
+	if !skipAppendUser {
+		// The loop expects the initiating user message already appended; it then
+		// mutates agentCtx.Messages in place (assistant + tool results), which is
+		// what carries the conversation forward across calls.
+		s.agentCtx.Messages = append(s.agentCtx.Messages, agentcore.UserMessage{
+			RoleField: agentcore.RoleUser,
+			Content:   content,
+			Timestamp: time.Now().UnixMilli(),
+		})
+		if s.store != nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
+			if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
+				s.agentCtx.Messages = s.agentCtx.Messages[:len(s.msgEntryIDs)]
+				s.persistMu.Unlock()
+				settle("error", err.Error(), "")
+				return "", err
+			}
 		}
 	}
 	activeProvider := s.env.ProviderName
@@ -1730,10 +1825,83 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 			if prevOnTurnEnd != nil {
 				prevOnTurnEnd(turn)
 			}
-			if draft, ok := internalplan.ExtractTurnDraft(turn); ok {
-				capturedDraft = draft
-				planRunDrafted = true
+			planStateMu.Lock()
+			if turn.Message.StopReason != "" {
+				lastTurnStopReason = turn.Message.StopReason
 			}
+			keepStructured := submitPlanEnabled && prevDraftStructured && prevDraft != ""
+			shouldFallback := !planSubmittedViaTool && !keepStructured
+			planStateMu.Unlock()
+			if shouldFallback {
+				if draft, ok := internalplan.ExtractTurnDraft(turn); ok {
+					planStateMu.Lock()
+					capturedDraft = draft
+					capturedToolCallID = ""
+					capturedStructured = false
+					planRunDrafted = true
+					planStateMu.Unlock()
+				}
+			}
+		}
+		prevStop := runCfg.ShouldStopAfterTurn
+		runCfg.ShouldStopAfterTurn = func(c context.Context, ac *agentcore.AgentContext) bool {
+			planStateMu.Lock()
+			submitted := planSubmittedViaTool
+			planStateMu.Unlock()
+			return submitted || (prevStop != nil && prevStop(c, ac))
+		}
+	} else if isGoalRun {
+		runCfg.Batch.Registry = goalReg
+		goalObj := s.goalState.Snapshot().Objective
+		prevTransform := runCfg.TransformContext
+		runCfg.TransformContext = func(c context.Context, msgs agentcore.MessageList) agentcore.MessageList {
+			if prevTransform != nil {
+				msgs = prevTransform(c, msgs)
+			}
+			return append(msgs, agentcore.UserMessage{
+				RoleField: agentcore.RoleUser,
+				Content:   agentcore.ContentList{agentcore.NewTextContent(runtime.WrapSystemReminder(internalplan.GoalSystemInstruction(goalObj)))},
+			})
+		}
+		prevOnTurnEnd := runCfg.OnTurnEnd
+		runCfg.OnTurnEnd = func(turn agentcore.TurnEndEvent) {
+			if prevOnTurnEnd != nil {
+				prevOnTurnEnd(turn)
+			}
+			tokens, _ := internalplan.GoalTurnActivity([]agentcore.AgentMessage{turn.Message})
+			ev := internalplan.VerificationOutput(turn.ToolResults)
+			goalEvidenceMu.Lock()
+			goalEvidence = ev
+			goalEvidenceMu.Unlock()
+			s.goalState.RecordIteration(tokens, len(turn.ToolResults) > 0 && !internalplan.OnlyErrors(turn.ToolResults))
+			if cont, status := internalplan.GoalFollowUpDecision(s.goalState.Snapshot()); !cont && status != agenttool.GoalIdle {
+				s.goalState.StopActive(status)
+			}
+		}
+		prevStop := runCfg.ShouldStopAfterTurn
+		runCfg.ShouldStopAfterTurn = func(c context.Context, ac *agentcore.AgentContext) bool {
+			return s.goalState.Snapshot().Status != agenttool.GoalActive || (prevStop != nil && prevStop(c, ac))
+		}
+		baseFollowUp := s.runCfg.GetFollowUpMessages
+		runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+			if c.Err() != nil || s.goalState.Snapshot().Status != agenttool.GoalActive {
+				return nil
+			}
+			if msgs := s.drainFollowUpMessages(c, agentCtx, false); len(msgs) > 0 {
+				return msgs
+			}
+			if baseFollowUp != nil {
+				if msgs := baseFollowUp(c, agentCtx); len(msgs) > 0 {
+					return msgs
+				}
+			}
+			if msgs := s.drainFollowUpMessages(c, agentCtx, true); len(msgs) > 0 {
+				return msgs
+			}
+			return []agentcore.AgentMessage{agentcore.UserMessage{
+				RoleField: agentcore.RoleUser,
+				Content:   agentcore.ContentList{agentcore.NewTextContent(internalplan.GoalContinuationPrompt)},
+			}}
 		}
 	} else {
 		baseFollowUp := s.runCfg.GetFollowUpMessages
@@ -1788,31 +1956,52 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 		}
 	}
 	if isPlanRun && s.persistErr == nil {
+		planStateMu.Lock()
+		runDrafted := planRunDrafted
+		draftVal := capturedDraft
+		draftToolCallID := capturedToolCallID
+		draftStruct := capturedStructured
+		lastStop := lastTurnStopReason
+		planStateMu.Unlock()
+
+		abnormal := runErr != nil || ctx.Err() != nil || runCtx.Err() != nil ||
+			lastStop == agentcore.StopReasonAborted ||
+			lastStop == agentcore.StopReasonError ||
+			lastStop == agentcore.StopReasonLength
+		keepExistingStructured := submitPlanEnabled && prevDraftStructured && prevDraft != "" && !abnormal
+
 		switch {
-		case planRunDrafted:
-			changed := capturedDraft != prevDraft || prevDraftStale
+		case runDrafted:
+			changed := draftVal != prevDraft || prevDraftStale || draftStruct != prevDraftStructured
 			if changed && s.store != nil {
 				if err := s.persistPlanStateLocked(internalplan.PersistedState{
-					Mode:       internalplan.ModePlan,
-					Draft:      capturedDraft,
-					DraftStale: false,
+					Mode:            internalplan.ModePlan,
+					Draft:           draftVal,
+					DraftStale:      false,
+					DraftStructured: draftStruct,
 				}); err != nil {
 					s.persistErr = err
 				}
 			}
 			if s.persistErr == nil && changed {
 				s.planMu.Lock()
-				s.planDraft = capturedDraft
+				s.planDraft = draftVal
 				s.planDraftStale = false
+				s.planDraftStructured = draftStruct
 				s.planMu.Unlock()
-				pendingDraftEvent = &PlanDraftUpdatedEvent{Draft: capturedDraft, Stale: false}
+				pendingDraftEvent = &PlanDraftUpdatedEvent{
+					Draft:      draftVal,
+					Stale:      false,
+					ToolCallID: draftToolCallID,
+				}
 			}
-		case prevDraft != "" && !prevDraftStale:
+		case prevDraft != "" && !prevDraftStale && !keepExistingStructured:
 			if s.store != nil {
 				if err := s.persistPlanStateLocked(internalplan.PersistedState{
-					Mode:       internalplan.ModePlan,
-					Draft:      prevDraft,
-					DraftStale: true,
+					Mode:            internalplan.ModePlan,
+					Draft:           prevDraft,
+					DraftStale:      true,
+					DraftStructured: prevDraftStructured,
 				}); err != nil {
 					s.persistErr = err
 				}
@@ -1824,6 +2013,10 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 				pendingDraftEvent = &PlanDraftUpdatedEvent{Draft: prevDraft, Stale: true}
 			}
 		}
+	}
+	if isGoalRun && s.goalState != nil {
+		s.goalState.StopActive(agenttool.GoalPaused)
+		goalTerminalEventNeed = true
 	}
 	var resyncDelta planStateDelta
 	if s.store != nil && s.persistErr != nil {
@@ -1838,6 +2031,9 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 	}
 	if pendingDraftEvent != nil {
 		s.emitEvent(*pendingDraftEvent)
+	}
+	if goalTerminalEventNeed {
+		s.emitEvent(GoalStateChangedEvent{State: s.GoalState()})
 	}
 
 	var finalErr error
@@ -2058,8 +2254,16 @@ func (s *Session) Reset() {
 		})
 	}
 	planDelta := s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	var goalCleared bool
+	if s.goalState != nil && s.goalState.Snapshot().Status != agenttool.GoalIdle {
+		s.goalState.Clear()
+		goalCleared = true
+	}
 	s.persistMu.Unlock()
 	s.emitPlanStateDelta(planDelta)
+	if goalCleared {
+		s.emitEvent(GoalStateChangedEvent{State: s.GoalState()})
+	}
 	if s.env.Schedule != nil && s.env.Schedule.ResetSilent() {
 		s.env.Schedule.FlushNotifications()
 	}
