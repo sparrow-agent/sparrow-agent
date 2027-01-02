@@ -499,3 +499,165 @@ func TestPlanConcurrencyBusyAndCloseSafety(t *testing.T) {
 		t.Fatal("PlanState().Running must be false after Close")
 	}
 }
+
+func TestPlanCloseAlwaysDeliversAgentSettledAndSilencesAfter(t *testing.T) {
+	for i := range 10 {
+		s := newReminderTestSession(t, WithPlan())
+		var (
+			mu          sync.Mutex
+			settledCnt  int
+			afterClosed int
+			closed      atomic.Bool
+		)
+		unsub := s.Subscribe(func(ev Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			if closed.Load() {
+				afterClosed++
+			}
+			if _, ok := ev.(AgentSettledEvent); ok {
+				settledCnt++
+			}
+		})
+		started := make(chan struct{})
+		s.runCfg.Stream = func(ctx context.Context, _ string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = s.RequestPlan(context.Background(), "cancel-by-close")
+		}()
+		<-started
+		if err := s.Close(); err != nil {
+			t.Fatalf("iter %d Close: %v", i, err)
+		}
+		closed.Store(true)
+		<-done
+		s.emitEvent(PlanDraftUpdatedEvent{Draft: "should-drop"})
+		unsub()
+
+		mu.Lock()
+		gotSettled := settledCnt
+		gotAfter := afterClosed
+		mu.Unlock()
+		if gotSettled != 1 {
+			t.Fatalf("iter %d: expected exactly 1 AgentSettledEvent before Close returned, got %d", i, gotSettled)
+		}
+		if gotAfter != 0 {
+			t.Fatalf("iter %d: received %d events after Close returned", i, gotAfter)
+		}
+	}
+}
+
+func TestPlanRequestPlanAtomicAgainstConcurrentModeSwitch(t *testing.T) {
+	for range 10 {
+		s := newReminderTestSession(t)
+		var sawWritable atomic.Bool
+		s.runCfg.Stream = func(ctx context.Context, model string, llmCtx provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+			for _, tl := range llmCtx.Tools {
+				if tl.Name() == "bash" || tl.Name() == "write" || tl.Name() == "edit" {
+					sawWritable.Store(true)
+				}
+			}
+			return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+				Content: agentcore.ContentList{agentcore.NewTextContent("atomic plan")},
+			})
+		}
+
+		stopFlip := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopFlip:
+					return
+				default:
+					_ = s.SetCollaborationMode(context.Background(), ModeDefault)
+				}
+			}
+		}()
+
+		_, err := s.RequestPlan(context.Background(), "must stay read-only")
+		close(stopFlip)
+		wg.Wait()
+		if err != nil && !errors.Is(err, ErrSessionBusy) {
+			t.Fatalf("RequestPlan unexpected err: %v", err)
+		}
+		if sawWritable.Load() {
+			t.Fatal("RequestPlan ran with writable tools due to concurrent SetCollaborationMode race")
+		}
+	}
+}
+
+func TestPlanDraftUpdatedEventOnSwitchLeafAndReset(t *testing.T) {
+	store := session.NewMemoryStore()
+	s := newReminderTestSession(t, WithSessionStore(store), WithPlan())
+
+	draftText := "plan A"
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent(draftText)},
+		})
+	}
+
+	if _, err := s.RequestPlan(context.Background(), "branch A"); err != nil {
+		t.Fatal(err)
+	}
+	leafA := s.LeafID()
+
+	draftText = "plan B"
+	if _, err := s.RequestPlan(context.Background(), "branch B"); err != nil {
+		t.Fatal(err)
+	}
+	leafB := s.LeafID()
+
+	var (
+		mu       sync.Mutex
+		draftEvs []PlanDraftUpdatedEvent
+		modeEvs  []CollaborationModeChangedEvent
+	)
+	unsub := s.Subscribe(func(ev Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch e := ev.(type) {
+		case PlanDraftUpdatedEvent:
+			draftEvs = append(draftEvs, e)
+		case CollaborationModeChangedEvent:
+			modeEvs = append(modeEvs, e)
+		}
+	})
+	defer unsub()
+
+	// Switch between two ModePlan branches with different drafts: mode unchanged, draft event emitted.
+	if err := s.SwitchLeaf(context.Background(), leafA); err != nil {
+		t.Fatalf("SwitchLeaf(leafA): %v", err)
+	}
+	if err := s.SwitchLeaf(context.Background(), leafB); err != nil {
+		t.Fatalf("SwitchLeaf(leafB): %v", err)
+	}
+
+	// Switch to ModeDefault while retaining draft B, then Reset: mode unchanged, draft cleared event emitted.
+	if err := s.SetCollaborationMode(context.Background(), ModeDefault); err != nil {
+		t.Fatalf("SetCollaborationMode(default): %v", err)
+	}
+	s.Reset()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(draftEvs) != 3 {
+		t.Fatalf("draftEvs = %+v, want 3 events (plan A, plan B, empty)", draftEvs)
+	}
+	if draftEvs[0] != (PlanDraftUpdatedEvent{Draft: "plan A", Stale: false}) ||
+		draftEvs[1] != (PlanDraftUpdatedEvent{Draft: "plan B", Stale: false}) ||
+		draftEvs[2] != (PlanDraftUpdatedEvent{Draft: "", Stale: false}) {
+		t.Fatalf("unexpected draftEvs: %+v", draftEvs)
+	}
+	if len(modeEvs) != 1 || modeEvs[0] != (CollaborationModeChangedEvent{Old: ModePlan, New: ModeDefault}) {
+		t.Fatalf("modeEvs = %+v, want single plan->default transition", modeEvs)
+	}
+}

@@ -1406,11 +1406,9 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
 	s.pendingRootTools = false
-	oldPlanMode, newPlanMode := s.restorePlanStateLocked(targetPlan)
+	planDelta := s.restorePlanStateLocked(targetPlan)
 	s.persistMu.Unlock()
-	if oldPlanMode != newPlanMode {
-		s.emitEvent(CollaborationModeChangedEvent{Old: oldPlanMode, New: newPlanMode})
-	}
+	s.emitPlanStateDelta(planDelta)
 	return nil
 }
 
@@ -1508,19 +1506,15 @@ func (s *Session) StreamContent(ctx context.Context, parts []ContentPart, onEven
 	return s.runContent(ctx, content, runtime.StreamHandler{}, onEvent)
 }
 
-func (s *Session) runContent(ctx context.Context, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event)) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
+func (s *Session) acquireRun(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	s.stateMu.Lock()
 	if s.state == stateClosed || s.closing {
 		s.stateMu.Unlock()
-		return "", ErrSessionClosed
+		return nil, nil, ErrSessionClosed
 	}
 	if s.state != stateIdle || s.opBusy {
 		s.stateMu.Unlock()
-		return "", ErrSessionBusy
+		return nil, nil, ErrSessionBusy
 	}
 	runCtx, runCancel := context.WithCancel(ctx)
 	idleCh := make(chan struct{})
@@ -1531,6 +1525,21 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	s.steerQueue = nil
 	s.followUpQueue = nil
 	s.stateMu.Unlock()
+	return runCtx, runCancel, nil
+}
+
+func (s *Session) runContent(ctx context.Context, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, runCancel, err := s.acquireRun(ctx)
+	if err != nil {
+		return "", err
+	}
+	return s.runContentAcquired(ctx, runCtx, runCancel, content, handler, onEvent)
+}
+
+func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel context.CancelFunc, content agentcore.ContentList, handler runtime.StreamHandler, onEvent func(Event)) (string, error) {
 
 	s.setRunEventListener(onEvent)
 	s.setCurrentTurnID("")
@@ -1617,6 +1626,9 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		}
 		ch := s.idleCh
 		s.idleCh = nil
+		// Hold idleOps until final events are delivered and idleCh is closed so
+		// Close() never transitions to stateClosed before AgentSettledEvent emits.
+		s.idleOps.Add(1)
 		s.stateMu.Unlock()
 
 		if clearedSteer {
@@ -1625,10 +1637,6 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		if clearedFollow {
 			s.emitEventWithListener(detachedRunFn, QueueUpdateEvent{Kind: "follow_up", Action: "cleared"})
 		}
-		if ch != nil {
-			close(ch)
-		}
-
 		if reason == "" {
 			reason = "error"
 		}
@@ -1639,6 +1647,10 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 			FinalText: finalText,
 			Usage:     mapper.totalUsage,
 		})
+		if ch != nil {
+			close(ch)
+		}
+		s.idleOps.Done()
 	}
 	defer func() {
 		if !settled {
@@ -1813,13 +1825,17 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 			}
 		}
 	}
+	var resyncDelta planStateDelta
 	if s.store != nil && s.persistErr != nil {
-		s.resyncFromLeafLocked()
+		resyncDelta = s.resyncFromLeafLocked()
 		pendingDraftEvent = nil
 	}
 	persistErr := s.persistErr
 	s.persistMu.Unlock()
 
+	if resyncDelta.modeChanged || resyncDelta.draftChanged {
+		s.emitPlanStateDelta(resyncDelta)
+	}
 	if pendingDraftEvent != nil {
 		s.emitEvent(*pendingDraftEvent)
 	}
@@ -1870,28 +1886,26 @@ func (s *Session) handleMessagesAppended(msgs agentcore.MessageList) {
 	}
 }
 
-func (s *Session) resyncFromLeafLocked() {
+func (s *Session) resyncFromLeafLocked() planStateDelta {
 	if s.store == nil {
-		return
+		return planStateDelta{}
 	}
 	if s.leafID == "" {
 		s.agentCtx.Messages = nil
 		s.msgEntryIDs = nil
-		s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
-		return
+		return s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
 	}
 	res, err := s.store.ResolveBranch(s.id, s.leafID)
 	if err != nil {
-		return
+		return planStateDelta{}
 	}
 	msgs, ids := intsession.PubEntriesToMessages(res.ContextEntries)
 	s.agentCtx.Messages = msgs
 	s.msgEntryIDs = ids
 	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
-		s.restorePlanStateLocked(resolvedPlan)
-	} else {
-		s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+		return s.restorePlanStateLocked(resolvedPlan)
 	}
+	return s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
 }
 
 func (s *Session) persistMessagesLocked(msgs agentcore.MessageList) error {
@@ -2043,11 +2057,9 @@ func (s *Session) Reset() {
 				s.runCfg.ContextWindow != s.baseWindow,
 		})
 	}
-	oldPlanMode, newPlanMode := s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	planDelta := s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
 	s.persistMu.Unlock()
-	if oldPlanMode != newPlanMode {
-		s.emitEvent(CollaborationModeChangedEvent{Old: oldPlanMode, New: newPlanMode})
-	}
+	s.emitPlanStateDelta(planDelta)
 	if s.env.Schedule != nil && s.env.Schedule.ResetSilent() {
 		s.env.Schedule.FlushNotifications()
 	}
