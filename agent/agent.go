@@ -1542,9 +1542,6 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.prePlanSnap = prePlanSnapshot{}
 	if planDelta.newMode == ModePlan && branchProfPlan != nil {
 		s.prePlanSnap = s.capturePrePlanSnapshotLocked()
-		if branchProfPlan.hasModel && !branchProfPlan.hasThinking && branchProfPlan.activeModelEntry != nil {
-			branchProfPlan.temperature, branchProfPlan.topP = cli.ResolveEntrySamplingParams(branchProfPlan.activeModelEntry, s.runCfg.ThinkingLevel)
-		}
 		branchModelChanged, branchModelEv = s.applyRuntimeProfileLocked(branchProfPlan)
 		branchModelEv.Reason = "branch_switch"
 	}

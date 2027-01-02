@@ -647,3 +647,63 @@ func TestSwitchLeafToPlanFailsClosedOnInvalidProfile(t *testing.T) {
 			s.LeafID(), s.PlanState().Mode, s.Model(), s.ThinkingLevel())
 	}
 }
+
+func TestPlanApproveExecModelOnlyUsesRestoredThinkingSamplingParams(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+
+	tempLow := 0.15
+	tempHigh := 0.85
+	topPLow := 0.45
+	topPHigh := 0.95
+	appCfg := config.Config{
+		Models: []config.ModelEntry{
+			{
+				ID:       "gpt-4o",
+				Provider: "openai",
+				SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+					"low":  {Temperature: &tempLow, TopP: &topPLow},
+					"high": {Temperature: &tempHigh, TopP: &topPHigh},
+				},
+			},
+		},
+		Plan: config.PlanSettings{
+			Model:         "claude-opus-4-8",
+			ThinkingLevel: "high",
+			ExecModel:     "gpt-4o",
+		},
+	}
+
+	s, err := New(
+		WithModel("gpt-4o-mini"),
+		WithThinkingLevel("low"),
+		WithConfig(appCfg, nil),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.SetCollaborationMode(context.Background(), ModePlan); err != nil {
+		t.Fatal(err)
+	}
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("exec model only plan")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "draft"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{Target: ApprovalKeepContext}); err != nil {
+		t.Fatalf("ApprovePlan: %v", err)
+	}
+	if s.Model() != "gpt-4o" || s.ThinkingLevel() != "low" {
+		t.Fatalf("expected exec model gpt-4o with restored thinking=low, got model=%q think=%q", s.Model(), s.ThinkingLevel())
+	}
+	if s.runCfg.Temperature == nil || *s.runCfg.Temperature != tempLow || s.runCfg.TopP == nil || *s.runCfg.TopP != topPLow {
+		t.Fatalf("expected sampling params for restored thinking=low (%v/%v), got %v/%v",
+			tempLow, topPLow, s.runCfg.Temperature, s.runCfg.TopP)
+	}
+}

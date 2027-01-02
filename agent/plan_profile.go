@@ -240,8 +240,12 @@ func (s *Session) applyRuntimeProfileLocked(plan *runtimeProfilePlan) (changed b
 			s.runCfg.Stream = provider.StreamFnFromProvider(plan.provider)
 			s.runCfg.ContextWindow = plan.contextWindow
 			s.runCfg.Compaction = plan.compaction
-			s.runCfg.Temperature = plan.temperature
-			s.runCfg.TopP = plan.topP
+			if !plan.hasThinking && plan.activeModelEntry != nil {
+				s.runCfg.Temperature, s.runCfg.TopP = cli.ResolveEntrySamplingParams(plan.activeModelEntry, s.runCfg.ThinkingLevel)
+			} else {
+				s.runCfg.Temperature = plan.temperature
+				s.runCfg.TopP = plan.topP
+			}
 		}
 	}
 	if plan.hasThinking {
