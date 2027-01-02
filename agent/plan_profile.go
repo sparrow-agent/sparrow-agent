@@ -307,6 +307,11 @@ func (s *Session) restorePrePlanSnapshotLocked(restoreModel, restoreThinking boo
 		if !didSwitchModel && s.activeModelEntry != nil {
 			s.runCfg.Temperature, s.runCfg.TopP = cli.ResolveEntrySamplingParams(s.activeModelEntry, snap.thinking)
 		}
+	} else if didSwitchModel && s.runCfg.ThinkingLevel != snap.thinking && s.activeModelEntry != nil {
+		// When restoring only the model while keeping a manual thinking override
+		// from Plan mode, recompute sampling params for the active thinking level
+		// instead of carrying over snapshot params tuned for snap.thinking.
+		s.runCfg.Temperature, s.runCfg.TopP = cli.ResolveEntrySamplingParams(s.activeModelEntry, s.runCfg.ThinkingLevel)
 	}
 	if changed {
 		s.env.SetSubagentRuntime(s.model, s.env.ProviderName, s.env.Provider, s.creds, s.runCfg.ContextWindow, s.runCfg.Compaction, run.SubagentRoute{BaseURL: s.baseURL, Protocol: s.protocol, ProviderExplicit: s.providerExplicit})

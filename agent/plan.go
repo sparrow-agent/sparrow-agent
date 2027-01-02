@@ -9,7 +9,6 @@ import (
 
 	"github.com/sparrow-agent/sparrow-agent/internal/agentcore"
 	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
-	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	"github.com/sparrow-agent/sparrow-agent/session"
@@ -490,11 +489,33 @@ func (s *Session) ApprovePlan(ctx context.Context, opts ApprovePlanOptions) (*Pl
 			if fresh == nil {
 				return nil, errors.New("agent: plan session factory returned nil session")
 			}
-			if effectiveExec.Model != "" || effectiveExec.ThinkingLevel != "" {
-				if err := applyModelProfile(fresh, effectiveExec); err != nil {
-					_ = fresh.Close()
-					return nil, err
+			s.persistMu.Lock()
+			targetModel, restoreModel, targetThinking, restoreThinking := s.resolvePlanExitProfileDecisionLocked(effectiveExec)
+			snap := s.prePlanSnap
+			s.persistMu.Unlock()
+
+			fresh.persistMu.Lock()
+			var pErr error
+			if targetModel != "" || targetThinking != "" {
+				var profPlan *runtimeProfilePlan
+				profPlan, pErr = fresh.prepareRuntimeProfileLocked(targetModel, targetThinking)
+				if pErr == nil {
+					if snap.valid && (restoreModel || restoreThinking) {
+						fresh.prePlanSnap = snap
+						fresh.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+						fresh.prePlanSnap = prePlanSnapshot{}
+					}
+					fresh.applyRuntimeProfileLocked(profPlan)
 				}
+			} else if snap.valid && (restoreModel || restoreThinking) {
+				fresh.prePlanSnap = snap
+				fresh.restorePrePlanSnapshotLocked(restoreModel, restoreThinking)
+				fresh.prePlanSnap = prePlanSnapshot{}
+			}
+			fresh.persistMu.Unlock()
+			if pErr != nil {
+				_ = fresh.Close()
+				return nil, pErr
 			}
 		} else {
 			childCfg, activeTools := s.freshSessionConfigLocked(&effectiveExec)
@@ -897,29 +918,6 @@ func (s *Session) freshSessionConfigLocked(execProfile *ModelProfile) (sessionCo
 		childCfg.thinkingSet = true
 	}
 	return childCfg, activeTools
-}
-
-func applyModelProfile(s *Session, profile ModelProfile) error {
-	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
-		if _, err := run.ResolveThinkingLevel(tl); err != nil {
-			return err
-		}
-	}
-	if m := strings.TrimSpace(profile.Model); m != "" {
-		if err := s.setModelOp(m); err != nil {
-			return err
-		}
-	}
-	if tl := strings.TrimSpace(profile.ThinkingLevel); tl != "" {
-		if err := s.setThinkingLevelOp(tl); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func applyModelProfileOp(s *Session, profile ModelProfile) error {
-	return applyModelProfile(s, profile)
 }
 
 func (s *Session) appendAndPersistUserMessage(text string) (leafID string, msgCount int, err error) {

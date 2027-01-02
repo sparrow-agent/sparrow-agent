@@ -438,3 +438,120 @@ func TestResumeExplicitModelOverridesPlanProfile(t *testing.T) {
 		t.Fatalf("expected persisted UserOverrodeModel=true, UserOverrodeThinking=false, got ok=%v state=%+v", ok, resolved)
 	}
 }
+
+func TestPlanRestoreModelOnlyRecomputesSamplingParamsForManualThinking(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+
+	tempLow := 0.2
+	tempMax := 0.85
+	topPLow := 0.4
+	topPMax := 0.92
+	entry := config.ModelEntry{
+		ID: "gpt-4o-mini",
+		SamplingParamsByThinkingLevel: map[string]config.SamplingParams{
+			"low": {Temperature: &tempLow, TopP: &topPLow},
+			"max": {Temperature: &tempMax, TopP: &topPMax},
+		},
+	}
+
+	s, err := New(
+		WithModel("gpt-4o-mini"),
+		WithThinkingLevel("low"),
+		WithModelConfig(entry),
+		WithPlanProfiles(PlanProfileOptions{
+			PlanProfile: ModelProfile{Model: "claude-opus-4-8", ThinkingLevel: "high"},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.SetCollaborationMode(context.Background(), ModePlan); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetThinkingLevel("max"); err != nil {
+		t.Fatal(err)
+	}
+	// Exit Plan mode: restores baseline model gpt-4o-mini, keeps manual thinking=max.
+	if err := s.SetCollaborationMode(context.Background(), ModeDefault); err != nil {
+		t.Fatal(err)
+	}
+	if s.Model() != "gpt-4o-mini" || s.ThinkingLevel() != "max" {
+		t.Fatalf("unexpected model/thinking after exit: model=%q think=%q", s.Model(), s.ThinkingLevel())
+	}
+	if s.runCfg.Temperature == nil || *s.runCfg.Temperature != tempMax || s.runCfg.TopP == nil || *s.runCfg.TopP != topPMax {
+		t.Fatalf("sampling params must reflect manual thinking=max after model restore: temp=%v topP=%v",
+			s.runCfg.Temperature, s.runCfg.TopP)
+	}
+}
+
+func TestPlanFreshSessionFactoryRuntimeProfileNoPersistence(t *testing.T) {
+	t.Setenv("SPARROW_HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
+
+	store := session.NewMemoryStore()
+	var factoryDefaultThinking agentcore.ThinkingLevel
+	s, err := New(
+		WithModel("gpt-4o-mini"),
+		WithThinkingLevel("low"),
+		WithSessionStore(store),
+		WithPlanProfiles(PlanProfileOptions{
+			PlanProfile: ModelProfile{Model: "claude-opus-4-8", ThinkingLevel: "high"},
+			ExecProfile: ModelProfile{ThinkingLevel: "medium"},
+		}),
+		WithPlanSessionFactory(func(_ context.Context, _ *Session) (*Session, error) {
+			f, err := New(
+				WithModel("gpt-4o"),
+				WithThinkingLevel("low"),
+				WithSessionStore(store),
+			)
+			if err == nil {
+				factoryDefaultThinking = f.defaultThinking
+			}
+			return f, err
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.SetCollaborationMode(context.Background(), ModePlan); err != nil {
+		t.Fatal(err)
+	}
+	s.runCfg.Stream = func(ctx context.Context, model string, _ provider.LlmContext, _ provider.StreamConfig) (*provider.AssistantMessageEventStream, error) {
+		return emitScriptedStream(ctx, model, agentcore.AssistantMessage{
+			Content: agentcore.ContentList{agentcore.NewTextContent("factory plan")},
+		})
+	}
+	if _, err := s.RequestPlan(context.Background(), "factory draft"); err != nil {
+		t.Fatal(err)
+	}
+	fh, err := s.ApprovePlan(context.Background(), ApprovePlanOptions{Target: ApprovalFreshSession})
+	if err != nil {
+		t.Fatalf("ApprovePlan(FreshSession): %v", err)
+	}
+	defer func() { _ = fh.Session.Close() }()
+
+	// Model dimension was empty in ExecProfile -> restored from parent pre-plan snapshot (gpt-4o-mini).
+	// Thinking dimension was medium -> applied in memory without mutating defaultThinking or persisting entries.
+	if fh.Session.Model() != "gpt-4o-mini" || fh.Session.ThinkingLevel() != "medium" {
+		t.Fatalf("factory fresh session mismatch: model=%q think=%q", fh.Session.Model(), fh.Session.ThinkingLevel())
+	}
+	if fh.Session.defaultThinking != factoryDefaultThinking {
+		t.Fatalf("factory fresh defaultThinking mutated: got %q want %q", fh.Session.defaultThinking, factoryDefaultThinking)
+	}
+	tr, err := store.Get(fh.Session.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range tr.Entries {
+		if e.Type == session.EntryTypeModelChange || e.Type == session.EntryTypeThinkingLevelChange {
+			t.Fatalf("factory fresh ExecProfile must not persist %s entry: %+v", e.Type, e)
+		}
+	}
+}
