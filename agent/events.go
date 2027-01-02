@@ -37,6 +37,8 @@ const (
 	EventPlanDraftUpdated         EventType = "plan_draft_updated"
 	EventGoalStateChanged         EventType = "goal_state_changed"
 	EventModelConfigChanged       EventType = "model_config_changed"
+	EventUserInputRequest         EventType = "user_input_request"
+	EventUserInputResolved        EventType = "user_input_resolved"
 	EventError                    EventType = "error"
 )
 
@@ -243,6 +245,25 @@ type ModelConfigChangedEvent struct {
 	Reason        string `json:"reason,omitempty"`
 }
 
+// UserInputRequestEvent is emitted when ask_user waits for a host response via
+// [Session.RespondUserInput] or [Session.CancelUserInput]. It is not emitted
+// when [WithUserInputHandler] handles requests directly.
+type UserInputRequestEvent struct {
+	RequestID  string              `json:"requestId"`
+	TurnID     string              `json:"turnId,omitempty"`
+	ToolCallID string              `json:"toolCallId"`
+	Questions  []UserInputQuestion `json:"questions"`
+}
+
+// UserInputResolvedEvent reports the outcome of an event-driven ask_user prompt.
+type UserInputResolvedEvent struct {
+	RequestID  string `json:"requestId"`
+	TurnID     string `json:"turnId,omitempty"`
+	ToolCallID string `json:"toolCallId"`
+	Cancelled  bool   `json:"cancelled"`
+	Reason     string `json:"reason,omitempty"`
+}
+
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
 type ErrorEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
@@ -272,6 +293,8 @@ func (CollaborationModeChangedEvent) isEvent() {}
 func (PlanDraftUpdatedEvent) isEvent()         {}
 func (GoalStateChangedEvent) isEvent()         {}
 func (ModelConfigChangedEvent) isEvent()       {}
+func (UserInputRequestEvent) isEvent()         {}
+func (UserInputResolvedEvent) isEvent()        {}
 func (ErrorEvent) isEvent()                    {}
 
 func (MessageDeltaEvent) EventType() EventType             { return EventMessageDelta }
@@ -295,6 +318,8 @@ func (CollaborationModeChangedEvent) EventType() EventType { return EventCollabo
 func (PlanDraftUpdatedEvent) EventType() EventType         { return EventPlanDraftUpdated }
 func (GoalStateChangedEvent) EventType() EventType         { return EventGoalStateChanged }
 func (ModelConfigChangedEvent) EventType() EventType       { return EventModelConfigChanged }
+func (UserInputRequestEvent) EventType() EventType         { return EventUserInputRequest }
+func (UserInputResolvedEvent) EventType() EventType        { return EventUserInputResolved }
 func (ErrorEvent) EventType() EventType                    { return EventError }
 
 type eventMapper struct {

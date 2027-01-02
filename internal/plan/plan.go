@@ -23,7 +23,7 @@ const (
 
 // ReadOnlyInstruction is the ephemeral system-reminder injected on Plan mode
 // turns. It is never persisted into conversation history.
-const ReadOnlyInstruction = "Read-only planning. Use only the available read-only inspection tools. When your plan is ready, call submit_plan with a self-contained Markdown implementation plan for user approval. Do not implement it. You may answer clarifying questions in plain text without calling submit_plan."
+const ReadOnlyInstruction = "Read-only planning. Use only the available read-only inspection tools. If key requirement ambiguity would materially change the implementation plan, call ask_user with 1 to 3 concise clarifying questions before submitting your plan; for minor details, make reasonable assumptions and state them in the plan. When your plan is ready, call submit_plan with a self-contained Markdown implementation plan for user approval. Do not implement it. You may answer clarifying questions in plain text without calling submit_plan."
 
 // PersistedState is the JSON payload stored under session.PlanStateCustomType.
 type PersistedState struct {
@@ -121,14 +121,15 @@ func ResolveFromPath(entries []session.Entry) (PersistedState, bool) {
 }
 
 // IsReadOnlyTool enforces a fail-closed allowlist for Plan mode. Only the
-// built-in read/grep/find/ls tools and tools explicitly implementing
-// ReadOnlySemantic() returning true are permitted.
+// built-in read/grep/find/ls/git_inspect tools, the concrete built-in
+// *agenttool.AskUserTool, and tools explicitly implementing ReadOnlySemantic()
+// returning true are permitted. Custom tools named "ask_user" remain blocked.
 func IsReadOnlyTool(t agentcore.AgentTool) bool {
 	if t == nil {
 		return false
 	}
 	switch t.(type) {
-	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool:
+	case *agenttool.ReadTool, *agenttool.GrepTool, *agenttool.FindTool, *agenttool.LsTool, *agenttool.GitInspectTool, *agenttool.AskUserTool:
 		return true
 	default:
 		ro, ok := t.(interface{ ReadOnlySemantic() bool })

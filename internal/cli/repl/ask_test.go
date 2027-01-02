@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/muesli/cancelreader"
 	"time"
 
+	"github.com/muesli/cancelreader"
+	"github.com/sparrow-agent/sparrow-agent/internal/agenttool"
 	"github.com/sparrow-agent/sparrow-agent/internal/plugin"
 )
 
@@ -190,5 +190,81 @@ func TestReplAskerLocalVsRemoteTurnRouting(t *testing.T) {
 	}
 	if d.routeAskRemoteInput("after prompt") {
 		t.Fatal("route remained registered after askRemote returned")
+	}
+}
+
+func TestReplAskUserMultiQuestionValidationCancelAndRemote(t *testing.T) {
+	req := agenttool.UserInputRequest{
+		RequestID:  "uiq-1",
+		ToolCallID: "tc-1",
+		Questions: []agenttool.UserInputQuestion{
+			{ID: "db", Question: "Which DB?", Options: []agenttool.UserInputOption{{Label: "Postgres"}, {Label: "SQLite"}}, AllowOther: false},
+			{ID: "auth", Question: "Which Auth?", Options: []agenttool.UserInputOption{{Label: "JWT"}, {Label: "Session"}}, AllowOther: true},
+		},
+	}
+
+	// Invalid input re-prompts on !allow_other, then accepts '2', then free text on allow_other.
+	var out strings.Builder
+	h := replAskUserHandler(context.Background(), bufio.NewReader(strings.NewReader("bad\n2\nmTLS\n")), &out, &sync.Mutex{}, nil, nil, nil, nil)
+	res, err := h(context.Background(), req)
+	if err != nil || res.Cancelled || len(res.Answers) != 2 {
+		t.Fatalf("unexpected res=%+v err=%v", res, err)
+	}
+	if res.Answers[0].Selected != "SQLite" || res.Answers[1].OtherText != "mTLS" {
+		t.Fatalf("unexpected answers: %+v", res.Answers)
+	}
+	if !strings.Contains(out.String(), "Please enter a number between 1 and 2") {
+		t.Fatalf("expected invalid input reprompt message, got:\n%s", out.String())
+	}
+
+	// 'c' cancels.
+	hCancel := replAskUserHandler(context.Background(), bufio.NewReader(strings.NewReader("c\n")), &strings.Builder{}, &sync.Mutex{}, nil, nil, nil, nil)
+	res, err = hCancel(context.Background(), req)
+	if err != nil || !res.Cancelled {
+		t.Fatalf("'c' should cancel, got %+v %v", res, err)
+	}
+
+	// EOF on !allow_other returns cancelled cleanly (no infinite loop).
+	hEOF := replAskUserHandler(context.Background(), bufio.NewReader(strings.NewReader("")), &strings.Builder{}, &sync.Mutex{}, nil, nil, nil, nil)
+	res, err = hEOF(context.Background(), req)
+	if err != nil || !res.Cancelled || res.Reason != "eof" {
+		t.Fatalf("EOF should cancel with eof, got %+v %v", res, err)
+	}
+
+	// pauseFn + cancelreader interrupts cleanly without leaking reader.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	cr := &pipeCancelReader{PipeReader: pr}
+	in := bufio.NewReader(cr)
+	pause := func(fn func(bool, cancelreader.CancelReader)) { fn(true, cr) }
+	hPause := replAskUserHandler(context.Background(), in, &strings.Builder{}, &sync.Mutex{}, func() func(func(bool, cancelreader.CancelReader)) { return pause }, nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	res, err = hPause(ctx, req)
+	if err != nil || !res.Cancelled {
+		t.Fatalf("cancelreader interrupt should cancel, got %+v %v", res, err)
+	}
+
+	// Remote routing delivers answers only while open and clears route on exit.
+	remoteCh := make(chan string, 4)
+	d := &replDeps{askRemote: &askRemoteRoute{}}
+	setRoute := func(ch chan string) {
+		d.setAskRemoteRoute(ch)
+		if ch != nil {
+			if !d.routeAskRemoteInput("1") || !d.routeAskRemoteInput("custom-oidc") {
+				t.Error("expected active remote route to accept queued answers")
+			}
+		}
+	}
+	hRemote := replAskUserHandler(context.Background(), bufio.NewReader(strings.NewReader("ignored\n")), &strings.Builder{}, nil, nil, remoteCh, func() bool { return true }, setRoute)
+	res, err = hRemote(context.Background(), req)
+	if err != nil || res.Cancelled || len(res.Answers) != 2 || res.Answers[0].Selected != "Postgres" || res.Answers[1].OtherText != "custom-oidc" {
+		t.Fatalf("remote ask_user unexpected: %+v %v", res, err)
+	}
+	if d.routeAskRemoteInput("after") {
+		t.Fatal("remote route leaked after askUserRemote returned")
 	}
 }

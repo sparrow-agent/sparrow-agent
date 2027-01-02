@@ -493,24 +493,37 @@ func TestPlanModeToolsFallbackForBashOnly(t *testing.T) {
 		t.Fatal("expected temporary read-only registry for bash-only Plan Mode")
 	}
 	got := names(tools)
-	if strings.Join(got, ",") != "read,grep,find,git_inspect" {
-		t.Fatalf("bash-only Plan Mode tools = %v, want [read grep find git_inspect]", got)
+	if strings.Join(got, ",") != "read,grep,find,git_inspect,ask_user" {
+		t.Fatalf("bash-only Plan Mode tools = %v, want [read grep find git_inspect ask_user]", got)
 	}
 
 	// tool_profile=bash-only with explicit --disallowed-tools read omits read.
 	denyReadPol := NewToolPolicy([]string{"bash"}, []string{"read"})
 	denyReadPol.FromProfile = true
 	denyTools, denyReg := PlanModeTools(dir, bashOnly, denyReadPol)
-	if denyReg == nil || strings.Join(names(denyTools), ",") != "grep,find,git_inspect" {
-		t.Fatalf("bash-only + deny read Plan Mode tools = %v, want [grep find git_inspect]", names(denyTools))
+	if denyReg == nil || strings.Join(names(denyTools), ",") != "grep,find,git_inspect,ask_user" {
+		t.Fatalf("bash-only + deny read Plan Mode tools = %v, want [grep find git_inspect ask_user]", names(denyTools))
 	}
 
 	// tool_profile=bash-only with explicit --disallowed-tools git_inspect omits git_inspect.
 	denyGitPol := NewToolPolicy([]string{"bash"}, []string{"git_inspect"})
 	denyGitPol.FromProfile = true
 	denyGitTools, denyGitReg := PlanModeTools(dir, bashOnly, denyGitPol)
-	if denyGitReg == nil || strings.Join(names(denyGitTools), ",") != "read,grep,find" {
-		t.Fatalf("bash-only + deny git_inspect Plan Mode tools = %v, want [read grep find]", names(denyGitTools))
+	if denyGitReg == nil || strings.Join(names(denyGitTools), ",") != "read,grep,find,ask_user" {
+		t.Fatalf("bash-only + deny git_inspect Plan Mode tools = %v, want [read grep find ask_user]", names(denyGitTools))
+	}
+
+	// tool_profile=bash-only with explicit --disallowed-tools ask_user omits ask_user.
+	denyAskPol := NewToolPolicy([]string{"bash"}, []string{"ask_user"})
+	denyAskPol.FromProfile = true
+	denyAskTools, denyAskReg := PlanModeTools(dir, bashOnly, denyAskPol)
+	if denyAskReg == nil || strings.Join(names(denyAskTools), ",") != "read,grep,find,git_inspect" {
+		t.Fatalf("bash-only + deny ask_user Plan Mode tools = %v, want [read grep find git_inspect]", names(denyAskTools))
+	}
+
+	// ChildToolSet must exclude ask_user (subagents cannot prompt the user directly).
+	if contains(names(ChildToolSet(dir, ToolPolicy{})), "ask_user") {
+		t.Fatal("ChildToolSet must exclude ask_user")
 	}
 
 	// Explicit --allowed-tools bash (FromProfile=false) must NOT widen in Plan Mode.

@@ -673,6 +673,20 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case tea.MouseClickMsg:
+		if m.ask.active {
+			if msg.Button == tea.MouseLeft {
+				w := m.width
+				if w <= 0 {
+					w = 80
+				}
+				if m.ask.handleMouseClick(m.theme, w, msg.Y) {
+					focusCmd := m.input.Focus()
+					m.relayout()
+					return m, focusCmd
+				}
+			}
+			return m, nil
+		}
 		if m.inlineMode {
 			return m, nil
 		}
@@ -734,8 +748,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// collapsed to a compact placeholder (expanded at submit); a single-line
 		// paste is inserted verbatim. Allowed both idle and while running.
 		if m.ask.active {
-			m.ask.text = append(m.ask.text, []rune(msg.Content)...)
-			m.relayout()
+			if m.ask.allowFreeText {
+				m.ask.text = append(m.ask.text, []rune(msg.Content)...)
+				m.relayout()
+			}
 			return m, nil
 		}
 		if m.swarmBoard.active {
@@ -752,8 +768,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// OSC52 clipboard read reply (from tea.ReadClipboard on Ctrl+V / Cmd+V).
 		// Route through the same collapse-or-insert path as bracketed paste.
 		if m.ask.active {
-			m.ask.text = append(m.ask.text, []rune(msg.Content)...)
-			m.relayout()
+			if m.ask.allowFreeText {
+				m.ask.text = append(m.ask.text, []rune(msg.Content)...)
+				m.relayout()
+			}
 			return m, nil
 		}
 		if m.swarmBoard.active {
@@ -1043,13 +1061,21 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.ask.active {
 			// One dialog at a time: a concurrent request is cancelled rather
 			// than replacing the open question and stranding its waiter.
-			select {
-			case msg.reply <- plugin.AskResponse{Cancelled: true}:
-			default:
+			if msg.reply != nil {
+				select {
+				case msg.reply <- plugin.AskResponse{Cancelled: true}:
+				default:
+				}
+			}
+			if msg.structured != nil {
+				select {
+				case msg.structured <- askUserQuestionReply{cancelled: true}:
+				default:
+				}
 			}
 			return m, m.pumpNext()
 		}
-		m.ask.open(msg.req, msg.reply)
+		m.ask.openMsg(msg)
 		m.relayout()
 		return m, m.pumpNext()
 
@@ -1063,9 +1089,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runCh = nil
 		if m.ask.active {
 			m.ask.finish(plugin.AskResponse{Cancelled: true})
+			m.input.Focus()
 		}
-		if m.session != nil && m.session.plugins != nil {
-			m.session.plugins.SetAsker(nil)
+		if m.session != nil {
+			if m.session.plugins != nil {
+				m.session.plugins.SetAsker(nil)
+			}
+			m.session.clearAskUserHandler()
 		}
 		m.transcript.closeActivity()
 		m.fileIndexLoaded = false

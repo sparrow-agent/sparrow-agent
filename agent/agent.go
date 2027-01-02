@@ -110,6 +110,12 @@ type Session struct {
 	approvalMu      sync.Mutex
 	sessionTrusted  bool
 
+	userInputHandler UserInputHandler
+	userInputTimeout time.Duration
+	// Independent leaf lock: never held while emitting events or invoking callbacks.
+	userInputMu      sync.Mutex
+	pendingUserInput *pendingUserInput
+
 	allTools             []agentcore.AgentTool
 	baseTools            []agentcore.AgentTool
 	toolPolicy           run.ToolPolicy
@@ -217,6 +223,9 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 	}
 	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
 		return nil, err
+	}
+	if c.userInputTimeoutSet && c.userInputTimeout < 0 {
+		return nil, fmt.Errorf("agent: user input timeout must be non-negative (%s)", c.userInputTimeout)
 	}
 	initialPlanMode := ModeDefault
 	if c.planModeSet {
@@ -392,6 +401,8 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 		trustMgr:           c.trustMgr,
 		approvalHandler:    c.approvalHandler,
 		approvalTools:      approvalTools,
+		userInputHandler:   c.userInputHandler,
+		userInputTimeout:   c.userInputTimeout,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
@@ -417,6 +428,8 @@ func newWithConfig(c sessionConfig) (*Session, error) {
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
 	s.wireSchedule(c.sessionReminderMode)
+	s.wireAskUserTools(s.allTools...)
+	s.wireAskUserTools(s.env.Tools...)
 	if s.store != nil {
 		// Session header intentionally records the pre-plan baseline so that
 		// automatic Plan model switches never leak into persisted history.
@@ -495,6 +508,9 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
 		return nil, err
+	}
+	if c.userInputTimeoutSet && c.userInputTimeout < 0 {
+		return nil, fmt.Errorf("agent: user input timeout must be non-negative (%s)", c.userInputTimeout)
 	}
 	if c.planModeSet {
 		if err := validateCollaborationMode(c.planMode); err != nil {
@@ -845,6 +861,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		trustMgr:           c.trustMgr,
 		approvalHandler:    c.approvalHandler,
 		approvalTools:      approvalTools,
+		userInputHandler:   c.userInputHandler,
+		userInputTimeout:   c.userInputTimeout,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
 		toolPolicy:         policy,
@@ -916,6 +934,8 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
 	s.wireSchedule(c.sessionReminderMode)
+	s.wireAskUserTools(s.allTools...)
+	s.wireAskUserTools(s.env.Tools...)
 	s.runCfg.OnCompacted = s.handleCompacted
 
 	if modelOverridden || thinkingOverridden {
@@ -1722,6 +1742,7 @@ func (s *Session) runContentAcquired(ctx, runCtx context.Context, runCancel cont
 		planTools, planReg = internalplan.FilterReadOnlyTools(baseTools, func() []agentcore.AgentTool {
 			return run.PlanModeFallbackToolsForPolicy(s.env.Cwd, s.toolPolicy)
 		})
+		s.wireAskUserTools(planTools...)
 		if len(planTools) > 0 {
 			submitPlanEnabled = true
 			submitTool := &internalplan.SubmitPlanTool{
@@ -2501,6 +2522,7 @@ func (s *Session) closeResources() error {
 	if cancel != nil {
 		cancel()
 	}
+	s.cancelPendingUserInput("closed")
 	if waitCh != nil {
 		<-waitCh
 	}

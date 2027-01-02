@@ -72,7 +72,7 @@ func swarmWorkerAllowedTools(sub *subagentRuntimeConfig, tools []agentcore.Agent
 		if sub.hasToolOverride {
 			overrideNames = make(map[string]bool, len(sub.overrideTools))
 			for _, t := range sub.overrideTools {
-				if n := normalizeToolName(t.Name()); n != "task" && n != "swarm" {
+				if n := normalizeToolName(t.Name()); n != "task" && n != "swarm" && n != "ask_user" {
 					overrideNames[n] = true
 				}
 			}
@@ -82,7 +82,7 @@ func swarmWorkerAllowedTools(sub *subagentRuntimeConfig, tools []agentcore.Agent
 	filtered := make([]agentcore.AgentTool, 0, len(tools))
 	for _, t := range tools {
 		name := normalizeToolName(t.Name())
-		if name == "task" || name == "swarm" {
+		if name == "task" || name == "swarm" || name == "ask_user" {
 			continue
 		}
 		if overrideNames != nil && !overrideNames[name] {

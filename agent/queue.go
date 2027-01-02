@@ -45,6 +45,7 @@ func (s *Session) Abort() {
 	if cancel != nil {
 		cancel()
 	}
+	s.cancelPendingUserInput("aborted")
 	if clearedSteer {
 		s.emitEvent(QueueUpdateEvent{Kind: "steer", Action: "cleared"})
 	}
