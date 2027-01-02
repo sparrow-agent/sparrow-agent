@@ -23,17 +23,19 @@ const (
 	EventUsage               EventType = "usage"
 
 	// v2 events
-	EventAgentStart       EventType = "agent_start"
-	EventAgentEnd         EventType = "agent_end"
-	EventAgentSettled     EventType = "agent_settled"
-	EventQueueUpdate      EventType = "queue_update"
-	EventApprovalRequired EventType = "approval_required"
-	EventApprovalResolved EventType = "approval_resolved"
-	EventCompactionStart  EventType = "compaction_start"
-	EventCompactionEnd    EventType = "compaction_end"
-	EventSubagentUpdate   EventType = "subagent_update"
-	EventReminderUpdate   EventType = "reminder_update"
-	EventError            EventType = "error"
+	EventAgentStart               EventType = "agent_start"
+	EventAgentEnd                 EventType = "agent_end"
+	EventAgentSettled             EventType = "agent_settled"
+	EventQueueUpdate              EventType = "queue_update"
+	EventApprovalRequired         EventType = "approval_required"
+	EventApprovalResolved         EventType = "approval_resolved"
+	EventCompactionStart          EventType = "compaction_start"
+	EventCompactionEnd            EventType = "compaction_end"
+	EventSubagentUpdate           EventType = "subagent_update"
+	EventReminderUpdate           EventType = "reminder_update"
+	EventCollaborationModeChanged EventType = "collaboration_mode_changed"
+	EventPlanDraftUpdated         EventType = "plan_draft_updated"
+	EventError                    EventType = "error"
 )
 
 // Event is the sealed interface implemented by the public structured event
@@ -209,6 +211,21 @@ type ReminderUpdateEvent struct {
 	NextFireAt   time.Time `json:"nextFireAt,omitzero"`
 }
 
+// CollaborationModeChangedEvent reports a transition between collaboration
+// modes (e.g. default <-> plan).
+type CollaborationModeChangedEvent struct {
+	Old CollaborationMode `json:"old"`
+	New CollaborationMode `json:"new"`
+}
+
+// PlanDraftUpdatedEvent reports an update to the session's plan draft or its
+// stale flag after a Plan mode run finishes.
+type PlanDraftUpdatedEvent struct {
+	Draft      string `json:"draft"`
+	Stale      bool   `json:"stale"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+}
+
 // ErrorEvent reports a recoverable or terminal runtime/hook error.
 type ErrorEvent struct {
 	TurnID      string `json:"turnId,omitempty"`
@@ -217,43 +234,47 @@ type ErrorEvent struct {
 	Recoverable bool   `json:"recoverable"`
 }
 
-func (MessageDeltaEvent) isEvent()        {}
-func (MessageEndEvent) isEvent()          {}
-func (ThinkingDeltaEvent) isEvent()       {}
-func (ToolExecutionStartEvent) isEvent()  {}
-func (ToolExecutionUpdateEvent) isEvent() {}
-func (ToolExecutionEndEvent) isEvent()    {}
-func (UsageEvent) isEvent()               {}
-func (AgentStartEvent) isEvent()          {}
-func (AgentEndEvent) isEvent()            {}
-func (AgentSettledEvent) isEvent()        {}
-func (QueueUpdateEvent) isEvent()         {}
-func (ApprovalRequiredEvent) isEvent()    {}
-func (ApprovalResolvedEvent) isEvent()    {}
-func (CompactionStartEvent) isEvent()     {}
-func (CompactionEndEvent) isEvent()       {}
-func (SubagentUpdateEvent) isEvent()      {}
-func (ReminderUpdateEvent) isEvent()      {}
-func (ErrorEvent) isEvent()               {}
+func (MessageDeltaEvent) isEvent()             {}
+func (MessageEndEvent) isEvent()               {}
+func (ThinkingDeltaEvent) isEvent()            {}
+func (ToolExecutionStartEvent) isEvent()       {}
+func (ToolExecutionUpdateEvent) isEvent()      {}
+func (ToolExecutionEndEvent) isEvent()         {}
+func (UsageEvent) isEvent()                    {}
+func (AgentStartEvent) isEvent()               {}
+func (AgentEndEvent) isEvent()                 {}
+func (AgentSettledEvent) isEvent()             {}
+func (QueueUpdateEvent) isEvent()              {}
+func (ApprovalRequiredEvent) isEvent()         {}
+func (ApprovalResolvedEvent) isEvent()         {}
+func (CompactionStartEvent) isEvent()          {}
+func (CompactionEndEvent) isEvent()            {}
+func (SubagentUpdateEvent) isEvent()           {}
+func (ReminderUpdateEvent) isEvent()           {}
+func (CollaborationModeChangedEvent) isEvent() {}
+func (PlanDraftUpdatedEvent) isEvent()         {}
+func (ErrorEvent) isEvent()                    {}
 
-func (MessageDeltaEvent) EventType() EventType        { return EventMessageDelta }
-func (MessageEndEvent) EventType() EventType          { return EventMessageEnd }
-func (ThinkingDeltaEvent) EventType() EventType       { return EventThinkingDelta }
-func (ToolExecutionStartEvent) EventType() EventType  { return EventToolExecutionStart }
-func (ToolExecutionUpdateEvent) EventType() EventType { return EventToolExecutionUpdate }
-func (ToolExecutionEndEvent) EventType() EventType    { return EventToolExecutionEnd }
-func (UsageEvent) EventType() EventType               { return EventUsage }
-func (AgentStartEvent) EventType() EventType          { return EventAgentStart }
-func (AgentEndEvent) EventType() EventType            { return EventAgentEnd }
-func (AgentSettledEvent) EventType() EventType        { return EventAgentSettled }
-func (QueueUpdateEvent) EventType() EventType         { return EventQueueUpdate }
-func (ApprovalRequiredEvent) EventType() EventType    { return EventApprovalRequired }
-func (ApprovalResolvedEvent) EventType() EventType    { return EventApprovalResolved }
-func (CompactionStartEvent) EventType() EventType     { return EventCompactionStart }
-func (CompactionEndEvent) EventType() EventType       { return EventCompactionEnd }
-func (SubagentUpdateEvent) EventType() EventType      { return EventSubagentUpdate }
-func (ReminderUpdateEvent) EventType() EventType      { return EventReminderUpdate }
-func (ErrorEvent) EventType() EventType               { return EventError }
+func (MessageDeltaEvent) EventType() EventType             { return EventMessageDelta }
+func (MessageEndEvent) EventType() EventType               { return EventMessageEnd }
+func (ThinkingDeltaEvent) EventType() EventType            { return EventThinkingDelta }
+func (ToolExecutionStartEvent) EventType() EventType       { return EventToolExecutionStart }
+func (ToolExecutionUpdateEvent) EventType() EventType      { return EventToolExecutionUpdate }
+func (ToolExecutionEndEvent) EventType() EventType         { return EventToolExecutionEnd }
+func (UsageEvent) EventType() EventType                    { return EventUsage }
+func (AgentStartEvent) EventType() EventType               { return EventAgentStart }
+func (AgentEndEvent) EventType() EventType                 { return EventAgentEnd }
+func (AgentSettledEvent) EventType() EventType             { return EventAgentSettled }
+func (QueueUpdateEvent) EventType() EventType              { return EventQueueUpdate }
+func (ApprovalRequiredEvent) EventType() EventType         { return EventApprovalRequired }
+func (ApprovalResolvedEvent) EventType() EventType         { return EventApprovalResolved }
+func (CompactionStartEvent) EventType() EventType          { return EventCompactionStart }
+func (CompactionEndEvent) EventType() EventType            { return EventCompactionEnd }
+func (SubagentUpdateEvent) EventType() EventType           { return EventSubagentUpdate }
+func (ReminderUpdateEvent) EventType() EventType           { return EventReminderUpdate }
+func (CollaborationModeChangedEvent) EventType() EventType { return EventCollaborationModeChanged }
+func (PlanDraftUpdatedEvent) EventType() EventType         { return EventPlanDraftUpdated }
+func (ErrorEvent) EventType() EventType                    { return EventError }
 
 type eventMapper struct {
 	previousText     string

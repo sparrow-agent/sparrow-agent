@@ -50,9 +50,10 @@ func (s *Session) takeRunEventListener() func(Event) {
 }
 
 // emitEventWithListener delivers ev to extraFn (if non-nil) and all
-// session-level subscribers without touching s.runOnEvent.
+// session-level subscribers without touching s.runOnEvent. Events are dropped
+// once the session has closed.
 func (s *Session) emitEventWithListener(extraFn func(Event), ev Event) {
-	if ev == nil {
+	if ev == nil || s.isClosed() {
 		return
 	}
 	s.subMu.RLock()
@@ -76,9 +77,9 @@ func (s *Session) emitEventWithListener(extraFn func(Event), ev Event) {
 // emitEvent delivers ev to the active per-run listener (if any) and all
 // session-level subscribers, running callbacks outside all Session locks and
 // isolating panics so a misbehaving listener cannot disrupt runLoop or drop
-// AgentSettled.
+// AgentSettled. Events are dropped once the session has closed.
 func (s *Session) emitEvent(ev Event) {
-	if ev == nil {
+	if ev == nil || s.isClosed() {
 		return
 	}
 	s.subMu.RLock()
@@ -98,6 +99,13 @@ func (s *Session) emitEvent(ev Event) {
 	for _, fn := range listeners {
 		safeInvokeEvent(fn, ev)
 	}
+}
+
+func (s *Session) isClosed() bool {
+	s.stateMu.Lock()
+	closed := s.state == stateClosed
+	s.stateMu.Unlock()
+	return closed
 }
 
 func safeInvokeEvent(fn func(Event), ev Event) {

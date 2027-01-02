@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sparrow-agent/sparrow-agent/config"
@@ -18,6 +19,7 @@ import (
 	"github.com/sparrow-agent/sparrow-agent/internal/cli"
 	"github.com/sparrow-agent/sparrow-agent/internal/cli/run"
 	"github.com/sparrow-agent/sparrow-agent/internal/compaction"
+	internalplan "github.com/sparrow-agent/sparrow-agent/internal/plan"
 	"github.com/sparrow-agent/sparrow-agent/internal/provider"
 	"github.com/sparrow-agent/sparrow-agent/internal/runtime"
 	intsession "github.com/sparrow-agent/sparrow-agent/internal/session"
@@ -109,9 +111,18 @@ type Session struct {
 
 	allTools             []agentcore.AgentTool
 	baseTools            []agentcore.AgentTool
+	toolPolicy           run.ToolPolicy
+	activeBatchReg       atomic.Pointer[agenttool.ToolRegistry]
 	resumeToolUpperBound map[string]bool
 	hasResumeUpperBound  bool
 	resumeCustomTools    map[string]bool
+
+	// Lock ordering: stateMu -> persistMu -> planMu (planMu is a leaf lock).
+	planMu         sync.RWMutex
+	planMode       CollaborationMode
+	planDraft      string
+	planDraftStale bool
+	planRunning    bool
 
 	subMu      sync.RWMutex
 	nextSubID  uint64
@@ -191,6 +202,13 @@ func New(opts ...Option) (*Session, error) {
 	}
 	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
 		return nil, err
+	}
+	initialPlanMode := ModeDefault
+	if c.planModeSet {
+		if err := validateCollaborationMode(c.planMode); err != nil {
+			return nil, err
+		}
+		initialPlanMode = c.planMode
 	}
 	if c.sessionReminderMode == SessionRemindersDisabled && !c.noTools {
 		c.disallowedTools = mergeDisallowedTools(c.disallowedTools, agenttool.ScheduleToolNames...)
@@ -357,6 +375,8 @@ func New(opts ...Option) (*Session, error) {
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
+		toolPolicy:         policy,
+		planMode:           initialPlanMode,
 	}
 	s.installHooksAndApproval()
 	s.wireSubagentHooks()
@@ -383,6 +403,14 @@ func New(opts ...Option) (*Session, error) {
 		s.id = created.ID
 		s.runCfg.SessionID = created.ID
 		s.runCfg.OnCompacted = s.handleCompacted
+		if initialPlanMode == ModePlan {
+			s.persistMu.Lock()
+			pErr := s.persistPlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModePlan})
+			s.persistMu.Unlock()
+			if pErr != nil {
+				return nil, pErr
+			}
+		}
 	}
 	cleanupOnError = false
 	return s, nil
@@ -424,6 +452,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 	}
 	if err := validateSessionReminderMode(c.sessionReminderMode); err != nil {
 		return nil, err
+	}
+	if c.planModeSet {
+		if err := validateCollaborationMode(c.planMode); err != nil {
+			return nil, err
+		}
 	}
 
 	transcript, err := store.Get(id)
@@ -767,6 +800,11 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 		approvalTools:      approvalTools,
 		allTools:           allPool,
 		baseTools:          append([]agentcore.AgentTool(nil), env.Tools...),
+		toolPolicy:         policy,
+		planMode:           ModeDefault,
+	}
+	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
+		s.restorePlanStateLocked(resolvedPlan)
 	}
 	if len(combinedCustomTools) > 0 {
 		customNames := make(map[string]bool, len(combinedCustomTools))
@@ -830,6 +868,31 @@ func Resume(ctx context.Context, store session.Store, id string, opts ...Option)
 			return nil, err
 		}
 		s.leafID = appended[len(appended)-1].ID
+	}
+	if c.planModeSet {
+		s.persistMu.Lock()
+		s.planMu.RLock()
+		curMode := normalizeCollaborationMode(s.planMode)
+		curDraft := s.planDraft
+		curStale := s.planDraftStale
+		s.planMu.RUnlock()
+		var pErr error
+		if curMode != c.planMode {
+			pErr = s.persistPlanStateLocked(internalplan.PersistedState{
+				Mode:       internalplan.Mode(c.planMode),
+				Draft:      curDraft,
+				DraftStale: curStale,
+			})
+			if pErr == nil {
+				s.planMu.Lock()
+				s.planMode = c.planMode
+				s.planMu.Unlock()
+			}
+		}
+		s.persistMu.Unlock()
+		if pErr != nil {
+			return nil, pErr
+		}
 	}
 
 	cleanupOnError = false
@@ -1206,6 +1269,7 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		plan           branchConfigPlan
 		targetTools    []string
 		hasTargetTools bool
+		targetPlan     = internalplan.PersistedState{Mode: internalplan.ModeDefault}
 	)
 	if entryID != "" {
 		res, err := s.store.ResolveBranch(s.id, entryID)
@@ -1219,6 +1283,9 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 		}
 		targetTools = res.ActiveTools
 		hasTargetTools = res.HasActiveTools
+		if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
+			targetPlan = resolvedPlan
+		}
 	} else {
 		tr, err := s.store.Get(s.id)
 		if err != nil {
@@ -1339,7 +1406,11 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.msgEntryIDs = targetIDs
 	s.leafID = newLeafID
 	s.pendingRootTools = false
+	oldPlanMode, newPlanMode := s.restorePlanStateLocked(targetPlan)
 	s.persistMu.Unlock()
+	if oldPlanMode != newPlanMode {
+		s.emitEvent(CollaborationModeChangedEvent{Old: oldPlanMode, New: newPlanMode})
+	}
 	return nil
 }
 
@@ -1464,6 +1535,47 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 	s.setRunEventListener(onEvent)
 	s.setCurrentTurnID("")
 
+	isPlanRun := s.isPlanMode()
+	var (
+		planCleaned    bool
+		origCtxTools   []agentcore.AgentTool
+		planTools      []agentcore.AgentTool
+		planReg        *agenttool.ToolRegistry
+		prevDraft      string
+		prevDraftStale bool
+		planRunDrafted bool
+		capturedDraft  string
+	)
+	if isPlanRun {
+		s.persistMu.Lock()
+		baseTools := append([]agentcore.AgentTool(nil), s.env.Tools...)
+		s.persistMu.Unlock()
+
+		s.planMu.Lock()
+		prevDraft = s.planDraft
+		prevDraftStale = s.planDraftStale
+		s.planRunning = true
+		s.planMu.Unlock()
+
+		planTools, planReg = internalplan.FilterReadOnlyTools(baseTools, func() []agentcore.AgentTool {
+			return run.PlanModeFallbackToolsForPolicy(s.env.Cwd, s.toolPolicy)
+		})
+		origCtxTools = s.agentCtx.Tools
+		s.agentCtx.Tools = planTools
+		s.activeBatchReg.Store(planReg)
+	}
+	cleanupPlanRun := func() {
+		if !isPlanRun || planCleaned {
+			return
+		}
+		planCleaned = true
+		s.agentCtx.Tools = origCtxTools
+		s.activeBatchReg.Store(nil)
+		s.planMu.Lock()
+		s.planRunning = false
+		s.planMu.Unlock()
+	}
+
 	mapper := &eventMapper{
 		emit:          s.emitEvent,
 		contextWindow: s.runCfg.ContextWindow,
@@ -1484,6 +1596,7 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 			return
 		}
 		settled = true
+		cleanupPlanRun()
 		runCancel()
 
 		// Detach per-run state (turnID and per-call onEvent) BEFORE releasing
@@ -1586,17 +1699,43 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		return sysPrompt, msgs
 	}
 	runCfg.GetSteeringMessages = s.drainSteerMessages
-	baseFollowUp := s.runCfg.GetFollowUpMessages
-	runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
-		if msgs := s.drainFollowUpMessages(c, agentCtx, false); len(msgs) > 0 {
-			return msgs
+	if isPlanRun {
+		runCfg.Batch.Registry = planReg
+		runCfg.Reminders = runCfg.Reminders.WithoutToolReminders()
+		runCfg.GetFollowUpMessages = nil
+		prevTransform := runCfg.TransformContext
+		runCfg.TransformContext = func(c context.Context, msgs agentcore.MessageList) agentcore.MessageList {
+			if prevTransform != nil {
+				msgs = prevTransform(c, msgs)
+			}
+			return append(msgs, agentcore.UserMessage{
+				RoleField: agentcore.RoleUser,
+				Content:   agentcore.ContentList{agentcore.NewTextContent(runtime.WrapSystemReminder(internalplan.ReadOnlyInstruction))},
+			})
 		}
-		if baseFollowUp != nil {
-			if msgs := baseFollowUp(c, agentCtx); len(msgs) > 0 {
-				return msgs
+		prevOnTurnEnd := runCfg.OnTurnEnd
+		runCfg.OnTurnEnd = func(turn agentcore.TurnEndEvent) {
+			if prevOnTurnEnd != nil {
+				prevOnTurnEnd(turn)
+			}
+			if draft, ok := internalplan.ExtractTurnDraft(turn); ok {
+				capturedDraft = draft
+				planRunDrafted = true
 			}
 		}
-		return s.drainFollowUpMessages(c, agentCtx, true)
+	} else {
+		baseFollowUp := s.runCfg.GetFollowUpMessages
+		runCfg.GetFollowUpMessages = func(c context.Context, agentCtx *agentcore.AgentContext) []agentcore.AgentMessage {
+			if msgs := s.drainFollowUpMessages(c, agentCtx, false); len(msgs) > 0 {
+				return msgs
+			}
+			if baseFollowUp != nil {
+				if msgs := baseFollowUp(c, agentCtx); len(msgs) > 0 {
+					return msgs
+				}
+			}
+			return s.drainFollowUpMessages(c, agentCtx, true)
+		}
 	}
 	runCfg.OnMessagesAppended = s.handleMessagesAppended
 
@@ -1620,22 +1759,70 @@ func (s *Session) runContent(ctx context.Context, content agentcore.ContentList,
 		}
 	}
 
+	// Restore per-run Plan overrides before persistence/settling so callbacks
+	// and subsequent runs always see the persistent tool set.
+	cleanupPlanRun()
+
 	// Authoritative idempotent repair before final persistence so interrupted
 	// tool calls always have matching error ToolResultMessages on disk and in
 	// memory, using a non-canceled lifecycle.
 	s.agentCtx.Messages = agentcore.RepairUnclosedToolCalls(s.agentCtx.Messages, time.Now().UnixMilli())
 
+	var pendingDraftEvent *PlanDraftUpdatedEvent
 	s.persistMu.Lock()
 	if s.store != nil && s.persistErr == nil && len(s.agentCtx.Messages) > len(s.msgEntryIDs) {
 		if err := s.persistMessagesLocked(s.agentCtx.Messages[len(s.msgEntryIDs):]); err != nil {
 			s.persistErr = err
 		}
 	}
+	if isPlanRun && s.persistErr == nil {
+		switch {
+		case planRunDrafted:
+			changed := capturedDraft != prevDraft || prevDraftStale
+			if changed && s.store != nil {
+				if err := s.persistPlanStateLocked(internalplan.PersistedState{
+					Mode:       internalplan.ModePlan,
+					Draft:      capturedDraft,
+					DraftStale: false,
+				}); err != nil {
+					s.persistErr = err
+				}
+			}
+			if s.persistErr == nil && changed {
+				s.planMu.Lock()
+				s.planDraft = capturedDraft
+				s.planDraftStale = false
+				s.planMu.Unlock()
+				pendingDraftEvent = &PlanDraftUpdatedEvent{Draft: capturedDraft, Stale: false}
+			}
+		case prevDraft != "" && !prevDraftStale:
+			if s.store != nil {
+				if err := s.persistPlanStateLocked(internalplan.PersistedState{
+					Mode:       internalplan.ModePlan,
+					Draft:      prevDraft,
+					DraftStale: true,
+				}); err != nil {
+					s.persistErr = err
+				}
+			}
+			if s.persistErr == nil {
+				s.planMu.Lock()
+				s.planDraftStale = true
+				s.planMu.Unlock()
+				pendingDraftEvent = &PlanDraftUpdatedEvent{Draft: prevDraft, Stale: true}
+			}
+		}
+	}
 	if s.store != nil && s.persistErr != nil {
 		s.resyncFromLeafLocked()
+		pendingDraftEvent = nil
 	}
 	persistErr := s.persistErr
 	s.persistMu.Unlock()
+
+	if pendingDraftEvent != nil {
+		s.emitEvent(*pendingDraftEvent)
+	}
 
 	var finalErr error
 	if runErr != nil && persistErr != nil {
@@ -1690,6 +1877,7 @@ func (s *Session) resyncFromLeafLocked() {
 	if s.leafID == "" {
 		s.agentCtx.Messages = nil
 		s.msgEntryIDs = nil
+		s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
 		return
 	}
 	res, err := s.store.ResolveBranch(s.id, s.leafID)
@@ -1699,6 +1887,11 @@ func (s *Session) resyncFromLeafLocked() {
 	msgs, ids := intsession.PubEntriesToMessages(res.ContextEntries)
 	s.agentCtx.Messages = msgs
 	s.msgEntryIDs = ids
+	if resolvedPlan, found := internalplan.ResolveFromPath(res.Path); found {
+		s.restorePlanStateLocked(resolvedPlan)
+	} else {
+		s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
+	}
 }
 
 func (s *Session) persistMessagesLocked(msgs agentcore.MessageList) error {
@@ -1850,7 +2043,11 @@ func (s *Session) Reset() {
 				s.runCfg.ContextWindow != s.baseWindow,
 		})
 	}
+	oldPlanMode, newPlanMode := s.restorePlanStateLocked(internalplan.PersistedState{Mode: internalplan.ModeDefault})
 	s.persistMu.Unlock()
+	if oldPlanMode != newPlanMode {
+		s.emitEvent(CollaborationModeChangedEvent{Old: oldPlanMode, New: newPlanMode})
+	}
 	if s.env.Schedule != nil && s.env.Schedule.ResetSilent() {
 		s.env.Schedule.FlushNotifications()
 	}

@@ -105,8 +105,8 @@
 // [ThinkingDeltaEvent], [ToolExecutionStartEvent], [ToolExecutionUpdateEvent],
 // [ToolExecutionEndEvent], [UsageEvent], [QueueUpdateEvent],
 // [ApprovalRequiredEvent], [ApprovalResolvedEvent], [CompactionStartEvent],
-// [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent], and
-// [ErrorEvent]).
+// [CompactionEndEvent], [SubagentUpdateEvent], [ReminderUpdateEvent],
+// [CollaborationModeChangedEvent], [PlanDraftUpdatedEvent], and [ErrorEvent]).
 //
 // # Concurrency, runtime queue, and dynamic controls
 //
@@ -134,6 +134,21 @@
 //   - [Session.SetTools] (full replacement or incremental "*", "+name", "-name"
 //     rules, persisted in Schema v4 sessions)
 //   - [Session.Compact] (manual context compaction)
+//
+// # Plan mode
+//
+// Plan mode restricts each run to read-only inspection tools via a per-run
+// override layer (never calling [Session.SetTools] or altering persistent
+// [WithTools] / [WithDisallowedTools] boundaries), disables follow-up
+// continuation and tool reminders, and persists mode/draft/stale state as
+// Schema v4 [session.PlanStateCustomType] entries.
+//
+// Use [WithPlan] to start or resume in [ModePlan], [Session.SetCollaborationMode]
+// to toggle modes while idle, [Session.RequestPlan] to draft or revise a plan
+// (retaining the previous draft marked stale if a revision fails or aborts), and
+// [Session.PlanState] to read the current snapshot concurrently. Subscribe to
+// [CollaborationModeChangedEvent] and [PlanDraftUpdatedEvent] to keep UI views
+// in sync.
 //
 // # Session-local reminders
 //
