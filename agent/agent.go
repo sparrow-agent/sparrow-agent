@@ -1501,6 +1501,26 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	}
 
 	s.persistMu.Lock()
+	var (
+		branchProfPlan     *runtimeProfilePlan
+		branchModelChanged bool
+		branchModelEv      ModelConfigChangedEvent
+	)
+	if targetPlan.Mode == internalplan.ModePlan {
+		targetM, targetT := s.planProfiles.PlanProfile.Model, s.planProfiles.PlanProfile.ThinkingLevel
+		if targetPlan.UserOverrodeModel {
+			targetM = ""
+		}
+		if targetPlan.UserOverrodeThinking {
+			targetT = ""
+		}
+		var pErr error
+		branchProfPlan, pErr = s.prepareRuntimeProfileLocked(targetM, targetT)
+		if pErr != nil {
+			s.persistMu.Unlock()
+			return pErr
+		}
+	}
 	s.applyBranchConfig(plan)
 	if hasTargetTools {
 		if s.hasResumeUpperBound {
@@ -1520,27 +1540,13 @@ func (s *Session) SwitchLeaf(ctx context.Context, entryID string, opts ...Switch
 	s.pendingRootTools = false
 	planDelta := s.restorePlanStateLocked(targetPlan)
 	s.prePlanSnap = prePlanSnapshot{}
-	var (
-		branchModelChanged bool
-		branchModelEv      ModelConfigChangedEvent
-	)
-	if planDelta.newMode == ModePlan {
-		s.planMu.RLock()
-		overModel := s.userOverrodeModelInPlan
-		overThink := s.userOverrodeThinkingInPlan
-		s.planMu.RUnlock()
-		targetM, targetT := s.planProfiles.PlanProfile.Model, s.planProfiles.PlanProfile.ThinkingLevel
-		if overModel {
-			targetM = ""
+	if planDelta.newMode == ModePlan && branchProfPlan != nil {
+		s.prePlanSnap = s.capturePrePlanSnapshotLocked()
+		if branchProfPlan.hasModel && !branchProfPlan.hasThinking && branchProfPlan.activeModelEntry != nil {
+			branchProfPlan.temperature, branchProfPlan.topP = cli.ResolveEntrySamplingParams(branchProfPlan.activeModelEntry, s.runCfg.ThinkingLevel)
 		}
-		if overThink {
-			targetT = ""
-		}
-		if profPlan, pErr := s.prepareRuntimeProfileLocked(targetM, targetT); pErr == nil {
-			s.prePlanSnap = s.capturePrePlanSnapshotLocked()
-			branchModelChanged, branchModelEv = s.applyRuntimeProfileLocked(profPlan)
-			branchModelEv.Reason = "branch_switch"
-		}
+		branchModelChanged, branchModelEv = s.applyRuntimeProfileLocked(branchProfPlan)
+		branchModelEv.Reason = "branch_switch"
 	}
 	s.persistMu.Unlock()
 	s.emitPlanStateDelta(planDelta)

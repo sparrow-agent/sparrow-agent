@@ -68,16 +68,22 @@ func (s *Session) SetModel(model string, opts ...SetModelOption) error {
 	}
 	defer release()
 	s.persistMu.Lock()
-	prevModel, prevProv := s.model, s.env.ProviderName
+	prevModel, prevAlias, prevProv := s.model, s.modelAlias, s.env.ProviderName
+	prevBaseURL, prevProto, prevThinking := s.baseURL, s.protocol, s.runCfg.ThinkingLevel
 	s.persistMu.Unlock()
 	if err := s.setModelOp(model, opts...); err != nil {
 		return err
 	}
 	s.persistMu.Lock()
-	changed := s.model != prevModel || s.env.ProviderName != prevProv
+	modelChanged := s.model != prevModel ||
+		s.modelAlias != prevAlias ||
+		s.env.ProviderName != prevProv ||
+		s.baseURL != prevBaseURL ||
+		s.protocol != prevProto
+	thinkingChanged := s.runCfg.ThinkingLevel != prevThinking
 	s.persistMu.Unlock()
-	if changed {
-		s.markUserPlanOverride(true, false)
+	if modelChanged || thinkingChanged {
+		s.markUserPlanOverride(modelChanged, thinkingChanged)
 	}
 	return nil
 }
